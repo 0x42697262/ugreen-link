@@ -15,9 +15,28 @@
 //! Any error returned by `flush`, `onReadable` or `nextMessage` is fatal: the state becomes
 //! `.failed` and the connection must be dropped.
 //!
+//! Fail-soft limits (a bus peer must not be able to end our connection):
+//! - An incoming message longer than `Options.max_message` is skipped by its declared length
+//!   (which must be within the protocol maximum of 128 MiB, else the connection fails); its
+//!   bytes are discarded as they arrive, never buffered, and fds that came with them are closed.
+//! - A message with more than `max_fds` fds is dropped and its fds are closed; a single read
+//!   with more than `max_fds` fds (up to SCM_MAX_FD) has them closed on arrival.
+//! - Automatic replies to incoming method calls are dropped (not queued) while the unsent
+//!   output is at or above half of `Options.max_out`, so a call flood cannot fill the output.
+//! - `onReadable` reads at most `Options.max_read_per_call` bytes; the rest stays in the
+//!   socket (which stays readable) for the next poll round.
+//! Dropped messages are counted in `Conn.dropped_messages`, dropped replies in
+//! `Conn.dropped_replies`. If a dropped message was a reply to one of our calls, that call
+//! never completes (callers needing a bound must time out). Missing fds, fds during the
+//! handshake or without negotiation, and more than `max_pending_fds` waiting fds stay fatal:
+//! they are framing errors of the bus itself.
+//!
 //! Fds: `Builder.fd` borrows the caller's fd; `Conn.send` duplicates it (F_DUPFD_CLOEXEC) and
 //! closes the duplicate once sent. Received fds (MSG_CMSG_CLOEXEC) belong to their `Message`;
-//! `takeFd` transfers one to the caller, `Message.deinit` closes the rest.
+//! `takeFd` transfers one to the caller, `Message.deinit` closes the rest. Senders attach the
+//! fds to the first byte of their message and the kernel delivers them with that byte, so a
+//! message only gets fds that arrived in the read that delivered its first byte; fds whose
+//! bytes were all consumed without a message claiming them are closed.
 //! Memory: buffers come from the caller's allocator and are bounded by `Options`.
 
 const std = @import("std");
@@ -38,6 +57,9 @@ pub const max_struct_depth = 32;
 pub const max_fds = 16;
 /// Received fds not yet claimed by a complete message.
 pub const max_pending_fds = 64;
+/// SCM_MAX_FD: the most fds one sendmsg carries. The receive control buffer holds that many,
+/// so the kernel never truncates the fds of one send.
+const max_fds_per_read = 253;
 const max_auth_line = 512;
 const recv_chunk = 64 * 1024;
 
@@ -379,6 +401,8 @@ pub const Reader = struct {
 
     fn rawString(self: *Reader) Error![]const u8 {
         const n = try self.rawInt(u32);
+        // Not `n + 1`: that overflows a 32-bit usize for n = 0xffffffff.
+        if (n >= self.end - self.pos) return error.Truncated;
         const b = try self.bytes(@as(usize, n) + 1);
         if (b[n] != 0 or !validString(b[0..n])) return error.InvalidString;
         return b[0..n];
@@ -1119,15 +1143,22 @@ pub const Message = struct {
     destination: ?[]const u8 = null,
     sender: ?[]const u8 = null,
     signature: []const u8 = "",
-    /// The UNIX_FDS header field.
+    /// The UNIX_FDS header field (at most `max_fds` in a parsed message).
     unix_fds: u32 = 0,
     body_offset: usize,
     fds: [max_fds]posix.fd_t = [_]posix.fd_t{-1} ** max_fds,
     n_fds: u8 = 0,
 
     /// Parse and fully validate one message (exactly `data.len` bytes, either byte order).
-    /// Borrows `data`. Unknown header fields are skipped.
+    /// Borrows `data`. Unknown header fields are skipped. More than `max_fds` fds: TooManyFds.
     pub fn parse(data: []const u8) Error!Message {
+        const m = try parseAnyFds(data);
+        if (m.unix_fds > max_fds) return error.TooManyFds;
+        return m;
+    }
+
+    /// `parse` without the `max_fds` bound (the caller must check `unix_fds`).
+    fn parseAnyFds(data: []const u8) Error!Message {
         const total = (try messageLength(data, max_message_size)) orelse return error.Truncated;
         if (data.len < total) return error.Truncated;
         if (data.len > total) return error.InvalidLength;
@@ -1165,7 +1196,6 @@ pub const Message = struct {
             }
         }
         for (data[fields_end..m.body_offset]) |b| if (b != 0) return error.InvalidPadding;
-        if (m.unix_fds > max_fds) return error.TooManyFds;
         const ok = switch (m.type) {
             .method_call => m.path != null and m.member != null,
             .method_return => m.reply_serial != null,
@@ -1314,10 +1344,13 @@ fn sendChunk(fd: posix.fd_t, data: []const u8, fds: []const posix.fd_t) ConnErro
 // Connection
 
 pub const Options = struct {
-    /// Largest incoming message accepted (protocol maximum: 128 MiB).
+    /// Largest incoming message accepted; longer ones (up to the protocol maximum of 128 MiB)
+    /// are skipped.
     max_message: u32 = 16 * 1024 * 1024,
-    /// Largest amount of unsent output.
+    /// Largest amount of unsent output. Automatic replies stop at half of it.
     max_out: usize = 16 * 1024 * 1024,
+    /// Bytes read per `onReadable` call (at least one read is attempted).
+    max_read_per_call: usize = 256 * 1024,
     /// Parsed messages waiting for `nextMessage`; reading pauses when either limit is reached.
     max_inbox: usize = 256,
     max_inbox_bytes: usize = 16 * 1024 * 1024,
@@ -1327,6 +1360,9 @@ pub const State = enum { auth, hello, ready, failed };
 pub const Role = enum { client, server };
 
 const FdBatch = struct { at: u64, fds: [max_fds]posix.fd_t, n: u8 };
+/// A received fd and the stream range [at, end) of the read that delivered it. `fd` is -1 for
+/// a read whose fds (more than `max_fds`) were closed on arrival.
+const InFd = struct { at: u64, end: u64, fd: posix.fd_t };
 
 /// A D-Bus connection over a non-blocking unix socket, driven by `onReadable`/`flush`.
 pub const Conn = struct {
@@ -1352,9 +1388,18 @@ pub const Conn = struct {
     out_fds: std.ArrayList(FdBatch) = .empty,
     in: std.ArrayList(u8) = .empty,
     in_head: usize = 0,
-    in_fds: std.ArrayList(posix.fd_t) = .empty,
+    /// Stream offset of in.items[0].
+    in_base: u64 = 0,
+    /// Received fds not yet given to a message, in stream order.
+    in_fds: std.ArrayList(InFd) = .empty,
+    /// Bytes of an oversized message still to discard.
+    skip_left: u64 = 0,
     inbox: std.ArrayList(Message) = .empty,
     inbox_bytes: usize = 0,
+    /// Incoming messages dropped (too long, too many fds).
+    dropped_messages: u32 = 0,
+    /// Automatic replies not sent because the output was backed up.
+    dropped_replies: u32 = 0,
 
     const AuthStep = enum { want_ok, want_agree, want_nul, want_auth, want_begin };
 
@@ -1416,7 +1461,7 @@ pub const Conn = struct {
     pub fn deinit(self: *Conn) void {
         closeFd(self.fd);
         for (self.out_fds.items) |b| for (b.fds[0..b.n]) |f| closeFd(f);
-        for (self.in_fds.items) |f| closeFd(f);
+        for (self.in_fds.items) |e| if (e.fd >= 0) closeFd(e.fd);
         for (self.inbox.items) |*m| m.deinit();
         self.out.deinit(self.gpa);
         self.out_fds.deinit(self.gpa);
@@ -1541,14 +1586,17 @@ pub const Conn = struct {
         return self.send(.{ .type = .@"error", .error_name = name, .reply_serial = to.serial, .destination = to.sender }, &b);
     }
 
-    /// Read whatever the socket has, run the handshake and parse complete messages into the
-    /// inbox (auto-replying to method calls). Then drain with `nextMessage` and `flush`.
+    /// Read what the socket has (at most `Options.max_read_per_call` bytes; the socket stays
+    /// readable for the rest), run the handshake and parse complete messages into the inbox
+    /// (auto-replying to method calls). Then drain with `nextMessage` and `flush`.
     pub fn onReadable(self: *Conn) ConnError!void {
         if (self.state == .failed) return error.Disconnected;
         errdefer self.state = .failed;
         try self.process();
-        while (!self.inboxFull()) {
-            if (!try self.recvSome()) break;
+        var budget = @max(self.opts.max_read_per_call, 1);
+        while (budget > 0 and !self.inboxFull()) {
+            const n = (try self.recvSome(budget)) orelse break;
+            budget -= n;
             try self.process();
         }
     }
@@ -1570,41 +1618,97 @@ pub const Conn = struct {
         return self.inbox.items.len >= self.opts.max_inbox or self.inbox_bytes >= self.opts.max_inbox_bytes;
     }
 
-    fn recvSome(self: *Conn) ConnError!bool {
+    /// One recvmsg of at most `limit` bytes; the byte count, or null when nothing is pending.
+    fn recvSome(self: *Conn, limit: usize) ConnError!?usize {
         if (self.in_head > 0) {
             const rest = self.in.items.len - self.in_head;
             std.mem.copyForwards(u8, self.in.items[0..rest], self.in.items[self.in_head..]);
             self.in.shrinkRetainingCapacity(rest);
+            self.in_base += self.in_head;
             self.in_head = 0;
         }
         try self.in.ensureUnusedCapacity(self.gpa, recv_chunk);
         const buf = self.in.unusedCapacitySlice();
-        var iov = [1]posix.iovec{.{ .base = buf.ptr, .len = @min(buf.len, recv_chunk) }};
-        var cbuf: [cmsgSpace(max_pending_fds * 4)]u8 align(@alignOf(usize)) = undefined;
+        var iov = [1]posix.iovec{.{ .base = buf.ptr, .len = @min(buf.len, recv_chunk, limit) }};
+        var cbuf: [cmsgSpace(max_fds_per_read * 4)]u8 align(@alignOf(usize)) = undefined;
         var mh = linux.msghdr{ .name = null, .namelen = 0, .iov = &iov, .iovlen = 1, .control = &cbuf, .controllen = cbuf.len, .flags = 0 };
         const rc = while (true) {
             const rc = linux.recvmsg(self.fd, &mh, linux.MSG.CMSG_CLOEXEC | linux.MSG.DONTWAIT);
             switch (linux.E.init(rc)) {
                 .SUCCESS => break rc,
                 .INTR => continue,
-                .AGAIN => return false,
+                .AGAIN => return null,
                 else => return error.Disconnected,
             }
         };
-        var got: [max_pending_fds]posix.fd_t = undefined;
+        var got: [max_fds_per_read]posix.fd_t = undefined;
         const nf = collectFds(cbuf[0..@min(mh.controllen, cbuf.len)], &got);
         var kept: usize = 0;
         defer for (got[kept..nf]) |f| closeFd(f);
         if (mh.flags & linux.MSG.CTRUNC != 0) return error.ProtocolError; // fds were dropped
+        if (rc == 0) return error.Disconnected;
         if (nf > 0) {
             if (!self.unix_fds or self.state == .auth) return error.ProtocolError;
-            if (self.in_fds.items.len + nf > max_pending_fds) return error.ProtocolError;
-            try self.in_fds.appendSlice(self.gpa, got[0..nf]);
-            kept = nf;
+            const at = self.in_base + self.in.items.len;
+            if (nf > max_fds) {
+                // No message we accept carries this many: close them now (the defer does), and
+                // leave a marker so the message they came with is dropped.
+                if (self.in_fds.items.len + 1 > max_pending_fds) return error.ProtocolError;
+                try self.in_fds.append(self.gpa, .{ .at = at, .end = at + rc, .fd = -1 });
+            } else {
+                if (self.in_fds.items.len + nf > max_pending_fds) return error.ProtocolError;
+                try self.in_fds.ensureUnusedCapacity(self.gpa, nf);
+                for (got[0..nf]) |f| self.in_fds.appendAssumeCapacity(.{ .at = at, .end = at + rc, .fd = f });
+                kept = nf;
+            }
         }
-        if (rc == 0) return error.Disconnected;
         self.in.items.len += rc;
-        return true;
+        return rc;
+    }
+
+    /// Close the received fds whose read lies entirely before stream offset `off`: every message
+    /// starting in that read has been handled, so nothing can claim them any more.
+    fn closeFdsBefore(self: *Conn, off: u64) void {
+        var n: usize = 0;
+        while (n < self.in_fds.items.len and self.in_fds.items[n].end <= off) : (n += 1) {
+            if (self.in_fds.items[n].fd >= 0) closeFd(self.in_fds.items[n].fd);
+        }
+        if (n == 0) return;
+        const rest = self.in_fds.items.len - n;
+        std.mem.copyForwards(InFd, self.in_fds.items[0..rest], self.in_fds.items[n..]);
+        self.in_fds.shrinkRetainingCapacity(rest);
+    }
+
+    /// Move up to `want` fds that arrived in the read that delivered stream offset `start` (the
+    /// first byte of a message) into `out` (null: close them). Returns how many were found and
+    /// whether a marker (fds closed on arrival) was among them.
+    fn claimFds(self: *Conn, start: u64, want: u32, out: ?[]posix.fd_t) struct { n: u32, lost: bool } {
+        var n: u32 = 0;
+        var lost = false;
+        // In stream order, so the candidates are a prefix.
+        while (n < want and self.in_fds.items.len > 0 and self.in_fds.items[0].at <= start) {
+            const e = self.in_fds.orderedRemove(0);
+            if (e.end <= start) {
+                if (e.fd >= 0) closeFd(e.fd);
+                continue;
+            }
+            if (e.fd < 0) {
+                lost = true;
+                continue;
+            }
+            if (out) |o| o[n] = e.fd else closeFd(e.fd);
+            n += 1;
+        }
+        return .{ .n = n, .lost = lost };
+    }
+
+    /// Discard buffered bytes of a skipped message; true once it is gone.
+    fn skipSome(self: *Conn) bool {
+        const n: usize = @intCast(@min(self.skip_left, self.in.items.len - self.in_head));
+        self.in_head += n;
+        self.skip_left -= n;
+        self.closeFdsBefore(self.in_base + self.in_head);
+        return self.skip_left == 0;
     }
 
     fn process(self: *Conn) ConnError!void {
@@ -1672,26 +1776,47 @@ pub const Conn = struct {
     }
 
     fn parseOne(self: *Conn) ConnError!bool {
+        if (self.skip_left > 0) return self.skipSome();
         if (self.inboxFull()) return false;
         const avail = self.in.items[self.in_head..];
-        const total = (try messageLength(avail, self.opts.max_message)) orelse return false;
+        // The declared length must be within the protocol maximum; a longer one cannot be
+        // skipped safely (the header itself is suspect), so it fails the connection.
+        const total = (try messageLength(avail, max_message_size)) orelse return false;
+        const start = self.in_base + self.in_head;
+        if (total > self.opts.max_message) {
+            // Fail-soft: skip it by its declared length without buffering it.
+            self.dropped_messages += 1;
+            self.skip_left = total;
+            return self.skipSome();
+        }
         if (avail.len < total) return false;
         const data = try self.gpa.dupe(u8, avail[0..total]);
-        var msg = Message.parse(data) catch |e| {
+        var msg = Message.parseAnyFds(data) catch |e| {
             self.gpa.free(data);
             return e;
         };
         msg.allocator = self.gpa;
         self.in_head += total;
-        if (msg.unix_fds > self.in_fds.items.len) {
+        defer self.closeFdsBefore(start + total);
+        if (msg.unix_fds > max_fds) {
+            // Fail-soft: drop the message and close its fds (the bus may allow more than we do).
+            _ = self.claimFds(start, msg.unix_fds, null);
+            msg.deinit();
+            self.dropped_messages += 1;
+            return true;
+        }
+        const got = self.claimFds(start, msg.unix_fds, &msg.fds);
+        msg.n_fds = @intCast(got.n);
+        if (got.lost) {
+            // Its fds were more than max_fds and closed on arrival: drop it like above.
+            msg.deinit();
+            self.dropped_messages += 1;
+            return true;
+        }
+        if (got.n < msg.unix_fds) {
             msg.deinit();
             return error.ProtocolError; // fds travel with the first byte of their message
         }
-        for (self.in_fds.items[0..msg.unix_fds], 0..) |f, i| msg.fds[i] = f;
-        msg.n_fds = @intCast(msg.unix_fds);
-        const rest = self.in_fds.items.len - msg.unix_fds;
-        std.mem.copyForwards(posix.fd_t, self.in_fds.items[0..rest], self.in_fds.items[msg.unix_fds..]);
-        self.in_fds.shrinkRetainingCapacity(rest);
         try self.dispatch(&msg);
         return true;
     }
@@ -1717,13 +1842,20 @@ pub const Conn = struct {
             }
             if (msg.type == .method_call) {
                 if (msg.flags & flag_no_reply_expected != 0) return;
+                // Fail-soft: a call flood must not fill the output (OutputFull here would fail
+                // the connection). Drop the reply while the unsent output is at or above the
+                // high-water mark (half of max_out), which keeps room for our own calls.
+                if (self.out.items.len - self.out_head >= self.opts.max_out / 2) {
+                    self.dropped_replies += 1;
+                    return;
+                }
                 const ping = std.mem.eql(u8, msg.member.?, "Ping") and
                     (msg.interface == null or std.mem.eql(u8, msg.interface.?, peer_interface));
-                if (ping) {
-                    _ = try self.reply(msg, null);
-                } else {
-                    _ = try self.replyError(msg, error_unknown_method, "No such method");
-                }
+                const sent = if (ping) self.reply(msg, null) else self.replyError(msg, error_unknown_method, "No such method");
+                _ = sent catch |e| switch (e) {
+                    error.OutputFull => self.dropped_replies += 1,
+                    else => return e,
+                };
                 return;
             }
         }
@@ -2698,11 +2830,11 @@ test "messages split across reads and several per read" {
 }
 
 test "protocol violations fail the connection" {
-    // Too large.
+    // Longer than the protocol maximum (128 MiB): cannot be skipped.
     var sp = try socketPair();
     var c = try Conn.fromFd(testing.allocator, sp[0], .{ .max_message = 4096 });
     try rawHandshake(&c, sp[1]);
-    var hdr = "l\x04\x00\x01" ++ "\x00\x10\x00\x00" ++ "\x02\x00\x00\x00" ++ "\x00\x00\x00\x00";
+    var hdr = "l\x04\x00\x01" ++ "\x00\x00\x00\x08" ++ "\x02\x00\x00\x00" ++ "\x00\x00\x00\x00";
     try writeRaw(sp[1], hdr);
     try testing.expectError(error.TooLarge, c.onReadable());
     try testing.expectEqual(State.failed, c.state);
@@ -2760,7 +2892,29 @@ test "writing to a closed peer reports Disconnected (MSG_NOSIGNAL, no SIGPIPE)" 
     try testing.expectEqual(State.failed, c.state);
 }
 
-test "too many fds in one read: connection fails and every received fd is closed" {
+/// sendmsg `bytes` with `fds` attached (SCM_RIGHTS on the first byte).
+fn sendFds(sock: posix.fd_t, bytes: []const u8, fds: []const posix.fd_t) !void {
+    var cbuf: [cmsgSpace(max_fds_per_read * 4)]u8 align(@alignOf(usize)) = undefined;
+    const iov = [1]posix.iovec_const{.{ .base = bytes.ptr, .len = bytes.len }};
+    const mh = linux.msghdr_const{ .name = null, .namelen = 0, .iov = &iov, .iovlen = 1, .control = &cbuf, .controllen = buildRights(&cbuf, fds), .flags = 0 };
+    if (linux.sendmsg(sock, &mh, linux.MSG.NOSIGNAL) != bytes.len) return error.WriteFailed;
+}
+
+/// True when every copy of the pipe's write end is closed (read gives EOF, not EAGAIN).
+fn pipeClosed(rd: posix.fd_t) bool {
+    var buf: [1]u8 = undefined;
+    return linux.read(rd, &buf, 1) == 0;
+}
+
+/// A signal /a b.c.<member> whose UNIX_FDS field is `n_fds` (no `h` in the body).
+fn signalWithFdCount(out: *std.ArrayList(u8), serial: u32, member: []const u8, n_fds: usize) !void {
+    var b = Builder.init(testing.allocator);
+    defer b.deinit();
+    try b.fds.appendNTimes(testing.allocator, -1, n_fds);
+    try encodeMessage(testing.allocator, out, .{ .type = .signal, .serial = serial, .path = "/a", .interface = "b.c", .member = member }, &b);
+}
+
+test "a read with more than max_fds fds: closed on arrival, its message dropped, connection kept" {
     const sp = try socketPair();
     defer closeFd(sp[1]);
     var c = try Conn.fromFd(testing.allocator, sp[0], .{});
@@ -2768,16 +2922,77 @@ test "too many fds in one read: connection fails and every received fd is closed
     try rawHandshake(&c, sp[1]);
     const p = try pipe();
     defer closeFd(p[0]);
-    var fds: [max_pending_fds + 6]posix.fd_t = undefined;
+    var fds: [max_fds + 4]posix.fd_t = undefined;
     @memset(&fds, p[1]);
-    var cbuf: [cmsgSpace(fds.len * 4)]u8 align(@alignOf(usize)) = undefined;
-    const iov = [1]posix.iovec_const{.{ .base = "l", .len = 1 }};
-    const mh = linux.msghdr_const{ .name = null, .namelen = 0, .iov = &iov, .iovlen = 1, .control = &cbuf, .controllen = buildRights(&cbuf, &fds), .flags = 0 };
-    try testing.expectEqual(@as(usize, 1), linux.sendmsg(sp[1], &mh, 0));
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    try signalWithFdCount(&out, 2, "Many", fds.len);
+    // The first byte carries the fds; the rest of the message comes later.
+    try sendFds(sp[1], out.items[0..1], &fds);
     closeFd(p[1]);
-    try testing.expectError(error.ProtocolError, c.onReadable());
-    var buf: [1]u8 = undefined;
-    try testing.expectEqual(@as(usize, 0), linux.read(p[0], &buf, 1)); // EOF: no copy left open
+    try c.onReadable();
+    try testing.expect(pipeClosed(p[0])); // closed at once, not held for the message
+    try signalWithFdCount(&out, 3, "After", 0);
+    try writeRaw(sp[1], out.items[1..]);
+    try c.onReadable();
+    var m = (try c.nextMessage()).?;
+    defer m.deinit();
+    try testing.expectEqualStrings("After", m.member.?);
+    try testing.expectEqual(@as(u32, 1), c.dropped_messages);
+    try testing.expectEqual(State.ready, c.state);
+}
+
+test "a message declaring more than max_fds fds is dropped, not fatal" {
+    const sp = try socketPair();
+    defer closeFd(sp[1]);
+    var c = try Conn.fromFd(testing.allocator, sp[0], .{});
+    defer c.deinit();
+    try rawHandshake(&c, sp[1]);
+    const p = try pipe();
+    defer closeFd(p[0]);
+    var fds: [max_fds]posix.fd_t = undefined;
+    @memset(&fds, p[1]);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    // UNIX_FDS = 17 with 16 fds attached.
+    try signalWithFdCount(&out, 2, "Many", max_fds + 1);
+    try testing.expectError(error.TooManyFds, Message.parse(out.items));
+    try sendFds(sp[1], out.items, &fds);
+    closeFd(p[1]);
+    out.clearRetainingCapacity();
+    try signalWithFdCount(&out, 3, "After", 0);
+    try writeRaw(sp[1], out.items);
+    try c.onReadable();
+    var m = (try c.nextMessage()).?;
+    defer m.deinit();
+    try testing.expectEqualStrings("After", m.member.?);
+    try testing.expectEqual(@as(u32, 1), c.dropped_messages);
+    try testing.expect(pipeClosed(p[0]));
+}
+
+test "a message whose fds were closed on arrival is dropped" {
+    const sp = try socketPair();
+    defer closeFd(sp[1]);
+    var c = try Conn.fromFd(testing.allocator, sp[0], .{});
+    defer c.deinit();
+    try rawHandshake(&c, sp[1]);
+    const p = try pipe();
+    defer closeFd(p[0]);
+    var fds: [max_fds + 1]posix.fd_t = undefined;
+    @memset(&fds, p[1]);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    try signalWithFdCount(&out, 2, "One", 1); // declares 1, 17 came with it
+    try sendFds(sp[1], out.items, &fds);
+    closeFd(p[1]);
+    out.clearRetainingCapacity();
+    try signalWithFdCount(&out, 3, "After", 0);
+    try writeRaw(sp[1], out.items);
+    try c.onReadable();
+    var m = (try c.nextMessage()).?;
+    defer m.deinit();
+    try testing.expectEqualStrings("After", m.member.?);
+    try testing.expectEqual(@as(u32, 1), c.dropped_messages);
 }
 
 test "received fds are bounded across reads" {
@@ -2788,20 +3003,279 @@ test "received fds are bounded across reads" {
     try rawHandshake(&c, sp[1]);
     const p = try pipe();
     defer closeFd(p[0]);
-    var fds: [max_pending_fds / 2 + 8]posix.fd_t = undefined;
+    var fds: [max_fds]posix.fd_t = undefined;
     @memset(&fds, p[1]);
-    var cbuf: [cmsgSpace(fds.len * 4)]u8 align(@alignOf(usize)) = undefined;
-    // Two partial-message bytes, each with 40 fds: together more than may wait for a message.
-    for ([_][]const u8{ "l", "\x04" }) |byte_| {
-        const iov = [1]posix.iovec_const{.{ .base = byte_.ptr, .len = 1 }};
-        const mh = linux.msghdr_const{ .name = null, .namelen = 0, .iov = &iov, .iovlen = 1, .control = &cbuf, .controllen = buildRights(&cbuf, &fds), .flags = 0 };
-        try testing.expectEqual(@as(usize, 1), linux.sendmsg(sp[1], &mh, 0));
-    }
+    // Five partial-message bytes, each with 16 fds: together more than may wait for a message.
+    for ([_][]const u8{ "l", "\x04", "\x00", "\x01", "\x00" }) |byte_| try sendFds(sp[1], byte_, &fds);
     closeFd(p[1]);
     try testing.expectError(error.ProtocolError, c.onReadable());
-    c.deinit(); // closes the first 40; the second batch was closed when refused
-    var buf: [1]u8 = undefined;
-    try testing.expectEqual(@as(usize, 0), linux.read(p[0], &buf, 1));
+    c.deinit(); // closes the first 64; the last batch was closed when refused
+    try testing.expect(pipeClosed(p[0]));
+}
+
+test "fds go to the message whose first byte they came with; unclaimed ones are closed" {
+    const sp = try socketPair();
+    defer closeFd(sp[1]);
+    var c = try Conn.fromFd(testing.allocator, sp[0], .{});
+    defer c.deinit();
+    try rawHandshake(&c, sp[1]);
+    const a = try pipe();
+    defer closeFd(a[0]);
+    const b = try pipe();
+    defer closeFd(b[0]);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    // X declares no fds but carries a; Y declares one and carries b.
+    try signalWithFdCount(&out, 2, "X", 0);
+    try sendFds(sp[1], out.items, &.{a[1]});
+    out.clearRetainingCapacity();
+    try signalWithFdCount(&out, 3, "Y", 1);
+    try sendFds(sp[1], out.items, &.{b[1]});
+    closeFd(a[1]);
+    closeFd(b[1]);
+    try c.onReadable();
+    try testing.expect(pipeClosed(a[0])); // X's stray fd: closed, not given to Y
+    var x = (try c.nextMessage()).?;
+    try testing.expectEqual(@as(u8, 0), x.n_fds);
+    x.deinit();
+    var y = (try c.nextMessage()).?;
+    defer y.deinit();
+    const f = y.takeFd(0).?;
+    try writeRaw(f, "b");
+    closeFd(f);
+    var buf: [4]u8 = undefined;
+    try testing.expectEqualStrings("b", readAvail(b[0], &buf));
+    try testing.expectEqual(@as(usize, 0), c.in_fds.items.len);
+
+    // Stray fds are closed as their message is handled: they never pile up.
+    const e = try pipe();
+    defer closeFd(e[0]);
+    for (0..max_pending_fds + 8) |i| {
+        out.clearRetainingCapacity();
+        try signalWithFdCount(&out, @intCast(10 + i), "S", 0);
+        try sendFds(sp[1], out.items, &.{e[1]});
+        try c.onReadable();
+        var s = (try c.nextMessage()).?;
+        s.deinit();
+    }
+    closeFd(e[1]);
+    try testing.expectEqual(@as(usize, 0), c.in_fds.items.len);
+    try testing.expect(pipeClosed(e[0]));
+
+    // A message declaring an fd that came with an earlier message: protocol error.
+    const d = try pipe();
+    defer closeFd(d[0]);
+    out.clearRetainingCapacity();
+    try signalWithFdCount(&out, 4, "X", 0);
+    try sendFds(sp[1], out.items, &.{d[1]});
+    closeFd(d[1]);
+    out.clearRetainingCapacity();
+    try signalWithFdCount(&out, 5, "Y", 1);
+    try writeRaw(sp[1], out.items);
+    try testing.expectError(error.ProtocolError, c.onReadable());
+    try testing.expect(pipeClosed(d[0]));
+}
+
+test "fds that arrive after the first byte of their message are refused" {
+    const sp = try socketPair();
+    defer closeFd(sp[1]);
+    var c = try Conn.fromFd(testing.allocator, sp[0], .{});
+    defer c.deinit();
+    try rawHandshake(&c, sp[1]);
+    const p = try pipe();
+    defer closeFd(p[0]);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    try signalWithFdCount(&out, 2, "Y", 1);
+    try writeRaw(sp[1], out.items[0..8]);
+    try c.onReadable();
+    try sendFds(sp[1], out.items[8..], &.{p[1]});
+    closeFd(p[1]);
+    try testing.expectError(error.ProtocolError, c.onReadable());
+    try testing.expect(pipeClosed(p[0]));
+}
+
+test "a message longer than max_message is skipped by its length; its fds are closed" {
+    const sp = try socketPair();
+    defer closeFd(sp[1]);
+    var c = try Conn.fromFd(testing.allocator, sp[0], .{ .max_message = 4096 });
+    defer c.deinit();
+    try rawHandshake(&c, sp[1]);
+    const p = try pipe();
+    defer closeFd(p[0]);
+    var big: [10000]u8 = undefined;
+    @memset(&big, 'x');
+    var b = Builder.init(testing.allocator);
+    defer b.deinit();
+    try b.string(&big);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    try encodeMessage(testing.allocator, &out, .{ .type = .signal, .serial = 2, .path = "/a", .interface = "b.c", .member = "Big" }, &b);
+    try sendFds(sp[1], out.items[0..100], &.{p[1]});
+    closeFd(p[1]);
+    try c.onReadable();
+    try testing.expectEqual(@as(u32, 1), c.dropped_messages);
+    try writeRaw(sp[1], out.items[100..]);
+    out.clearRetainingCapacity();
+    try signalWithFdCount(&out, 3, "After", 0);
+    try writeRaw(sp[1], out.items);
+    try c.onReadable();
+    var m = (try c.nextMessage()).?;
+    defer m.deinit();
+    try testing.expectEqualStrings("After", m.member.?);
+    try testing.expectEqual(@as(?Message, null), try c.nextMessage());
+    try testing.expect(pipeClosed(p[0]));
+    try testing.expectEqual(@as(u64, 0), c.skip_left);
+    try testing.expect(c.in.items.len - c.in_head == 0); // nothing of it was kept
+}
+
+test "automatic replies are dropped when the output is backed up" {
+    const sp = try socketPair();
+    defer closeFd(sp[1]);
+    var c = try Conn.fromFd(testing.allocator, sp[0], .{ .max_out = 4096 });
+    defer c.deinit();
+    try rawHandshake(&c, sp[1]);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    for (0..100) |i| try encodeMessage(testing.allocator, &out, .{ .type = .method_call, .serial = @intCast(i + 2), .path = "/", .interface = "x.Y", .member = "Frob", .sender = ":1.5" }, null);
+    try writeRaw(sp[1], out.items);
+    try c.onReadable(); // never flushed
+    try testing.expectEqual(State.ready, c.state);
+    try testing.expect(c.dropped_replies > 0);
+    // At most one reply above the high-water mark: room is left for our own calls.
+    try testing.expect(c.out.items.len - c.out_head < 4096 / 2 + 256);
+    _ = try c.call("a.b", "/", "a.b", "M", null);
+
+    // A reply that does not fit at all is dropped too.
+    var buf: [8192]u8 = undefined;
+    try c.flush();
+    _ = readAvail(sp[1], &buf);
+    c.opts.max_out = 64;
+    c.dropped_replies = 0;
+    out.clearRetainingCapacity();
+    try encodeMessage(testing.allocator, &out, .{ .type = .method_call, .serial = 500, .path = "/", .interface = "x.Y", .member = "Frob", .sender = ":1.5" }, null);
+    try writeRaw(sp[1], out.items);
+    try c.onReadable();
+    try testing.expectEqual(@as(u32, 1), c.dropped_replies);
+    try testing.expectEqual(State.ready, c.state);
+}
+
+test "onReadable reads at most max_read_per_call bytes" {
+    const sp = try socketPair();
+    defer closeFd(sp[1]);
+    var c = try Conn.fromFd(testing.allocator, sp[0], .{ .max_read_per_call = 4096 });
+    defer c.deinit();
+    try rawHandshake(&c, sp[1]);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    // Calls that need no reply: nothing reaches the inbox, so only the cap stops the reads.
+    var n: usize = 0;
+    while (out.items.len < 64 * 1024) : (n += 1) try encodeMessage(testing.allocator, &out, .{ .type = .method_call, .flags = flag_no_reply_expected, .serial = @intCast(n + 2), .path = "/", .member = "Frob" }, null);
+    try writeRaw(sp[1], out.items);
+    try c.onReadable();
+    var peek: [1]u8 = undefined;
+    try testing.expectEqual(@as(usize, 1), linux.recvfrom(c.fd, &peek, 1, linux.MSG.PEEK | linux.MSG.DONTWAIT, null, null));
+    var rounds: usize = 1;
+    while (linux.E.init(linux.recvfrom(c.fd, &peek, 1, linux.MSG.PEEK | linux.MSG.DONTWAIT, null, null)) == .SUCCESS) : (rounds += 1) try c.onReadable();
+    try testing.expect(rounds >= 16);
+    try testing.expectEqual(State.ready, c.state);
+    try testing.expectEqual(@as(usize, 0), c.in.items.len - c.in_head);
+}
+
+test "string length 0xffffffff is Truncated (no n + 1 overflow on 32-bit)" {
+    var r = try Reader.init("\xff\xff\xff\xff" ++ "abcd", "s", .little, 0);
+    try testing.expectError(error.Truncated, r.readString());
+    r = try Reader.init("\xff\xff\xff\xff", "o", .little, 0);
+    try testing.expectError(error.Truncated, r.readObjectPath());
+}
+
+test "SASL: auth lines are bounded" {
+    var sp = try socketPair();
+    var c = try Conn.fromFd(testing.allocator, sp[0], .{});
+    try c.flush();
+    // No line end within max_auth_line bytes.
+    try writeRaw(sp[1], "OK " ++ "a" ** 600);
+    try testing.expectError(error.AuthFailed, c.onReadable());
+    c.deinit();
+    closeFd(sp[1]);
+
+    // A complete line that is too long (it would otherwise be an acceptable ERROR).
+    sp = try socketPair();
+    defer closeFd(sp[1]);
+    c = try Conn.fromFd(testing.allocator, sp[0], .{});
+    defer c.deinit();
+    try c.flush();
+    try writeRaw(sp[1], "OK 1234\r\n");
+    try c.onReadable();
+    try writeRaw(sp[1], "ERROR " ++ "a" ** 600 ++ "\r\n");
+    try testing.expectError(error.AuthFailed, c.onReadable());
+}
+
+test "fds during auth or without fd negotiation fail the connection and are closed" {
+    const p = try pipe();
+    defer closeFd(p[0]);
+    // Client: fds with the server's OK line.
+    var sp = try socketPair();
+    var c = try Conn.fromFd(testing.allocator, sp[0], .{});
+    try c.flush();
+    try sendFds(sp[1], "OK 1234\r\n", &.{p[1]});
+    try testing.expectError(error.ProtocolError, c.onReadable());
+    c.deinit();
+    closeFd(sp[1]);
+
+    // Server role: fd passing negotiated, but fds before BEGIN.
+    sp = try socketPair();
+    var s = try Conn.serverFromFd(testing.allocator, sp[1], .{});
+    var dec: [16]u8 = undefined;
+    const uid = try std.fmt.bufPrint(&dec, "{d}", .{linux.getuid()});
+    var line: [80]u8 = undefined;
+    var n: usize = (try std.fmt.bufPrint(&line, "\x00AUTH EXTERNAL ", .{})).len;
+    for (uid) |ch| n += (try std.fmt.bufPrint(line[n..], "{x:0>2}", .{ch})).len;
+    try writeRaw(sp[0], line[0..n]);
+    try writeRaw(sp[0], "\r\nNEGOTIATE_UNIX_FD\r\n");
+    try s.onReadable();
+    try testing.expect(s.unix_fds);
+    try testing.expectEqual(State.auth, s.state);
+    try sendFds(sp[0], "BEGIN\r\n", &.{p[1]});
+    try testing.expectError(error.ProtocolError, s.onReadable());
+    s.deinit();
+    closeFd(sp[0]);
+
+    // Client without fd passing (ERROR to NEGOTIATE_UNIX_FD) receiving an fd later.
+    sp = try socketPair();
+    defer closeFd(sp[1]);
+    c = try Conn.fromFd(testing.allocator, sp[0], .{});
+    try c.flush();
+    try writeRaw(sp[1], "OK 1234\r\nERROR\r\n");
+    try c.onReadable();
+    try testing.expectEqual(State.hello, c.state);
+    try sendFds(sp[1], "l", &.{p[1]});
+    closeFd(p[1]);
+    try testing.expectError(error.ProtocolError, c.onReadable());
+    c.deinit();
+    try testing.expect(pipeClosed(p[0]));
+}
+
+test "an empty unique name in the Hello reply fails the connection" {
+    const sp = try socketPair();
+    defer closeFd(sp[1]);
+    var c = try Conn.fromFd(testing.allocator, sp[0], .{});
+    defer c.deinit();
+    var buf: [512]u8 = undefined;
+    try c.flush();
+    _ = readAvail(sp[1], &buf);
+    try writeRaw(sp[1], "OK 1234\r\nAGREE_UNIX_FD\r\n");
+    try c.onReadable();
+    try testing.expectEqual(State.hello, c.state);
+    var b = Builder.init(testing.allocator);
+    defer b.deinit();
+    try b.string("");
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    try encodeMessage(testing.allocator, &out, .{ .type = .method_return, .serial = 1, .reply_serial = 1, .sender = bus_name }, &b);
+    try writeRaw(sp[1], out.items);
+    try testing.expectError(error.ProtocolError, c.onReadable());
+    try testing.expect(!c.isReady());
 }
 
 test "lint: no forbidden substrings in this file" {
