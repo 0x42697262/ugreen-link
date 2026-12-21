@@ -715,12 +715,12 @@ pub const Capture = struct {
         const b = self.unionBounds() orelse return null;
         const fx: f64 = @floatFromInt(@min(x, 4095));
         const fy: f64 = @floatFromInt(@min(y, 4095));
-        return switch (self.cfg.edge) {
+        return self.onEdgeScreen(switch (self.cfg.edge) {
             .right => .{ .x = b.x1 - 1 - 5, .y = b.y0 + fy * (b.y1 - b.y0) / 4096.0 },
             .left => .{ .x = b.x0 + 5, .y = b.y0 + fy * (b.y1 - b.y0) / 4096.0 },
             .bottom => .{ .x = b.x0 + fx * (b.x1 - b.x0) / 4096.0, .y = b.y1 - 1 - 5 },
             .top => .{ .x = b.x0 + fx * (b.x1 - b.x0) / 4096.0, .y = b.y0 + 5 },
-        };
+        });
     }
 
     fn cross(self: *Capture, now: u64) void {
@@ -966,7 +966,31 @@ pub const Capture = struct {
             .bottom => p.y = b.y1 - 1 - inset,
             .top => p.y = b.y0 + inset,
         }
-        return p;
+        return self.onEdgeScreen(p);
+    }
+
+    /// With several screens, the union's edge is only partly covered by screens (the ones that
+    /// got a barrier). Move the point along the edge into the nearest of them, so the cursor never
+    /// lands in a gap between screens.
+    fn onEdgeScreen(self: *const Capture, p: Point) Point {
+        if (self.n_barriers == 0) return p;
+        const vertical = self.cfg.edge == .right or self.cfg.edge == .left;
+        const along = if (vertical) p.y else p.x;
+        var best: ?[2]f64 = null;
+        var best_dist: f64 = std.math.inf(f64);
+        for (self.barriers[0..self.n_barriers]) |bar| {
+            const lo: f64 = @floatFromInt(if (vertical) @min(bar.y1, bar.y2) else @min(bar.x1, bar.x2));
+            const hi: f64 = @floatFromInt(if (vertical) @max(bar.y1, bar.y2) else @max(bar.x1, bar.x2));
+            const dist: f64 = if (along < lo) lo - along else if (along > hi) along - hi else 0;
+            if (dist < best_dist) {
+                best_dist = dist;
+                best = .{ lo, hi };
+            }
+        }
+        const r = best orelse return p;
+        var q = p;
+        if (vertical) q.y = std.math.clamp(p.y, r[0], r[1]) else q.x = std.math.clamp(p.x, r[0], r[1]);
+        return q;
     }
 
     fn barrierMiddle(self: *const Capture) ?Point {
@@ -1896,4 +1920,29 @@ test "capture (M5): no tracking when linked or without PeerScreen" {
     try unlinkedRig(&u, .{});
     try u.crossRight(1, 1);
     try testing.expect(u.cap.virt == null);
+}
+
+test "capture (M5): two screens of different height: the cursor never lands in the gap beside the smaller one" {
+    var r = Rig{};
+    r.init(.{});
+    r.cap.setLink(0, true, true);
+    r.cap.enable(0);
+    const two = [_]Zone{
+        .{ .width = 1920, .height = 1080, .x = 0, .y = 0 },
+        .{ .width = 1280, .height = 720, .x = 1920, .y = 0 },
+    };
+    r.cap.onEvent(0, .{ .zones = &two });
+    r.cap.onEvent(0, .{ .barriers_set = .{ .failed = 0 } });
+    try testing.expectEqual(State.armed, r.cap.state);
+    try r.crossRight(1, 1);
+    // The peer sends the cursor back low on the edge (3000 / 4096 of the union height = 791):
+    // only the right screen has the edge, and it ends at 719.
+    r.cap.onPeerCross(2, 0xFFC, 3000);
+    const rel = r.fb.last().release;
+    try testing.expectEqual(@as(f64, 3200 - 1 - 5), rel.cursor.?.x);
+    try testing.expectEqual(@as(f64, 719), rel.cursor.?.y);
+    // A return with the hotkey from an activation point beyond the small screen: clamped too.
+    r.cap.onEvent(2000, .{ .activated = .{ .activation_id = 2, .cursor = .{ .x = 3200, .y = 900 }, .barrier_id = 2 } });
+    r.cap.onEvent(2001, .{ .motion = .{ .dx = -5, .dy = 0 } });
+    try testing.expectEqual(@as(f64, 719), r.fb.last().release.cursor.?.y);
 }
