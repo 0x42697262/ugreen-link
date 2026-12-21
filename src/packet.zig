@@ -133,6 +133,32 @@ pub fn dpAlive(stream_id: u32) Packet {
     return header(.dp_alive, stream_id);
 }
 
+/// `SendDpMouseCross` @0x17372: type 0x50, flags 0x01 (@0x173c9..0x173db), [0x10] u16 X and
+/// [0x12] u16 Y = the entry point on the peer, normalized to 0..4095 (@0x173df, @0x173e4;
+/// `SetPositonForOutOfMonitorForDefault` @0xe778), [0x14] u8 drag (@0x173e9; forced 0 unless
+/// file drag is enabled, @0x17406). We never send a drag.
+pub fn mouseCross(stream_id: u32, x: u16, y: u16) Packet {
+    var p = header(.mouse_cross, stream_id);
+    std.mem.writeInt(u16, p[0x10..0x12], @min(x, max_cross_coord), .little);
+    std.mem.writeInt(u16, p[0x12..0x14], @min(y, max_cross_coord), .little);
+    return p;
+}
+
+/// Entry coordinates are 0..4095 (value * 4096 / size, @0xe778).
+pub const max_cross_coord: u16 = 0xFFF;
+
+pub const CrossInfo = struct { x: u16, y: u16, drag: bool };
+
+/// A received 0x50 (`ReceiveDpMouseCross` @0x174ef reads [0x10], [0x12], [0x14]).
+pub fn parseMouseCross(buf: []const u8) ?CrossInfo {
+    if (buf.len < 0x15) return null;
+    return .{
+        .x = @min(std.mem.readInt(u16, buf[0x10..0x12], .little), max_cross_coord),
+        .y = @min(std.mem.readInt(u16, buf[0x12..0x14], .little), max_cross_coord),
+        .drag = buf[0x14] != 0,
+    };
+}
+
 /// Fields of a received DpConnect (`RecieveDpConnect` @0x17134).
 pub const ConnectInfo = struct {
     max_transfer: u32,
@@ -189,6 +215,13 @@ pub fn checkOutbound(data: []const u8) OutboundError!void {
             break :blk 0x1B;
         },
         .dp_disconnect, .dp_alive => header_len,
+        // Phase 3b (docs/safety.md "Mouse crossing"): the shape of `mouseCross`, no drag.
+        .mouse_cross => blk: {
+            if (std.mem.readInt(u16, data[0x10..0x12], .little) > max_cross_coord) return error.PacketNotAllowed;
+            if (std.mem.readInt(u16, data[0x12..0x14], .little) > max_cross_coord) return error.PacketNotAllowed;
+            if (data[0x14] != 0) return error.PacketNotAllowed;
+            break :blk 0x15;
+        },
         else => return error.PacketNotAllowed,
     };
     for (data[payload_end..]) |b| if (b != 0) return error.PacketNotAllowed;
@@ -289,8 +322,8 @@ test "checkOutbound accepts the builders' packets only" {
     var z = good;
     @memset(z[8..12], 0);
     try testing.expectError(E, checkOutbound(&z));
-    // Other packet types, even well-formed: response, clipboard, mouse cross, change orientation.
-    for ([_]u8{ 0x85, 0x41, 0x50, 0x53, 0x52, 0x84, 0x88, 0x07, 0x00, 0xC0, 0xC4 }) |ty| {
+    // Other packet types, even well-formed: response, clipboard, change orientation.
+    for ([_]u8{ 0x85, 0x41, 0x51, 0x53, 0x52, 0x84, 0x88, 0x07, 0x00, 0xC0, 0xC4 }) |ty| {
         var p = dpAlive(5);
         p[0x0C] = ty;
         try testing.expectError(E, checkOutbound(&p));
@@ -325,4 +358,51 @@ test "read lengths: multiples of 0x800 from 0x800 to 0x80000" {
     try testing.expect(!validReadLength(0x80800));
     try testing.expectEqual(@as(u32, 0x1000), roundUp(0x801));
     try testing.expectEqual(@as(u32, 0x800), roundUp(0x800));
+}
+
+test "MouseCross 0x50: SendDpMouseCross @0x17372 layout; the allowlist takes exactly that shape" {
+    const p = mouseCross(9, 3, 2048);
+    try testing.expectEqual(@as(u32, 0x800), std.mem.readInt(u32, p[0..4], .little)); // movq $0x800, (%rbx)
+    try testing.expectEqual(@as(u32, 9), std.mem.readInt(u32, p[8..12], .little));
+    try testing.expectEqual(@as(u8, 0x50), p[0x0C]); // movb $0x50, 0xc(%rbx)
+    try testing.expectEqual(@as(u8, 0x01), p[0x0E]); // orb $0x1, 0xe(%rbx)
+    try testing.expectEqual(@as(u16, 3), std.mem.readInt(u16, p[0x10..0x12], .little)); // movw %r15w, 0x10
+    try testing.expectEqual(@as(u16, 2048), std.mem.readInt(u16, p[0x12..0x14], .little)); // movw %r12w, 0x12
+    try testing.expectEqual(@as(u8, 0), p[0x14]); // drag
+    for (p[0x15..]) |b| try testing.expectEqual(@as(u8, 0), b);
+    try checkOutbound(&p);
+    try checkOutbound(&mouseCross(1, 0xFFC, 4095));
+    // Clamped to 0..4095 by the builder.
+    try testing.expectEqual(@as(u16, 0xFFF), std.mem.readInt(u16, mouseCross(1, 9000, 0)[0x10..0x12], .little));
+    const E = error.PacketNotAllowed;
+    var x = p;
+    x[0x11] = 0x10; // X = 0x1003
+    try testing.expectError(E, checkOutbound(&x));
+    var y = p;
+    y[0x13] = 0x10;
+    try testing.expectError(E, checkOutbound(&y));
+    var d = p;
+    d[0x14] = 1; // drag
+    try testing.expectError(E, checkOutbound(&d));
+    var t = p;
+    t[0x15] = 1; // a byte after the payload
+    try testing.expectError(E, checkOutbound(&t));
+    var f = p;
+    f[0x0E] = 0x03;
+    try testing.expectError(E, checkOutbound(&f));
+    var s = p;
+    @memset(s[8..12], 0);
+    try testing.expectError(E, checkOutbound(&s));
+    // Parsing a received one.
+    const c = parseMouseCross(&p).?;
+    try testing.expectEqual(@as(u16, 3), c.x);
+    try testing.expectEqual(@as(u16, 2048), c.y);
+    try testing.expect(!c.drag);
+    var big = p;
+    std.mem.writeInt(u16, big[0x10..0x12], 0xFFFF, .little);
+    big[0x14] = 1;
+    const cb = parseMouseCross(&big).?;
+    try testing.expectEqual(@as(u16, 0xFFF), cb.x);
+    try testing.expect(cb.drag);
+    try testing.expect(parseMouseCross(p[0..0x14]) == null);
 }
