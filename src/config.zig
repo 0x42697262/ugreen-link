@@ -122,19 +122,28 @@ fn indexOfName(names: []const []const u8, v: []const u8) ?usize {
 }
 
 /// A normalized value for a key: what goes into the file (`file`) and its display name.
+/// The value is returned by copy, so it must never hold a slice into its own buffer: a name that
+/// is the value itself is `name_is_file`, resolved by `name()` on the copy the caller holds.
 pub const Value = struct {
     buf: [256]u8 = undefined,
     len: usize = 0,
-    name: []const u8 = "",
+    /// A name from static memory ("left", "R_SHIFT", ...), or "" for none.
+    static_name: []const u8 = "",
+    name_is_file: bool = false,
 
     pub fn file(self: *const Value) []const u8 {
         return self.buf[0..self.len];
     }
 
-    fn set(self: *Value, s: []const u8, name: []const u8) void {
+    pub fn name(self: *const Value) []const u8 {
+        return if (self.name_is_file) self.file() else self.static_name;
+    }
+
+    fn set(self: *Value, s: []const u8, n: []const u8) void {
         @memcpy(self.buf[0..s.len], s);
         self.len = s.len;
-        self.name = name;
+        self.static_name = n;
+        self.name_is_file = false;
     }
 };
 
@@ -165,7 +174,7 @@ pub fn normalize(key: Key, v: []const u8) ?Value {
             const k = protocol.KmKey.parse(t) orelse return null;
             const s = std.fmt.bufPrint(&out.buf, "{d}", .{k.index()}) catch return null;
             out.len = s.len;
-            out.name = @tagName(k);
+            out.static_name = @tagName(k);
         },
         .AllowExtendedKmKeys, .AllowSocketHid, .MouseCrossing, .MouseCrossingUnlinked => {
             const b = parseBool(t) orelse return null;
@@ -187,7 +196,7 @@ pub fn normalize(key: Key, v: []const u8) ?Value {
             if (t.len > out.buf.len) return null;
             _ = capture.Chord.parse(t) orelse return null;
             out.set(t, "");
-            out.name = out.buf[0..t.len];
+            out.name_is_file = true;
         },
         .EdgeResistance, .ScrollStep, .IdleReleaseS => {
             const lim: struct { u32, u32 } = switch (key) {
@@ -199,18 +208,18 @@ pub fn normalize(key: Key, v: []const u8) ?Value {
             if (n < lim[0] or n > lim[1]) return null;
             const s = std.fmt.bufPrint(&out.buf, "{d}", .{n}) catch return null;
             out.len = s.len;
-            out.name = out.buf[0..s.len];
+            out.name_is_file = true;
         },
         .PointerScale => {
             const pct = parseScalePct(t) orelse return null;
             const s = std.fmt.bufPrint(&out.buf, "{d}.{d:0>2}", .{ pct / 100, pct % 100 }) catch return null;
             out.len = s.len;
-            out.name = out.buf[0..s.len];
+            out.name_is_file = true;
         },
         .AutoPasteDir => {
             if (t.len > out.buf.len or std.mem.indexOfAny(u8, t, "\r\n") != null) return null;
             out.set(t, "");
-            out.name = out.buf[0..t.len];
+            out.name_is_file = true;
         },
     }
     return out;
@@ -488,14 +497,14 @@ test "app keys: the macOS ini as written by updateSetupIni, any order, defaults"
 
 test "value names: CLI names and ini numbers, case-insensitive" {
     try testing.expectEqualStrings("1", normalize(.BoundaryMode, "Right").?.file());
-    try testing.expectEqualStrings("right", normalize(.BoundaryMode, "1").?.name);
+    try testing.expectEqualStrings("right", normalize(.BoundaryMode, "1").?.name());
     try testing.expectEqualStrings("3", normalize(.BoundaryMode, "down").?.file());
     try testing.expect(normalize(.BoundaryMode, "4") == null);
     try testing.expect(normalize(.BoundaryMode, "bottom") == null);
     try testing.expectEqualStrings("0", normalize(.ClipboardMode, "OFF").?.file());
     try testing.expectEqualStrings("2", normalize(.FileMode, "rename").?.file());
     try testing.expectEqualStrings("5", normalize(.KmKey, "r_shift").?.file());
-    try testing.expectEqualStrings("R_SHIFT", normalize(.KmKey, "5").?.name);
+    try testing.expectEqualStrings("R_SHIFT", normalize(.KmKey, "5").?.name());
     try testing.expectEqualStrings("11", normalize(.KmKey, "F1").?.file());
     try testing.expectEqualStrings("8", normalize(.KmKey, "none").?.file());
     try testing.expect(normalize(.KmKey, "SHIFT") == null);
@@ -596,5 +605,46 @@ test "mouse keys: normalized file values" {
     try testing.expect(normalize(.ReturnHotkey, "LCTRL") == null);
     try testing.expectEqualStrings("2000", normalize(.EdgeResistance, "2000").?.file());
     try testing.expect(normalize(.EdgeResistance, "2001") == null);
-    try testing.expectEqualStrings("off", normalize(.MouseCrossingUnlinked, "0").?.name);
+    try testing.expectEqualStrings("off", normalize(.MouseCrossingUnlinked, "0").?.name());
+}
+
+/// Overwrite a stretch of stack (what a dangling slice into a returned frame would show).
+noinline fn clobberStack() void {
+    var junk: [8192]u8 = undefined;
+    @memset(&junk, 0xAA);
+    std.mem.doNotOptimizeAway(&junk);
+}
+
+test "Value: the display name survives the copy for every key (no slice into a dead frame)" {
+    const samples = [_]struct { Key, []const u8, []const u8 }{
+        .{ .BoundaryMode, "top", "top" },
+        .{ .ClipboardMode, "0", "off" },
+        .{ .FileMode, "rename", "rename" },
+        .{ .KmKey, "r_shift", "R_SHIFT" },
+        .{ .KmKey, "none", "none" },
+        .{ .AllowExtendedKmKeys, "1", "on" },
+        .{ .AllowSocketHid, "0", "off" },
+        .{ .ClipboardBackend, "wayland", "wayland" },
+        .{ .AutoPasteDir, "/tmp/in", "/tmp/in" },
+        .{ .MouseCrossing, "on", "on" },
+        .{ .MouseCrossingUnlinked, "0", "off" },
+        .{ .ReturnHotkey, "RSHIFT+RALT", "RSHIFT+RALT" },
+        .{ .ReturnHotkey, "none", "none" },
+        .{ .EdgeResistance, "25", "25" },
+        .{ .PointerScale, "0.5", "0.50" },
+        .{ .ScrollStep, "30", "30" },
+        .{ .IdleReleaseS, "600", "600" },
+        .{ .LogLevel, "debug", "debug" },
+    };
+    for (samples) |s| {
+        const v = normalize(s[0], s[1]) orelse return error.TestUnexpectedResult;
+        clobberStack();
+        try testing.expectEqualStrings(s[2], v.name());
+    }
+    // Every key has a sample.
+    inline for (@typeInfo(Key).@"enum".fields) |f| {
+        var found = false;
+        for (samples) |s| found = found or @intFromEnum(s[0]) == f.value;
+        try testing.expect(found);
+    }
 }

@@ -379,10 +379,10 @@ fn cmdConfig(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out:
                 try out.print("\"{s}\":{{\"value\":", .{@tagName(k)});
                 if (std.fmt.parseInt(i64, v.file(), 10)) |n| try out.print("{d}", .{n}) else |_| try std.json.Stringify.value(v.file(), .{}, out);
                 try out.writeAll(",\"name\":");
-                try std.json.Stringify.value(v.name, .{}, out);
+                try std.json.Stringify.value(v.name(), .{}, out);
                 try out.writeAll("}");
-            } else if (v.name.len > 0 and !std.mem.eql(u8, v.name, v.file())) {
-                try out.print("{s}={s} ({s})\n", .{ @tagName(k), v.file(), v.name });
+            } else if (v.name().len > 0 and !std.mem.eql(u8, v.name(), v.file())) {
+                try out.print("{s}={s} ({s})\n", .{ @tagName(k), v.file(), v.name() });
             } else try out.print("{s}={s}\n", .{ @tagName(k), v.file() });
         }
         if (g.json) try out.writeAll("}\n");
@@ -403,8 +403,16 @@ fn cmdConfig(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out:
         };
         notifyReload(alloc, g);
         if (g.json) {
-            try out.print("{{\"{s}\":{{\"value\":\"{s}\",\"name\":\"{s}\"}}}}\n", .{ @tagName(k), v.file(), v.name });
-        } else if (!g.quiet) try out.print("{s}={s}{s}{s}{s}\n", .{ @tagName(k), v.file(), if (v.name.len > 0) " (" else "", v.name, if (v.name.len > 0) ")" else "" });
+            try out.print("{{\"{s}\":{{\"value\":", .{@tagName(k)});
+            try std.json.Stringify.value(v.file(), .{}, out);
+            try out.writeAll(",\"name\":");
+            try std.json.Stringify.value(v.name(), .{}, out);
+            try out.writeAll("}}\n");
+        } else if (!g.quiet) {
+            const nm = v.name();
+            const show = nm.len > 0 and !std.mem.eql(u8, nm, v.file());
+            try out.print("{s}={s}{s}{s}{s}\n", .{ @tagName(k), v.file(), if (show) " (" else "", if (show) nm else "", if (show) ")" else "" });
+        }
         if (k == .BoundaryMode or k == .ClipboardMode)
             if (!g.quiet and !g.json) try err.writeAll("note: phase 2 stores this setting; the peer learns it at the next DpConnect (0x53 ChgOrien is not sent yet)\n");
         return Exit.ok;
@@ -705,4 +713,40 @@ test "mouse status line, also in status" {
     var w = std.Io.Writer.fixed(&buf);
     try printStatus(&w, v);
     try testing.expect(std.mem.indexOf(u8, w.buffered(), "mouse       : mouse crossing: off (edge: right, backend: portal, reason: escaped, last return: hotkey, crossings: 4)\n") != null);
+}
+
+test "config set and mouse hotkey print the value cleanly (no garbage after it)" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmp.dir.realpath(".", &pb);
+    var sb: [std.fs.max_path_bytes]u8 = undefined;
+    var cb: [std.fs.max_path_bytes]u8 = undefined;
+    const g = Global{ .socket = try std.fmt.bufPrint(&sb, "{s}/none.sock", .{root}), .config_path = try std.fmt.bufPrint(&cb, "{s}/config.ini", .{root}) };
+    var eb: [4096]u8 = undefined;
+    var e = std.Io.Writer.fixed(&eb);
+    const cases = [_]struct { []const []const u8, []const u8 }{
+        .{ &.{ "set", "PointerScale", "0.5" }, "PointerScale=0.50\n" },
+        .{ &.{ "set", "ReturnHotkey", "RSHIFT+RALT" }, "ReturnHotkey=RSHIFT+RALT\n" },
+        .{ &.{ "set", "EdgeResistance", "25" }, "EdgeResistance=25\n" },
+        .{ &.{ "set", "AutoPasteDir", "/tmp/x" }, "AutoPasteDir=/tmp/x\n" },
+        .{ &.{ "set", "BoundaryMode", "top" }, "BoundaryMode=2 (top)\n" },
+        .{ &.{ "set", "ReturnHotkey", "none" }, "ReturnHotkey= (none)\n" },
+    };
+    for (cases) |c| {
+        var ob: [512]u8 = undefined;
+        var o = std.Io.Writer.fixed(&ob);
+        try testing.expectEqual(Exit.ok, try run(testing.allocator, g, "config", c[0], &o, &e));
+        try testing.expectEqualStrings(c[1], o.buffered());
+    }
+    var ob: [512]u8 = undefined;
+    var o = std.Io.Writer.fixed(&ob);
+    try testing.expectEqual(Exit.ok, try run(testing.allocator, g, "mouse", &.{ "hotkey", "RSHIFT+RALT" }, &o, &e));
+    try testing.expectEqualStrings("ReturnHotkey=RSHIFT+RALT\n", o.buffered());
+    // --json escapes and keeps the value.
+    var jg = g;
+    jg.json = true;
+    var oj = std.Io.Writer.fixed(&ob);
+    try testing.expectEqual(Exit.ok, try run(testing.allocator, jg, "config", &.{ "set", "PointerScale", "2" }, &oj, &e));
+    try testing.expectEqualStrings("{\"PointerScale\":{\"value\":\"2.00\",\"name\":\"2.00\"}}\n", oj.buffered());
 }
