@@ -15,8 +15,9 @@ const protocol = @import("protocol.zig");
 const bot = @import("bot.zig");
 const usbfs = @import("usbfs.zig");
 const device = @import("device.zig");
+const gate = @import("gate.zig");
 
-pub const Error = usbfs.Error || protocol.AllowError || protocol.EncodeError || error{
+pub const Error = usbfs.Error || gate.Error || protocol.EncodeError || error{
     /// A data buffer is missing or too small for the command.
     BufferTooSmall,
     /// The CBW could not be written in full (stall or short write).
@@ -62,20 +63,13 @@ pub fn Transport(comptime Bus: type) type {
             return self.run(&req, io);
         }
 
-        /// Send an encoded request. The allowlist check here is the last gate before the wire.
+        /// Send an encoded request. `gate.checkCbw` on the final CBW bytes and the data-out
+        /// slice is the last check before the wire; the data phases use what it returns.
         pub fn run(self: *Self, req: *const protocol.Request, io: Io) Error!Completion {
             const out: ?[]const u8 = if (req.direction == .out)
                 (req.fixedOut() orelse io.out orelse return error.BufferTooSmall)
             else
                 null;
-            try protocol.checkAllowed(req.cdb(), req.direction, req.data_len, out);
-
-            var in_buf: []u8 = &.{};
-            if (req.direction == .in) {
-                const b = io.in orelse return error.BufferTooSmall;
-                if (b.len < req.data_len) return error.BufferTooSmall;
-                in_buf = b[0..req.data_len];
-            }
 
             self.tag +%= 1;
             const tag = self.tag;
@@ -89,7 +83,17 @@ pub fn Transport(comptime Bus: type) type {
                     .out => .out,
                 },
                 .cb = req.cdb(),
-            }) catch return error.CbwFailed;
+            }) catch return error.CbwNotAllowed;
+
+            // Final gate on the exact bytes that go out.
+            const chk = try gate.checkCbw(&cbw, out);
+
+            var in_buf: []u8 = &.{};
+            if (chk.direction == .in) {
+                const b = io.in orelse return error.BufferTooSmall;
+                if (b.len < chk.data_len) return error.BufferTooSmall;
+                in_buf = b[0..chk.data_len];
+            }
 
             // Command phase.
             const c = self.bus.bulk(self.ep_out, &cbw, t) catch |e| return self.recoverAfter(e);
@@ -100,7 +104,7 @@ pub fn Transport(comptime Bus: type) type {
 
             // Data phase.
             var actual_in: usize = 0;
-            switch (req.direction) {
+            switch (chk.direction) {
                 .none => {},
                 .in => {
                     const d = self.bus.bulk(self.ep_in, in_buf, t) catch |e| return self.recoverAfter(e);
@@ -337,8 +341,9 @@ fn reattach(pt: *usbfs.Port) usbfs.Error!void {
 
 const testing = std.testing;
 
-const FakeBus = struct {
-    const Step = union(enum) {
+/// Scripted bus for tests (also used by tests/golden_test.zig).
+pub const FakeBus = struct {
+    pub const Step = union(enum) {
         /// Expect an OUT transfer; reply with this result.
         out: struct { stall: bool = false, short: bool = false },
         /// Expect an IN transfer; fill `data`, optionally stall after it.

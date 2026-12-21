@@ -14,6 +14,12 @@ capture in `tests/fixtures/`):
   SwitchUFP 0x01 / 0x80 (type 7), SwitchKmKey (type 8, payload from the key table), and the
   packet-layer types with their protocol.md arguments.
 
+The gate (`src/gate.zig`) runs on the exact 31 CBW bytes handed to the bulk-out endpoint:
+signature, flags vs. direction, LUN 0, CB length 6 or 16 with zero padding,
+dCBWDataTransferLength equal to the length the CDB declares, then the CDB and data-out payload
+allowlist. The data phases use the direction and length the gate returned. Nothing else is
+written to bulk-out.
+
 ## Non-app traffic (the only exceptions)
 
 These are USB / Bulk-Only housekeeping, not vendor commands:

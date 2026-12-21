@@ -5,6 +5,7 @@ pub const bot = @import("bot.zig");
 pub const usbfs = @import("usbfs.zig");
 pub const device = @import("device.zig");
 pub const transport = @import("transport.zig");
+pub const gate = @import("gate.zig");
 
 test {
     @import("std").testing.refAllDeclsRecursive(@This());

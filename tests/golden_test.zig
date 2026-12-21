@@ -194,3 +194,50 @@ test "storage endpoints from the real descriptors" {
     try testing.expectError(error.MalformedDescriptors, dev.parseStorageEndpoints(blob[0..40], dev.vendor_id, dev.product_id, 1, 0));
     try testing.expectError(error.MalformedDescriptors, dev.parseStorageEndpoints(blob[0..10], dev.vendor_id, dev.product_id, 1, 0));
 }
+
+test "Transport.run writes the captured CBWs byte for byte (tag replaced)" {
+    const alloc = testing.allocator;
+    const vectors = try parseVectors(alloc, capture);
+    defer freeVectors(alloc, vectors);
+    const T = ugreen.transport.Transport(ugreen.transport.FakeBus);
+    const Step = ugreen.transport.FakeBus.Step;
+    var checked: usize = 0;
+
+    for (vectors) |v| {
+        if (!std.mem.eql(u8, v.kind, "cbw")) continue;
+        const cmd = (try commandFromName(v.name)).?;
+        const req = try protocol.encode(cmd);
+        // Script: CBW out, data phase (captured data-in where we have it), CSW.
+        var steps: [3]Step = undefined;
+        var n: usize = 0;
+        steps[n] = .{ .out = .{} };
+        n += 1;
+        var in_data: []const u8 = &.{};
+        for (vectors) |w| if (std.mem.eql(u8, w.kind, "in") and std.mem.eql(u8, w.name, v.name)) {
+            in_data = w.bytes;
+        };
+        switch (req.direction) {
+            .none => {},
+            .out => {
+                steps[n] = .{ .out = .{} };
+                n += 1;
+            },
+            .in => {
+                steps[n] = .{ .in = .{ .data = in_data, .stall = in_data.len < req.data_len } };
+                n += 1;
+            },
+        }
+        steps[n] = .{ .csw = .{ .residue = req.data_len - @as(u32, @intCast(@min(in_data.len, req.data_len))) * @intFromBool(req.direction == .in) } };
+        n += 1;
+
+        const captured_tag = std.mem.readInt(u32, v.bytes[4..8], .little);
+        var t = T{ .bus = .{ .script = steps[0..n] }, .ep_in = 0x81, .ep_out = 0x02, .tag = captured_tag -% 1 };
+        var in_buf: [72]u8 = undefined;
+        _ = try t.execute(cmd, .{ .in = &in_buf });
+        try testing.expectEqual(@as(usize, 1), t.bus.n_cbw);
+        errdefer std.debug.print("CBW mismatch for {s}\n", .{v.name});
+        try testing.expectEqualSlices(u8, v.bytes, &t.bus.cbws[0]);
+        checked += 1;
+    }
+    try testing.expectEqual(@as(usize, 7), checked);
+}
