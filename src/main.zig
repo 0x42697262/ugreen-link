@@ -316,8 +316,18 @@ pub fn blockSignals() linux.sigset_t {
     for (fault_signals) |s| linux.sigdelset(&set, s);
     var old: linux.sigset_t = undefined;
     _ = linux.sigprocmask(linux.SIG.BLOCK, &set, &old);
+    // The mask is inherited across fork and exec: if our parent started us with fault signals
+    // blocked, a real fault would be force-delivered with SIG_DFL and skip the re-attach.
+    // Unblock them for the detached window (the caller's SETMASK restores the original mask).
+    // ABRT is left as inherited: `panic` re-attaches before it aborts.
+    var faults = linux.sigemptyset();
+    for (unblocked_while_detached) |s| linux.sigaddset(&faults, s);
+    _ = linux.sigprocmask(linux.SIG.UNBLOCK, &faults, null);
     return old;
 }
+
+/// Fault signals `blockSignals` actively unblocks (all of `fault_signals` except ABRT).
+pub const unblocked_while_detached = [_]u6{ linux.SIG.SEGV, linux.SIG.BUS, linux.SIG.ILL, linux.SIG.FPE, linux.SIG.TRAP, linux.SIG.SYS };
 
 /// Signals that end the process abnormally without passing through `panic`: the synchronous
 /// faults (Zig's own segfault handler dumps and aborts, it never calls `panic`), plus TRAP, SYS
@@ -1021,4 +1031,55 @@ test "real null-page write with Zig's real segfault handler: re-attach first, th
     // by SIGABRT without our ABRT handler running again.
     try std.testing.expect(linux.W.IFSIGNALED(r.status) and linux.W.TERMSIG(r.status) == linux.SIG.ABRT);
     try std.testing.expectEqualStrings("C", got);
+}
+
+/// Child for the inherited-mask test: start with `sig` blocked (as a parent could leave it),
+/// install the handlers, attach, enter the detached window via `blockSignals`, fault for real.
+fn blockedFaultChild(sig: u6, pipe_w: i32) noreturn {
+    _ = linux.prctl(@intFromEnum(linux.PR.SET_DUMPABLE), 0, 0, 0, 0);
+    _ = linux.syscall1(.alarm, 5);
+    var blocked = linux.sigemptyset();
+    linux.sigaddset(&blocked, sig);
+    _ = linux.sigprocmask(linux.SIG.BLOCK, &blocked, null);
+    var dfl = linux.Sigaction{ .handler = .{ .handler = linux.SIG.DFL }, .mask = linux.sigemptyset(), .flags = 0 };
+    _ = linux.sigaction(sig, &dfl, null);
+    installFaultHandlers();
+    var ps = PipeSys{ .pipe_fd = pipe_w };
+    const s = ps.sys();
+    var dev = transport.attachWithSys(&s) catch linux.exit_group(10);
+    _ = &dev;
+    _ = blockSignals();
+    switch (sig) {
+        linux.SIG.SEGV => {
+            const p: *volatile u8 = @ptrFromInt(8);
+            p.* = 1;
+        },
+        linux.SIG.ILL => asm volatile ("ud2"),
+        else => _ = linux.tkill(linux.gettid(), sig),
+    }
+    _ = linux.write(pipe_w, "R", 1);
+    linux.exit_group(33);
+}
+
+test "fault signals inherited as blocked are unblocked while detached: real fault re-attaches" {
+    for (unblocked_while_detached) |sig| {
+        var fds: [2]i32 = undefined;
+        try std.testing.expectEqual(@as(usize, 0), linux.pipe(&fds));
+        const pid = linux.fork();
+        if (pid == 0) {
+            _ = linux.close(fds[0]);
+            blockedFaultChild(sig, fds[1]);
+        }
+        _ = linux.close(fds[1]);
+        var status: u32 = 0;
+        _ = linux.waitpid(@intCast(pid), &status, 0);
+        var buf: [8]u8 = undefined;
+        const n = linux.read(fds[0], &buf, buf.len);
+        _ = linux.close(fds[0]);
+        const got = buf[0..@min(n, buf.len)];
+        errdefer std.debug.print("signal {d} status=0x{x} pipe='{s}'\n", .{ sig, status, got });
+        try std.testing.expect(linux.W.IFSIGNALED(status) and linux.W.TERMSIG(status) == sig);
+        try std.testing.expectEqualStrings("C", got);
+    }
+    try std.testing.expectEqualSlices(u6, &.{ linux.SIG.SEGV, linux.SIG.BUS, linux.SIG.ILL, linux.SIG.FPE, linux.SIG.TRAP, linux.SIG.SYS }, &unblocked_while_detached);
 }

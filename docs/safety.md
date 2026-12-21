@@ -71,7 +71,10 @@ Tests assert the interface number of every recorded ioctl.
   Ctrl-\, Ctrl-Z, SIGTERM or SIGHUP cannot end or stop the process with usb-storage unbound.
   Pending signals are delivered after the re-attach.
 - SEGV, BUS, ILL, FPE, TRAP, SYS and ABRT stay unblocked (a blocked synchronous fault is
-  force-delivered with the default action, so no handler would run). `main` installs a
+  force-delivered with the default action, so no handler would run). The signal mask is inherited
+  across fork and exec, so `blockSignals` also actively unblocks SEGV, BUS, ILL, FPE, TRAP and SYS
+  for the detached window, in case the parent started us with them blocked (ABRT is left as
+  inherited: `panic` re-attaches before it aborts). The caller's mask is restored afterwards. `main` installs a
   `sigaction` for each of them at startup (SA_SIGINFO | SA_RESETHAND, all other signals masked).
   The handler calls `transport.panicReattach()`, which uses only ioctl, open and close
   (async-signal-safe). It then chains to the handler that was there before (Zig's segfault
