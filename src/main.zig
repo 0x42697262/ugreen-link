@@ -45,7 +45,7 @@ fn exitCodeFor(e: anyerror) ExitCode {
         error.Timeout => .timeout,
         error.BadCdbLength, error.OpcodeNotAllowed, error.InquiryNotAllowed, error.BadChecksum,
         error.UnknownCommandType, error.CommandNotEnabled, error.ArgumentNotAllowed, error.TrailingBytesNotAllowed,
-        error.LengthNotAllowed, error.TransferMismatch, error.PayloadNotAllowed => .refused,
+        error.LengthNotAllowed, error.TransferMismatch, error.PayloadNotAllowed, error.CbwNotAllowed => .refused,
         else => .failed,
     };
 }
@@ -318,6 +318,8 @@ fn reportError(err: *std.Io.Writer, e: anyerror, path: ?[]const u8) error{WriteF
         error.CommandFailed => "the device reported command failure (CSW status 1)",
         error.PhaseError => "Bulk-Only phase error (reset recovery done)",
         error.InvalidCsw => "invalid or missing status wrapper (reset recovery done)",
+        error.ShortData => "the device answered without the expected data bytes (no reset needed)",
+        error.CommandNotEnabled, error.CbwNotAllowed => "refused by the command allowlist",
         error.NoStorageInterface, error.NotBulkOnly, error.MissingBulkEndpoints, error.WrongDevice, error.MalformedDescriptors => "unexpected USB descriptors: is this really the CM691 host bridge?",
         else => "",
     };
@@ -454,4 +456,22 @@ test "panic handler calls panicReattach before the default panic (static check: 
     const reattach_at = std.mem.indexOf(u8, body, "transport.panicReattach();") orelse return error.TestUnexpectedResult;
     const default_at = std.mem.indexOf(u8, body, "std.debug.defaultPanic(") orelse return error.TestUnexpectedResult;
     try std.testing.expect(reattach_at < default_at);
+}
+
+test "every allowlist and gate rejection maps to exit code 9 (refused)" {
+    inline for (@typeInfo(ugreen.gate.Error).error_set.?) |e| {
+        const err = @field(anyerror, e.name);
+        std.testing.expectEqual(ExitCode.refused, exitCodeFor(err)) catch |x| {
+            std.debug.print("{s} does not map to refused\n", .{e.name});
+            return x;
+        };
+    }
+}
+
+test "a short GetState is not reported as a reset" {
+    var ebuf: [256]u8 = undefined;
+    var ew = std.Io.Writer.fixed(&ebuf);
+    try reportError(&ew, error.ShortData, null);
+    try std.testing.expect(std.mem.indexOf(u8, ew.buffered(), "reset recovery") == null);
+    try std.testing.expectEqual(ExitCode.failed, exitCodeFor(error.ShortData));
 }

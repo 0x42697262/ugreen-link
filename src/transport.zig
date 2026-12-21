@@ -28,6 +28,8 @@ pub const Error = usbfs.Error || gate.Error || protocol.EncodeError || error{
     CommandFailed,
     /// CSW status 2.
     PhaseError,
+    /// The command passed but returned fewer data bytes than the response needs.
+    ShortData,
 };
 
 pub const Completion = struct {
@@ -198,7 +200,7 @@ pub fn Transport(comptime Bus: type) type {
         pub fn getState(self: *Self) Error!protocol.State {
             var b = [_]u8{0};
             const c = try self.execute(.get_state, .{ .in = &b });
-            if (c.actual_in != 1) return error.InvalidCsw;
+            if (c.actual_in != 1) return error.ShortData;
             return .{ .raw = b[0] };
         }
 
@@ -784,4 +786,10 @@ test "a failed clear-halt in the data phase triggers Reset Recovery" {
     u.bus.clear_halt_err = error.Stall;
     try testing.expectError(error.Stall, u.setKmKey(.L_SHIFT));
     try testing.expectEqual(@as(usize, 1), u.bus.resets);
+}
+
+test "GetState with no data byte: ShortData, no Reset Recovery" {
+    var t = fake(&.{ .{ .out = .{} }, .{ .in = .{ .data = &.{} } }, .{ .csw = .{ .residue = 1 } } });
+    try testing.expectError(error.ShortData, t.getState());
+    try testing.expectEqual(@as(usize, 0), t.bus.resets);
 }

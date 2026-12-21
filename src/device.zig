@@ -207,3 +207,41 @@ test "findIn on a fake sysfs tree" {
     try mk.dev(tmp.dir, "3-1", "05e3\n", "0627\n", "3\n", "2\n");
     try testing.expectError(error.MultipleDevices, findIn(root, vendor_id, product_id));
 }
+
+/// Synthetic descriptors: interface 0 alt 0 = BOT with an interrupt endpoint listed before the
+/// bulk pair; interface 0 alt 1 = UAS (protocol 0x62) with other bulk endpoints, as on
+/// UAS-capable bridges; interface 1 = HID.
+const synthetic_blob = [_]u8{
+    // device: VID 05e3 PID 0627, 1 configuration
+    18, 1, 0x00, 0x03, 0, 0, 0, 9, 0xe3, 0x05, 0x27, 0x06, 0x02, 0x78, 0, 0, 0, 1,
+    // configuration 1, total length 9+9+7+7+7+9+7+7+9+7 = 78
+    9, 2, 78, 0, 2, 1, 0, 0xe0, 1,
+    // interface 0 alt 0: 08/06/50
+    9, 4, 0, 0, 3, 0x08, 0x06, 0x50, 0,
+    7, 5, 0x84, 0x03, 0x08, 0x00, 4, // interrupt IN 0x84 (must not be taken as bulk-in)
+    7, 5, 0x81, 0x02, 0x00, 0x02, 0, // bulk IN 0x81, 512
+    7, 5, 0x02, 0x02, 0x00, 0x02, 0, // bulk OUT 0x02, 512
+    // interface 0 alt 1: UAS 08/06/62
+    9, 4, 0, 1, 2, 0x08, 0x06, 0x62, 0,
+    7, 5, 0x85, 0x02, 0x00, 0x04, 0,
+    7, 5, 0x06, 0x02, 0x00, 0x04, 0,
+    // interface 1: HID
+    9, 4, 1, 0, 1, 0x03, 0, 0, 0,
+    7, 5, 0x83, 0x03, 0x09, 0x00, 2,
+};
+
+test "descriptor parsing: alt setting 0 only, bulk endpoints only" {
+    comptime std.debug.assert(synthetic_blob.len == 18 + 78);
+    const ep = try parseStorageEndpoints(&synthetic_blob, vendor_id, product_id, 1, storage_interface);
+    try testing.expectEqual(@as(u8, 0x81), ep.bulk_in); // not the interrupt 0x84, not UAS 0x85
+    try testing.expectEqual(@as(u8, 0x02), ep.bulk_out); // not UAS 0x06
+    try testing.expectEqual(@as(u16, 512), ep.max_packet_in);
+}
+
+test "descriptor parsing: no bulk pair in alt 0 is an error even if alt 1 has one" {
+    var blob = synthetic_blob;
+    // Turn alt 0's bulk endpoints into interrupt endpoints.
+    blob[18 + 9 + 9 + 7 + 3] = 0x03;
+    blob[18 + 9 + 9 + 7 + 7 + 3] = 0x03;
+    try testing.expectError(error.MissingBulkEndpoints, parseStorageEndpoints(&blob, vendor_id, product_id, 1, storage_interface));
+}
