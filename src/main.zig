@@ -1635,7 +1635,7 @@ test "debug hid with a daemon running: the request goes through the socket, the 
     var sb: [std.fs.max_path_bytes]u8 = undefined;
     const sock = try std.fmt.bufPrint(&sb, "{s}/run/control.sock", .{root});
     const D = daemon_mod.Daemon(daemon_mod.SimProvider);
-    const d = try D.create(std.testing.allocator, &prov, .{ .socket_path = sock, .quiet = true }, .{});
+    const d = try D.create(std.testing.allocator, &prov, .{ .socket_path = sock, .quiet = true }, .{ .allow_socket_hid = true });
     defer d.destroy();
     const Clk = struct {
         fn f(ctx: ?*anyopaque) u64 {

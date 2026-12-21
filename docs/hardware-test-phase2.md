@@ -95,8 +95,14 @@ ugreen-link stop
 
 ## (d) HID injection: does a type-2 report reach the other PC?
 
-This is the first step toward mouse crossing. The KM must be on NixOS (role H, `ugreen-link
-status` shows Master). Watch the CachyOS screen while you run each command on NixOS.
+This is the first step toward mouse crossing. It works from either role: hardware showed injected
+reports reaching the other PC both from the KM owner (H) and from the other side (S). Watch the
+CachyOS screen while you run each command on NixOS.
+
+With the NixOS daemon running, `debug hid` goes through it, and the daemon refuses unless
+`[ugreen-link] AllowSocketHid=1` is set (default off; `ugreen-link config set AllowSocketHid 1`, then
+set it back to 0 after the test). Without a daemon, `debug hid` opens the device directly and needs
+no opt-in.
 
 1. **Without a link** (no ugreen-link running on CachyOS):
    ```sh
@@ -105,7 +111,7 @@ status` shows Master). Watch the CachyOS screen while you run each command on Ni
    ```
    With no daemon on NixOS this opens the device directly (usb-storage is detached and then
    re-attached, as with every `debug` command). With the NixOS daemon running, the command goes
-   through it. Both paths send the same bytes.
+   through it (with the opt-in above). Both paths send the same bytes.
 2. **With the link:** run the hardware test script (or `ugreen-link daemon`) on both laptops until
    both show Connected, then run the same two commands on NixOS.
 3. Optional: `--buttons 1` with `mouse 0 0` is a left click; `key 0x04 --mod 0x02` is "A".

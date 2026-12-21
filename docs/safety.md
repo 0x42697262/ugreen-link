@@ -171,6 +171,25 @@ the same:
 - That device instance (same bus address) is not opened again. The check runs again only after
   the bridge re-enumerates or is plugged in again.
 
+## Write access to the bridge = a keyboard and mouse on the other PC
+
+On hardware, type-2 reports injected from **either** PC, the KM owner (H) or the other one (S),
+reached the other PC as keyboard and mouse input. So anyone who can open the bridge's usbfs node
+for writing can type into the other machine's active session. That session may be a root shell,
+whether or not the user there is the one working right now.
+
+- **The real boundary is the udev rule**, not the allowlist. The allowlist runs in user space: it
+  limits what ugreen-link sends, not what another program of the same user can send through usbfs.
+  - `70-ugreen-link.rules` (uaccess) gives this only to the user at the local seat.
+  - The optional `71-ugreen-link-group.rules` gives it to **every member of the `ugreen-link`
+    group, including SSH sessions and services**: each of them gets a remote keyboard on the other
+    PC. Install it only if that is acceptable (docs/udev.md).
+- **The daemon's `hid` socket command is off by default** (`[ugreen-link] AllowSocketHid=0`). It
+  adds no capability beyond uaccess (the socket is 0600 in a private 0700 directory, so only this
+  user reaches it). It would still be a ready-made keystroke API in a long-running process, so it
+  takes an explicit opt-in. Direct `debug hid` (no daemon) does not need the opt-in: it is the same
+  uaccess capability, used by a command typed on purpose.
+
 ## HID reports (type 2), for mouse-crossing groundwork
 
 A type-2 report shows up on the **other** PC as input from the bridge's keyboard and mouse

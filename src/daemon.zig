@@ -695,6 +695,8 @@ pub fn Daemon(comptime Provider: type) type {
         /// `debug hid` routed through the daemon: {"kind":"mouse","dx","dy","buttons","wheel"}
         /// or {"kind":"key","usage","mod"}.
         fn cmdHid(self: *Self, cl: *Client, id: i64, args: ?std.json.ObjectMap) void {
+            if (!self.cfg.allow_socket_hid)
+                return self.replyErr(cl, id, .refused, "the hid socket command is off: it types on the other PC. Set [ugreen-link] AllowSocketHid=1 in the config (then `ugreen-link config set AllowSocketHid 1`), or stop the daemon and use `debug hid` directly");
             const req = hidRequestFromArgs(args) orelse return self.replyErr(cl, id, .usage, "hid: kind mouse (dx, dy, buttons 0|1|2|4, wheel -127..127) or key (usage 0..255, mod 0..255)");
             var buf: [32]protocol.HidReport = undefined;
             const reports = req.reports(&buf) catch |e| return switch (e) {
@@ -1617,6 +1619,7 @@ test "hid over the socket: mouse and key reports sent as type 2; bad shapes refu
     const r = try TestRig.create();
     defer r.destroy();
     r.running[1] = false; // ForceConnected, no peer software
+    r.d[0].cfg.allow_socket_hid = true;
     r.runUntil(1_000);
     var buf: [4096]u8 = undefined;
     const m = try r.request(0, "{\"id\":1,\"cmd\":\"hid\",\"args\":{\"kind\":\"mouse\",\"dx\":100,\"dy\":0}}", 200, &buf);
@@ -1637,6 +1640,7 @@ test "hid G1: client A presses a key, client B stops the daemon: the release goe
     const r = try TestRig.create();
     defer r.destroy();
     r.running[1] = false;
+    r.d[0].cfg.allow_socket_hid = true;
     r.runUntil(1_000);
     const a = try ipc.connect(r.path(0));
     defer posix.close(a);
@@ -1664,6 +1668,7 @@ test "hid G1: a client that disconnects mid-sequence does not cut it short" {
     const r = try TestRig.create();
     defer r.destroy();
     r.running[1] = false;
+    r.d[0].cfg.allow_socket_hid = true;
     r.runUntil(1_000);
     const a = try ipc.connect(r.path(0));
     try ipc.writeAll(a, "{\"id\":1,\"cmd\":\"hid\",\"args\":{\"kind\":\"mouse\",\"dx\":300,\"dy\":0,\"buttons\":1}}\n");
@@ -1674,4 +1679,28 @@ test "hid G1: a client that disconnects mid-sequence does not cut it short" {
     try testing.expectEqual(@as(usize, 4), s.n_hid);
     try testing.expectEqualSlices(u8, &.{ 1, 0, 0, 0, 0, 0, 0, 0 }, &s.hid_reports[3]);
     try testing.expect(!r.d[0].sess.hid_held.any());
+}
+
+test "G2: the hid socket command is refused unless [ugreen-link] AllowSocketHid=1" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    r.running[1] = false;
+    r.runUntil(1_000);
+    var buf: [4096]u8 = undefined;
+    const e = try r.request(0, "{\"id\":1,\"cmd\":\"hid\",\"args\":{\"kind\":\"key\",\"usage\":4}}", 100, &buf);
+    try testing.expect(has(e, "\"code\":\"refused\""));
+    try testing.expect(has(e, "AllowSocketHid=1"));
+    r.runUntil(r.bridge.now + 50);
+    try testing.expectEqual(@as(usize, 0), r.bridge.sides[0].n_hid);
+    // Turned on through the config file and a reload, like `config set` does.
+    var cb: [std.fs.max_path_bytes]u8 = undefined;
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try r.tmp.dir.realpath(".", &pb);
+    const cfg = try std.fmt.bufPrint(&cb, "{s}/config.ini", .{root});
+    try config.save(cfg, .AllowSocketHid, "1");
+    r.d[0].opts.config_path = cfg;
+    const ok = try r.request(0, "{\"id\":2,\"cmd\":\"config_reload\"}", 100, &buf);
+    try testing.expect(has(ok, "\"reloaded\":true"));
+    const s = try r.request(0, "{\"id\":3,\"cmd\":\"hid\",\"args\":{\"kind\":\"key\",\"usage\":4}}", 200, &buf);
+    try testing.expect(has(s, "\"sent\":2"));
 }

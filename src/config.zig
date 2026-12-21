@@ -20,6 +20,10 @@ pub const Config = struct {
     km_key: ?protocol.KmKey = .L_SHIFT,
     /// Allow all 27 KM hotkeys, not only the 6 the macOS UI offers. Default off.
     allow_extended_km_keys: bool = false,
+    /// Allow the daemon's `hid` socket command (keyboard / mouse reports into the other PC).
+    /// Default off: any process of this user could otherwise type on the other PC through a
+    /// running daemon. Direct `debug hid` (no daemon) does not need it.
+    allow_socket_hid: bool = false,
 };
 
 pub const Warning = struct {
@@ -42,6 +46,7 @@ pub const Key = enum {
     FileMode,
     KmKey,
     AllowExtendedKmKeys,
+    AllowSocketHid,
     ClipboardBackend,
     AutoPasteDir,
     MouseCrossing,
@@ -69,6 +74,7 @@ pub const Key = enum {
             .FileMode => "1",
             .KmKey => "1",
             .AllowExtendedKmKeys => "0",
+            .AllowSocketHid => "0",
             .ClipboardBackend => "auto",
             .AutoPasteDir => "",
             .MouseCrossing => "1",
@@ -134,7 +140,7 @@ pub fn normalize(key: Key, v: []const u8) ?Value {
             out.len = s.len;
             out.name = @tagName(k);
         },
-        .AllowExtendedKmKeys, .MouseCrossing => {
+        .AllowExtendedKmKeys, .AllowSocketHid, .MouseCrossing => {
             const b = parseBool(t) orelse return null;
             out.set(if (b) "1" else "0", if (b) "on" else "off");
         },
@@ -226,6 +232,7 @@ pub fn parse(text: []const u8) Parsed {
             .FileMode => out.config.file_mode = f[0] - '0',
             .KmKey => out.config.km_key = if (std.mem.eql(u8, f, "8")) null else protocol.KmKey.parse(f),
             .AllowExtendedKmKeys => out.config.allow_extended_km_keys = f[0] == '1',
+            .AllowSocketHid => out.config.allow_socket_hid = f[0] == '1',
             else => {},
         }
     }
@@ -461,4 +468,12 @@ test "save writes through a temporary file and creates the directory" {
     try testing.expectEqual(protocol.KmKey.R_ALT, c.km_key.?);
     try testing.expectEqual(@as(u32, 2), c.boundary_mode);
     try testing.expectEqualStrings("6", rawValue(try std.fs.cwd().readFile(p, &rbuf), .KmKey).?);
+}
+
+test "AllowSocketHid: off by default, on only as [ugreen-link] AllowSocketHid=1" {
+    try testing.expect(!parse("").config.allow_socket_hid);
+    try testing.expect(!parse("AllowSocketHid=1\n").config.allow_socket_hid);
+    try testing.expect(parse("[ugreen-link]\nAllowSocketHid=1\n").config.allow_socket_hid);
+    try testing.expect(!parse("[ugreen-link]\nAllowSocketHid=0\n").config.allow_socket_hid);
+    try testing.expectEqualStrings("1", normalize(.AllowSocketHid, "on").?.file());
 }

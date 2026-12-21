@@ -22,7 +22,14 @@ SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="05e3", ATTR{idPro
 Optional second rule for SSH-only or headless use (no logind session, so no `uaccess`):
 [`packaging/udev/71-ugreen-link-group.rules`](../packaging/udev/71-ugreen-link-group.rules),
 `MODE="0660", GROUP="ugreen-link"`. Create the group **before** installing it. It is a separate
-file, so a missing group can never cancel the `uaccess` rule.
+file, so a missing group can never cancel the `uaccess` rule. **It makes every group member a remote
+keyboard on the other PC**; add only users you would let type there.
+
+**What write access means:** whoever can write this node can send keyboard and mouse input to the
+**other** PC through the bridge (type-2 reports; hardware confirmed this from both roles). The
+`uaccess` rule gives that to the user at this seat only. The optional group rule gives it to every
+member of the `ugreen-link` group, SSH sessions included: each of them can type into whatever
+session is active on the other PC. See safety.md, "Write access to the bridge".
 
 The rules only open the usbfs node. ugreen-link itself detaches `usb-storage` from interface 0
 while it runs and re-attaches it on exit. Interface 1 (the HID keyboard/mouse that carries the
@@ -64,7 +71,8 @@ let ugreen-link = inputs.ugreen-link.packages.${pkgs.stdenv.hostPlatform.system}
 }
 ```
 
-Option C (optional, SSH-only or headless): group access. The group is declared in the same
+Option C (optional, SSH-only or headless): group access. Every member of the group can then type on
+the other PC (see above). The group is declared in the same
 configuration, so it always exists; `extraRules` is fine here because no `uaccess` is involved.
 
 ```nix

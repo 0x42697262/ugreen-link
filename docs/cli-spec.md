@@ -400,6 +400,8 @@ KmKey=1
 [ugreen-link]
 # 0 | 1: allow all 27 KM hotkeys of the firmware table, not only the 6 macOS menu keys
 AllowExtendedKmKeys=0
+# 0 | 1: allow the daemon's `hid` socket command (keyboard/mouse input into the other PC)
+AllowSocketHid=0
 # auto | wayland | x11 | none
 ClipboardBackend=auto
 # directory for incoming files when the peer pushes without an explicit paste
@@ -464,5 +466,7 @@ What the phase-2 code does where this spec left room or differs:
 - `debug hid mouse|key` sends mouse or keyboard reports through IssueHidCmd (type 2). They
   appear on the **other** PC as bridge input. Allowed shapes: safety.md "HID reports". When a
   daemon runs, the command goes through its socket (`{"cmd":"hid","args":{"kind":"mouse","dx":100,
-  "dy":0,"buttons":0,"wheel":0}}` or `{"kind":"key","usage":4,"mod":2}`). Otherwise it opens the
+  "dy":0,"buttons":0,"wheel":0}}` or `{"kind":"key","usage":4,"mod":2}`). The daemon refuses that
+  socket command (exit 9) unless `[ugreen-link] AllowSocketHid=1` is set; it is off by default
+  (safety.md "Write access to the bridge"). Otherwise it opens the
   device directly. Exit 9 for a usage outside the app's KeyCodeTable.
