@@ -89,6 +89,8 @@ pub const Side = struct {
     /// `fail_hid_err`.
     fail_hid: usize = 0,
     fail_hid_err: usbfs.Error = error.Timeout,
+    /// The next `fail_send_cmd` SendCmd (type 3) commands on this side fail at their CBW.
+    fail_send_cmd: usize = 0,
 
     fn record(self: *Side, c: Cmd) void {
         if (self.n_log < self.log.len) {
@@ -293,6 +295,10 @@ pub const SimBus = struct {
                 if (d.cb[0] == 0xF2 and d.cb[2] == 2 and s.fail_hid > 0) {
                     s.fail_hid -= 1;
                     return s.fail_hid_err;
+                }
+                if (d.cb[0] == 0xF2 and d.cb[2] == 3 and s.fail_send_cmd > 0) {
+                    s.fail_send_cmd -= 1;
+                    return error.Timeout;
                 }
                 s.tag = d.tag;
                 s.cb = d.cb;
@@ -1090,4 +1096,46 @@ test "hid G1: a release that keeps failing is given up after one retry and stays
     try testing.expectEqual(@as(usize, 1), s.n_hid);
     try testing.expectEqual(session.RequestState.failed, h.sess(0).hid_req);
     try testing.expect(h.sess(0).hid_held.key); // shown as held; a later reopen or request clears it
+}
+
+/// Linked pair; side 0 presses a key, stops `delay` ms later; `stop_done` must stay false until
+/// the release is on the wire.
+fn linkedStopSession(phase: u64, delay: u64, fail_send_cmd: bool) !void {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    h.bridge.grant_needs_peer = false; // grant on the next poll: the 0xC2 can beat the release
+    try testing.expect(h.runFor(3_000, bothConnected));
+    // Move the press off the poll grid by `phase` ms, so a poll (and the 0xC2 grant) can fall
+    // between the press and its release.
+    var j: u64 = 0;
+    while (j < phase) : (j += 1) {
+        _ = h.sess(0).step(h.bridge.now);
+        _ = h.sess(1).step(h.bridge.now);
+        h.bridge.setTime(h.bridge.now + 1);
+    }
+    const s = h.side(0);
+    try h.sess(0).requestHid(&.{ protocol.keyReport(0, 0x04), protocol.keyReport(0, 0) });
+    while (s.n_hid == 0) h.runUntil(h.bridge.now + 1);
+    h.runUntil(h.bridge.now + delay);
+    if (fail_send_cmd) s.fail_send_cmd = 1;
+    h.sess(0).beginStop();
+    var steps: usize = 0;
+    while (!h.sess(0).stop_done and steps < 2_000) : (steps += 1) {
+        if (s.n_hid < 2) try testing.expect(!h.sess(0).stop_done);
+        _ = h.sess(0).step(h.bridge.now);
+        if (s.n_hid < 2) try testing.expect(!h.sess(0).stop_done);
+        h.bridge.setTime(h.bridge.now + 1);
+    }
+    try testing.expect(h.sess(0).stop_done);
+    try testing.expectEqualSlices(u8, &.{ 2, 0, 0, 0, 0, 0, 0, 0 }, &s.hid_reports[s.n_hid - 1]);
+    try testing.expect(!h.sess(0).hid_held.any());
+}
+
+test "hid G5 (session): a linked stop is not done before the release, DpDisconnect sent or failed" {
+    for (0..20) |p| for ([_]u64{ 0, 2, 5 }) |k| for ([_]bool{ false, true }) |fail| {
+        linkedStopSession(p, k, fail) catch |e| {
+            std.debug.print("phase {d} ms, delay {d} ms, DpDisconnect SendCmd failed: {}\n", .{ p, k, fail });
+            return e;
+        };
+    };
 }

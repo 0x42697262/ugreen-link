@@ -687,7 +687,8 @@ pub fn Session(comptime Bus: type) type {
             self.last_tx_end = now;
             self.connected = false;
             self.cmdFlush() catch {};
-            if (tx.kind == .disconnect and self.stopping) self.stop_done = true;
+            // A HID sequence still releasing keeps the stop open (aliveProc completes it later).
+            if (tx.kind == .disconnect and self.stopping and self.hid_req != .pending) self.stop_done = true;
         }
 
         /// Grant arrived: type 0 with the packet (`GlTransmitPacket` @0x18aa5).
@@ -723,7 +724,7 @@ pub fn Session(comptime Bus: type) type {
                 // A successful 0xC2 sets disconnected (@0x18eb3).
                 .disconnect => {
                     self.connected = false;
-                    if (self.stopping) self.stop_done = true;
+                    if (self.stopping and self.hid_req != .pending) self.stop_done = true;
                 },
             }
         }
