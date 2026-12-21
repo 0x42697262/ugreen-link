@@ -1,0 +1,610 @@
+//! UGREEN CM691 host-bridge (05e3:0627) vendor command set.
+//!
+//! Reference: ~/ugreen-re/notes/protocol.md (static analysis of the macOS app) and the
+//! real-app capture in tests/fixtures. Every command the transport may send is listed here;
+//! `checkAllowed` is the single gate that raw CDB bytes must pass before they reach the wire.
+//!
+//! Vendor CDB layout (16 bytes):
+//!   [0] 0xF2   [1] checksum   [2] command type   [3] argument
+//!   [4..8] data length, big-endian   [8..16] zero (HID piggyback, not supported here)
+//! The checksum makes all 16 bytes sum to 0 mod 256. Callers never pass it in.
+
+const std = @import("std");
+
+pub const vendor_opcode: u8 = 0xF2;
+pub const vendor_cdb_len = 16;
+
+/// Standard-opcode vendor INQUIRY sent once by the app at device open (`createInterface`).
+pub const vendor_inquiry_cdb = [6]u8{ 0x12, 0x00, 0x00, 0x55, 0x48, 0x00 };
+pub const vendor_inquiry_len: u32 = 0x48;
+
+/// Timeouts used by the app (`SetTimeoutDuration`).
+pub const vendor_timeout_ms: u32 = 6000;
+pub const inquiry_timeout_ms: u32 = 1000;
+
+/// Data Link packet sizes: transfers are whole 0x800-byte blocks, at most MaxPacketSize.
+pub const packet_block: u32 = 0x800;
+pub const max_packet_size: u32 = 0x80000;
+
+/// Length of a HID report sent with IssueHidCmd (type 2).
+pub const hid_report_len: u32 = 8;
+
+/// Length of the SwitchKmKey (type 8) data-out payload.
+pub const km_key_payload_len = 11;
+
+pub const CommandType = enum(u8) {
+    transmit_packet = 0,
+    receive_data = 1,
+    hid_cmd = 2,
+    send_cmd = 3,
+    get_state = 4,
+    abort_transfer = 5,
+    flush_cmd_req = 6,
+    switch_ufp = 7,
+    switch_km_key = 8,
+    cmd_file_transfer = 9,
+};
+
+pub const Direction = enum { none, in, out };
+
+/// GlSwitchUFP argument. Only these two values appear in the app.
+pub const SwitchUfpArg = enum(u8) {
+    /// Sent 400 ms after first init and 10 s after every re-appearance.
+    init = 0x01,
+    /// "Invoke Port-Switching" (user action).
+    invoke = 0x80,
+
+    pub fn fromByte(b: u8) ?SwitchUfpArg {
+        return std.meta.intToEnum(SwitchUfpArg, b) catch null;
+    }
+};
+
+/// SendCmd argument: the only caller passes 0x10 (request to transmit).
+pub const send_cmd_request_transmit: u8 = 0x10;
+
+/// KM hotkey selection, as indexed by `GlSetKmKey(index)` (jump table @0x16cb0).
+/// Index 8 sends nothing in the app, so it has no entry here.
+pub const KmKey = enum(u8) {
+    L_CTRL = 0,
+    L_SHIFT = 1,
+    L_ALT = 2,
+    L_GUI = 3,
+    R_CTRL = 4,
+    R_SHIFT = 5,
+    R_ALT = 6,
+    R_GUI = 7,
+    CAPS_LOCK = 9,
+    INSERT = 10,
+    F1 = 11,
+    F2 = 12,
+    F3 = 13,
+    F4 = 14,
+    F5 = 15,
+    F6 = 16,
+    F7 = 17,
+    F8 = 18,
+    F9 = 19,
+    F10 = 20,
+    F11 = 21,
+    F12 = 22,
+    HOME = 23,
+    PAGE_UP = 24,
+    DELETE = 25,
+    END = 26,
+    PAGE_DOWN = 27,
+
+    /// App default when the ini has no KmKey= (mKmkey initial value 1).
+    pub const default: KmKey = .L_SHIFT;
+
+    /// The six keys the macOS settings UI offers (`mKmKeyGroup`).
+    pub const ui_choices = [_]KmKey{ .L_CTRL, .L_SHIFT, .L_ALT, .R_CTRL, .R_SHIFT, .R_ALT };
+
+    pub fn index(self: KmKey) u8 {
+        return @intFromEnum(self);
+    }
+
+    pub fn isUiChoice(self: KmKey) bool {
+        return std.mem.indexOfScalar(KmKey, &ui_choices, self) != null;
+    }
+
+    /// (modifier mask, HID keycode). Exactly one of the two is non-zero.
+    pub fn code(self: KmKey) struct { modifier: u8, keycode: u8 } {
+        const i = @intFromEnum(self);
+        return switch (self) {
+            .L_CTRL, .L_SHIFT, .L_ALT, .L_GUI, .R_CTRL, .R_SHIFT, .R_ALT, .R_GUI => .{
+                .modifier = @as(u8, 1) << @intCast(i),
+                .keycode = 0,
+            },
+            .CAPS_LOCK => .{ .modifier = 0, .keycode = 0x39 },
+            .INSERT => .{ .modifier = 0, .keycode = 0x49 },
+            // F1..F12 = 0x3A..0x45
+            .F1, .F2, .F3, .F4, .F5, .F6, .F7, .F8, .F9, .F10, .F11, .F12 => .{
+                .modifier = 0,
+                .keycode = 0x3A + (i - @intFromEnum(KmKey.F1)),
+            },
+            // Home, PgUp, Delete, End, PgDn = 0x4A..0x4E
+            .HOME, .PAGE_UP, .DELETE, .END, .PAGE_DOWN => .{
+                .modifier = 0,
+                .keycode = 0x4A + (i - @intFromEnum(KmKey.HOME)),
+            },
+        };
+    }
+
+    /// 11-byte SwitchKmKey payload: [modifier, 0, keycode, 0 x 8].
+    pub fn payload(self: KmKey) [km_key_payload_len]u8 {
+        const c = self.code();
+        var p = [_]u8{0} ** km_key_payload_len;
+        p[0] = c.modifier;
+        p[2] = c.keycode;
+        return p;
+    }
+
+    /// Case-insensitive name lookup; also accepts the GlSetKmKey index as a decimal number.
+    pub fn parse(name: []const u8) ?KmKey {
+        inline for (@typeInfo(KmKey).@"enum".fields) |f| {
+            if (std.ascii.eqlIgnoreCase(name, f.name)) return @enumFromInt(f.value);
+        }
+        const n = std.fmt.parseInt(u8, name, 10) catch return null;
+        return std.meta.intToEnum(KmKey, n) catch null;
+    }
+
+    pub fn fromPayload(p: []const u8) ?KmKey {
+        if (p.len != km_key_payload_len) return null;
+        inline for (@typeInfo(KmKey).@"enum".fields) |f| {
+            const k: KmKey = @enumFromInt(f.value);
+            if (std.mem.eql(u8, p, &k.payload())) return k;
+        }
+        return null;
+    }
+};
+
+/// A command the app sends. This is the only input the encoder accepts.
+pub const Command = union(enum) {
+    /// INQUIRY `12 00 00 55 48 00`, 72 bytes in.
+    vendor_inquiry,
+    /// Type 0: data-out Data Link packet of `len` bytes (multiple of 0x800, <= 0x80000).
+    transmit_packet: u32,
+    /// Type 1: data-in Data Link packet of `len` bytes (multiple of 0x800, <= 0x80000).
+    receive_data: u32,
+    /// Type 2: data-out 8-byte HID report.
+    hid_cmd,
+    /// Type 3: SendCmd(0x10), 1 byte out.
+    send_cmd,
+    /// Type 4: GetState, 1 byte in (the app always reads 1 byte).
+    get_state,
+    /// Type 5.
+    abort_transfer,
+    /// Type 6.
+    flush_cmd_req,
+    /// Type 7.
+    switch_ufp: SwitchUfpArg,
+    /// Type 8: 11 bytes out.
+    switch_km_key: KmKey,
+    /// Type 9: GlCmdFileTransfer(x), 1 byte out = (x ^ 1) << 4.
+    cmd_file_transfer: bool,
+};
+
+/// Fully encoded request: CDB, transfer direction/length and, for commands whose payload is
+/// fixed by the protocol, the payload itself.
+pub const Request = struct {
+    cdb_buf: [vendor_cdb_len]u8 = [_]u8{0} ** vendor_cdb_len,
+    cdb_len: u8,
+    direction: Direction,
+    data_len: u32,
+    timeout_ms: u32,
+    /// Payload built by the encoder (send_cmd, switch_km_key, cmd_file_transfer).
+    fixed_out_buf: [km_key_payload_len]u8 = [_]u8{0} ** km_key_payload_len,
+    fixed_out_len: u8 = 0,
+
+    pub fn cdb(self: *const Request) []const u8 {
+        return self.cdb_buf[0..self.cdb_len];
+    }
+
+    /// Non-null when the encoder fixed the data-out payload.
+    pub fn fixedOut(self: *const Request) ?[]const u8 {
+        if (self.fixed_out_len == 0) return null;
+        return self.fixed_out_buf[0..self.fixed_out_len];
+    }
+};
+
+pub const EncodeError = error{InvalidPacketLength};
+
+/// Sum of all bytes mod 256.
+pub fn byteSum(bytes: []const u8) u8 {
+    var s: u8 = 0;
+    for (bytes) |b| s +%= b;
+    return s;
+}
+
+/// Checksum for byte 1: the value that makes the 16 bytes sum to 0 mod 256, computed with
+/// byte 1 treated as 0 (as `GlIssueScsiCommand` does).
+pub fn checksum(cdb: *const [vendor_cdb_len]u8) u8 {
+    var tmp = cdb.*;
+    tmp[1] = 0;
+    return 0 -% byteSum(&tmp);
+}
+
+fn vendorCdb(ty: CommandType, arg: u8, len: u32) [vendor_cdb_len]u8 {
+    var c = [_]u8{0} ** vendor_cdb_len;
+    c[0] = vendor_opcode;
+    c[2] = @intFromEnum(ty);
+    c[3] = arg;
+    std.mem.writeInt(u32, c[4..8], len, .big);
+    // Bytes 8..15 stay zero: byte 8 is forced to 0 by the app, and no HID piggyback.
+    c[1] = checksum(&c);
+    return c;
+}
+
+fn validPacketLength(len: u32) bool {
+    return len != 0 and len % packet_block == 0 and len <= max_packet_size;
+}
+
+pub fn encode(cmd: Command) EncodeError!Request {
+    switch (cmd) {
+        .vendor_inquiry => {
+            var r = Request{ .cdb_len = vendor_inquiry_cdb.len, .direction = .in, .data_len = vendor_inquiry_len, .timeout_ms = inquiry_timeout_ms };
+            @memcpy(r.cdb_buf[0..vendor_inquiry_cdb.len], &vendor_inquiry_cdb);
+            return r;
+        },
+        .transmit_packet, .receive_data => |len| {
+            if (!validPacketLength(len)) return error.InvalidPacketLength;
+            const out = cmd == .transmit_packet;
+            return .{
+                .cdb_buf = vendorCdb(if (out) .transmit_packet else .receive_data, 0, len),
+                .cdb_len = vendor_cdb_len,
+                .direction = if (out) .out else .in,
+                .data_len = len,
+                .timeout_ms = vendor_timeout_ms,
+            };
+        },
+        .hid_cmd => return simple(.hid_cmd, 0, .out, hid_report_len, &.{}),
+        .send_cmd => return simple(.send_cmd, 0, .out, 1, &.{send_cmd_request_transmit}),
+        .get_state => return simple(.get_state, 0, .in, 1, &.{}),
+        .abort_transfer => return simple(.abort_transfer, 0, .none, 0, &.{}),
+        .flush_cmd_req => return simple(.flush_cmd_req, 0, .none, 0, &.{}),
+        .switch_ufp => |arg| return simple(.switch_ufp, @intFromEnum(arg), .none, 0, &.{}),
+        .switch_km_key => |key| return simple(.switch_km_key, 0, .out, km_key_payload_len, &key.payload()),
+        .cmd_file_transfer => |x| return simple(.cmd_file_transfer, 0, .out, 1, &.{fileTransferByte(x)}),
+    }
+}
+
+fn simple(ty: CommandType, arg: u8, dir: Direction, len: u32, fixed: []const u8) Request {
+    var r = Request{
+        .cdb_buf = vendorCdb(ty, arg, len),
+        .cdb_len = vendor_cdb_len,
+        .direction = dir,
+        .data_len = len,
+        .timeout_ms = vendor_timeout_ms,
+        .fixed_out_len = @intCast(fixed.len),
+    };
+    @memcpy(r.fixed_out_buf[0..fixed.len], fixed);
+    return r;
+}
+
+pub fn fileTransferByte(x: bool) u8 {
+    return (@as(u8, @intFromBool(x)) ^ 1) << 4;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Allowlist
+// ---------------------------------------------------------------------------------------------
+
+pub const AllowError = error{
+    /// CDB length other than 6 (INQUIRY) or 16 (vendor).
+    BadCdbLength,
+    /// Opcode is neither 0xF2 nor the exact vendor INQUIRY.
+    OpcodeNotAllowed,
+    /// 6-byte CDB that is not exactly `12 00 00 55 48 00`.
+    InquiryNotAllowed,
+    /// Vendor CDB bytes do not sum to 0 mod 256.
+    BadChecksum,
+    /// Command type byte outside 0..9.
+    UnknownCommandType,
+    /// Byte 3 (argument) not one the app uses for this type.
+    ArgumentNotAllowed,
+    /// Bytes 8..15 not zero (HID piggyback or garbage).
+    TrailingBytesNotAllowed,
+    /// Length field (bytes 4..7) not one the app uses for this type.
+    LengthNotAllowed,
+    /// Transfer direction or transfer length does not match the CDB.
+    TransferMismatch,
+    /// Data-out payload not one the app sends for this type.
+    PayloadNotAllowed,
+};
+
+/// Gate for raw bytes about to be sent. `data_out` must be the exact payload for data-out
+/// commands and null otherwise. Accepts only the app's command set (protocol.md section 2).
+pub fn checkAllowed(cdb: []const u8, direction: Direction, data_len: u32, data_out: ?[]const u8) AllowError!void {
+    if (direction == .out) {
+        const d = data_out orelse return error.TransferMismatch;
+        if (d.len != data_len) return error.TransferMismatch;
+    } else if (data_out != null) return error.TransferMismatch;
+
+    if (cdb.len == vendor_inquiry_cdb.len) {
+        if (cdb[0] != vendor_inquiry_cdb[0]) return error.OpcodeNotAllowed;
+        if (!std.mem.eql(u8, cdb, &vendor_inquiry_cdb)) return error.InquiryNotAllowed;
+        if (direction != .in or data_len != vendor_inquiry_len) return error.TransferMismatch;
+        return;
+    }
+    if (cdb.len != vendor_cdb_len) return error.BadCdbLength;
+    if (cdb[0] != vendor_opcode) return error.OpcodeNotAllowed;
+    if (byteSum(cdb) != 0) return error.BadChecksum;
+    const ty = std.meta.intToEnum(CommandType, cdb[2]) catch return error.UnknownCommandType;
+    for (cdb[8..]) |b| if (b != 0) return error.TrailingBytesNotAllowed;
+
+    const arg = cdb[3];
+    const len = std.mem.readInt(u32, cdb[4..8], .big);
+    if (ty == .switch_ufp) {
+        if (SwitchUfpArg.fromByte(arg) == null) return error.ArgumentNotAllowed;
+    } else if (arg != 0) return error.ArgumentNotAllowed;
+
+    const want: struct { dir: Direction, len_ok: bool } = switch (ty) {
+        .transmit_packet => .{ .dir = .out, .len_ok = validPacketLength(len) },
+        .receive_data => .{ .dir = .in, .len_ok = validPacketLength(len) },
+        .hid_cmd => .{ .dir = .out, .len_ok = len == hid_report_len },
+        .send_cmd, .cmd_file_transfer => .{ .dir = .out, .len_ok = len == 1 },
+        .get_state => .{ .dir = .in, .len_ok = len == 1 },
+        .abort_transfer, .flush_cmd_req, .switch_ufp => .{ .dir = .none, .len_ok = len == 0 },
+        .switch_km_key => .{ .dir = .out, .len_ok = len == km_key_payload_len },
+    };
+    if (!want.len_ok) return error.LengthNotAllowed;
+    if (direction != want.dir or data_len != len) return error.TransferMismatch;
+
+    switch (ty) {
+        .send_cmd => if (data_out.?[0] != send_cmd_request_transmit) return error.PayloadNotAllowed,
+        .cmd_file_transfer => if (data_out.?[0] != fileTransferByte(false) and
+            data_out.?[0] != fileTransferByte(true)) return error.PayloadNotAllowed,
+        .switch_km_key => if (KmKey.fromPayload(data_out.?) == null) return error.PayloadNotAllowed,
+        // Packet and HID report contents are data, not commands.
+        else => {},
+    }
+}
+
+/// Check an encoded request (with the caller's data-out buffer when the encoder did not fix it).
+pub fn checkRequest(req: *const Request, data_out: ?[]const u8) AllowError!void {
+    const out = req.fixedOut() orelse data_out;
+    return checkAllowed(req.cdb(), req.direction, req.data_len, if (req.direction == .out) out else null);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Response decoding
+// ---------------------------------------------------------------------------------------------
+
+pub const Role = enum(u8) {
+    /// 'H': this host owns the KM ("Master").
+    master = 'H',
+    /// 'S': the other host owns the KM ("Slave").
+    slave = 'S',
+    _,
+
+    pub fn letter(self: Role) u8 {
+        return @intFromEnum(self);
+    }
+};
+
+pub const InquiryInfo = struct {
+    /// Number of valid bytes (the device returns 55 of 72).
+    len: usize,
+    /// Offset of "GENE" in the data, if found (0x28 in the capture).
+    gene_offset: ?usize,
+    /// Byte 0x2e, when present.
+    role: ?Role,
+    /// Byte 0x2f; the app requires 2.
+    version: ?u8,
+
+    pub const role_offset = 0x2e;
+    pub const version_offset = 0x2f;
+
+    /// The app's checkFwContent acceptance (GENE present, byte 0x2f == 2).
+    pub fn matchesApp(self: InquiryInfo) bool {
+        return self.gene_offset != null and self.version != null and self.version.? == 2;
+    }
+};
+
+pub fn parseInquiry(data: []const u8) InquiryInfo {
+    return .{
+        .len = data.len,
+        .gene_offset = std.mem.indexOf(u8, data, "GENE"),
+        .role = if (data.len > InquiryInfo.role_offset) @enumFromInt(data[InquiryInfo.role_offset]) else null,
+        .version = if (data.len > InquiryInfo.version_offset) data[InquiryInfo.version_offset] else null,
+    };
+}
+
+/// GetState byte 0 (`i8StateCode`).
+pub const State = struct {
+    raw: u8,
+
+    /// Bit 7: the device grants a pending SendCmd(0x10) transmit request.
+    pub fn grantSend(self: State) bool {
+        return self.raw & 0x80 != 0;
+    }
+    /// Bit 4: data from the peer is waiting (ReceiveData).
+    pub fn peerData(self: State) bool {
+        return self.raw & 0x10 != 0;
+    }
+    /// Bits 0..2: keyboard LED state (LedChanged).
+    pub fn leds(self: State) u3 {
+        return @truncate(self.raw);
+    }
+};
+
+// ---------------------------------------------------------------------------------------------
+// Tests (golden vectors from files live in tests/golden_test.zig)
+// ---------------------------------------------------------------------------------------------
+
+const testing = std.testing;
+
+test "checksum makes the CDB sum to zero" {
+    for (0..10) |t| {
+        const c = vendorCdb(@enumFromInt(t), 0, @intCast(t * 3));
+        try testing.expectEqual(@as(u8, 0), byteSum(&c));
+    }
+    const sw = vendorCdb(.switch_ufp, 0x80, 0);
+    try testing.expectEqual(@as(u8, 0x87), sw[1]);
+}
+
+test "checksum ignores the current byte 1" {
+    var c = vendorCdb(.get_state, 0, 1);
+    const good = c[1];
+    c[1] = 0x5a;
+    try testing.expectEqual(good, checksum(&c));
+}
+
+test "every encodable command passes the allowlist" {
+    var cmds: std.ArrayList(Command) = .empty;
+    defer cmds.deinit(testing.allocator);
+    try cmds.appendSlice(testing.allocator, &.{
+        .vendor_inquiry,        .{ .transmit_packet = 0x800 }, .{ .transmit_packet = max_packet_size },
+        .{ .receive_data = 0x800 }, .{ .receive_data = 0x1000 },  .hid_cmd,
+        .send_cmd,              .get_state,                    .abort_transfer,
+        .flush_cmd_req,         .{ .switch_ufp = .init },      .{ .switch_ufp = .invoke },
+        .{ .cmd_file_transfer = false }, .{ .cmd_file_transfer = true },
+    });
+    inline for (@typeInfo(KmKey).@"enum".fields) |f| try cmds.append(testing.allocator, .{ .switch_km_key = @enumFromInt(f.value) });
+
+    const caller_out = [_]u8{0} ** max_packet_size;
+    for (cmds.items) |cmd| {
+        const req = try encode(cmd);
+        const out: ?[]const u8 = if (req.direction == .out and req.fixedOut() == null) caller_out[0..req.data_len] else null;
+        try checkRequest(&req, out);
+    }
+}
+
+test "packet length must be whole blocks within MaxPacketSize" {
+    try testing.expectError(error.InvalidPacketLength, encode(.{ .transmit_packet = 0 }));
+    try testing.expectError(error.InvalidPacketLength, encode(.{ .transmit_packet = 0x801 }));
+    try testing.expectError(error.InvalidPacketLength, encode(.{ .receive_data = max_packet_size + packet_block }));
+}
+
+fn cdbWith(ty: u8, arg: u8, len: u32) [16]u8 {
+    var c = [_]u8{0} ** 16;
+    c[0] = 0xF2;
+    c[2] = ty;
+    c[3] = arg;
+    std.mem.writeInt(u32, c[4..8], len, .big);
+    c[1] = checksum(&c);
+    return c;
+}
+
+test "allowlist rejects disallowed CDBs" {
+    const E = AllowError;
+    const cases = [_]struct { cdb: []const u8, dir: Direction, len: u32, out: ?[]const u8, err: E }{
+        // Standard SCSI commands the app never sends.
+        .{ .cdb = &[_]u8{ 0x00, 0, 0, 0, 0, 0 }, .dir = .none, .len = 0, .out = null, .err = error.OpcodeNotAllowed }, // TEST UNIT READY
+        .{ .cdb = &[_]u8{ 0x03, 0, 0, 0, 0x12, 0 }, .dir = .in, .len = 18, .out = null, .err = error.OpcodeNotAllowed }, // REQUEST SENSE
+        .{ .cdb = &[_]u8{ 0x12, 0, 0, 0, 0x24, 0 }, .dir = .in, .len = 36, .out = null, .err = error.InquiryNotAllowed }, // standard INQUIRY
+        .{ .cdb = &[_]u8{ 0x12, 0, 0, 0x55, 0x24, 0 }, .dir = .in, .len = 36, .out = null, .err = error.InquiryNotAllowed },
+        .{ .cdb = &[_]u8{ 0x2a, 0, 0, 0, 0, 0, 0, 0, 1, 0 }, .dir = .out, .len = 1, .out = &[_]u8{0}, .err = error.BadCdbLength }, // WRITE(10)
+        .{ .cdb = &([_]u8{0x3B} ++ [_]u8{0} ** 15), .dir = .none, .len = 0, .out = null, .err = error.OpcodeNotAllowed }, // WRITE BUFFER (firmware)
+        // INQUIRY with the wrong transfer.
+        .{ .cdb = &vendor_inquiry_cdb, .dir = .in, .len = 8, .out = null, .err = error.TransferMismatch },
+        // Bad checksum.
+        .{ .cdb = &[_]u8{ 0xF2, 0x88, 0x07, 0x80 } ++ [_]u8{0} ** 12, .dir = .none, .len = 0, .out = null, .err = error.BadChecksum },
+        // Unknown type 10, 0xff.
+        .{ .cdb = &cdbWith(10, 0, 0), .dir = .none, .len = 0, .out = null, .err = error.UnknownCommandType },
+        .{ .cdb = &cdbWith(0xff, 0, 0), .dir = .none, .len = 0, .out = null, .err = error.UnknownCommandType },
+        // SwitchUFP with arguments the app never uses (no direct port select).
+        .{ .cdb = &cdbWith(7, 0x00, 0), .dir = .none, .len = 0, .out = null, .err = error.ArgumentNotAllowed },
+        .{ .cdb = &cdbWith(7, 0x02, 0), .dir = .none, .len = 0, .out = null, .err = error.ArgumentNotAllowed },
+        .{ .cdb = &cdbWith(7, 0x81, 0), .dir = .none, .len = 0, .out = null, .err = error.ArgumentNotAllowed },
+        // Argument byte on a type that has none.
+        .{ .cdb = &cdbWith(6, 0x01, 0), .dir = .none, .len = 0, .out = null, .err = error.ArgumentNotAllowed },
+        // GetState with a length the app does not use (sg_raw test used 8).
+        .{ .cdb = &cdbWith(4, 0, 8), .dir = .in, .len = 8, .out = null, .err = error.LengthNotAllowed },
+        // Packets: not whole blocks / too large.
+        .{ .cdb = &cdbWith(1, 0, 0x100), .dir = .in, .len = 0x100, .out = null, .err = error.LengthNotAllowed },
+        .{ .cdb = &cdbWith(1, 0, 0x100000), .dir = .in, .len = 0x100000, .out = null, .err = error.LengthNotAllowed },
+        // Direction mismatch.
+        .{ .cdb = &cdbWith(4, 0, 1), .dir = .out, .len = 1, .out = &[_]u8{0}, .err = error.TransferMismatch },
+        .{ .cdb = &cdbWith(7, 0x80, 0), .dir = .in, .len = 0, .out = null, .err = error.TransferMismatch },
+        // Data-out payloads the app never sends.
+        .{ .cdb = &cdbWith(3, 0, 1), .dir = .out, .len = 1, .out = &[_]u8{0x11}, .err = error.PayloadNotAllowed },
+        .{ .cdb = &cdbWith(9, 0, 1), .dir = .out, .len = 1, .out = &[_]u8{0x01}, .err = error.PayloadNotAllowed },
+        .{ .cdb = &cdbWith(8, 0, 11), .dir = .out, .len = 11, .out = &[_]u8{ 0x03, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, .err = error.PayloadNotAllowed },
+        .{ .cdb = &cdbWith(8, 0, 11), .dir = .out, .len = 11, .out = &[_]u8{ 0x02, 0, 0x39, 0, 0, 0, 0, 0, 0, 0, 0 }, .err = error.PayloadNotAllowed },
+        .{ .cdb = &cdbWith(8, 0, 11), .dir = .out, .len = 11, .out = &[_]u8{ 0, 0, 0x04, 0, 0, 0, 0, 0, 0, 0, 0 }, .err = error.PayloadNotAllowed },
+        .{ .cdb = &cdbWith(8, 0, 11), .dir = .out, .len = 11, .out = &[_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, .err = error.PayloadNotAllowed }, // index 8 = nothing
+        .{ .cdb = &cdbWith(8, 0, 12), .dir = .out, .len = 12, .out = &([_]u8{0x02} ++ [_]u8{0} ** 11), .err = error.LengthNotAllowed },
+        // Data-out without a payload / with the wrong size.
+        .{ .cdb = &cdbWith(3, 0, 1), .dir = .out, .len = 1, .out = null, .err = error.TransferMismatch },
+        .{ .cdb = &cdbWith(3, 0, 1), .dir = .out, .len = 1, .out = &[_]u8{ 0x10, 0x10 }, .err = error.TransferMismatch },
+        // Payload on a no-data command.
+        .{ .cdb = &cdbWith(6, 0, 0), .dir = .none, .len = 0, .out = &[_]u8{0x10}, .err = error.TransferMismatch },
+    };
+    for (cases, 0..) |c, i| {
+        checkAllowed(c.cdb, c.dir, c.len, c.out) catch |e| {
+            if (e != c.err) {
+                std.debug.print("case {d}: expected {s}, got {s}\n", .{ i, @errorName(c.err), @errorName(e) });
+                return error.TestUnexpectedError;
+            }
+            continue;
+        };
+        std.debug.print("case {d}: accepted, expected {s}\n", .{ i, @errorName(c.err) });
+        return error.TestExpectedError;
+    }
+}
+
+test "allowlist rejects HID piggyback and stray trailing bytes" {
+    // Piggyback = byte 3 report length + report in bytes 8..15.
+    var c = cdbWith(4, 8, 1);
+    try testing.expectError(error.ArgumentNotAllowed, checkAllowed(&c, .in, 1, null));
+    c[8] = 0x01;
+    c[1] = checksum(&c);
+    try testing.expectError(error.TrailingBytesNotAllowed, checkAllowed(&c, .in, 1, null));
+    var d = cdbWith(6, 0, 0);
+    d[15] = 0x01;
+    d[1] = 0;
+    d[1] = checksum(&d);
+    try testing.expectError(error.TrailingBytesNotAllowed, checkAllowed(&d, .none, 0, null));
+}
+
+test "KmKey payload for every allowed key" {
+    // Modifier keys: one bit each, keycode 0.
+    const mods = [_]struct { KmKey, u8 }{
+        .{ .L_CTRL, 0x01 }, .{ .L_SHIFT, 0x02 }, .{ .L_ALT, 0x04 }, .{ .L_GUI, 0x08 },
+        .{ .R_CTRL, 0x10 }, .{ .R_SHIFT, 0x20 }, .{ .R_ALT, 0x40 }, .{ .R_GUI, 0x80 },
+    };
+    for (mods) |m| {
+        const p = m[0].payload();
+        try testing.expectEqual(m[1], p[0]);
+        for (p[1..]) |b| try testing.expectEqual(@as(u8, 0), b);
+    }
+    const keys = [_]struct { KmKey, u8 }{
+        .{ .CAPS_LOCK, 0x39 }, .{ .INSERT, 0x49 }, .{ .F1, 0x3A },  .{ .F2, 0x3B },
+        .{ .F3, 0x3C },        .{ .F4, 0x3D },     .{ .F5, 0x3E },  .{ .F6, 0x3F },
+        .{ .F7, 0x40 },        .{ .F8, 0x41 },     .{ .F9, 0x42 },  .{ .F10, 0x43 },
+        .{ .F11, 0x44 },       .{ .F12, 0x45 },    .{ .HOME, 0x4A }, .{ .PAGE_UP, 0x4B },
+        .{ .DELETE, 0x4C },    .{ .END, 0x4D },    .{ .PAGE_DOWN, 0x4E },
+    };
+    for (keys) |k| {
+        const p = k[0].payload();
+        try testing.expectEqual(@as(u8, 0), p[0]);
+        try testing.expectEqual(@as(u8, 0), p[1]);
+        try testing.expectEqual(k[1], p[2]);
+        for (p[3..]) |b| try testing.expectEqual(@as(u8, 0), b);
+    }
+    // Every enum member is covered above, and the payload round-trips.
+    try testing.expectEqual(@typeInfo(KmKey).@"enum".fields.len, mods.len + keys.len);
+    inline for (@typeInfo(KmKey).@"enum".fields) |f| {
+        const k: KmKey = @enumFromInt(f.value);
+        try testing.expectEqual(k, KmKey.fromPayload(&k.payload()).?);
+    }
+    try testing.expectEqual(KmKey.L_SHIFT, KmKey.default);
+    try testing.expectEqual(@as(usize, 6), KmKey.ui_choices.len);
+}
+
+test "KmKey name parsing" {
+    try testing.expectEqual(KmKey.L_SHIFT, KmKey.parse("L_SHIFT").?);
+    try testing.expectEqual(KmKey.R_ALT, KmKey.parse("r_alt").?);
+    try testing.expectEqual(KmKey.F12, KmKey.parse("22").?);
+    try testing.expectEqual(@as(?KmKey, null), KmKey.parse("8"));
+    try testing.expectEqual(@as(?KmKey, null), KmKey.parse("SHIFT"));
+}
+
+test "GetState bits" {
+    const s = State{ .raw = 0x93 };
+    try testing.expect(s.grantSend());
+    try testing.expect(s.peerData());
+    try testing.expectEqual(@as(u3, 3), s.leds());
+    try testing.expect(!(State{ .raw = 0 }).grantSend());
+}
