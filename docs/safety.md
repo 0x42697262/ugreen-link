@@ -78,6 +78,13 @@ Tests assert the interface number of every recorded ioctl.
   handler for SEGV/BUS/ILL/FPE in safe builds, which prints the fault and aborts) or, where that
   was SIG_DFL, re-raises the signal so the default action (termination, core dump) happens.
   This covers faults in our code and the same signals sent by another process with `kill`.
+- Inherited SIG_IGN: a process started with TRAP, SYS or ABRT ignored (dispositions survive
+  exec) keeps them ignored; no handler is installed over that, so `kill -TRAP/-SYS/-ABRT` stays a
+  no-op. SEGV/BUS/ILL/FPE are always handled. If one of them was ignored before and arrives from
+  `kill`/`tkill`/`sigqueue` (si_code <= 0), the handler restores SIG_IGN and returns without
+  re-attaching, so the command keeps running on its claimed interface. A real fault (si_code > 0)
+  re-attaches first; then SIG_IGN is restored and the re-executed instruction faults again, which
+  the kernel delivers with the default action.
 - Note: Zig's segfault handler never calls the root `panic`; without our handler a fault would
   leave interface 0 detached.
 - The panic handler (`src/main.zig`) first calls `transport.panicReattach()`: release interface 0
