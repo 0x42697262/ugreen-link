@@ -1,0 +1,477 @@
+//! Captured input -> the app's HID reports (docs/mouse-crossing.md section 4).
+//!
+//! Pure: no I/O, no clock. The capture feeds evdev-level events (`motion`, `button`, `key`,
+//! `scroll*`); the session pulls one report per slot with `next`. Every report is one of the
+//! shapes the gate allows (`protocol.isAllowedHidReport`): mouse `01 b w dx dy 00 00 00` with one
+//! button value, keyboard `02 m u 00..` with one key slot.
+//!
+//! Rules:
+//! - Motion accumulates with its fractional remainder and goes out clamped to +-127 per report;
+//!   the rest carries over to the next slot. Nothing is truncated or lost.
+//! - Buttons: one value at a time (the app's shape). A press reports its value; a release
+//!   reports 0 only when the released button is the one being reported.
+//! - Before a button, wheel or key report, the motion accumulated so far goes out first, so a
+//!   click lands where the pointer is.
+//! - Keys: one slot. A press reports `02 mods usage`; a release reports `02 mods 00` only when
+//!   the released key is the one in the slot.
+//! - Lazy modifiers: a modifier press is sent only together with the next key, button or wheel
+//!   report. A modifier pressed and released with nothing in between is sent as a press then a
+//!   release (a tap). So a chord that ends the capture (the return hotkey, the compositor's
+//!   escape) never reaches the peer half-pressed.
+//! - Repeat folding: a release of key K followed by a press of K before the release went out
+//!   cancels both (Hyprland synthesizes repeats as release + press pairs; the peer repeats a held
+//!   key itself).
+//! - Keys, buttons and modifiers that were already down when the capture started were never
+//!   forwarded, so their releases are dropped.
+//! - The queue of key / button reports is bounded; on overflow `overflowed` is set and the
+//!   owner must end the capture (a press must never be lost after it was sent).
+
+const std = @import("std");
+const protocol = @import("protocol.zig");
+const keymap = @import("keymap.zig");
+
+const HidReport = protocol.HidReport;
+
+pub const queue_len = 64;
+
+pub const Item = struct {
+    report: HidReport,
+    /// For a key-up report: the evdev code released (repeat folding).
+    released_code: ?u32 = null,
+};
+
+pub const Counters = struct {
+    reports: u64 = 0,
+    keys_dropped: u64 = 0,
+    buttons_dropped: u64 = 0,
+    repeats_folded: u64 = 0,
+};
+
+pub const HidOut = struct {
+    /// Multiplier on captured motion (`PointerScale`).
+    pointer_scale: f64 = 1.0,
+    /// Smooth-scroll pixels per wheel click (`ScrollStep`).
+    scroll_step: f64 = 15.0,
+
+    acc_x: f64 = 0,
+    acc_y: f64 = 0,
+    /// Wheel clicks waiting to go out (HID sign: positive = up).
+    wheel: i32 = 0,
+    /// Discrete scroll remainder in 1/120 units (ei sign: positive = down).
+    wheel_v120: i32 = 0,
+    /// Smooth scroll remainder in pixels (ei sign).
+    smooth: f64 = 0,
+
+    /// Button value of the last mouse report queued (what the peer will hold).
+    button: u8 = 0,
+    /// evdev code of the button being reported (0 = none).
+    button_code: u32 = 0,
+
+    /// Modifier keys down since the capture started (physical).
+    mods_down: u8 = 0,
+    /// Modifier byte of the last keyboard report queued.
+    mods_sent: u8 = 0,
+    /// Usage in the slot (0 = none) and its evdev code.
+    slot: u8 = 0,
+    slot_code: u32 = 0,
+
+    q: [queue_len]Item = undefined,
+    q_head: usize = 0,
+    q_len: usize = 0,
+    overflowed: bool = false,
+
+    counters: Counters = .{},
+
+    /// Forget everything (after a release: the session sends the releases for what the wire
+    /// holds). Settings and counters stay.
+    pub fn reset(self: *HidOut) void {
+        const keep = HidOut{ .pointer_scale = self.pointer_scale, .scroll_step = self.scroll_step, .counters = self.counters };
+        self.* = keep;
+    }
+
+    /// Something is waiting to go out.
+    pub fn pending(self: *const HidOut) bool {
+        return self.q_len > 0 or self.wheel != 0 or @abs(self.acc_x) >= 1 or @abs(self.acc_y) >= 1;
+    }
+
+    // ---- input -----------------------------------------------------------------------------
+
+    pub fn motion(self: *HidOut, dx: f64, dy: f64) void {
+        if (!std.math.isFinite(dx) or !std.math.isFinite(dy)) return;
+        // Bounded: a bogus huge delta cannot overflow the conversions below.
+        self.acc_x = std.math.clamp(self.acc_x + dx * self.pointer_scale, -1e6, 1e6);
+        self.acc_y = std.math.clamp(self.acc_y + dy * self.pointer_scale, -1e6, 1e6);
+    }
+
+    pub fn scrollDiscrete(self: *HidOut, v120: i32) void {
+        self.wheel_v120 +|= v120;
+        const clicks = @divTrunc(self.wheel_v120, 120);
+        self.wheel_v120 -= clicks * 120;
+        self.addWheel(-clicks);
+    }
+
+    pub fn scrollSmooth(self: *HidOut, dy: f64) void {
+        if (!std.math.isFinite(dy) or self.scroll_step <= 0) return;
+        self.smooth = std.math.clamp(self.smooth + dy, -1e6, 1e6);
+        const clicks: i32 = @intFromFloat(@trunc(self.smooth / self.scroll_step));
+        self.smooth -= @as(f64, @floatFromInt(clicks)) * self.scroll_step;
+        self.addWheel(-clicks);
+    }
+
+    pub fn scrollStop(self: *HidOut) void {
+        self.smooth = 0;
+        self.wheel_v120 = 0;
+    }
+
+    fn addWheel(self: *HidOut, clicks: i32) void {
+        if (clicks == 0) return;
+        self.syncModifiers();
+        self.wheel = std.math.clamp(self.wheel +| clicks, -10_000, 10_000);
+    }
+
+    pub fn buttonEvent(self: *HidOut, code: u32, pressed: bool) void {
+        const v = keymap.button(code) orelse {
+            self.counters.buttons_dropped += 1;
+            return;
+        };
+        if (pressed) {
+            self.syncModifiers();
+            self.flushMotion();
+            self.button = v;
+            self.button_code = code;
+            self.push(.{ .report = self.mouse(0, 0, 0) });
+        } else {
+            if (code != self.button_code) return;
+            self.flushMotion();
+            self.button = 0;
+            self.button_code = 0;
+            self.push(.{ .report = self.mouse(0, 0, 0) });
+        }
+    }
+
+    pub fn keyEvent(self: *HidOut, code: u32, pressed: bool) void {
+        const k = keymap.key(code) orelse {
+            if (pressed) self.counters.keys_dropped += 1;
+            return;
+        };
+        switch (k) {
+            .modifier => |bit| {
+                if (pressed) {
+                    self.mods_down |= bit;
+                    return;
+                }
+                const was_down = self.mods_down & bit != 0;
+                self.mods_down &= ~bit;
+                if (!was_down) return; // pressed before the capture started
+                if (self.mods_sent & bit == 0) {
+                    // A tap with nothing in between: press, then release.
+                    self.pushKey(self.mods_sent | bit, self.slot, null);
+                }
+                self.pushKey(self.mods_sent & ~bit, self.slot, null);
+            },
+            .usage => |u| {
+                if (pressed) {
+                    // Repeat folding: "release K" still queued, then "press K": drop both.
+                    if (self.q_len > 0) {
+                        const last = &self.q[(self.q_head + self.q_len - 1) % queue_len];
+                        if (last.released_code == code) {
+                            self.q_len -= 1;
+                            self.slot = u;
+                            self.slot_code = code;
+                            self.counters.repeats_folded += 1;
+                            return;
+                        }
+                    }
+                    self.flushMotion();
+                    self.slot = u;
+                    self.slot_code = code;
+                    self.pushKey(self.mods_down, u, null);
+                } else {
+                    if (code != self.slot_code or self.slot == 0) return;
+                    self.slot = 0;
+                    self.slot_code = 0;
+                    self.pushKey(self.mods_sent, 0, code);
+                }
+            },
+        }
+    }
+
+    // ---- output ----------------------------------------------------------------------------
+
+    /// The next report to send (one per slot), or null if nothing is waiting.
+    pub fn next(self: *HidOut) ?HidReport {
+        if (self.q_len > 0) {
+            const it = self.q[self.q_head];
+            self.q_head = (self.q_head + 1) % queue_len;
+            self.q_len -= 1;
+            self.counters.reports += 1;
+            return it.report;
+        }
+        const dx = takeStep(&self.acc_x);
+        const dy = takeStep(&self.acc_y);
+        const w: i8 = @intCast(std.math.clamp(self.wheel, -127, 127));
+        self.wheel -= w;
+        if (dx == 0 and dy == 0 and w == 0) return null;
+        self.counters.reports += 1;
+        return self.mouse(w, dx, dy);
+    }
+
+    // ---- helpers ---------------------------------------------------------------------------
+
+    fn mouse(self: *const HidOut, w: i8, dx: i8, dy: i8) HidReport {
+        return protocol.mouseReport(self.button, w, dx, dy);
+    }
+
+    /// Up to 127 whole units from an accumulator, toward zero; the rest stays.
+    fn takeStep(acc: *f64) i8 {
+        const whole = std.math.clamp(@trunc(acc.*), -127, 127);
+        acc.* -= whole;
+        return @intFromFloat(whole);
+    }
+
+    /// Queue the accumulated motion (and wheel) ahead of a discrete report.
+    fn flushMotion(self: *HidOut) void {
+        while (true) {
+            const dx = takeStep(&self.acc_x);
+            const dy = takeStep(&self.acc_y);
+            const w: i8 = @intCast(std.math.clamp(self.wheel, -127, 127));
+            self.wheel -= w;
+            if (dx == 0 and dy == 0 and w == 0) return;
+            self.push(.{ .report = self.mouse(w, dx, dy) });
+            if (self.overflowed) return;
+        }
+    }
+
+    /// Send the held modifiers before a button or wheel report (Ctrl+click, Ctrl+wheel).
+    fn syncModifiers(self: *HidOut) void {
+        if (self.mods_down == self.mods_sent) return;
+        self.flushMotion();
+        self.pushKey(self.mods_down, self.slot, null);
+    }
+
+    fn pushKey(self: *HidOut, mods: u8, usage: u8, released_code: ?u32) void {
+        // Motion and wheel queued so far go out first (Ctrl+wheel: the wheel before Ctrl-up).
+        self.flushMotion();
+        self.mods_sent = mods;
+        self.push(.{ .report = protocol.keyReport(mods, usage), .released_code = released_code });
+    }
+
+    fn push(self: *HidOut, it: Item) void {
+        if (self.q_len == queue_len) {
+            self.overflowed = true;
+            return;
+        }
+        self.q[(self.q_head + self.q_len) % queue_len] = it;
+        self.q_len += 1;
+    }
+};
+
+const testing = std.testing;
+
+fn drain(h: *HidOut, out: []HidReport) []HidReport {
+    var n: usize = 0;
+    while (h.next()) |r| {
+        out[n] = r;
+        n += 1;
+    }
+    return out[0..n];
+}
+
+fn mr(b: u8, w: i8, dx: i8, dy: i8) HidReport {
+    return protocol.mouseReport(b, w, dx, dy);
+}
+
+fn kr(mods: u8, u: u8) HidReport {
+    return protocol.keyReport(mods, u);
+}
+
+fn expectReports(h: *HidOut, want: []const HidReport) !void {
+    var buf: [256]HidReport = undefined;
+    const got = drain(h, &buf);
+    for (got) |r| try testing.expect(protocol.isAllowedHidReport(&r));
+    try testing.expectEqualSlices(HidReport, want, got);
+}
+
+test "hidout: motion is split into +-127 steps and nothing is lost" {
+    var h = HidOut{};
+    h.motion(300, -200);
+    try expectReports(&h, &.{ mr(0, 0, 127, -127), mr(0, 0, 127, -73), mr(0, 0, 46, 0) });
+}
+
+test "hidout: fractions accumulate across events" {
+    var h = HidOut{};
+    h.motion(0.4, -0.3);
+    try testing.expect(h.next() == null);
+    h.motion(0.4, -0.3);
+    try testing.expect(h.next() == null);
+    h.motion(0.4, -0.5);
+    try expectReports(&h, &.{mr(0, 0, 1, -1)});
+    // 0.2 / -0.1 remain.
+    h.motion(0.8, -0.9);
+    try expectReports(&h, &.{mr(0, 0, 1, -1)});
+}
+
+test "hidout: pointer scale" {
+    var h = HidOut{ .pointer_scale = 0.5 };
+    h.motion(10, -4);
+    try expectReports(&h, &.{mr(0, 0, 5, -2)});
+}
+
+test "hidout: a click carries the motion before it first; drag motion carries the button" {
+    var h = HidOut{};
+    h.motion(5, 0);
+    h.buttonEvent(keymap.btn_left, true);
+    h.motion(3, 3);
+    h.buttonEvent(keymap.btn_left, false);
+    try expectReports(&h, &.{ mr(0, 0, 5, 0), mr(1, 0, 0, 0), mr(1, 0, 3, 3), mr(0, 0, 0, 0) });
+}
+
+test "hidout: one button value; releasing a button that is not reported sends nothing" {
+    var h = HidOut{};
+    h.buttonEvent(keymap.btn_left, true);
+    h.buttonEvent(keymap.btn_right, true); // the peer sees left released, right down
+    h.buttonEvent(keymap.btn_left, false); // not reported: nothing
+    h.buttonEvent(keymap.btn_right, false);
+    try expectReports(&h, &.{ mr(1, 0, 0, 0), mr(2, 0, 0, 0), mr(0, 0, 0, 0) });
+    // A release of a button pressed before the capture started.
+    h.buttonEvent(keymap.btn_middle, false);
+    try testing.expect(h.next() == null);
+    // Side buttons are dropped.
+    h.buttonEvent(0x113, true);
+    try testing.expect(h.next() == null);
+    try testing.expectEqual(@as(u64, 1), h.counters.buttons_dropped);
+}
+
+test "hidout: wheel v120 clicks with the HID sign, remainder kept, stop clears it" {
+    var h = HidOut{};
+    h.scrollDiscrete(120); // one click down
+    try expectReports(&h, &.{mr(0, -1, 0, 0)});
+    h.scrollDiscrete(-60);
+    try testing.expect(h.next() == null);
+    h.scrollDiscrete(-60); // one click up
+    try expectReports(&h, &.{mr(0, 1, 0, 0)});
+    h.scrollDiscrete(60);
+    h.scrollStop();
+    h.scrollDiscrete(60);
+    try testing.expect(h.next() == null);
+}
+
+test "hidout: smooth scroll in ScrollStep units" {
+    var h = HidOut{};
+    h.scrollSmooth(10);
+    try testing.expect(h.next() == null);
+    h.scrollSmooth(25); // 35 px: 2 clicks down, 5 px left
+    try expectReports(&h, &.{mr(0, -2, 0, 0)});
+    h.scrollSmooth(-20); // -15: one click up
+    try expectReports(&h, &.{mr(0, 1, 0, 0)});
+}
+
+test "hidout: keys use one slot; a release only clears its own key" {
+    var h = HidOut{};
+    h.keyEvent(30, true); // A
+    h.keyEvent(48, true); // B replaces A on the peer
+    h.keyEvent(30, false); // A is not in the slot: nothing, B stays held on the peer
+    try expectReports(&h, &.{ kr(0, 0x04), kr(0, 0x05) });
+    h.keyEvent(48, false);
+    try expectReports(&h, &.{kr(0, 0)});
+}
+
+test "hidout: modifiers are lazy: sent with the next key, released after it" {
+    var h = HidOut{};
+    h.keyEvent(29, true); // LCtrl: nothing yet
+    try testing.expect(h.next() == null);
+    h.keyEvent(46, true); // C
+    h.keyEvent(46, false);
+    h.keyEvent(29, false);
+    try expectReports(&h, &.{ kr(0x01, 0x06), kr(0x01, 0), kr(0, 0) });
+}
+
+test "hidout: a modifier chord with nothing between sends nothing until released, then taps" {
+    var h = HidOut{};
+    // The return hotkey LShift + LAlt: the capture ends on the second press; nothing was sent.
+    h.keyEvent(42, true);
+    h.keyEvent(56, true);
+    try testing.expect(h.next() == null);
+    // A Meta tap still reaches the peer as press + release.
+    var t = HidOut{};
+    t.keyEvent(125, true);
+    t.keyEvent(125, false);
+    try expectReports(&t, &.{ kr(0x08, 0), kr(0, 0) });
+}
+
+test "hidout: Ctrl+click and Ctrl+wheel send the modifier first" {
+    var h = HidOut{};
+    h.keyEvent(29, true);
+    h.buttonEvent(keymap.btn_left, true);
+    h.buttonEvent(keymap.btn_left, false);
+    h.scrollDiscrete(-120);
+    h.keyEvent(29, false);
+    try expectReports(&h, &.{ kr(0x01, 0), mr(1, 0, 0, 0), mr(0, 0, 0, 0), mr(0, 1, 0, 0), kr(0, 0) });
+}
+
+test "hidout: releases of keys and modifiers held before the capture are dropped" {
+    var h = HidOut{};
+    h.keyEvent(30, false);
+    h.keyEvent(42, false);
+    try testing.expect(h.next() == null);
+}
+
+test "hidout: Hyprland repeat pairs (release + press of the held key) are folded" {
+    var h = HidOut{};
+    h.keyEvent(30, true);
+    try expectReports(&h, &.{kr(0, 0x04)});
+    for (0..5) |_| {
+        h.keyEvent(30, false);
+        h.keyEvent(30, true);
+    }
+    try testing.expect(h.next() == null);
+    try testing.expectEqual(@as(u64, 5), h.counters.repeats_folded);
+    h.keyEvent(30, false);
+    try expectReports(&h, &.{kr(0, 0)});
+}
+
+test "hidout: unknown keys are dropped and counted" {
+    var h = HidOut{};
+    h.keyEvent(86, true); // 102ND
+    h.keyEvent(86, false);
+    try testing.expect(h.next() == null);
+    try testing.expectEqual(@as(u64, 1), h.counters.keys_dropped);
+}
+
+test "hidout: queue overflow is flagged, never silently wraps" {
+    var h = HidOut{};
+    for (0..queue_len) |i| h.keyEvent(if (i % 2 == 0) 30 else 48, true);
+    try testing.expect(!h.overflowed);
+    h.keyEvent(30, true);
+    try testing.expect(h.overflowed);
+    try testing.expectEqual(@as(usize, queue_len), h.q_len);
+}
+
+test "hidout: reset forgets the state but keeps settings and counters" {
+    var h = HidOut{ .pointer_scale = 2 };
+    h.keyEvent(30, true);
+    h.motion(5, 5);
+    h.reset();
+    try testing.expect(!h.pending());
+    try testing.expect(h.next() == null);
+    try testing.expectEqual(@as(f64, 2), h.pointer_scale);
+    h.keyEvent(30, false); // the slot is forgotten: no release from hidout (the session sends it)
+    try testing.expect(h.next() == null);
+}
+
+test "hidout: bogus input cannot overflow" {
+    var h = HidOut{};
+    h.motion(std.math.nan(f64), std.math.nan(f64));
+    h.motion(1, std.math.nan(f64));
+    try testing.expect(!h.pending()); // non-finite motion is ignored
+    h.motion(std.math.inf(f64), 1);
+    h.motion(1e300, -1e300);
+    h.scrollSmooth(std.math.nan(f64));
+    h.scrollDiscrete(std.math.maxInt(i32));
+    h.scrollDiscrete(std.math.maxInt(i32));
+    var n: usize = 0;
+    while (h.next()) |r| : (n += 1) {
+        try testing.expect(protocol.isAllowedHidReport(&r));
+        if (n > 20000) break;
+    }
+}

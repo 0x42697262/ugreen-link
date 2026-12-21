@@ -14,6 +14,7 @@ pub const ipc = @import("ipc.zig");
 pub const daemon = @import("daemon.zig");
 pub const capture_backend = @import("capture_backend.zig");
 pub const keymap = @import("keymap.zig");
+pub const hidout = @import("hidout.zig");
 
 test {
     @import("std").testing.refAllDeclsRecursive(@This());
