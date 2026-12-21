@@ -754,3 +754,26 @@ Changes:
   came back; a used token that was not renewed is deleted. `ugreen-link mouse` shows
   `permission: this run only` and the daemon logs how to make KDE remember it; a denial prints what
   it means and how to ask again (`ugreen-link mouse enable`).
+
+### 15.6 Gate findings for M3 fixes, M4, M5, 3a (reports/mouse-m4-gate.md)
+
+| Finding | Change |
+|---|---|
+| N1 our Disable does not reach KWin (xdp-kde 6.8.2 `Disable` calls `session->enable()`), and the frontend then drops Activated: a hidden capture we do not know about | a too-early activation is **held** (pending, no crossing before the quiet time / cooldown ends) instead of released and disabled (this replaces the "rest" of 15.5); input that arrives while we do not capture is answered with a Release (at most every 50 ms; the frontend passes Release through), and `capture_stuck` stays as the last resort |
+| X1 an edge change while busy left the barriers on the old edge | the barriers remember their edge; a mismatch is fixed as soon as the state is armed / idle |
+| X2, X3, X4 Deactivated, a zone change and the hotkey were not handled during `crossing` | all three end it (with Release); the hotkey works while the 0x50 waits |
+| X5 forwarding without a 0x50 while linked (unlinked fallback) could loop | never while linked; a crossing that started linked ends when the link drops, even with unlinked crossing on |
+| X6 an abandoned 0x50 went out later | `cancelMouseCross`: dropped before its SendCmd, or closed with FlushCmdReq when its grant arrives |
+| E1 the slam ignored `PeerPointerGain` | the slam is divided by min(gain, 1) |
+| E2 user motion cancelled against the slam | the slam has its own queue, drained first |
+| G1 queued acks / 0x53 survived a link loss | cleared whenever the link goes down |
+| N3 GetNameOwner does not activate the portal | StartServiceByName first |
+| N4 token file kept its mode, followed symlinks | read and written with O_NOFOLLOW, made 0600, directory chmod via an O_NOFOLLOW fd |
+| N6 Hyprland disables the session on a monitor change | a Disabled within 2 s of a zone change (before or after) sets capturing up again; otherwise it is the escape, decided 1 s later (forwarding ends at once in both cases) |
+| D1–D6, G-F6 docs | hardware test prerequisites, ways back for both PCs, `hyprctl binds -B8`, M1 expectation, M2b, M5 reset; stale comments and citations |
+
+Not changed: K2 folding still uses the daemon's clock (a stall can fold a fast double letter that
+was buffered; rare); X7 (keys held while crossing back stay down in the peer's apps; M2b checks
+it); G-F5 (we ack in a few more cases than the app); G-F7 (the gate does not know the link state;
+the session enforces "linked only"); E-F5/E-F6 (tracking after a link change or a zone change
+mid-forwarding).
