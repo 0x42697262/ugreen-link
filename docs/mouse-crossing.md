@@ -52,7 +52,7 @@ Details and addresses are in section 13. The behaviors that shape this design:
 | Fact | Tag |
 |---|---|
 | The portal is present: `org.freedesktop.portal.InputCapture` **version 2** (CreateSession2, Start, GetZones, SetPointerBarriers, Enable, Disable, Release, ConnectToEIS; signals Activated, Deactivated, Disabled, ZonesChanged). SupportedCapabilities = 7 (keyboard, pointer, touch). The KDE backend lists `org.freedesktop.impl.portal.InputCapture`. | OBSERVED (`busctl --user introspect`, `kde.portal`) |
-| **The compositor ends the capture by itself** when the client's D-Bus name disappears (crash, kill, exit) and when the EIS client disconnects. | SOURCE `eisinputcapturemanager.cpp` (`serviceUnregistered` → `deactivate`), `eisinputcapture.cpp` (`EIS_EVENT_CLIENT_DISCONNECT` → `removeInputCapture`) |
+| **The capture ends by itself when the daemon dies** (crash, kill, exit), by two independent paths: (1) the daemon's EIS socket closes → KWin `EIS_EVENT_CLIENT_DISCONNECT` → `removeInputCapture` → deactivate; (2) the portal frontend closes the sessions of a peer that left the bus (`xdp-session.c` `on_peer_disconnect`) → xdp-kde `Session::closed` → KWin `removeInputCapture`. (KWin's own `serviceUnregistered` watch covers a crash of xdp-kde itself.) | SOURCE `eisinputcapture.cpp`, `eisinputcapturemanager.cpp`, xdp-kde `inputcapture.cpp` :89, xdg-desktop-portal `xdp-session.c` |
 | **Meta+Shift+Esc always ends an active capture.** It is a global shortcut (`disableInputCapture`). If the user removes the binding, the hard-coded default still works. It calls `disable()`, which deactivates and clears the barriers, and the portal emits **Disabled**. | SOURCE `eisinputcapturemanager.cpp` `BarrierSpy::keyboardKey`; user's `kglobalshortcutsrc` has `disableInputCapture=Meta+Shift+Esc` |
 | On every activation the portal shows a persistent notification ("Input Capture Started … Press Meta+Shift+Esc to stop this."). It closes on deactivate. | SOURCE `inputcapture.cpp` (kde) |
 | A barrier activates when the previous and current pointer positions are both on the barrier line and the motion has a component across it. The `cursor_position` reported is position + delta. While active, the cursor is hidden. Release with `cursor_position` warps the cursor there. | SOURCE `BarrierSpy::pointerMotion`, `barrierHit`, `deactivate` |
@@ -564,3 +564,32 @@ Summary of the RE pass done for this design; full notes with addresses: `docs/mo
 | D8 | Report slot | 10 ms now; lower (down to 2 ms) only after measuring the round trip |
 | D9 | 6 key slots / 5 buttons in the descriptor | do not use them (the app never does; no shape widening) |
 | D10 | Edge resistance | 40 px (the app needs 21 edge events) |
+
+## 15. Implementation status (M1..M3)
+
+| Piece | File | Notes |
+|---|---|---|
+| Backend interface | `src/capture_backend.zig` | `CaptureBackend` vtable, events, `barriersFor` (whole outer edges; both KDE and Hyprland accept them) |
+| Keymap | `src/keymap.zig` | evdev → the app's 100 non-modifier usages; 8 modifier bits; buttons 1/2/4; side/extra dropped |
+| Report builder | `src/hidout.zig` | section 4; repeat folding for Hyprland; queue of 64 with overflow flag |
+| Session stream | `src/session.zig` (`HidSource`, `attachStream`, `detachStream`) | one report per 10 ms slot after any batch; `ended` callback on send error / device loss / stop; releases through the phase-2 `HidHeld` ledger; all-up after every open when `MouseCrossing=1` |
+| State machine | `src/capture.zig` | sections 2, 5.1, 5.3, 6 |
+| D-Bus client | `src/dbus.zig` | pure Zig, SASL EXTERNAL, fd passing, marshaller, `TestServer` fake bus |
+| EIS receiver | `src/eis.zig` | libei 1.6.0 wire protocol, receiver context, `FakeEis` |
+| Portal backend | `src/portal.zig` | section 3.1; restore token in `$XDG_STATE_HOME/ugreen-link/inputcapture.token` (0600) |
+| Daemon | `src/daemon.zig` | backend fds in the poll loop (tag -4), `mouse` socket command, status `mouse` object, reload, stop order (local input first) |
+| CLI | `src/cli.zig` | `mouse [status] \| enable \| disable \| hotkey [CHORD\|none]` |
+| Desktop file | `packaging/desktop/io.github.ugreen_link.UgreenLink.desktop` | the portal app id (D6) |
+
+Deviations from the sections above, decided while building:
+- **No 0x50 yet (M4).** In M3 crossing works linked and (with the opt-in) unlinked, always the
+  ForceConnected way: no packet, the return is the hotkey, the compositor's escape, `mouse disable`,
+  the idle timeout, or an error path. Enable crossing on **one** laptop only until M4.
+- `HidIntervalMs` is not a config key yet: the slot is the session's fixed 10 ms (D8).
+- A key press or button press while pending (cursor parked at the barrier, resistance not yet met)
+  gives the cursor back at once; that one event is lost locally (the compositor had captured it).
+- Pending without motion for 1 s gives the cursor back.
+- The `ready.restored` flag means "a restore token was passed to Start"; the portal does not say
+  whether it was honored.
+- Two EIS devices emulate per activation on KWin (pointer, keyboard); input is delivered while at
+  least one emulates.

@@ -344,20 +344,27 @@ receiving side). Sends Ctrl+Alt+Delete to the peer PC. Exit codes: 0, 6.
 ### 3.12 `mouse` (phase 3b)
 
 ```
-ugreen-link mouse on|off          # enable / disable mouse crossing at the screen edge
-ugreen-link mouse jump            # move the cursor (and keyboard focus) to the other PC now
-ugreen-link mouse status
+ugreen-link mouse [status]               # state, edge, backend, last return
+ugreen-link mouse enable | on            # MouseCrossing=1 in the config, applied by a running daemon
+ugreen-link mouse disable | off          # MouseCrossing=0, ends any crossing (releases first)
+ugreen-link mouse hotkey [CHORD|none]    # show / set ReturnHotkey (LSHIFT+LALT always works)
 ```
 
-Maps to: the event-tap based mouse crossing (`MyCGEventCallback` @0xf7ef, packets 0x50 MouseCross /
-0x51 MouseCrossRsp), `GlCursorJumpToOtherPC` @0x16d47, the boundary window
-(`BoundaryWindowController`), and Monitor Arrangement (`BoundaryMode`) which picks the screen edge.
-The macOS app has no on/off menu item for crossing: it is active whenever the link is Connected. We add
-`[ugreen-link] MouseCrossing` (default 1 once phase 3b ships) because Linux needs input-capture
-permissions (uinput / libei) that the user may not grant.
+Maps to: the event-tap crossing (`MyCGEventCallback` @0xf7ef), `GlCursorJumpToOtherPC` @0x16d47
+(ForceConnected), the fixed return hotkey (table @0x10d0c, index 0), Monitor Arrangement
+(`BoundaryMode`) which picks the exit edge. Design: `docs/mouse-crossing.md`. On Linux the input
+comes from the xdg-desktop-portal InputCapture portal (KDE asks for permission the first time; on
+Hyprland bind `release_input_capture` as an escape). `mouse jump` is not offered: InputCapture can
+only start at a screen-edge barrier (decision D7).
 
-Output: `mouse crossing: on (edge: left, link: Connected)`. Exit codes: 0, 6, 5 (no permission for
-input capture or uinput).
+Output: `mouse crossing: armed (edge: right, backend: portal, crossings: 3)`; when off, the reason
+(`disabled`, `escaped`, `denied`, `unavailable`, `no_barrier`, `session_closed`, `io_error`).
+JSON: the daemon's `mouse` object (`state`, `reason`, `last_return`, `backend`, `edge`,
+`unlinked_allowed`, `barriers`, `activation_id`, `counters`). `status` shows the same line.
+Exit codes: 0; 3 no daemon (`enable`/`disable` still save the config); 5 refused (no capture
+backend in this daemon); 2 usage.
+
+Socket command: `{"cmd":"mouse","args":{"action":"status"|"enable"|"disable"}}`.
 
 ### 3.13 `debug` (phase 1)
 
@@ -408,8 +415,20 @@ AllowSocketHid=0
 ClipboardBackend=auto
 # directory for incoming files when the peer pushes without an explicit paste
 AutoPasteDir=
-# 0 | 1 (phase 3b)
-MouseCrossing=1
+# 0 | 1: mouse crossing (phase 3b, docs/mouse-crossing.md); `ugreen-link mouse enable` sets it
+MouseCrossing=0
+# 0 | 1: also cross into a peer that does not run ugreen-link (ForceConnected)
+MouseCrossingUnlinked=0
+# an extra return chord besides LSHIFT+LALT, e.g. RCTRL+RSHIFT (names: L/R CTRL SHIFT ALT META, ESC, F1..F12, SCROLLLOCK, PAUSE)
+ReturnHotkey=
+# pixels pushed past the screen edge before the cursor crosses (0..2000)
+EdgeResistance=40
+# multiplier on captured pointer motion (0.10..10.00)
+PointerScale=1.0
+# touchpad scroll pixels per wheel click (1..1000)
+ScrollStep=15
+# return after this many seconds without input while on the other PC (0 = never)
+IdleReleaseS=0
 # error | warn | info | debug
 LogLevel=info
 ```

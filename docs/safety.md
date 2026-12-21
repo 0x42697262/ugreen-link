@@ -258,3 +258,39 @@ Whenever a sequence is cut short, the rest is replaced by the matching release r
 | Client disconnects mid-request | The request keeps running; its releases go out. A request and EOF that arrive together are still executed. |
 | Send error (direct `debug hid`) | Before the device closes, the releases are sent best effort, each tried twice. Signals are blocked during the sequence, so Ctrl-C cannot interrupt it. |
 | Device lost (direct) | No send on the dead device. The command prints `ugreen-link debug hid key 0` / `mouse 0 0` as the way to release. |
+
+## Mouse crossing (phase 3b)
+
+Crossing sends the same type-2 report shapes as above, automatically, while the user's input is
+forwarded. Nothing was widened in the gate: the allowlist, `protocol.isAllowedHidReport` and the
+single choke point stay as they are. `src/hidout.zig` builds only those shapes (one button value,
+one key slot, usages from `KeyCodeTable`, modifiers in the modifier byte), and a test checks every
+mapped key against the allowlist.
+
+**Local input is never lost permanently.** Input is captured by the compositor through the
+xdg-desktop-portal InputCapture portal, never with EVIOCGRAB or uinput, and the daemon needs no
+access to `/dev/input`. The capture ends:
+- when the daemon releases it (return hotkey LSHIFT+LALT or `ReturnHotkey`, `mouse disable`,
+  `IdleReleaseS`, a send error, a device loss or re-enumeration, the link policy, a full report
+  queue, the 1 s watchdog, `stop` and every stop signal);
+- when the daemon dies (crash, `kill -9`): KDE through the EIS socket closing and the portal
+  frontend closing our sessions; Hyprland through the frontend closing the session (xdph then
+  destroys its Wayland object);
+- with the compositor's escape: KWin Meta+Shift+Esc (built in, works even if unbound); Hyprland has
+  none by default, the setup adds a `release_input_capture` bind (docs/mouse-crossing.md 3a.3).
+
+**Every press gets its release** (docs/mouse-crossing.md section 6): forwarding always ends through
+the session's `HidHeld` ledger, which sends `02 00..` / `01 00..` for what the wire holds before a
+stop completes, after a send error (one retry), and first thing after a reopen. With
+`MouseCrossing=1` the daemon also sends both all-up reports after every device open, which clears a
+key left held by a daemon that was killed. Lazy modifiers keep the return chord and the compositor's
+escape from ever reaching the other PC.
+
+**Opt-ins.** Crossing is off by default (`MouseCrossing=0`; `ugreen-link mouse enable`). Crossing
+into a PC that does not run ugreen-link needs `MouseCrossingUnlinked=1` as well. The socket `hid`
+command keeps its own opt-in (`AllowSocketHid`) and is refused while a crossing streams reports.
+
+**Restore token.** KDE's permission can be restored without a dialog with a single-use token,
+stored in `$XDG_STATE_HOME/ugreen-link/inputcapture.token` (mode 0600, not following a symlink).
+Anyone who can read it and run as this user could start a capture session without a dialog; that
+user could also run ugreen-link itself, so the boundary is unchanged.
