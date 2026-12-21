@@ -1,1 +1,168 @@
-test {}
+//! Golden-vector tests: the encoder and the Bulk-Only codec must reproduce the bytes the real
+//! app sent (tests/fixtures/capture-*.hex) and the static-analysis table (protocol-md.hex).
+
+const std = @import("std");
+const ugreen = @import("ugreen");
+const protocol = ugreen.protocol;
+const bot = ugreen.bot;
+const testing = std.testing;
+
+const capture = @embedFile("fixtures/capture-20261221-103528.hex");
+const protocol_md = @embedFile("fixtures/protocol-md.hex");
+
+const Vector = struct {
+    kind: []const u8,
+    name: []const u8,
+    bytes: []const u8,
+};
+
+/// Parse "<kind> <name> <hex bytes...>" lines. Caller frees each `bytes` and the slice.
+fn parseVectors(alloc: std.mem.Allocator, text: []const u8) ![]Vector {
+    var list: std.ArrayList(Vector) = .empty;
+    errdefer list.deinit(alloc);
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, if (std.mem.indexOfScalar(u8, raw, '#')) |i| raw[0..i] else raw, " \t\r");
+        if (line.len == 0) continue;
+        var it = std.mem.tokenizeAny(u8, line, " \t");
+        const kind = it.next() orelse return error.BadFixture;
+        const name = it.next() orelse return error.BadFixture;
+        var bytes: std.ArrayList(u8) = .empty;
+        while (it.next()) |tok| {
+            if (tok.len != 2) return error.BadFixture;
+            try bytes.append(alloc, try std.fmt.parseInt(u8, tok, 16));
+        }
+        if (bytes.items.len == 0) return error.BadFixture;
+        try list.append(alloc, .{ .kind = kind, .name = name, .bytes = try bytes.toOwnedSlice(alloc) });
+    }
+    return list.toOwnedSlice(alloc);
+}
+
+fn freeVectors(alloc: std.mem.Allocator, v: []Vector) void {
+    for (v) |x| alloc.free(x.bytes);
+    alloc.free(v);
+}
+
+fn parseNum(s: []const u8) !u32 {
+    return std.fmt.parseInt(u32, s, 0);
+}
+
+/// Map a fixture command name to the encoder input. Returns null for non-app commands.
+fn commandFromName(name: []const u8) !?protocol.Command {
+    const colon = std.mem.indexOfScalar(u8, name, ':');
+    const base = if (colon) |i| name[0..i] else name;
+    const arg = if (colon) |i| name[i + 1 ..] else "";
+    if (std.mem.eql(u8, base, "test_unit_ready")) return null;
+    if (std.mem.eql(u8, base, "vendor_inquiry")) return .vendor_inquiry;
+    if (std.mem.eql(u8, base, "transmit_packet")) return .{ .transmit_packet = try parseNum(arg) };
+    if (std.mem.eql(u8, base, "receive_data")) return .{ .receive_data = try parseNum(arg) };
+    if (std.mem.eql(u8, base, "hid_cmd")) return .hid_cmd;
+    if (std.mem.eql(u8, base, "send_cmd")) return .send_cmd;
+    if (std.mem.eql(u8, base, "get_state")) return .get_state;
+    if (std.mem.eql(u8, base, "abort_transfer")) return .abort_transfer;
+    if (std.mem.eql(u8, base, "flush_cmd_req")) return .flush_cmd_req;
+    if (std.mem.eql(u8, base, "switch_ufp")) {
+        const a = protocol.SwitchUfpArg.fromByte(@intCast(try parseNum(arg))) orelse return error.BadFixture;
+        return .{ .switch_ufp = a };
+    }
+    if (std.mem.eql(u8, base, "switch_km_key")) return .{ .switch_km_key = protocol.KmKey.parse(arg) orelse return error.BadFixture };
+    if (std.mem.eql(u8, base, "cmd_file_transfer")) return .{ .cmd_file_transfer = (try parseNum(arg)) != 0 };
+    return error.BadFixture;
+}
+
+const Counts = struct { cdb: usize = 0, cbw: usize = 0, csw: usize = 0, out: usize = 0, in: usize = 0 };
+
+fn checkVectors(text: []const u8) !Counts {
+    const alloc = testing.allocator;
+    const vectors = try parseVectors(alloc, text);
+    defer freeVectors(alloc, vectors);
+    var n = Counts{};
+
+    for (vectors) |v| {
+        const cmd = try commandFromName(v.name);
+        errdefer std.debug.print("vector failed: {s} {s} {x}\n", .{ v.kind, v.name, v.bytes });
+
+        if (std.mem.eql(u8, v.kind, "cdb")) {
+            const req = try protocol.encode(cmd.?);
+            try testing.expectEqualSlices(u8, v.bytes, req.cdb());
+            // Golden CDBs are always allowed; vendor ones sum to zero.
+            if (v.bytes[0] == protocol.vendor_opcode) try testing.expectEqual(@as(u8, 0), protocol.byteSum(v.bytes));
+            n.cdb += 1;
+        } else if (std.mem.eql(u8, v.kind, "cbw")) {
+            const d = try bot.decodeCbw(v.bytes);
+            const req = try protocol.encode(cmd.?);
+            const dir: bot.DataDirection = switch (req.direction) {
+                .none => .none,
+                .in => .in,
+                .out => .out,
+            };
+            // Re-encode with the captured tag: must match byte for byte.
+            const enc = try bot.encodeCbw(.{ .tag = d.tag, .data_len = req.data_len, .direction = dir, .cb = req.cdb() });
+            try testing.expectEqualSlices(u8, v.bytes, &enc);
+            // And the raw CDB in the CBW passes the allowlist.
+            const cb = d.cb[0..d.cb_len];
+            try protocol.checkAllowed(cb, req.direction, d.data_len, req.fixedOut());
+            n.cbw += 1;
+        } else if (std.mem.eql(u8, v.kind, "csw")) {
+            const c = try bot.decodeCsw(v.bytes);
+            const back = bot.encodeCsw(c);
+            try testing.expectEqualSlices(u8, v.bytes, &back);
+            if (cmd == null) {
+                try testing.expectEqual(bot.Status.failed, c.status);
+            } else {
+                try testing.expectEqual(bot.Status.passed, c.status);
+                if (cmd.? == .vendor_inquiry) try testing.expectEqual(@as(u32, 17), c.residue);
+            }
+            n.csw += 1;
+        } else if (std.mem.eql(u8, v.kind, "out")) {
+            const req = try protocol.encode(cmd.?);
+            try testing.expectEqualSlices(u8, v.bytes, req.fixedOut().?);
+            try protocol.checkRequest(&req, null);
+            n.out += 1;
+        } else if (std.mem.eql(u8, v.kind, "in")) {
+            switch (cmd.?) {
+                .get_state => try testing.expectEqual(@as(u8, 0), v.bytes[0]),
+                .vendor_inquiry => {
+                    const info = protocol.parseInquiry(v.bytes);
+                    try testing.expectEqual(@as(usize, 55), info.len);
+                    try testing.expectEqual(@as(?usize, 0x28), info.gene_offset);
+                    try testing.expectEqual(protocol.Role.master, info.role.?);
+                    try testing.expect(info.matchesApp());
+                },
+                else => return error.BadFixture,
+            }
+            n.in += 1;
+        } else return error.BadFixture;
+    }
+    return n;
+}
+
+test "golden vectors from the real-app capture" {
+    const n = try checkVectors(capture);
+    // Every distinct F2 CDB in the capture (6) plus the vendor INQUIRY.
+    try testing.expectEqual(@as(usize, 7), n.cdb);
+    try testing.expectEqual(@as(usize, 7), n.cbw);
+    try testing.expectEqual(@as(usize, 8), n.csw);
+    try testing.expectEqual(@as(usize, 2), n.out);
+    try testing.expectEqual(@as(usize, 2), n.in);
+}
+
+test "golden vectors from protocol.md" {
+    const n = try checkVectors(protocol_md);
+    try testing.expectEqual(@as(usize, 13), n.cdb);
+    // 3 fixed payloads + all 27 KmKey payloads.
+    try testing.expectEqual(@as(usize, 3 + 27), n.out);
+}
+
+test "capture covers every F2 command type the app sent" {
+    const alloc = testing.allocator;
+    const vectors = try parseVectors(alloc, capture);
+    defer freeVectors(alloc, vectors);
+    var seen = std.StaticBitSet(10).initEmpty();
+    for (vectors) |v| {
+        if (std.mem.eql(u8, v.kind, "cdb") and v.bytes[0] == 0xF2) seen.set(v.bytes[2]);
+    }
+    // GetState 4, SendCmd 3, FlushCmdReq 6, SwitchUFP 7, SwitchKmKey 8.
+    for ([_]usize{ 3, 4, 6, 7, 8 }) |t| try testing.expect(seen.isSet(t));
+    try testing.expectEqual(@as(usize, 5), seen.count());
+}

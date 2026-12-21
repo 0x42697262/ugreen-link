@@ -1,0 +1,47 @@
+# Golden vectors from a real-app capture (UGREEN Data Link App for macOS, in a VM with
+# usb-host passthrough of 05e3:0627, usbmon recorded on the Linux host).
+# Source: ~/ugreen-re/captures/20261221-103528-dev.pcapng (not in the repo).
+# Extracted with ~/ugreen-re/vm/decode.sh <file> --all, plus the raw CBW/CSW bytes found by tag.
+#
+# Format: one vector per line, "<kind> <name> <hex bytes...>". '#' starts a comment.
+#   cdb  <command>  16 CDB bytes as sent (every distinct F2 CDB in the capture, plus the INQUIRY)
+#   cbw  <command>  31-byte Command Block Wrapper as sent (first occurrence of each command)
+#   csw  <command>  13-byte Command Status Wrapper as received for that CBW
+#   out  <command>  data-out payload
+#   in   <command>  data-in payload
+# <command> names the encoder input: vendor_inquiry, get_state, send_cmd, flush_cmd_req,
+# switch_ufp:0x01, switch_ufp:0x80, switch_km_key:L_SHIFT, test_unit_ready (kernel, not app).
+#
+# Counts in the capture: GetState 515, SendCmd 3, FlushCmdReq 3, SwitchKmKey 1, SwitchUFP 0x80 1,
+# SwitchUFP 0x01 1, vendor INQUIRY 1. GetState data was 00 every time.
+# The INQUIRY data phase returned 55 of 72 bytes and the bulk-IN endpoint stalled (-EPIPE);
+# the CSW then reported status 0, residue 17.
+
+cdb vendor_inquiry 12 00 00 55 48 00
+cdb get_state f2 09 04 00 00 00 00 01 00 00 00 00 00 00 00 00
+cdb send_cmd f2 0a 03 00 00 00 00 01 00 00 00 00 00 00 00 00
+cdb flush_cmd_req f2 08 06 00 00 00 00 00 00 00 00 00 00 00 00 00
+cdb switch_km_key:L_SHIFT f2 fb 08 00 00 00 00 0b 00 00 00 00 00 00 00 00
+cdb switch_ufp:0x80 f2 87 07 80 00 00 00 00 00 00 00 00 00 00 00 00
+cdb switch_ufp:0x01 f2 06 07 01 00 00 00 00 00 00 00 00 00 00 00 00
+
+cbw vendor_inquiry 55 53 42 43 fd 00 00 00 48 00 00 00 80 00 06 12 00 00 55 48 00 00 00 00 00 00 00 00 00 00 00
+csw vendor_inquiry 55 53 42 53 fd 00 00 00 11 00 00 00 00
+cbw get_state 55 53 42 43 02 01 00 00 01 00 00 00 80 00 10 f2 09 04 00 00 00 00 01 00 00 00 00 00 00 00 00
+csw get_state 55 53 42 53 02 01 00 00 00 00 00 00 00
+cbw send_cmd 55 53 42 43 01 01 00 00 01 00 00 00 00 00 10 f2 0a 03 00 00 00 00 01 00 00 00 00 00 00 00 00
+csw send_cmd 55 53 42 53 01 01 00 00 00 00 00 00 00
+cbw flush_cmd_req 55 53 42 43 00 01 00 00 00 00 00 00 00 00 10 f2 08 06 00 00 00 00 00 00 00 00 00 00 00 00 00
+csw flush_cmd_req 55 53 42 53 00 01 00 00 00 00 00 00 00
+cbw switch_km_key:L_SHIFT 55 53 42 43 fe 00 00 00 0b 00 00 00 00 00 10 f2 fb 08 00 00 00 00 0b 00 00 00 00 00 00 00 00
+csw switch_km_key:L_SHIFT 55 53 42 53 fe 00 00 00 00 00 00 00 00
+cbw switch_ufp:0x80 55 53 42 43 b3 01 00 00 00 00 00 00 00 00 10 f2 87 07 80 00 00 00 00 00 00 00 00 00 00 00 00
+csw switch_ufp:0x80 55 53 42 53 b3 01 00 00 00 00 00 00 00
+cbw switch_ufp:0x01 55 53 42 43 ff 00 00 00 00 00 00 00 00 00 10 f2 06 07 01 00 00 00 00 00 00 00 00 00 00 00 00
+csw switch_ufp:0x01 55 53 42 53 ff 00 00 00 00 00 00 00 00
+csw test_unit_ready 55 53 42 53 b7 00 00 00 00 00 00 00 01
+
+out send_cmd 10
+out switch_km_key:L_SHIFT 02 00 00 00 00 00 00 00 00 00 00
+in get_state 00
+in vendor_inquiry 05 80 00 21 32 00 00 00 56 69 72 74 75 61 6c 20 43 44 2d 52 4f 4d 20 44 45 56 49 43 45 20 20 20 30 30 30 30 05 e3 06 27 47 45 4e 45 00 2a 48 02 4a 02 78 00 00 00 00

@@ -1,0 +1,56 @@
+# Golden CDB vectors from the static analysis (~/ugreen-re/notes/protocol.md, section 2,
+# plus the KmKey payloads in section 6 and replay-plan.md step 3). No HID piggyback.
+#
+# Format: "<kind> <name> <hex bytes...>", '#' starts a comment.
+#   cdb <command>  16-byte CDB the encoder must produce
+#   out <command>  data-out payload the encoder must produce
+# <command>: encoder input. transmit_packet:N / receive_data:N take a byte length.
+
+cdb transmit_packet:0x800 f2 06 00 00 00 00 08 00 00 00 00 00 00 00 00 00
+cdb receive_data:0x800    f2 05 01 00 00 00 08 00 00 00 00 00 00 00 00 00
+cdb hid_cmd               f2 04 02 00 00 00 00 08 00 00 00 00 00 00 00 00
+cdb send_cmd              f2 0a 03 00 00 00 00 01 00 00 00 00 00 00 00 00
+cdb get_state             f2 09 04 00 00 00 00 01 00 00 00 00 00 00 00 00
+cdb abort_transfer        f2 09 05 00 00 00 00 00 00 00 00 00 00 00 00 00
+cdb flush_cmd_req         f2 08 06 00 00 00 00 00 00 00 00 00 00 00 00 00
+cdb switch_ufp:0x01       f2 06 07 01 00 00 00 00 00 00 00 00 00 00 00 00
+cdb switch_ufp:0x80       f2 87 07 80 00 00 00 00 00 00 00 00 00 00 00 00
+cdb switch_km_key:L_SHIFT f2 fb 08 00 00 00 00 0b 00 00 00 00 00 00 00 00
+cdb cmd_file_transfer:0   f2 04 09 00 00 00 00 01 00 00 00 00 00 00 00 00
+cdb cmd_file_transfer:1   f2 04 09 00 00 00 00 01 00 00 00 00 00 00 00 00
+cdb vendor_inquiry        12 00 00 55 48 00
+
+# SendCmd: the only caller passes 0x10. CmdFileTransfer(x): 1 byte = (x ^ 1) << 4.
+out send_cmd              10
+out cmd_file_transfer:0   10
+out cmd_file_transfer:1   00
+
+# KmKey payloads: [modifier, 0, keycode, 0 x 8]. GlSetKmKey jump table @0x16cb0.
+# The macOS UI offers L_CTRL, L_SHIFT, L_ALT, R_CTRL, R_SHIFT, R_ALT. Index 8 sends nothing.
+out switch_km_key:L_CTRL    01 00 00 00 00 00 00 00 00 00 00
+out switch_km_key:L_SHIFT   02 00 00 00 00 00 00 00 00 00 00
+out switch_km_key:L_ALT     04 00 00 00 00 00 00 00 00 00 00
+out switch_km_key:L_GUI     08 00 00 00 00 00 00 00 00 00 00
+out switch_km_key:R_CTRL    10 00 00 00 00 00 00 00 00 00 00
+out switch_km_key:R_SHIFT   20 00 00 00 00 00 00 00 00 00 00
+out switch_km_key:R_ALT     40 00 00 00 00 00 00 00 00 00 00
+out switch_km_key:R_GUI     80 00 00 00 00 00 00 00 00 00 00
+out switch_km_key:CAPS_LOCK 00 00 39 00 00 00 00 00 00 00 00
+out switch_km_key:INSERT    00 00 49 00 00 00 00 00 00 00 00
+out switch_km_key:F1        00 00 3a 00 00 00 00 00 00 00 00
+out switch_km_key:F2        00 00 3b 00 00 00 00 00 00 00 00
+out switch_km_key:F3        00 00 3c 00 00 00 00 00 00 00 00
+out switch_km_key:F4        00 00 3d 00 00 00 00 00 00 00 00
+out switch_km_key:F5        00 00 3e 00 00 00 00 00 00 00 00
+out switch_km_key:F6        00 00 3f 00 00 00 00 00 00 00 00
+out switch_km_key:F7        00 00 40 00 00 00 00 00 00 00 00
+out switch_km_key:F8        00 00 41 00 00 00 00 00 00 00 00
+out switch_km_key:F9        00 00 42 00 00 00 00 00 00 00 00
+out switch_km_key:F10       00 00 43 00 00 00 00 00 00 00 00
+out switch_km_key:F11       00 00 44 00 00 00 00 00 00 00 00
+out switch_km_key:F12       00 00 45 00 00 00 00 00 00 00 00
+out switch_km_key:HOME      00 00 4a 00 00 00 00 00 00 00 00
+out switch_km_key:PAGE_UP   00 00 4b 00 00 00 00 00 00 00 00
+out switch_km_key:DELETE    00 00 4c 00 00 00 00 00 00 00 00
+out switch_km_key:END       00 00 4d 00 00 00 00 00 00 00 00
+out switch_km_key:PAGE_DOWN 00 00 4e 00 00 00 00 00 00 00 00
