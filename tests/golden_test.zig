@@ -66,7 +66,7 @@ fn commandFromName(name: []const u8) !?protocol.Command {
     return error.BadFixture;
 }
 
-const Counts = struct { off: usize = 0, cdb: usize = 0, cbw: usize = 0, csw: usize = 0, out: usize = 0, in: usize = 0 };
+const Counts = struct { km_ui: usize = 0, km_extended: usize = 0, off: usize = 0, cdb: usize = 0, cbw: usize = 0, csw: usize = 0, out: usize = 0, in: usize = 0 };
 
 fn checkVectors(text: []const u8) !Counts {
     const alloc = testing.allocator;
@@ -120,7 +120,18 @@ fn checkVectors(text: []const u8) !Counts {
         } else if (std.mem.eql(u8, v.kind, "out")) {
             const req = try protocol.encode(cmd.?);
             try testing.expectEqualSlices(u8, v.bytes, req.fixedOut().?);
-            try protocol.checkRequest(&req, null);
+            try protocol.checkRequestWith(.{ .extended_km_keys = true }, &req, null);
+            // Default policy: only the 6 macOS UI keys.
+            switch (cmd.?) {
+                .switch_km_key => |k| if (k.isUiChoice()) {
+                    try protocol.checkRequest(&req, null);
+                    n.km_ui += 1;
+                } else {
+                    try testing.expectError(error.KmKeyNotEnabled, protocol.checkRequest(&req, null));
+                    n.km_extended += 1;
+                },
+                else => try protocol.checkRequest(&req, null),
+            }
             n.out += 1;
         } else if (std.mem.eql(u8, v.kind, "in")) {
             switch (cmd.?) {
@@ -156,6 +167,8 @@ test "golden vectors from protocol.md" {
     try testing.expectEqual(@as(usize, 5), n.off);
     // SendCmd + HID report + all 27 KmKey payloads.
     try testing.expectEqual(@as(usize, 2 + 27), n.out);
+    try testing.expectEqual(@as(usize, 6), n.km_ui);
+    try testing.expectEqual(@as(usize, 21), n.km_extended);
 }
 
 test "capture covers every F2 command type the app sent" {

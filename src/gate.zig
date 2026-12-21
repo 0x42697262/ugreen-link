@@ -31,6 +31,11 @@ fn declaredLength(cb: []const u8) ?u32 {
 }
 
 pub fn checkCbw(cbw: *const [bot.cbw_len]u8, data_out: ?[]const u8) Error!Checked {
+    return checkCbwWith(.{}, cbw, data_out);
+}
+
+/// `checkCbw` with an explicit opt-in policy (see `protocol.Policy`).
+pub fn checkCbwWith(policy: protocol.Policy, cbw: *const [bot.cbw_len]u8, data_out: ?[]const u8) Error!Checked {
     if (std.mem.readInt(u32, cbw[0..4], .little) != bot.cbw_signature) return error.CbwNotAllowed;
     const data_len = std.mem.readInt(u32, cbw[8..12], .little);
     const flags = cbw[12];
@@ -47,7 +52,7 @@ pub fn checkCbw(cbw: *const [bot.cbw_len]u8, data_out: ?[]const u8) Error!Checke
     };
     const declared = declaredLength(cb) orelse return error.CbwNotAllowed;
     if (declared != data_len) return error.CbwNotAllowed;
-    try protocol.checkAllowed(cb, direction, data_len, data_out);
+    try protocol.checkAllowedWith(policy, cb, direction, data_len, data_out);
     return .{ .direction = direction, .data_len = data_len };
 }
 

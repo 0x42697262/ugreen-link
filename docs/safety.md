@@ -71,3 +71,21 @@ Tests assert the interface number of every recorded ioctl.
   and CONNECT, reopening the node if the fd is gone. Zig turns fault signals into panics, so a
   crash takes the same path.
 - `debug` commands close the device on every path out, including a failed write to stdout.
+
+## KM hotkeys: 6 by default, 27 only on opt-in
+
+The macOS app's settings menu offers six hotkeys: L_CTRL, L_SHIFT, L_ALT, R_CTRL, R_SHIFT,
+R_ALT. The firmware table behind `GlSetKmKey` has 27 entries. By default the allowlist accepts
+only the six (`KmKeyNotEnabled` otherwise; exit code 9). The check is in the allowlist
+(`protocol.Policy`), not only in the CLI.
+
+Opt in, either way:
+
+- config file `~/.config/ugreen-link/config.ini` (or `$XDG_CONFIG_HOME/ugreen-link/config.ini`):
+  ```ini
+  [ugreen-link]
+  AllowExtendedKmKeys=1
+  ```
+- per command: `ugreen-link debug kmkey F1 --extended`.
+
+`ugreen-link debug keys` shows which keys are allowed right now.

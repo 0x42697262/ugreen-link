@@ -57,6 +57,8 @@ pub fn Transport(comptime Bus: type) type {
         ep_in: u8,
         ep_out: u8,
         tag: u32 = 0,
+        /// Allowlist opt-ins (default: exactly the macOS app's command set).
+        policy: protocol.Policy = .{},
 
         pub fn execute(self: *Self, cmd: protocol.Command, io: Io) Error!Completion {
             const req = try protocol.encode(cmd);
@@ -86,7 +88,7 @@ pub fn Transport(comptime Bus: type) type {
             }) catch return error.CbwNotAllowed;
 
             // Final gate on the exact bytes that go out.
-            const chk = try gate.checkCbw(&cbw, out);
+            const chk = try gate.checkCbwWith(self.policy, &cbw, out);
 
             var in_buf: []u8 = &.{};
             if (chk.direction == .in) {
@@ -792,4 +794,14 @@ test "GetState with no data byte: ShortData, no Reset Recovery" {
     var t = fake(&.{ .{ .out = .{} }, .{ .in = .{ .data = &.{} } }, .{ .csw = .{ .residue = 1 } } });
     try testing.expectError(error.ShortData, t.getState());
     try testing.expectEqual(@as(usize, 0), t.bus.resets);
+}
+
+test "extended KM keys are refused by the transport unless the policy opts in" {
+    var t = fake(&.{});
+    try testing.expectError(error.KmKeyNotEnabled, t.setKmKey(.F1));
+    try testing.expectEqual(@as(usize, 0), t.bus.pos); // never reached the bus
+    var u = fake(&.{ .{ .out = .{} }, .{ .out = .{} }, .{ .csw = .{} } });
+    u.policy = .{ .extended_km_keys = true };
+    try u.setKmKey(.F1);
+    try testing.expectEqualSlices(u8, &.{ 0, 0, 0x3A }, u.bus.out_payloads[0][0..3]);
 }

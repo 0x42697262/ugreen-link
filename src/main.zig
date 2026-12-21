@@ -6,6 +6,7 @@ const ugreen = @import("ugreen");
 const protocol = ugreen.protocol;
 const device = ugreen.device;
 const transport = ugreen.transport;
+const config = ugreen.config;
 const linux = std.os.linux;
 
 const usage =
@@ -18,7 +19,10 @@ const usage =
     \\  state                    GetState (1 byte)
     \\  flush                    FlushCmdReq
     \\  switch [--arg 0x80|0x01] SwitchUFP (default 0x80 = "Invoke Port-Switching")
-    \\  kmkey <KEY>              SwitchKmKey; KEY is one of the names from `debug keys`
+    \\  kmkey <KEY> [--extended] SwitchKmKey; KEY is one of the names from `debug keys`.
+    \\                           Without opt-in only the 6 macOS menu keys are allowed;
+    \\                           --extended (or [ugreen-link] AllowExtendedKmKeys=1 in
+    \\                           ~/.config/ugreen-link/config.ini) allows all 27.
     \\  keys                     list KM hotkey names (no device I/O)
     \\
     \\Only commands the UGREEN app sends are allowed; everything else is refused.
@@ -45,7 +49,7 @@ fn exitCodeFor(e: anyerror) ExitCode {
         error.Timeout => .timeout,
         error.BadCdbLength, error.OpcodeNotAllowed, error.InquiryNotAllowed, error.BadChecksum,
         error.UnknownCommandType, error.CommandNotEnabled, error.ArgumentNotAllowed, error.TrailingBytesNotAllowed,
-        error.LengthNotAllowed, error.TransferMismatch, error.PayloadNotAllowed, error.CbwNotAllowed => .refused,
+        error.LengthNotAllowed, error.TransferMismatch, error.PayloadNotAllowed, error.CbwNotAllowed, error.KmKeyNotEnabled => .refused,
         else => .failed,
     };
 }
@@ -82,7 +86,8 @@ fn run(args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer, env: 
     const sub = args[1];
     const rest = args[2..];
 
-    if (std.mem.eql(u8, sub, "keys")) return cmdKeys(out);
+    const cfg = env.loadConfig(err);
+    if (std.mem.eql(u8, sub, "keys")) return cmdKeys(out, cfg, hasFlag(rest, "--extended"));
     if (std.mem.eql(u8, sub, "find")) return cmdFind(out, err);
 
     // Parse everything before touching the device.
@@ -111,15 +116,33 @@ fn run(args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer, env: 
         }
         action = .{ .switch_ufp = arg };
     } else if (std.mem.eql(u8, sub, "kmkey")) {
-        if (rest.len != 1) {
+        var name: ?[]const u8 = null;
+        var flag = false;
+        for (rest) |a| {
+            if (std.mem.eql(u8, a, "--extended")) {
+                flag = true;
+            } else if (name == null and !std.mem.startsWith(u8, a, "-")) {
+                name = a;
+            } else {
+                try err.print("kmkey: unexpected argument '{s}'\n", .{a});
+                return .usage;
+            }
+        }
+        const key_name = name orelse {
             try err.writeAll("kmkey: expected one key name, see `ugreen-link debug keys`\n");
             return .usage;
-        }
-        const key = protocol.KmKey.parse(rest[0]) orelse {
-            try err.print("kmkey: unknown key '{s}', see `ugreen-link debug keys`\n", .{rest[0]});
+        };
+        const key = protocol.KmKey.parse(key_name) orelse {
+            try err.print("kmkey: unknown key '{s}', see `ugreen-link debug keys`\n", .{key_name});
             return .usage;
         };
-        action = .{ .kmkey = key };
+        const policy = protocol.Policy{ .extended_km_keys = flag or cfg.allow_extended_km_keys };
+        if (!key.isUiChoice() and !policy.extended_km_keys) {
+            try err.print("kmkey: {s} is an extended key (firmware table, not in the macOS menu). " ++
+                "Pass --extended or set [ugreen-link] AllowExtendedKmKeys=1 in the config file.\n", .{@tagName(key)});
+            return .refused;
+        }
+        action = .{ .kmkey = .{ .key = key, .policy = policy } };
     } else {
         try err.print("unknown debug command '{s}'\n\n", .{sub});
         try err.writeAll(usage);
@@ -137,20 +160,33 @@ const Action = union(enum) {
     state,
     flush,
     switch_ufp: protocol.SwitchUfpArg,
-    kmkey: protocol.KmKey,
+    kmkey: struct { key: protocol.KmKey, policy: protocol.Policy },
 };
 
-fn cmdKeys(out: *std.Io.Writer) error{WriteFailed}!ExitCode {
+fn cmdKeys(out: *std.Io.Writer, cfg: config.Config, flag: bool) error{WriteFailed}!ExitCode {
+    const extended = flag or cfg.allow_extended_km_keys;
+    try out.print("Extended KM keys: {s}\n", .{if (cfg.allow_extended_km_keys)
+        "allowed ([ugreen-link] AllowExtendedKmKeys=1 in the config file)"
+    else if (flag)
+        "allowed (--extended)"
+    else
+        "not allowed (only the 6 macOS menu keys; opt in with --extended or AllowExtendedKmKeys=1)"});
     try out.writeAll("KM hotkey names (GlSetKmKey index, payload [modifier, 0, keycode, 0 x 8]):\n");
     inline for (@typeInfo(protocol.KmKey).@"enum".fields) |f| {
         const k: protocol.KmKey = @enumFromInt(f.value);
         const c = k.code();
-        try out.print("  {s:<10} index {d:>2}  modifier 0x{x:0>2} keycode 0x{x:0>2}{s}{s}\n", .{
-            f.name,                                         f.value, c.modifier, c.keycode,
-            if (k.isUiChoice()) "  (macOS app menu)" else "", if (k == protocol.KmKey.default) " (app default)" else "",
+        const status = if (k.isUiChoice()) "allowed   macOS menu" else if (extended) "allowed   extended" else "needs opt-in";
+        try out.print("  {s:<10} index {d:>2}  modifier 0x{x:0>2} keycode 0x{x:0>2}  {s}{s}\n", .{
+            f.name,  f.value, c.modifier, c.keycode,
+            status, if (k == protocol.KmKey.default) " (app default)" else "",
         });
     }
     return .ok;
+}
+
+fn hasFlag(args: []const []const u8, flag: []const u8) bool {
+    for (args) |a| if (std.mem.eql(u8, a, flag)) return true;
+    return false;
 }
 
 fn cmdFind(out: *std.Io.Writer, err: *std.Io.Writer) error{WriteFailed}!ExitCode {
@@ -193,6 +229,18 @@ fn panicHandler(msg: []const u8, first_trace_addr: ?usize) noreturn {
 pub const Env = struct {
     ctx: ?*anyopaque = null,
     open: *const fn (ctx: ?*anyopaque) transport.OpenError!transport.Device = openReal,
+    /// Config override (tests); null = read ~/.config/ugreen-link/config.ini.
+    config: ?config.Config = null,
+
+    fn loadConfig(self: Env, err: *std.Io.Writer) config.Config {
+        if (self.config) |c| return c;
+        var buf: [16 * 1024]u8 = undefined;
+        const p = config.load(&buf);
+        if (p.warning) |w| {
+            err.print("warning: config line {d}: {s}\n", .{ w.line, w.message }) catch {};
+        }
+        return p.config;
+    }
 
     fn openReal(_: ?*anyopaque) transport.OpenError!transport.Device {
         return transport.Device.open();
@@ -280,7 +328,9 @@ fn perform(dev: *transport.Device, action: Action, out: *std.Io.Writer) (transpo
             try printCdb(out, .{ .switch_ufp = arg });
             try out.writeAll("  If the KM moved, the bridge re-enumerates with a new address.\n");
         },
-        .kmkey => |key| {
+        .kmkey => |k| {
+            const key = k.key;
+            t.policy = k.policy;
             try t.setKmKey(key);
             try out.print("SwitchKmKey {s} (index {d}): ok (CSW passed)\n", .{ @tagName(key), key.index() });
             try printCdb(out, .{ .switch_km_key = key });
@@ -320,6 +370,7 @@ fn reportError(err: *std.Io.Writer, e: anyerror, path: ?[]const u8) error{WriteF
         error.InvalidCsw => "invalid or missing status wrapper (reset recovery done)",
         error.ShortData => "the device answered without the expected data bytes (no reset needed)",
         error.CommandNotEnabled, error.CbwNotAllowed => "refused by the command allowlist",
+        error.KmKeyNotEnabled => "extended KM key refused: pass --extended or set [ugreen-link] AllowExtendedKmKeys=1",
         error.NoStorageInterface, error.NotBulkOnly, error.MissingBulkEndpoints, error.WrongDevice, error.MalformedDescriptors => "unexpected USB descriptors: is this really the CM691 host bridge?",
         else => "",
     };
@@ -348,8 +399,8 @@ test "argument parsing never touches the device for bad input" {
         &.{ "debug", "kmkey" },
         &.{ "debug", "reset" },
     };
-    for (cases) |c| try std.testing.expectEqual(ExitCode.usage, try run(c, &w, &ew, .{}));
-    try std.testing.expectEqual(ExitCode.ok, try run(&.{ "debug", "keys" }, &w, &ew, .{}));
+    for (cases) |c| try std.testing.expectEqual(ExitCode.usage, try run(c, &w, &ew, .{ .config = .{} }));
+    try std.testing.expectEqual(ExitCode.ok, try run(&.{ "debug", "keys" }, &w, &ew, .{ .config = .{} }));
     try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "L_SHIFT") != null);
 }
 
@@ -369,6 +420,7 @@ const FakeEnv = struct {
     s: ugreen.usbfs.Sys = undefined,
     csw: [13]u8 = undefined,
     replies: [2]ugreen.usbfs.FakeSys.UrbReply = undefined,
+    replies3: [3]ugreen.usbfs.FakeSys.UrbReply = undefined,
 
     /// Kernel side for one FlushCmdReq: CBW accepted, CSW passed with tag 1.
     fn initFlush(self: *FakeEnv) void {
@@ -378,15 +430,33 @@ const FakeEnv = struct {
         self.f.replies = &self.replies;
     }
 
+    /// Kernel side for one SwitchKmKey: CBW, 11-byte payload, CSW passed with tag 1.
+    fn initKmKey(self: *FakeEnv) void {
+        self.f = .{};
+        self.csw = ugreen.bot.encodeCsw(.{ .tag = 1, .residue = 0, .status = .passed });
+        self.replies = .{ .{}, .{} };
+        self.replies3 = .{ .{}, .{}, .{ .data = &self.csw } };
+        self.f.replies = &self.replies3;
+    }
+
     fn open(ctx: ?*anyopaque) transport.OpenError!transport.Device {
         const self: *FakeEnv = @ptrCast(@alignCast(ctx.?));
         return transport.attachFake(&self.f, &self.s);
     }
 
     fn env(self: *FakeEnv) Env {
-        return .{ .ctx = self, .open = open };
+        return .{ .ctx = self, .open = open, .config = .{} };
     }
 };
+
+fn nthSubmit(f: *const ugreen.usbfs.FakeSys, n: usize) ugreen.usbfs.FakeSys.Event {
+    var i: usize = 0;
+    for (f.events[0..f.n]) |e| if (e.kind == .submit) {
+        if (i == n) return e;
+        i += 1;
+    };
+    @panic("no such URB submit");
+}
 
 fn expectReattached(f: *const ugreen.usbfs.FakeSys) !void {
     const K = ugreen.usbfs.FakeSys.Kind;
@@ -474,4 +544,60 @@ test "a short GetState is not reported as a reset" {
     try reportError(&ew, error.ShortData, null);
     try std.testing.expect(std.mem.indexOf(u8, ew.buffered(), "reset recovery") == null);
     try std.testing.expectEqual(ExitCode.failed, exitCodeFor(error.ShortData));
+}
+
+test "debug kmkey: UI keys by default; extended keys only with --extended or the config key" {
+    var obuf: [2048]u8 = undefined;
+    var ebuf: [1024]u8 = undefined;
+    // Default: F1 refused before the device is opened (the open would fail the test).
+    {
+        var w = std.Io.Writer.fixed(&obuf);
+        var ew = std.Io.Writer.fixed(&ebuf);
+        const no_device = Env{ .open = struct {
+            fn f(_: ?*anyopaque) transport.OpenError!transport.Device {
+                @panic("the device must not be opened for a refused key");
+            }
+        }.f, .config = .{} };
+        try std.testing.expectEqual(ExitCode.refused, try run(&.{ "debug", "kmkey", "F1" }, &w, &ew, no_device));
+        try std.testing.expect(std.mem.indexOf(u8, ew.buffered(), "--extended") != null);
+    }
+    // --extended: sent, payload 00 00 3a.
+    inline for (.{ false, true }) |via_config| {
+        var fe: FakeEnv = undefined;
+        fe.initKmKey();
+        var env = fe.env();
+        var args: []const []const u8 = &.{ "debug", "kmkey", "F1", "--extended" };
+        if (via_config) {
+            env.config = .{ .allow_extended_km_keys = true };
+            args = &.{ "debug", "kmkey", "F1" };
+        }
+        var w = std.Io.Writer.fixed(&obuf);
+        var ew = std.Io.Writer.fixed(&ebuf);
+        try std.testing.expectEqual(ExitCode.ok, try run(args, &w, &ew, env));
+        // events: getdriver, disconnect, claim, submit CBW, submit payload, ...
+        try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0x3A }, nthSubmit(&fe.f, 1).data[0..3]);
+        try expectReattached(&fe.f);
+    }
+    // UI key without opt-in: sent.
+    {
+        var fe: FakeEnv = undefined;
+        fe.initKmKey();
+        var w = std.Io.Writer.fixed(&obuf);
+        var ew = std.Io.Writer.fixed(&ebuf);
+        try std.testing.expectEqual(ExitCode.ok, try run(&.{ "debug", "kmkey", "R_ALT" }, &w, &ew, fe.env()));
+        try std.testing.expectEqual(@as(u8, 0x40), nthSubmit(&fe.f, 1).data[0]);
+    }
+}
+
+test "debug keys shows the opt-in state" {
+    var obuf: [4096]u8 = undefined;
+    var ebuf: [256]u8 = undefined;
+    var w = std.Io.Writer.fixed(&obuf);
+    var ew = std.Io.Writer.fixed(&ebuf);
+    _ = try run(&.{ "debug", "keys" }, &w, &ew, .{ .config = .{} });
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "Extended KM keys: not allowed") != null);
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "F1         index 11  modifier 0x00 keycode 0x3a  needs opt-in") != null);
+    var w2 = std.Io.Writer.fixed(&obuf);
+    _ = try run(&.{ "debug", "keys" }, &w2, &ew, .{ .config = .{ .allow_extended_km_keys = true } });
+    try std.testing.expect(std.mem.indexOf(u8, w2.buffered(), "F1         index 11  modifier 0x00 keycode 0x3a  allowed   extended") != null);
 }

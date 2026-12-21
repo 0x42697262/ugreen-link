@@ -271,6 +271,13 @@ fn simple(ty: CommandType, arg: u8, dir: Direction, len: u32, fixed: []const u8)
 // Allowlist
 // ---------------------------------------------------------------------------------------------
 
+/// Opt-in widening of the allowlist. The default is the macOS app's behavior.
+pub const Policy = struct {
+    /// Allow all 27 KM hotkeys of the GlSetKmKey table, not only the 6 the macOS UI offers.
+    /// Enabled by `[ugreen-link] AllowExtendedKmKeys=1` or `debug kmkey --extended`.
+    extended_km_keys: bool = false,
+};
+
 pub const AllowError = error{
     /// CDB length other than 6 (INQUIRY) or 16 (vendor).
     BadCdbLength,
@@ -294,11 +301,18 @@ pub const AllowError = error{
     TransferMismatch,
     /// Data-out payload not one the app sends for this type.
     PayloadNotAllowed,
+    /// A KM hotkey outside the 6 UI keys without the extended opt-in (`Policy`).
+    KmKeyNotEnabled,
 };
 
 /// Gate for raw bytes about to be sent. `data_out` must be the exact payload for data-out
 /// commands and null otherwise. Accepts only the app's command set (protocol.md section 2).
 pub fn checkAllowed(cdb: []const u8, direction: Direction, data_len: u32, data_out: ?[]const u8) AllowError!void {
+    return checkAllowedWith(.{}, cdb, direction, data_len, data_out);
+}
+
+/// `checkAllowed` with an explicit opt-in policy.
+pub fn checkAllowedWith(policy: Policy, cdb: []const u8, direction: Direction, data_len: u32, data_out: ?[]const u8) AllowError!void {
     if (direction == .out) {
         const d = data_out orelse return error.TransferMismatch;
         if (d.len != data_len) return error.TransferMismatch;
@@ -336,7 +350,10 @@ pub fn checkAllowed(cdb: []const u8, direction: Direction, data_len: u32, data_o
 
     switch (ty) {
         .send_cmd => if (data_out.?[0] != send_cmd_request_transmit) return error.PayloadNotAllowed,
-        .switch_km_key => if (KmKey.fromPayload(data_out.?) == null) return error.PayloadNotAllowed,
+        .switch_km_key => {
+            const key = KmKey.fromPayload(data_out.?) orelse return error.PayloadNotAllowed;
+            if (!key.isUiChoice() and !policy.extended_km_keys) return error.KmKeyNotEnabled;
+        },
         .hid_cmd => if (!std.mem.eql(u8, data_out.?, &hid_report_dp_connect)) return error.PayloadNotAllowed,
         else => {},
     }
@@ -344,8 +361,12 @@ pub fn checkAllowed(cdb: []const u8, direction: Direction, data_len: u32, data_o
 
 /// Check an encoded request (with the caller's data-out buffer when the encoder did not fix it).
 pub fn checkRequest(req: *const Request, data_out: ?[]const u8) AllowError!void {
+    return checkRequestWith(.{}, req, data_out);
+}
+
+pub fn checkRequestWith(policy: Policy, req: *const Request, data_out: ?[]const u8) AllowError!void {
     const out = req.fixedOut() orelse data_out;
-    return checkAllowed(req.cdb(), req.direction, req.data_len, if (req.direction == .out) out else null);
+    return checkAllowedWith(policy, req.cdb(), req.direction, req.data_len, if (req.direction == .out) out else null);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -445,7 +466,7 @@ test "every encodable command passes the allowlist" {
         const req = try encode(cmd);
         // Every data-out command has its payload fixed by the encoder.
         if (req.direction == .out) try testing.expect(req.fixedOut() != null);
-        try checkRequest(&req, null);
+        try checkRequestWith(.{ .extended_km_keys = true }, &req, null);
     }
 }
 
@@ -603,4 +624,21 @@ test "GetState bits" {
     try testing.expect(s.peerData());
     try testing.expectEqual(@as(u3, 3), s.leds());
     try testing.expect(!(State{ .raw = 0 }).grantSend());
+}
+
+test "KmKey policy: 6 UI keys by default, all 27 only with the extended opt-in" {
+    const c = cdbWith(8, 0, 11);
+    inline for (@typeInfo(KmKey).@"enum".fields) |f| {
+        const k: KmKey = @enumFromInt(f.value);
+        const p = k.payload();
+        try checkAllowedWith(.{ .extended_km_keys = true }, &c, .out, 11, &p);
+        if (k.isUiChoice()) {
+            try checkAllowed(&c, .out, 11, &p);
+        } else {
+            try testing.expectError(error.KmKeyNotEnabled, checkAllowed(&c, .out, 11, &p));
+        }
+    }
+    // The opt-in does not widen anything else.
+    try testing.expectError(error.PayloadNotAllowed, checkAllowedWith(.{ .extended_km_keys = true }, &c, .out, 11, &([_]u8{0x03} ++ [_]u8{0} ** 10)));
+    try testing.expectError(error.ArgumentNotAllowed, checkAllowedWith(.{ .extended_km_keys = true }, &cdbWith(7, 0x02, 0), .none, 0, null));
 }
