@@ -17,6 +17,7 @@ pub const keymap = @import("keymap.zig");
 pub const hidout = @import("hidout.zig");
 pub const capture = @import("capture.zig");
 pub const eis = @import("eis.zig");
+pub const dbus = @import("dbus.zig");
 
 test {
     @import("std").testing.refAllDeclsRecursive(@This());
