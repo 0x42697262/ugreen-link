@@ -278,6 +278,8 @@ pub const Device = struct {
         };
         const pt = dev.port();
         errdefer pt.close();
+        // Any failure after this point re-attaches the kernel driver (EBUSY if still bound).
+        errdefer reattach(pt) catch {};
 
         var gd: usbfs.GetDriver = undefined;
         if (try pt.getDriver(&gd)) |name| {
@@ -287,7 +289,6 @@ pub const Device = struct {
                 dev.detached_driver_len = name.len;
             }
         }
-        errdefer if (dev.detached_driver_len != 0) pt.connectDriver() catch {};
 
         pt.claim() catch |e| return switch (e) {
             error.Busy => error.InterfaceBusy,
@@ -296,15 +297,16 @@ pub const Device = struct {
         return dev;
     }
 
-    /// Release interface 0 and give it back to the kernel driver we detached (usb-storage).
-    /// Returns the re-attach error, if any; the fd is closed either way. A lost device is not
-    /// an error: the re-enumerated device gets its drivers from the kernel anyway.
-    /// A poisoned port (fd already closed) is reopened just to re-attach the driver.
+    /// Release interface 0 and ask the kernel to bind its driver (usb-storage) again.
+    /// CONNECT is sent even when this process detached nothing: another process may have
+    /// detached it and lost the claim race to us (it then leaves re-attaching to the owner).
+    /// EBUSY (a driver is already bound) and a lost device count as success. The fd is closed
+    /// either way. A poisoned port (fd already closed) is reopened just to re-attach.
     pub fn close(self: *Device) usbfs.Error!void {
         const pt = self.port();
         defer pt.close();
         pt.release() catch {};
-        if (self.detached_driver_len != 0) try reattach(pt);
+        try reattach(pt);
     }
 };
 
@@ -323,7 +325,10 @@ fn reattach(pt: *usbfs.Port) usbfs.Error!void {
         target = &fresh;
     }
     defer if (target != pt) target.close();
-    target.connectDriver() catch |e| if (e != error.DeviceLost) return e;
+    target.connectDriver() catch |e| switch (e) {
+        error.Busy, error.DeviceLost => {},
+        else => return e,
+    };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -529,4 +534,104 @@ test "buffers are checked before sending" {
     try testing.expectError(error.BufferTooSmall, t.execute(.hid_cmd, .{}));
     try testing.expectError(error.TransferMismatch, t.execute(.hid_cmd, .{ .out = small[0..7] }));
     try testing.expectEqual(@as(usize, 0), t.bus.pos);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tests: Device detach / claim / release / re-attach sequences against a scripted kernel
+// ---------------------------------------------------------------------------------------------
+
+const Kind = usbfs.FakeSys.Kind;
+
+const test_loc = device.Location{ .busnum = 4, .devnum = 41, .configuration = 1 };
+const test_eps = device.StorageEndpoints{ .interface = 0, .bulk_in = 0x81, .bulk_out = 0x02, .max_packet_in = 1024, .max_packet_out = 1024 };
+
+fn fakeDevicePort(f: *usbfs.FakeSys, s: *usbfs.Sys) usbfs.Port {
+    s.* = f.sys();
+    return usbfs.Port.init(7, "/dev/bus/usb/004/041", s);
+}
+
+fn expectKinds(f: *const usbfs.FakeSys, want: []const Kind) !void {
+    var buf: [64]Kind = undefined;
+    try testing.expectEqualSlices(Kind, want, f.kinds(&buf));
+    // Interface 1 (HID) is never named.
+    for (f.events[0..f.n]) |e| switch (e.kind) {
+        .claim, .release, .getdriver, .disconnect, .connect => try testing.expectEqual(@as(i32, 0), e.ifno),
+        else => {},
+    };
+}
+
+test "Device: detach usb-storage, claim, then release and re-attach" {
+    var f = usbfs.FakeSys{};
+    var s: usbfs.Sys = undefined;
+    var dev = try Device.attach(fakeDevicePort(&f, &s), test_loc, test_eps);
+    try testing.expectEqualStrings("usb-storage", dev.detachedDriver().?);
+    try expectKinds(&f, &.{ .getdriver, .disconnect, .claim });
+    try dev.close();
+    try expectKinds(&f, &.{ .getdriver, .disconnect, .claim, .release, .connect, .close });
+    try testing.expectEqualStrings("usb-storage", f.driver.?);
+}
+
+test "Device: claim failure after detach re-attaches the driver" {
+    var f = usbfs.FakeSys{ .claim_err = .BUSY };
+    var s: usbfs.Sys = undefined;
+    try testing.expectError(error.InterfaceBusy, Device.attach(fakeDevicePort(&f, &s), test_loc, test_eps));
+    try expectKinds(&f, &.{ .getdriver, .disconnect, .claim, .connect, .close });
+    try testing.expectEqualStrings("usb-storage", f.driver.?);
+}
+
+test "Device: other claim errors after detach also re-attach" {
+    var f = usbfs.FakeSys{ .claim_err = .NODEV };
+    var s: usbfs.Sys = undefined;
+    try testing.expectError(error.DeviceLost, Device.attach(fakeDevicePort(&f, &s), test_loc, test_eps));
+    try expectKinds(&f, &.{ .getdriver, .disconnect, .claim, .connect, .close });
+}
+
+test "Device: interface held through usbfs by another process -> busy, no detach" {
+    var f = usbfs.FakeSys{ .driver = "usbfs" };
+    var s: usbfs.Sys = undefined;
+    try testing.expectError(error.InterfaceBusy, Device.attach(fakeDevicePort(&f, &s), test_loc, test_eps));
+    try testing.expectEqual(@as(usize, 0), f.count(.disconnect));
+    try testing.expectEqual(@as(usize, 0), f.count(.claim));
+    try testing.expectEqualStrings("usbfs", f.driver.?);
+}
+
+test "Device: close re-attaches even when this process detached nothing (claim race)" {
+    var f = usbfs.FakeSys{ .driver = null };
+    var s: usbfs.Sys = undefined;
+    var dev = try Device.attach(fakeDevicePort(&f, &s), test_loc, test_eps);
+    try testing.expectEqual(@as(?[]const u8, null), dev.detachedDriver());
+    try dev.close();
+    try expectKinds(&f, &.{ .getdriver, .claim, .release, .connect, .close });
+    try testing.expectEqualStrings("usb-storage", f.driver.?);
+}
+
+test "Device: EBUSY and a lost device on re-attach count as success" {
+    var f = usbfs.FakeSys{};
+    var s: usbfs.Sys = undefined;
+    var dev = try Device.attach(fakeDevicePort(&f, &s), test_loc, test_eps);
+    f.connect_err = .BUSY;
+    try dev.close();
+    var g = usbfs.FakeSys{};
+    var dev2 = try Device.attach(fakeDevicePort(&g, &s), test_loc, test_eps);
+    g.connect_err = .NODEV;
+    try dev2.close();
+    var h = usbfs.FakeSys{};
+    var dev3 = try Device.attach(fakeDevicePort(&h, &s), test_loc, test_eps);
+    h.connect_err = .PERM;
+    try testing.expectError(error.PermissionDenied, dev3.close());
+    try testing.expectEqual(@as(usize, 1), h.count(.close));
+}
+
+test "Device: a poisoned port is reopened to re-attach the driver" {
+    var f = usbfs.FakeSys{ .replies = &.{.{ .when = .never }}, .reap_block_err = .NODEV, .open_result = 9 };
+    var s: usbfs.Sys = undefined;
+    var dev = try Device.attach(fakeDevicePort(&f, &s), test_loc, test_eps);
+    try testing.expectError(error.Poisoned, dev.transport.bus.bulk(0x81, @constCast(&[_]u8{0} ** 13), 2));
+    f.reap_block_err = .SUCCESS;
+    try dev.close();
+    var buf: [64]Kind = undefined;
+    const k = f.kinds(&buf);
+    try testing.expectEqualSlices(Kind, &.{ .open, .connect, .close }, k[k.len - 3 ..]);
+    try testing.expectEqual(@as(posix.fd_t, 9), f.events[f.n - 2].fd); // CONNECT on the fresh fd
+    try testing.expectEqualStrings("usb-storage", f.driver.?);
 }
