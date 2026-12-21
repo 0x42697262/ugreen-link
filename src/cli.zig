@@ -25,9 +25,10 @@ pub const Exit = struct {
     pub const usage: u8 = 2;
     pub const no_daemon: u8 = 3;
     pub const timeout: u8 = 8;
+    pub const canceled: u8 = 10;
 };
 
-pub const client_commands = [_][]const u8{ "status", "switch", "hotkey", "config", "arrangement", "mouse", "clipboard", "watch", "stop", "version" };
+pub const client_commands = [_][]const u8{ "status", "switch", "hotkey", "config", "arrangement", "mouse", "clipboard", "files", "watch", "stop", "version" };
 
 pub fn isClientCommand(name: []const u8) bool {
     for (client_commands) |c| if (std.mem.eql(u8, c, name)) return true;
@@ -240,6 +241,7 @@ pub fn run(alloc: std.mem.Allocator, g: Global, cmd: []const u8, args: []const [
     }
     if (std.mem.eql(u8, cmd, "mouse")) return cmdMouse(alloc, g, args, out, err);
     if (std.mem.eql(u8, cmd, "clipboard")) return cmdClipboard(alloc, g, args, out, err);
+    if (std.mem.eql(u8, cmd, "files")) return cmdFiles(alloc, g, args, out, err);
     if (std.mem.eql(u8, cmd, "watch")) return cmdWatch(alloc, g, args, out, err);
     if (std.mem.eql(u8, cmd, "stop")) return cmdStop(alloc, g, out, err);
     if (std.mem.eql(u8, cmd, "version")) return cmdVersion(alloc, g, out, err);
@@ -418,6 +420,167 @@ fn cmdConfig(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out:
     }
     try err.writeAll("usage: ugreen-link config [get KEY | set KEY VALUE | path]\n");
     return Exit.usage;
+}
+
+/// `files [status] | send PATH.. | paste [DIR] [--policy P] [--no-wait] | cancel | policy P`
+/// (cli-spec 3.10).
+fn cmdFiles(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
+    const usage = "usage: ugreen-link files [status | send PATH... | paste [DIR] [--policy ignore|overwrite|rename] [--no-wait] | cancel | policy ignore|overwrite|rename]\n";
+    const sub: []const u8 = if (args.len == 0) "status" else args[0];
+    if (std.mem.eql(u8, sub, "policy")) {
+        if (args.len != 2) {
+            try err.writeAll(usage);
+            return Exit.usage;
+        }
+        return cmdConfig(alloc, g, &.{ "set", "FileMode", args[1] }, out, err);
+    }
+    var req: std.Io.Writer.Allocating = .init(alloc);
+    defer req.deinit();
+    var s: std.json.Stringify = .{ .writer = &req.writer };
+    try s.beginObject();
+    try s.objectField("id");
+    try s.write(1);
+    try s.objectField("cmd");
+    try s.write("files");
+    try s.objectField("args");
+    try s.beginObject();
+    try s.objectField("action");
+    var wait = false;
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    if (std.mem.eql(u8, sub, "status") or std.mem.eql(u8, sub, "cancel")) {
+        if (args.len > 1) {
+            try err.writeAll(usage);
+            return Exit.usage;
+        }
+        try s.write(sub);
+    } else if (std.mem.eql(u8, sub, "send")) {
+        if (args.len < 2) {
+            try err.writeAll(usage);
+            return Exit.usage;
+        }
+        try s.write("send");
+        try s.objectField("paths");
+        try s.beginArray();
+        for (args[1..]) |p| {
+            const abs = std.fs.cwd().realpath(p, &pb) catch {
+                try err.print("error: File(s) not found: {s}\n", .{p});
+                return Exit.failed;
+            };
+            try s.write(abs);
+        }
+        try s.endArray();
+    } else if (std.mem.eql(u8, sub, "paste")) {
+        try s.write("paste");
+        var dir: []const u8 = ".";
+        var i: usize = 1;
+        wait = true;
+        while (i < args.len) : (i += 1) {
+            if (std.mem.eql(u8, args[i], "--no-wait")) {
+                wait = false;
+            } else if (std.mem.eql(u8, args[i], "--policy")) {
+                i += 1;
+                if (i == args.len or std.meta.stringToEnum(enum { ignore, overwrite, rename }, args[i]) == null) {
+                    try err.writeAll(usage);
+                    return Exit.usage;
+                }
+                try s.objectField("policy");
+                try s.write(args[i]);
+            } else if (args[i].len > 0 and args[i][0] == '-') {
+                try err.writeAll(usage);
+                return Exit.usage;
+            } else dir = args[i];
+        }
+        const abs = std.fs.cwd().realpath(dir, &pb) catch {
+            try err.print("error: no such directory: {s}\n", .{dir});
+            return Exit.failed;
+        };
+        try s.objectField("dir");
+        try s.write(abs);
+    } else {
+        try err.writeAll(usage);
+        return Exit.usage;
+    }
+    try s.endObject();
+    try s.endObject();
+    var r = call(alloc, g, req.written(), err) catch |e| return callExitJson(g, out, e);
+    defer r.deinit();
+    if (!r.ok) return failReply(&r, g, out, err);
+    if (std.mem.eql(u8, sub, "status")) {
+        if (g.json) {
+            try out.print("{s}\n", .{r.raw_body});
+            return Exit.ok;
+        }
+        try printFilesStatus(r.body, out);
+        return Exit.ok;
+    }
+    if (g.json and !wait) {
+        try out.print("{s}\n", .{r.raw_body});
+        return Exit.ok;
+    }
+    if (std.mem.eql(u8, sub, "send")) {
+        if (!g.quiet) try out.print("offered {d} file(s), {d} bytes ({d} skipped); paste them on the other PC\n", .{ int(r.body, &.{"files"}) orelse 0, int(r.body, &.{"bytes"}) orelse 0, int(r.body, &.{"skipped"}) orelse 0 });
+        return Exit.ok;
+    }
+    if (!wait) {
+        if (!g.quiet) try out.writeAll(if (std.mem.eql(u8, sub, "cancel")) "cancelled\n" else "pasting\n");
+        return Exit.ok;
+    }
+    return waitFiles(alloc, g, out, err);
+}
+
+/// Follow a paste until it ends, one progress line per change (cli-spec 3.10).
+fn waitFiles(alloc: std.mem.Allocator, g: Global, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
+    var last_done: i64 = -1;
+    var last_bytes: i64 = -1;
+    while (true) {
+        var r = call(alloc, g, "{\"id\":2,\"cmd\":\"files\",\"args\":{\"action\":\"status\"}}", err) catch |e| return callExitJson(g, out, e);
+        defer r.deinit();
+        if (!r.ok) return failReply(&r, g, out, err);
+        const st = str(r.body, &.{ "transfer", "state" });
+        const done = int(r.body, &.{ "transfer", "files_done" }) orelse 0;
+        const bytes = int(r.body, &.{ "transfer", "bytes_done" }) orelse 0;
+        const final = !std.mem.eql(u8, st, "waiting") and !std.mem.eql(u8, st, "running");
+        if (g.json) {
+            if (final or done != last_done or bytes != last_bytes) try out.print("{s}\n", .{r.raw_body});
+        } else if (!g.quiet and (done != last_done or bytes != last_bytes) and std.mem.eql(u8, st, "running")) {
+            try printProgress(r.body, out);
+        }
+        try out.flush();
+        last_done = done;
+        last_bytes = bytes;
+        if (final) {
+            if (!g.json and !g.quiet) try out.print("{s}\n", .{str(r.body, &.{ "transfer", "message" })});
+            if (std.mem.eql(u8, st, "done")) return Exit.ok;
+            if (std.mem.eql(u8, st, "canceled")) return Exit.canceled;
+            const msg = str(r.body, &.{ "transfer", "message" });
+            if (std.mem.indexOf(u8, msg, "sent no files") != null) return Exit.timeout;
+            return Exit.failed;
+        }
+        std.Thread.sleep(500 * std.time.ns_per_ms);
+    }
+}
+
+fn printProgress(body: std.json.Value, out: *std.Io.Writer) !void {
+    const fd = int(body, &.{ "transfer", "files_done" }) orelse 0;
+    const ft = int(body, &.{ "transfer", "files_total" }) orelse 0;
+    const bd: f64 = @floatFromInt(int(body, &.{ "transfer", "bytes_done" }) orelse 0);
+    const bt: f64 = @floatFromInt(int(body, &.{ "transfer", "bytes_total" }) orelse 0);
+    const ms: f64 = @floatFromInt(@max(int(body, &.{ "transfer", "elapsed_ms" }) orelse 1, 1));
+    const pct: f64 = if (bt > 0) bd * 100 / bt else 100;
+    try out.print("{d} / {d} files copied, {d:.2} MB of {d:.2} MB size copied, {d:.1}%, {d:.1} MB/sec\n", .{ fd, ft, bd / 1e6, bt / 1e6, pct, bd / 1e6 / (ms / 1000) });
+}
+
+fn printFilesStatus(body: std.json.Value, out: *std.Io.Writer) !void {
+    if (get(body, &.{"offer"})) |o| if (o == .object) {
+        try out.print("offering: {d} file(s), {d} bytes\n", .{ int(body, &.{ "offer", "files" }) orelse 0, int(body, &.{ "offer", "bytes" }) orelse 0 });
+    };
+    if (boolean(body, &.{"peer_offers"})) try out.writeAll("the other PC offers files: `ugreen-link files paste DIR`\n");
+    try out.print("policy: {s}, auto paste: {s}\n", .{ str(body, &.{"policy"}), if (get(body, &.{"auto_paste_dir"})) |d| (if (d == .string) d.string else "off") else "off" });
+    const st = str(body, &.{ "transfer", "state" });
+    try out.print("transfer: {s} {s}\n", .{ str(body, &.{ "transfer", "direction" }), st });
+    if (std.mem.eql(u8, st, "running")) try printProgress(body, out);
+    const msg = str(body, &.{ "transfer", "message" });
+    if (msg.len > 0 and !std.mem.eql(u8, msg, "-")) try out.print("{s}\n", .{msg});
 }
 
 /// `clipboard [status] | share on|off | send --text TEXT | send --stdin | recv` (cli-spec 3.9).
@@ -880,4 +1043,33 @@ test "clipboard command: share writes ClipboardMode offline; usage errors; no da
     try testing.expectEqual(Exit.usage, try run(testing.allocator, g, "clipboard", &.{"send"}, &o, &e));
     try testing.expectEqual(Exit.usage, try run(testing.allocator, g, "clipboard", &.{"paste"}, &o, &e));
     try testing.expectEqual(Exit.usage, try run(testing.allocator, g, "clipboard", &.{ "share" }, &o, &e));
+}
+
+test "files command: policy writes FileMode offline; usage errors; missing paths; no daemon" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmp.dir.realpath(".", &pb);
+    var sb: [std.fs.max_path_bytes]u8 = undefined;
+    var cb: [std.fs.max_path_bytes]u8 = undefined;
+    const g = Global{ .socket = try std.fmt.bufPrint(&sb, "{s}/none.sock", .{root}), .config_path = try std.fmt.bufPrint(&cb, "{s}/config.ini", .{root}) };
+    var ob: [2048]u8 = undefined;
+    var eb: [2048]u8 = undefined;
+    var o = std.Io.Writer.fixed(&ob);
+    var e = std.Io.Writer.fixed(&eb);
+    try testing.expectEqual(Exit.ok, try run(testing.allocator, g, "files", &.{ "policy", "rename" }, &o, &e));
+    var fb: [256]u8 = undefined;
+    try testing.expect(std.mem.indexOf(u8, try std.fs.cwd().readFile(g.config_path.?, &fb), "FileMode=2") != null);
+    try testing.expectEqual(Exit.no_daemon, try run(testing.allocator, g, "files", &.{}, &o, &e));
+    try testing.expectEqual(Exit.no_daemon, try run(testing.allocator, g, "files", &.{ "paste", root, "--no-wait" }, &o, &e));
+    try testing.expectEqual(Exit.no_daemon, try run(testing.allocator, g, "files", &.{ "send", root }, &o, &e));
+    try testing.expectEqual(Exit.usage, try run(testing.allocator, g, "files", &.{"send"}, &o, &e));
+    try testing.expectEqual(Exit.usage, try run(testing.allocator, g, "files", &.{ "paste", root, "--policy", "merge" }, &o, &e));
+    try testing.expectEqual(Exit.usage, try run(testing.allocator, g, "files", &.{ "paste", "--bogus" }, &o, &e));
+    try testing.expectEqual(Exit.usage, try run(testing.allocator, g, "files", &.{"copy"}, &o, &e));
+    try testing.expectEqual(Exit.usage, try run(testing.allocator, g, "files", &.{"policy"}, &o, &e));
+    e.end = 0;
+    try testing.expectEqual(Exit.failed, try run(testing.allocator, g, "files", &.{ "send", "/nonexistent/x" }, &o, &e));
+    try testing.expect(std.mem.indexOf(u8, e.buffered(), "File(s) not found") != null);
+    try testing.expectEqual(Exit.failed, try run(testing.allocator, g, "files", &.{ "paste", "/nonexistent/dir" }, &o, &e));
 }

@@ -48,6 +48,19 @@ pub const Config = struct {
     peer_h: u32 = 0,
     /// Peer pixels per forwarded pixel, in hundredths (100 = 1.0; a flat profile on the peer).
     peer_gain_pct: u32 = 100,
+    /// AutoPasteDir: when the other PC offers files, paste them into this directory at once
+    /// (empty = off; then `ugreen-link files paste DIR`).
+    auto_paste_buf: [256]u8 = undefined,
+    auto_paste_len: usize = 0,
+
+    pub fn autoPasteDir(self: *const Config) ?[]const u8 {
+        if (self.auto_paste_len == 0) return null;
+        return self.auto_paste_buf[0..self.auto_paste_len];
+    }
+
+    pub fn filePolicy(self: *const Config) u8 {
+        return @intCast(@min(self.file_mode, 2));
+    }
 };
 
 pub const Warning = struct {
@@ -361,6 +374,11 @@ pub fn parse(text: []const u8) Parsed {
                 const wh = parseScreen(f) orelse [2]u32{ 0, 0 };
                 out.config.peer_w = wh[0];
                 out.config.peer_h = wh[1];
+            },
+            .AutoPasteDir => {
+                const n = @min(f.len, out.config.auto_paste_buf.len);
+                @memcpy(out.config.auto_paste_buf[0..n], f[0..n]);
+                out.config.auto_paste_len = n;
             },
             else => {},
         }
@@ -717,4 +735,12 @@ test "ClipboardBackend is stored" {
     try testing.expectEqual(.auto, parse("").config.clipboard_backend);
     try testing.expectEqual(.none, parse("[ugreen-link]\nClipboardBackend=none\n").config.clipboard_backend);
     try testing.expectEqual(.wayland, parse("[ugreen-link]\nClipboardBackend=Wayland\n").config.clipboard_backend);
+}
+
+test "AutoPasteDir and FileMode are stored" {
+    const c = parse("[ugreen-link]\nAutoPasteDir=/home/u/Incoming\n").config;
+    try testing.expectEqualStrings("/home/u/Incoming", c.autoPasteDir().?);
+    try testing.expect(parse("").config.autoPasteDir() == null);
+    try testing.expectEqual(@as(u8, 2), parse("FileMode=2\n").config.filePolicy());
+    try testing.expectEqual(@as(u8, 1), parse("").config.filePolicy());
 }

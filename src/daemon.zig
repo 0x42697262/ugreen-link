@@ -20,6 +20,7 @@ const bot = @import("bot.zig");
 const capture = @import("capture.zig");
 const capture_backend = @import("capture_backend.zig");
 const clipboard = @import("clipboard.zig");
+const files = @import("files.zig");
 const wayland_clip = @import("wayland_clip.zig");
 
 pub const version = "0.2.0";
@@ -206,22 +207,23 @@ pub const rescan_ms: u64 = 1000;
 pub const stop_timeout_ms: u64 = 5000;
 
 pub const EventMask = struct {
-    pub const device: u8 = 1;
-    pub const link: u8 = 2;
-    pub const leds: u8 = 4;
-    pub const config: u8 = 8;
-    pub const @"switch": u8 = 16;
-    pub const hotkey: u8 = 32;
-    pub const mouse: u8 = 64;
-    pub const cad: u8 = 128;
-    pub const all: u8 = 0xFF;
+    pub const device: u16 = 1;
+    pub const link: u16 = 2;
+    pub const leds: u16 = 4;
+    pub const config: u16 = 8;
+    pub const @"switch": u16 = 16;
+    pub const hotkey: u16 = 32;
+    pub const mouse: u16 = 64;
+    pub const cad: u16 = 128;
+    pub const transfer: u16 = 256;
+    pub const all: u16 = 0xFFFF;
 
-    pub fn parse(name: []const u8) ?u8 {
-        inline for (.{ "device", "link", "leds", "config", "switch", "hotkey", "mouse", "cad" }) |n| {
+    pub fn parse(name: []const u8) ?u16 {
+        inline for (.{ "device", "link", "leds", "config", "switch", "hotkey", "mouse", "cad", "transfer" }) |n| {
             if (std.mem.eql(u8, name, n)) return @field(EventMask, n);
         }
-        // Phase 3 kinds: accepted, nothing is emitted yet.
-        if (std.mem.eql(u8, name, "transfer") or std.mem.eql(u8, name, "clipboard")) return 0;
+        // Accepted, nothing is emitted yet.
+        if (std.mem.eql(u8, name, "clipboard")) return 0;
         return null;
     }
 };
@@ -240,7 +242,7 @@ const Client = struct {
     in: [ipc.max_line]u8 = undefined,
     in_len: usize = 0,
     out: std.ArrayList(u8) = .empty,
-    watch: u8 = 0,
+    watch: u16 = 0,
     pending: ?Pending = null,
     /// Close once the output is flushed.
     closing: bool = false,
@@ -279,6 +281,17 @@ pub fn Daemon(comptime Provider: type) type {
         wl_retry_at: u64 = 0,
         /// The newest local text that could not go out yet (the session was busy).
         clip_waiting: ?[]u8 = null,
+        /// File transfer (phase 3c): our offer, the running job, its progress.
+        job_buf: []u8 = &.{},
+        offer: ?files.Offer = null,
+        empty_offer: ?files.Offer = null,
+        sender: ?files.Sender = null,
+        receiver: ?files.Receiver = null,
+        paste_dir: [4096]u8 = undefined,
+        paste_dir_len: usize = 0,
+        paste_policy: files.Policy = .overwrite,
+        peer_offers: bool = false,
+        xfer: Xfer = .{},
 
         pub fn create(alloc: std.mem.Allocator, provider: *Provider, opts: Options, cfg: config.Config) !*Self {
             const self = try alloc.create(Self);
@@ -297,6 +310,9 @@ pub fn Daemon(comptime Provider: type) type {
             self.clip_tx = try alloc.alloc(u8, packet.max_len);
             self.sess.clip_buf = self.clip_tx;
             self.sess.clip_sink = .{ .ctx = self, .begin = clipBegin, .data = clipData };
+            self.job_buf = try alloc.alloc(u8, packet.max_len);
+            self.sess.job_buf = self.job_buf;
+            self.sess.job_sink = .{ .ctx = self, .begin = sinkBegin, .packet = sinkPacket };
             if (opts.mouse_backend) |b| {
                 self.mouse = capture.Capture.init(b, .{ .ctx = self, .attach = mouseAttach, .detach = mouseDetach, .cross = mouseCross, .cancel_cross = mouseCancelCross }, mouseConfig(cfg, edgeFor(cfg.boundary_mode)));
                 self.mouse.?.log_ctx = self;
@@ -311,6 +327,11 @@ pub fn Daemon(comptime Provider: type) type {
             self.clip.deinit();
             if (self.clip_waiting) |t| self.alloc.free(t);
             self.alloc.free(self.clip_tx);
+            if (self.sender) |*x| x.deinit();
+            if (self.receiver) |*x| x.deinit();
+            if (self.offer) |*x| x.deinit();
+            if (self.empty_offer) |*x| x.deinit();
+            self.alloc.free(self.job_buf);
             for (&self.clients) |*c| if (c.*) |cl| self.dropClient(c, cl);
             if (self.listen_fd >= 0) posix.close(self.listen_fd);
             if (self.uevent_fd) |f| posix.close(f);
@@ -423,6 +444,7 @@ pub fn Daemon(comptime Provider: type) type {
             self.drainEvents();
             self.servicePending(now);
             self.clipWork(now);
+            self.fileWork(now);
             if (self.mouse) |*m| {
                 if (!self.mouse_started) {
                     self.mouse_started = true;
@@ -707,6 +729,7 @@ pub fn Daemon(comptime Provider: type) type {
             if (std.mem.eql(u8, cmd, "hid")) return self.cmdHid(cl, id, args);
             if (std.mem.eql(u8, cmd, "mouse")) return self.cmdMouse(cl, id, args);
             if (std.mem.eql(u8, cmd, "clipboard")) return self.cmdClipboard(cl, id, args);
+            if (std.mem.eql(u8, cmd, "files")) return self.cmdFiles(cl, id, args);
             if (std.mem.eql(u8, cmd, "config_reload")) return self.cmdReload(cl, id);
             if (std.mem.eql(u8, cmd, "watch")) return self.cmdWatch(cl, id, args);
             if (std.mem.eql(u8, cmd, "stop")) {
@@ -815,7 +838,7 @@ pub fn Daemon(comptime Provider: type) type {
         }
 
         fn cmdWatch(self: *Self, cl: *Client, id: i64, args: ?std.json.ObjectMap) void {
-            var mask: u8 = 0;
+            var mask: u16 = 0;
             const list: ?std.json.Value = if (args) |a| a.get("events") else null;
             if (list) |l| {
                 if (l != .array) return self.replyErr(cl, id, .usage, "\"events\" must be an array of names");
@@ -900,7 +923,7 @@ pub fn Daemon(comptime Provider: type) type {
 
         // ---- events ----------------------------------------------------------------------
 
-        const Kind = enum { device, link, leds, config, @"switch", hotkey, mouse, cad };
+        const Kind = enum { device, link, leds, config, @"switch", hotkey, mouse, cad, transfer };
 
         fn kindOf(e: session.Event) Kind {
             return switch (e) {
@@ -912,6 +935,7 @@ pub fn Daemon(comptime Provider: type) type {
                 .mouse_cross => .mouse,
                 .chg_orien => .config,
                 .ctrl_alt_del => .cad,
+                .files_offered, .paste_requested, .job_end => .transfer,
             };
         }
 
@@ -953,6 +977,24 @@ pub fn Daemon(comptime Provider: type) type {
                     try s.objectField("source");
                     try s.write("peer");
                 },
+                .files_offered => {
+                    try s.objectField("state");
+                    try s.write("offered");
+                },
+                .paste_requested => {
+                    try s.objectField("state");
+                    try s.write("paste_requested");
+                },
+                .job_end => |j| {
+                    try s.objectField("state");
+                    try s.write(if (j.err == null) "done" else if (j.err.? == error.Canceled or j.err.? == error.PeerCanceled) "canceled" else "error");
+                    try s.objectField("direction");
+                    try s.write(if (j.incoming) "in" else "out");
+                    if (j.err) |je| {
+                        try s.objectField("error");
+                        try s.write(@errorName(je));
+                    }
+                },
                 .chg_orien => |o| {
                     try s.objectField("source");
                     try s.write("peer");
@@ -990,8 +1032,17 @@ pub fn Daemon(comptime Provider: type) type {
         fn drainEvents(self: *Self) void {
             while (self.sess.nextEvent()) |e| {
                 if (e == .mouse_cross) if (self.mouse) |*m| m.onPeerCross(self.clock.now(), e.mouse_cross.x, e.mouse_cross.y);
+                switch (e) {
+                    .paste_requested => self.startSend(),
+                    .files_offered => {
+                        self.peer_offers = true;
+                        if (self.cfg.autoPasteDir()) |d| self.startPaste(d, @enumFromInt(self.cfg.filePolicy())) catch |err| self.log("files: AutoPasteDir paste not started: {s}", .{@errorName(err)});
+                    },
+                    .job_end => |j| self.onJobEnd(j.incoming, j.err),
+                    else => {},
+                }
                 const k = kindOf(e);
-                const bit: u8 = @as(u8, 1) << @intFromEnum(k);
+                const bit: u16 = @as(u16, 1) << @intFromEnum(k);
                 var b: std.Io.Writer.Allocating = .init(self.alloc);
                 defer b.deinit();
                 self.eventJson(&b.writer, e) catch continue;
@@ -1174,8 +1225,287 @@ pub fn Daemon(comptime Provider: type) type {
             try self.writeMouseFields(s);
             try s.objectField("clipboard");
             try self.writeClipFields(s);
+            try s.objectField("files");
+            try self.writeFilesFields(s);
             try s.objectField("trace");
             try s.write(self.opts.trace_path);
+            try s.endObject();
+        }
+
+        // ---- file transfer (phase 3c, docs/files.md) ----------------------------------------
+
+        fn xferSelf(ctx: *anyopaque) *Self {
+            return @ptrCast(@alignCast(ctx));
+        }
+
+        /// Data bytes per 0x88: the peer's MaxPacketSize, our cap and the build buffer.
+        fn jobChunk(self: *const Self) u32 {
+            var m: u32 = self.sess.timing.max_packet;
+            if (self.sess.peer) |p| if (p.max_transfer >= packet.min_len) {
+                m = @min(m, p.max_transfer);
+            };
+            m = @min(m, @as(u32, @intCast(self.job_buf.len)));
+            return m - packet.data_offset;
+        }
+
+        fn jobSrcNext(ctx: *anyopaque, buf: []u8, stream: u32, seq: u8) ?[]u8 {
+            const self = xferSelf(ctx);
+            return (self.sender orelse return null).next(buf, stream, seq);
+        }
+        fn jobSrcAgain(ctx: *anyopaque, buf: []u8) ?[]u8 {
+            const self = xferSelf(ctx);
+            return if (self.sender) |*s| s.again(buf) else null;
+        }
+        fn jobSrcSkip(ctx: *anyopaque) void {
+            if (xferSelf(ctx).sender) |*s| s.skipFile();
+        }
+        fn jobSrcCancel(ctx: *anyopaque) void {
+            if (xferSelf(ctx).sender) |*s| s.cancel();
+        }
+
+        /// The peer pastes (0x42): send what we offer; nothing offered = the app's empty job
+        /// (0x44 with no files, then 0x07 "not found", `SendfilesProcess` @0x13582).
+        fn startSend(self: *Self) void {
+            if (self.sender != null) {
+                self.log("files: the other PC asks for our files, but a send is running", .{});
+                return;
+            }
+            const offer: *files.Offer = if (self.offer) |*o| o else blk: {
+                if (self.empty_offer == null) self.empty_offer = files.Offer.init(self.alloc, &.{}) catch return;
+                break :blk &self.empty_offer.?;
+            };
+            self.sender = files.Sender.init(offer, self.jobChunk()) catch |e| {
+                self.log("files: cannot start sending: {s}", .{@errorName(e)});
+                return;
+            };
+            self.sess.requestJob(.{ .ctx = self, .next = jobSrcNext, .again = jobSrcAgain, .skip = jobSrcSkip, .cancel = jobSrcCancel }) catch |e| {
+                self.log("files: cannot start sending: {s}", .{@errorName(e)});
+                self.sender.?.deinit();
+                self.sender = null;
+                return;
+            };
+            self.xferBegin(.out, offer.files, offer.total);
+            self.log("files: sending {d} file(s), {d} bytes", .{ offer.files, offer.total });
+        }
+
+        fn xferBegin(self: *Self, dir: @TypeOf(@as(Xfer, .{}).dir), n: u32, bytes: u64) void {
+            self.xfer = .{ .dir = dir, .state = .running, .files_total = n, .bytes_total = bytes, .started = self.clock.now() };
+        }
+
+        fn xferEnd(self: *Self, state: @TypeOf(@as(Xfer, .{}).state), comptime fmt: []const u8, args: anytype) void {
+            self.xfer.state = state;
+            self.xfer.ended = self.clock.now();
+            const m = std.fmt.bufPrint(&self.xfer.msg_buf, fmt, args) catch self.xfer.msg_buf[0..];
+            self.xfer.msg_len = m.len;
+            self.log("files: {s}", .{m});
+        }
+
+        /// `files paste DIR`: ask the peer for its files (0x42); the job is accepted for 10 s.
+        fn startPaste(self: *Self, dir: []const u8, policy: files.Policy) !void {
+            if (self.receiver != null or self.xfer.state == .waiting) return error.Busy;
+            if (dir.len == 0 or dir.len > self.paste_dir.len or dir[0] != '/') return error.BadPath;
+            try self.sess.requestPaste();
+            @memcpy(self.paste_dir[0..dir.len], dir);
+            self.paste_dir_len = dir.len;
+            self.paste_policy = policy;
+            self.xfer = .{ .dir = .in, .state = .waiting, .started = self.clock.now() };
+            self.log("files: asking the other PC for its files, into {s}", .{dir});
+        }
+
+        fn sinkBegin(ctx: *anyopaque, _: u32, pkt: []const u8) bool {
+            const self = xferSelf(ctx);
+            if (self.xfer.state != .waiting or self.receiver != null) return false;
+            const info = packet.parseSendFiles(pkt) orelse return false;
+            var r = files.Receiver.init(self.alloc, self.paste_dir[0..self.paste_dir_len], self.paste_policy) catch |e| {
+                self.xferEnd(.failed, "cannot open {s}: {s}", .{ self.paste_dir[0..self.paste_dir_len], @errorName(e) });
+                return false;
+            };
+            switch (r.begin(info)) {
+                .cancel => |why| {
+                    r.deinit();
+                    self.xferEnd(.failed, "refused the job: {s}", .{reasonText(why)});
+                    return false;
+                },
+                else => {},
+            }
+            self.receiver = r;
+            self.xferBegin(.in, info.files, info.total);
+            return true;
+        }
+
+        fn sinkPacket(ctx: *anyopaque, _: u32, pkt: []const u8) void {
+            const self = xferSelf(ctx);
+            const r = &(self.receiver orelse return);
+            const h = packet.parseHeader(pkt) orelse return;
+            const a: files.Action = switch (h.ty) {
+                .folder_info, .file_info => if (packet.parseEntry(pkt)) |e| r.entry(h.ty == .folder_info, e) else .{ .cancel = .bad_name },
+                .data => if (packet.dataPayload(pkt)) |d| r.data(d) else .{ .cancel = .unexpected },
+                .file_end => r.end(if (pkt.len > 0x10) pkt[0x10] else 0),
+                else => .ok,
+            };
+            // The sender cancelled: this was its last packet.
+            if (h.last() and h.ty != .file_end) r.abort();
+            switch (a) {
+                .cancel => |why| {
+                    self.xfer.cancel_reason = why;
+                    self.sess.cancelIncoming();
+                },
+                else => {},
+            }
+        }
+
+        fn reasonText(r: files.Reason) []const u8 {
+            return switch (r) {
+                .no_space => "Not enough space on disk to copy",
+                .too_large => "File size is larger than 4GB",
+                .bad_name => "a file name is not valid",
+                .unsafe_path => "a file name points outside the target folder (refused)",
+                .name_too_long => "Filename is too long",
+                .open_error => "Error opening file",
+                .write_error => "Error writing file",
+                .unexpected => "the other PC sent something unexpected",
+                .sender_error => "Error reading file (on the other PC)",
+            };
+        }
+
+        fn onJobEnd(self: *Self, incoming: bool, err: ?anyerror) void {
+            if (incoming) {
+                var r = self.receiver orelse return;
+                self.receiver = null;
+                self.xfer.files_done = r.files_done;
+                self.xfer.bytes_done = r.bytes_done;
+                if (err != null) r.abort();
+                const status = r.sender_status;
+                r.deinit();
+                if (self.xfer.cancel_reason) |why| return self.xferEnd(.failed, "{s}", .{reasonText(why)});
+                if (err) |e| return self.xferEnd(if (e == error.Canceled or e == error.PeerCanceled) .canceled else .failed, "receiving ended: {s}", .{@errorName(e)});
+                if (status == 1) return self.xferEnd(.failed, "File(s) not found (the other PC offers nothing)", .{});
+                if (status != 0) return self.xferEnd(.failed, "Error reading file (on the other PC); {d} file(s) received", .{r.files_done});
+                self.xferEnd(.done, "received {d} file(s), {d} bytes", .{ r.files_done, r.bytes_done });
+            } else {
+                var s = self.sender orelse return;
+                self.sender = null;
+                self.xfer.files_done = s.files_done;
+                self.xfer.bytes_done = s.bytes_done;
+                const status = s.status;
+                s.deinit();
+                if (err) |e| return self.xferEnd(if (e == error.Canceled or e == error.PeerCanceled) .canceled else .failed, "sending ended: {s}", .{@errorName(e)});
+                if (status != .ok) return self.xferEnd(.failed, "sending ended: {s}", .{@tagName(status)});
+                self.xferEnd(.done, "sent {d} file(s), {d} bytes", .{ self.xfer.files_done, self.xfer.bytes_done });
+            }
+        }
+
+        fn fileWork(self: *Self, now: u64) void {
+            // Progress of the running job.
+            if (self.receiver) |r| {
+                self.xfer.files_done = r.files_done;
+                self.xfer.bytes_done = r.bytes_done;
+            }
+            if (self.sender) |s| {
+                self.xfer.files_done = s.files_done;
+                self.xfer.bytes_done = s.bytes_done;
+            }
+            // Our 0x42 got no job within 10 s.
+            if (self.xfer.state == .waiting and now -| self.xfer.started >= paste_timeout_ms) {
+                self.xferEnd(.failed, "the other PC sent no files within {d} s", .{paste_timeout_ms / 1000});
+            }
+        }
+
+        /// {"action":"send","paths":[..]} | {"action":"paste","dir":..,"policy":..} | cancel | status
+        fn cmdFiles(self: *Self, cl: *Client, id: i64, args: ?std.json.ObjectMap) void {
+            const a = args orelse return self.replyJson(cl, id, writeFilesFields);
+            const action: []const u8 = if (a.get("action")) |v| (if (v == .string) v.string else "") else "status";
+            if (std.mem.eql(u8, action, "status")) return self.replyJson(cl, id, writeFilesFields);
+            if (std.mem.eql(u8, action, "cancel")) {
+                if (self.receiver != null) {
+                    self.sess.cancelIncoming();
+                } else if (self.sender != null) {
+                    self.sess.cancelJob();
+                } else if (self.xfer.state == .waiting) {
+                    self.xferEnd(.canceled, "paste cancelled", .{});
+                } else return self.replyErr(cl, id, .usage, "no file transfer is running");
+                return self.replyOk(cl, id, "{\"canceled\":true}");
+            }
+            if (self.sess.status() != .connected) return self.replyErr(cl, id, .not_linked, "the link is not Connected");
+            if (std.mem.eql(u8, action, "send")) {
+                const pv = a.get("paths") orelse return self.replyErr(cl, id, .usage, "files send: no paths");
+                if (pv != .array or pv.array.items.len == 0) return self.replyErr(cl, id, .usage, "files send: no paths");
+                if (self.sender != null) return self.replyErr(cl, id, .busy, "a file send is running");
+                var paths: std.ArrayList([]const u8) = .empty;
+                defer paths.deinit(self.alloc);
+                for (pv.array.items) |p| {
+                    if (p != .string) return self.replyErr(cl, id, .usage, "files send: paths must be strings");
+                    paths.append(self.alloc, p.string) catch return self.replyErr(cl, id, .@"error", "out of memory");
+                }
+                var o = files.Offer.init(self.alloc, paths.items) catch |e| {
+                    var mb: [160]u8 = undefined;
+                    return self.replyErr(cl, id, .@"error", std.fmt.bufPrint(&mb, "File(s) not found or not readable: {s}", .{@errorName(e)}) catch "File(s) not found");
+                };
+                if (o.files == 0 and o.entries.items.len == 0) {
+                    o.deinit();
+                    return self.replyErr(cl, id, .@"error", "File(s) not found (nothing readable to offer)");
+                }
+                if (self.offer) |*old| old.deinit();
+                self.offer = o;
+                self.sess.requestAnnounce() catch {};
+                var b: [160]u8 = undefined;
+                self.log("files: offering {d} file(s), {d} bytes ({d} skipped)", .{ o.files, o.total, o.skipped });
+                return self.replyOk(cl, id, std.fmt.bufPrint(&b, "{{\"files\":{d},\"bytes\":{d},\"skipped\":{d},\"announced\":true}}", .{ o.files, o.total, o.skipped }) catch "{}");
+            }
+            if (std.mem.eql(u8, action, "paste")) {
+                const dv = a.get("dir") orelse return self.replyErr(cl, id, .usage, "files paste: no directory");
+                if (dv != .string) return self.replyErr(cl, id, .usage, "files paste: no directory");
+                var policy: files.Policy = @enumFromInt(self.cfg.filePolicy());
+                if (a.get("policy")) |pv| if (pv == .string) {
+                    policy = std.meta.stringToEnum(files.Policy, pv.string) orelse return self.replyErr(cl, id, .usage, "policy: ignore, overwrite or rename");
+                };
+                self.startPaste(dv.string, policy) catch |e| return switch (e) {
+                    error.Busy => self.replyErr(cl, id, .busy, "a file transfer is running"),
+                    error.BadPath => self.replyErr(cl, id, .usage, "files paste: the directory must be an absolute path"),
+                    else => self.replyErr(cl, id, errorCodeFor(e), @errorName(e)),
+                };
+                return self.replyOk(cl, id, "{\"pasting\":true}");
+            }
+            self.replyErr(cl, id, .usage, "files: action send, paste, cancel or status");
+        }
+
+        fn writeFilesFields(self: *Self, s: *std.json.Stringify) std.Io.Writer.Error!void {
+            try s.beginObject();
+            try s.objectField("offer");
+            if (self.offer) |o| {
+                try s.beginObject();
+                try s.objectField("files");
+                try s.write(o.files);
+                try s.objectField("bytes");
+                try s.write(o.total);
+                try s.endObject();
+            } else try s.write(null);
+            try s.objectField("peer_offers");
+            try s.write(self.peer_offers);
+            try s.objectField("policy");
+            try s.write(@tagName(@as(files.Policy, @enumFromInt(self.cfg.filePolicy()))));
+            try s.objectField("auto_paste_dir");
+            try s.write(self.cfg.autoPasteDir());
+            const x = self.xfer;
+            try s.objectField("transfer");
+            try s.beginObject();
+            try s.objectField("direction");
+            try s.write(@tagName(x.dir));
+            try s.objectField("state");
+            try s.write(@tagName(x.state));
+            try s.objectField("files_done");
+            try s.write(x.files_done);
+            try s.objectField("files_total");
+            try s.write(x.files_total);
+            try s.objectField("bytes_done");
+            try s.write(x.bytes_done);
+            try s.objectField("bytes_total");
+            try s.write(x.bytes_total);
+            try s.objectField("elapsed_ms");
+            try s.write((if (x.state == .running or x.state == .waiting) self.clock.now() else x.ended) -| x.started);
+            try s.objectField("message");
+            try s.write(x.msg_buf[0..x.msg_len]);
+            try s.endObject();
             try s.endObject();
         }
 
@@ -1498,6 +1828,23 @@ pub fn Daemon(comptime Provider: type) type {
         }
     };
 }
+
+/// `files paste`: how long our 0x42 waits for the peer's job.
+pub const paste_timeout_ms: u64 = 10_000;
+
+const Xfer = struct {
+    dir: enum { none, in, out } = .none,
+    state: enum { idle, waiting, running, done, canceled, failed } = .idle,
+    files_done: u32 = 0,
+    files_total: u32 = 0,
+    bytes_done: u64 = 0,
+    bytes_total: u64 = 0,
+    started: u64 = 0,
+    ended: u64 = 0,
+    cancel_reason: ?files.Reason = null,
+    msg_buf: [200]u8 = undefined,
+    msg_len: usize = 0,
+};
 
 /// Descriptors the clipboard client may poll (its socket and up to 4 pipes).
 pub const max_clip_fds = 6;
@@ -2668,4 +3015,195 @@ test "clipboard over the socket: send, recv on the other side, status; refused w
     try testing.expect(has(a, "\"queued\":true"));
     a = try r.request(0, "{\"id\":7,\"cmd\":\"clipboard\",\"args\":{\"action\":\"bogus\"}}", 100, &buf);
     try testing.expect(has(a, "\"code\":\"usage\""));
+}
+
+// ---- file transfer ---------------------------------------------------------------------------
+
+fn fileRig(r: *TestRig) void {
+    for (&r.d) |d| d.sess.timing.max_packet = bridge_sim.long_max;
+}
+
+test "files: send on one PC, paste on the other: the tree arrives; status, events and refusals" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    fileRig(r);
+    var src = testing.tmpDir(.{});
+    defer src.cleanup();
+    var dst = testing.tmpDir(.{});
+    defer dst.cleanup();
+    try src.dir.makePath("Top/Sub");
+    var big: [0x5000]u8 = undefined;
+    for (&big, 0..) |*b, i| b.* = @truncate(i *% 13);
+    try src.dir.writeFile(.{ .sub_path = "Top/a.txt", .data = "hello" });
+    try src.dir.writeFile(.{ .sub_path = "Top/Sub/big.bin", .data = &big });
+    try src.dir.writeFile(.{ .sub_path = "Top/empty", .data = "" });
+    var sp: [std.fs.max_path_bytes]u8 = undefined;
+    const top = try src.dir.realpath("Top", &sp);
+    var dp: [std.fs.max_path_bytes]u8 = undefined;
+    const into = try dst.dir.realpath(".", &dp);
+    var buf: [8192]u8 = undefined;
+    var req: [1024]u8 = undefined;
+    // Not linked yet.
+    var a = try r.request(1, try std.fmt.bufPrint(&req, "{{\"id\":1,\"cmd\":\"files\",\"args\":{{\"action\":\"send\",\"paths\":[\"{s}\"]}}}}", .{top}), 100, &buf);
+    try testing.expect(has(a, "\"code\":\"not_linked\""));
+    r.runUntil(r.bridge.now + 3_000);
+    a = try r.request(1, try std.fmt.bufPrint(&req, "{{\"id\":2,\"cmd\":\"files\",\"args\":{{\"action\":\"send\",\"paths\":[\"{s}\"]}}}}", .{top}), 100, &buf);
+    try testing.expect(has(a, "\"files\":3"));
+    try testing.expect(has(a, "\"bytes\":20485"));
+    r.runUntil(r.bridge.now + 300);
+    try testing.expect(r.d[0].peer_offers);
+    a = try r.request(0, try std.fmt.bufPrint(&req, "{{\"id\":3,\"cmd\":\"files\",\"args\":{{\"action\":\"paste\",\"dir\":\"{s}\"}}}}", .{into}), 100, &buf);
+    try testing.expect(has(a, "\"pasting\":true"));
+    a = try r.request(0, try std.fmt.bufPrint(&req, "{{\"id\":4,\"cmd\":\"files\",\"args\":{{\"action\":\"paste\",\"dir\":\"{s}\"}}}}", .{into}), 100, &buf);
+    try testing.expect(has(a, "\"code\":\"busy\""));
+    r.runUntil(r.bridge.now + 3_000);
+    a = try r.request(0, "{\"id\":5,\"cmd\":\"files\"}", 100, &buf);
+    try testing.expect(has(a, "\"state\":\"done\""));
+    try testing.expect(has(a, "\"files_done\":3"));
+    a = try r.request(1, "{\"id\":6,\"cmd\":\"files\"}", 100, &buf);
+    try testing.expect(has(a, "\"direction\":\"out\",\"state\":\"done\""));
+    var rb: [0x6000]u8 = undefined;
+    try testing.expectEqualStrings("hello", try dst.dir.readFile("Top/a.txt", &rb));
+    try testing.expectEqualSlices(u8, &big, try dst.dir.readFile("Top/Sub/big.bin", &rb));
+    try testing.expectEqualStrings("", try dst.dir.readFile("Top/empty", &rb));
+    // FileMode=0 (ignore) from the config: an existing file stays as it is.
+    try dst.dir.writeFile(.{ .sub_path = "Top/a.txt", .data = "mine" });
+    r.d[0].cfg.file_mode = 0;
+    _ = try r.request(0, try std.fmt.bufPrint(&req, "{{\"id\":13,\"cmd\":\"files\",\"args\":{{\"action\":\"paste\",\"dir\":\"{s}\"}}}}", .{into}), 100, &buf);
+    r.runUntil(r.bridge.now + 3_000);
+    try testing.expectEqualStrings("mine", try dst.dir.readFile("Top/a.txt", &rb));
+    r.d[0].cfg.file_mode = 1;
+    // Relative or missing directories are refused; a paste with nothing offered fails cleanly.
+    a = try r.request(0, "{\"id\":7,\"cmd\":\"files\",\"args\":{\"action\":\"paste\",\"dir\":\"rel\"}}", 100, &buf);
+    try testing.expect(has(a, "\"code\":\"usage\""));
+    a = try r.request(1, try std.fmt.bufPrint(&req, "{{\"id\":8,\"cmd\":\"files\",\"args\":{{\"action\":\"paste\",\"dir\":\"{s}\"}}}}", .{into}), 100, &buf);
+    try testing.expect(has(a, "\"pasting\":true"));
+    r.runUntil(r.bridge.now + 3_000);
+    a = try r.request(1, "{\"id\":9,\"cmd\":\"files\"}", 100, &buf);
+    try testing.expect(has(a, "File(s) not found"));
+    // A job nobody here asked for is refused: nothing is written.
+    var dst2 = testing.tmpDir(.{});
+    defer dst2.cleanup();
+    r.d[1].startSend();
+    r.runUntil(r.bridge.now + 3_000);
+    try testing.expect(r.d[0].receiver == null);
+    try testing.expectEqual(@as(u64, 1), r.d[0].sess.counters.jobs_refused);
+    a = try r.request(1, "{\"id\":10,\"cmd\":\"files\"}", 100, &buf);
+    try testing.expect(has(a, "\"direction\":\"out\",\"state\":\"canceled\""));
+    // Our 0x42 unanswered for 10 s: the paste fails.
+    r.d[0].xfer = .{ .dir = .in, .state = .waiting, .started = r.bridge.now };
+    a = try r.request(0, try std.fmt.bufPrint(&req, "{{\"id\":12,\"cmd\":\"files\",\"args\":{{\"action\":\"paste\",\"dir\":\"{s}\"}}}}", .{into}), 100, &buf);
+    try testing.expect(has(a, "\"code\":\"busy\""));
+    r.runUntil(r.bridge.now + 10_500);
+    a = try r.request(0, "{\"id\":11,\"cmd\":\"files\"}", 100, &buf);
+    try testing.expect(has(a, "sent no files within 10 s"));
+    try testing.expect(bothLinked(r));
+}
+
+test "files: AutoPasteDir pastes as soon as the other PC offers; Rename keeps both copies; cancel" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    fileRig(r);
+    var src = testing.tmpDir(.{});
+    defer src.cleanup();
+    var dst = testing.tmpDir(.{});
+    defer dst.cleanup();
+    try src.dir.writeFile(.{ .sub_path = "note.txt", .data = "new" });
+    try dst.dir.writeFile(.{ .sub_path = "note.txt", .data = "old" });
+    var sp: [std.fs.max_path_bytes]u8 = undefined;
+    const note = try src.dir.realpath("note.txt", &sp);
+    var dp: [std.fs.max_path_bytes]u8 = undefined;
+    const into = try dst.dir.realpath(".", &dp);
+    @memcpy(r.d[0].cfg.auto_paste_buf[0..into.len], into);
+    r.d[0].cfg.auto_paste_len = into.len;
+    r.d[0].cfg.file_mode = 2; // rename
+    r.runUntil(r.bridge.now + 3_000);
+    var buf: [4096]u8 = undefined;
+    var req: [1024]u8 = undefined;
+    _ = try r.request(1, try std.fmt.bufPrint(&req, "{{\"id\":1,\"cmd\":\"files\",\"args\":{{\"action\":\"send\",\"paths\":[\"{s}\"]}}}}", .{note}), 100, &buf);
+    r.runUntil(r.bridge.now + 3_000);
+    var rb: [64]u8 = undefined;
+    try testing.expectEqualStrings("old", try dst.dir.readFile("note.txt", &rb));
+    try testing.expectEqualStrings("new", try dst.dir.readFile("note(0001).txt", &rb));
+    // Nothing running: cancel is a usage error.
+    const a = try r.request(0, "{\"id\":2,\"cmd\":\"files\",\"args\":{\"action\":\"cancel\"}}", 100, &buf);
+    try testing.expect(has(a, "\"code\":\"usage\""));
+}
+
+test "files: the receiver cancels a running job; the partial file is removed and both sides report it" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    fileRig(r);
+    var src = testing.tmpDir(.{});
+    defer src.cleanup();
+    var dst = testing.tmpDir(.{});
+    defer dst.cleanup();
+    const big = try testing.allocator.alloc(u8, 0x200000);
+    defer testing.allocator.free(big);
+    @memset(big, 0x5A);
+    try src.dir.writeFile(.{ .sub_path = "big.bin", .data = big });
+    var sp: [std.fs.max_path_bytes]u8 = undefined;
+    const p = try src.dir.realpath("big.bin", &sp);
+    var dp: [std.fs.max_path_bytes]u8 = undefined;
+    const into = try dst.dir.realpath(".", &dp);
+    r.runUntil(r.bridge.now + 3_000);
+    var buf: [4096]u8 = undefined;
+    var req: [1024]u8 = undefined;
+    _ = try r.request(1, try std.fmt.bufPrint(&req, "{{\"id\":1,\"cmd\":\"files\",\"args\":{{\"action\":\"send\",\"paths\":[\"{s}\"]}}}}", .{p}), 100, &buf);
+    _ = try r.request(0, try std.fmt.bufPrint(&req, "{{\"id\":2,\"cmd\":\"files\",\"args\":{{\"action\":\"paste\",\"dir\":\"{s}\"}}}}", .{into}), 100, &buf);
+    var i: usize = 0;
+    while (r.d[0].xfer.bytes_done < 0x10000 and i < 5000) : (i += 1) r.runUntil(r.bridge.now + 1);
+    try testing.expect(r.d[0].xfer.bytes_done >= 0x10000);
+    var b2: [1024]u8 = undefined;
+    const busy = try r.request(1, try std.fmt.bufPrint(&req, "{{\"id\":7,\"cmd\":\"files\",\"args\":{{\"action\":\"send\",\"paths\":[\"{s}\"]}}}}", .{p}), 100, &b2);
+    try testing.expect(has(busy, "\"code\":\"busy\""));
+    try testing.expect(r.d[0].receiver != null);
+    var a = try r.request(0, "{\"id\":3,\"cmd\":\"files\",\"args\":{\"action\":\"cancel\"}}", 100, &buf);
+    try testing.expect(has(a, "\"canceled\":true"));
+    r.runUntil(r.bridge.now + 3_000);
+    a = try r.request(0, "{\"id\":4,\"cmd\":\"files\"}", 100, &buf);
+    try testing.expect(has(a, "\"state\":\"canceled\""));
+    a = try r.request(1, "{\"id\":5,\"cmd\":\"files\"}", 100, &buf);
+    try testing.expect(has(a, "\"state\":\"canceled\""));
+    try testing.expectError(error.FileNotFound, dst.dir.access("big.bin", .{}));
+    try testing.expect(bothLinked(r));
+}
+
+fn bothLinked(r: *TestRig) bool {
+    return r.d[0].sess.status() == .connected and r.d[1].sess.status() == .connected;
+}
+
+test "files: the receiver refuses to follow a symlink in the target folder: the job is cancelled, nothing written outside" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    fileRig(r);
+    var src = testing.tmpDir(.{});
+    defer src.cleanup();
+    var dst = testing.tmpDir(.{});
+    defer dst.cleanup();
+    var outside = testing.tmpDir(.{});
+    defer outside.cleanup();
+    try src.dir.makePath("Top");
+    try src.dir.writeFile(.{ .sub_path = "Top/x.txt", .data = "payload" });
+    var op: [std.fs.max_path_bytes]u8 = undefined;
+    const out_path = try outside.dir.realpath(".", &op);
+    try dst.dir.symLink(out_path, "Top", .{ .is_directory = true });
+    var sp: [std.fs.max_path_bytes]u8 = undefined;
+    const top = try src.dir.realpath("Top", &sp);
+    var dp: [std.fs.max_path_bytes]u8 = undefined;
+    const into = try dst.dir.realpath(".", &dp);
+    r.runUntil(r.bridge.now + 3_000);
+    var buf: [4096]u8 = undefined;
+    var req: [1024]u8 = undefined;
+    _ = try r.request(1, try std.fmt.bufPrint(&req, "{{\"id\":1,\"cmd\":\"files\",\"args\":{{\"action\":\"send\",\"paths\":[\"{s}\"]}}}}", .{top}), 100, &buf);
+    _ = try r.request(0, try std.fmt.bufPrint(&req, "{{\"id\":2,\"cmd\":\"files\",\"args\":{{\"action\":\"paste\",\"dir\":\"{s}\"}}}}", .{into}), 100, &buf);
+    r.runUntil(r.bridge.now + 3_000);
+    const a = try r.request(0, "{\"id\":3,\"cmd\":\"files\"}", 100, &buf);
+    try testing.expect(has(a, "\"state\":\"failed\""));
+    try testing.expect(has(a, "outside the target folder"));
+    // (The small job may be all sent before the cancel arrives: the sender can report done.)
+    // The cancel went out: type 5 abort (then 0x85 code 2).
+    try testing.expectEqual(@as(usize, 1), r.bridge.sides[0].aborts);
+    try testing.expectError(error.FileNotFound, outside.dir.access("x.txt", .{}));
+    try testing.expect(bothLinked(r));
 }

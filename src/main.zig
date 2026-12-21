@@ -26,7 +26,11 @@ const top_usage =
     \\                           show / set the KM switching hotkey (L_CTRL ... R_ALT)
     \\  config [get KEY | set KEY VALUE | path]
     \\  arrangement left|right|top|down
-    \\  watch [--events link,device,leds,config,switch,hotkey]
+    \\  mouse [status | enable | disable | hotkey [CHORD|none]]
+    \\  clipboard [status | share on|off | send --text TEXT | send --stdin | recv]
+    \\  files [status | send PATH... | paste [DIR] [--policy P] [--no-wait] | cancel | policy P]
+    \\                           copy files between the PCs (P: ignore, overwrite, rename)
+    \\  watch [--events link,device,leds,config,switch,hotkey,mouse,cad,transfer]
     \\  stop                     stop the daemon (DpDisconnect if linked)
     \\  version
     \\  debug <command>          direct device access without a daemon (see `debug --help`)
