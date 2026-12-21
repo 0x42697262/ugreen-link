@@ -2082,7 +2082,11 @@ test "mouse: the bridge re-enumerates while forwarding: capture released at once
     try testing.expect(r.d[0].sess.hasDevice());
     try testing.expectEqualSlices(u8, &.{ 2, 0, 0, 0, 0, 0, 0, 0 }, &s.hid_reports[s.n_hid - 1]);
     try testing.expect(!r.d[0].sess.hid_held.any());
-    // Back to armed once the device and the link are up again.
+    // Back to armed once the device and the link are up again: the barriers are set again first
+    // (KWin clears them on Disable).
+    try testing.expect(m.barriers_pending);
+    fb.push(.{ .barriers_set = .{ .failed = 0 } });
+    r.runUntil(r.bridge.now + 5);
     try testing.expectEqual(capture.State.armed, m.state);
 }
 

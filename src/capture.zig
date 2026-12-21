@@ -271,6 +271,10 @@ pub const Capture = struct {
     grace_until: u64 = 0,
     /// A release point that overrides the activation point (the peer's entry point).
     release_override: ?Point = null,
+    /// After a too-early activation capturing rests (disabled) until this time.
+    rest_until: ?u64 = null,
+    /// Capturing was disabled: barriers must be set again before enabling.
+    needs_barriers: bool = false,
     /// Waiting for an answer that has a deadline (zones after ready, a barriers answer).
     waiting_since: ?u64 = null,
     last_stray: u64 = 0,
@@ -337,7 +341,10 @@ pub const Capture = struct {
 
     fn applyPolicy(self: *Capture) void {
         switch (self.state) {
-            .idle => if (self.allowed() and !self.barriers_pending) self.enableBackend(),
+            .idle => if (self.allowed() and !self.barriers_pending and self.rest_until == null) {
+                // A disabled capture lost its barriers (KWin clears them): set them again first.
+                if (self.needs_barriers) self.setBarriers() else self.enableBackend();
+            },
             .armed => if (!self.allowed()) self.disableBackend(),
             .pending, .crossing, .forwarding => if (!self.allowed()) {
                 self.endForwarding(if (self.has_device) .link_lost else .no_device, true);
@@ -392,6 +399,7 @@ pub const Capture = struct {
     }
 
     fn enableBackend(self: *Capture) void {
+        self.needs_barriers = false;
         self.backend.enable() catch |e| {
             self.log("enabling capture failed: {s}", .{@errorName(e)});
             return;
@@ -402,6 +410,7 @@ pub const Capture = struct {
 
     fn disableBackend(self: *Capture) void {
         if (self.enabled) self.backend.disable() catch {};
+        self.needs_barriers = true;
         self.enabled = false;
         if (self.state != .off and self.state != .starting) self.state = .idle;
     }
@@ -496,6 +505,10 @@ pub const Capture = struct {
             self.backend.release(id, self.releasePoint(0));
             self.noteReleased(now);
             self.last_return = .too_soon;
+            // Stop capturing until the quiet time is over: the compositor would activate again on
+            // the next motion at the edge, and every activation shows a notification (KDE).
+            self.rest_until = @max(self.quiet_until, self.cooldown_until);
+            self.disableBackend();
             return;
         }
         self.activation_id = id;
@@ -869,6 +882,12 @@ pub const Capture = struct {
     pub fn tick(self: *Capture, now: u64) u64 {
         self.now = now;
         var wake: u64 = now + 1000;
+        if (self.rest_until) |r| {
+            if (now >= r) {
+                self.rest_until = null;
+                if (self.state == .idle and self.allowed() and !self.barriers_pending) self.setBarriers();
+            } else wake = @min(wake, r);
+        }
         if (self.waiting_since) |w| if (self.state == .starting or self.state == .idle) {
             if (now -| w >= self.cfg.answer_ms) {
                 self.log("the capture backend did not answer within {d} ms: closing the session", .{self.cfg.answer_ms});
@@ -1213,6 +1232,14 @@ const Rig = struct {
         try testing.expectEqual(State.armed, self.cap.state);
     }
 
+    /// After a rest: the timer sets the barriers again; the compositor answers; armed.
+    fn rearm(self: *Rig, now: u64) !void {
+        _ = self.cap.tick(now);
+        try testing.expect(self.cap.barriers_pending);
+        self.cap.onEvent(now, .{ .barriers_set = .{ .failed = 0 } });
+        try testing.expectEqual(State.armed, self.cap.state);
+    }
+
     /// Activate at the right edge and push through the resistance.
     fn crossRight(self: *Rig, now: u64, id: u32) !void {
         self.cap.onEvent(now, .{ .activated = .{ .activation_id = id, .cursor = .{ .x = 1920, .y = 500 }, .barrier_id = 1 } });
@@ -1297,10 +1324,17 @@ test "capture: an activation inside the cooldown or the quiet time is released a
     r.cap.onEvent(21, .{ .key = .{ .code = 100, .pressed = true } });
     try testing.expectEqual(State.armed, r.cap.state);
     r.cap.onEvent(120, .{ .activated = .{ .activation_id = 2, .cursor = null, .barrier_id = 1 } });
-    try testing.expectEqual(State.armed, r.cap.state);
     try testing.expectEqual(Reason.too_soon, r.cap.last_return);
-    try testing.expectEqual(@as(u32, 2), r.fb.last().release.id);
-    // After the cooldown (1 s after the crossing) it works again.
+    try testing.expectEqual(@as(u32, 2), r.fb.calls[r.fb.n - 2].release.id);
+    // Capturing rests (disabled) until the cooldown is over: no activation storm.
+    try testing.expectEqual(FakeBackend.Call.disable, r.fb.last());
+    // The daemon's link updates do not end the rest early.
+    r.cap.setLink(500, true, true);
+    try testing.expect(!r.cap.barriers_pending);
+    try testing.expectEqual(State.idle, r.cap.state);
+    _ = r.cap.tick(1009);
+    try testing.expectEqual(State.idle, r.cap.state);
+    try r.rearm(1011);
     try r.crossRight(1100, 3);
 }
 
@@ -1435,8 +1469,10 @@ test "capture: link lost or device gone while forwarding: releases, capture rele
     try testing.expectEqual(@as(?anyerror, error.LinkLost), r.fs.detach_why);
     try testing.expectEqual(@as(usize, 1), r.fb.count(.release));
     try testing.expectEqual(FakeBackend.Call.disable, r.fb.last());
-    // Linked again: armed again.
+    // Linked again: barriers again (the disable cleared them), then armed.
     r.cap.setLink(3, true, true);
+    try testing.expectEqual(State.idle, r.cap.state);
+    r.cap.onEvent(3, .{ .barriers_set = .{ .failed = 0 } });
     try testing.expectEqual(State.armed, r.cap.state);
     try r.crossRight(2000, 2);
     r.cap.setLink(2001, false, false);
@@ -1472,6 +1508,7 @@ test "capture: the session ends the stream (device lost, stop, error): capture r
     try testing.expectEqual(State.idle, r.cap.state);
     try testing.expectEqual(@as(usize, 0), r.fs.detaches); // the session did it itself
     r.cap.setLink(5, true, true);
+    r.cap.onEvent(5, .{ .barriers_set = .{ .failed = 0 } });
     try r.crossRight(2000, 2);
     r.fs.src.?.ended(error.Timeout);
     try testing.expectEqual(Reason.stream_error, r.cap.last_return);
@@ -1811,7 +1848,7 @@ test "capture (M4): the peer's 0x50 ends our forwarding and puts the cursor at t
     try testing.expectEqual(@as(f64, 540), rel.cursor.?.y); // 2048 * 1080 / 4096
     // The cursor came in at the edge: no instant bounce (quiet time).
     r.cap.onEvent(100, .{ .activated = .{ .activation_id = 2, .cursor = null, .barrier_id = 1 } });
-    try testing.expectEqual(State.armed, r.cap.state);
+    try testing.expectEqual(State.idle, r.cap.state); // resting
     try testing.expectEqual(Reason.too_soon, r.cap.last_return);
 }
 
@@ -1834,7 +1871,7 @@ test "capture (M4): both crossed at once (0x50 while ours is on its way): both b
     try testing.expectEqual(@as(usize, 1), r.fb.count(.release));
     try testing.expectEqual(@as(u64, 2), r.cap.counters.peer_crosses);
     r.cap.onEvent(5100, .{ .activated = .{ .activation_id = 2, .cursor = null, .barrier_id = 1 } });
-    try testing.expectEqual(State.armed, r.cap.state);
+    try testing.expectEqual(State.idle, r.cap.state); // resting
     try testing.expectEqual(Reason.too_soon, r.cap.last_return);
 }
 
