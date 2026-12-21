@@ -1,0 +1,8 @@
+.zig-cache/
+zig-cache/
+zig-out/
+result
+result-*
+*.pcap
+*.pcapng
+# UGREEN binaries, disassembly and captures stay outside the repo (~/ugreen-re). See docs/reverse-engineering.md.
