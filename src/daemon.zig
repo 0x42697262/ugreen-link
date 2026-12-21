@@ -282,7 +282,7 @@ pub fn Daemon(comptime Provider: type) type {
             };
             self.sess.logger = .{ .ctx = self, .func = sessLog };
             if (opts.mouse_backend) |b| {
-                self.mouse = capture.Capture.init(b, .{ .ctx = self, .attach = mouseAttach, .detach = mouseDetach }, mouseConfig(cfg, edgeFor(cfg.boundary_mode)));
+                self.mouse = capture.Capture.init(b, .{ .ctx = self, .attach = mouseAttach, .detach = mouseDetach, .cross = mouseCross }, mouseConfig(cfg, edgeFor(cfg.boundary_mode)));
                 self.mouse.?.log_ctx = self;
                 self.mouse.?.log_fn = sessLog;
                 applyMouseOut(&self.mouse.?, cfg);
@@ -409,6 +409,15 @@ pub fn Daemon(comptime Provider: type) type {
                 }
                 m.setEdge(now, edgeFor(self.sess.arrangement));
                 m.setLink(now, self.sess.hasDevice() and self.sess.phase == .running, self.sess.status() == .connected);
+                // The 0x50 we asked for went out (or not).
+                switch (self.sess.cross_req) {
+                    .sent, .failed => {
+                        const ok = self.sess.cross_req == .sent;
+                        self.sess.cross_req = .idle;
+                        m.crossResult(now, ok);
+                    },
+                    else => {},
+                }
                 wake = @min(wake, m.tick(now));
             }
             if (!self.sess.hasDevice()) wake = @min(wake, @max(self.next_open, now));
@@ -935,6 +944,7 @@ pub fn Daemon(comptime Provider: type) type {
 
         fn drainEvents(self: *Self) void {
             while (self.sess.nextEvent()) |e| {
+                if (e == .mouse_cross) if (self.mouse) |*m| m.onPeerCross(self.clock.now(), e.mouse_cross.x, e.mouse_cross.y);
                 const k = kindOf(e);
                 const bit: u8 = @as(u8, 1) << @intFromEnum(k);
                 var b: std.Io.Writer.Allocating = .init(self.alloc);
@@ -1132,6 +1142,11 @@ pub fn Daemon(comptime Provider: type) type {
         fn mouseDetach(ctx: *anyopaque, why: anyerror) void {
             const self: *Self = @ptrCast(@alignCast(ctx));
             self.sess.detachStream(why);
+        }
+
+        fn mouseCross(ctx: *anyopaque, x: u16, y: u16) anyerror!void {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            try self.sess.requestMouseCross(x, y);
         }
 
         fn srcNext(ctx: *anyopaque) ?protocol.HidReport {
@@ -1976,7 +1991,9 @@ test "I2: status --json reports what may still be held on the other PC" {
 fn withMouse(r: *TestRig, i: usize, fb: *capture.FakeBackend, cfg: capture.Config) *capture.Capture {
     const D = Daemon(SimProvider);
     const d = r.d[i];
-    d.mouse = capture.Capture.init(fb.backend(), .{ .ctx = d, .attach = D.mouseAttach, .detach = D.mouseDetach }, cfg);
+    var c = cfg;
+    c.cross_grace_ms = 0; // the tests send input right after the crossing
+    d.mouse = capture.Capture.init(fb.backend(), .{ .ctx = d, .attach = D.mouseAttach, .detach = D.mouseDetach, .cross = D.mouseCross }, c);
     d.cfg.mouse_crossing = true;
     d.mouse_started = false;
     return &d.mouse.?;
@@ -1999,8 +2016,12 @@ fn armMouse(r: *TestRig, fb: *capture.FakeBackend, m: *capture.Capture) !void {
 fn crossMouse(r: *TestRig, fb: *capture.FakeBackend, m: *capture.Capture, id: u32) !void {
     fb.push(.{ .activated = .{ .activation_id = id, .cursor = .{ .x = 1920, .y = 500 }, .barrier_id = 1 } });
     fb.push(.{ .motion = .{ .dx = 50, .dy = 0 } });
-    r.runUntil(r.bridge.now + 5);
+    // Linked: the 0x50 goes out first (SendCmd, grant, transmit).
+    const end = r.bridge.now + 500;
+    while (m.state != .forwarding and r.bridge.now < end) r.runUntil(r.bridge.now + 1);
     try testing.expectEqual(capture.State.forwarding, m.state);
+    // Let the first report (the push beyond the resistance) go out.
+    r.runUntil(r.bridge.now + 20);
 }
 
 test "mouse: crossing forwards motion and keys as type-2 reports; RShift+RAlt brings input back" {
@@ -2203,4 +2224,46 @@ test "trace file: 0600 when created and when it existed, a symlink is refused" {
 
 fn umaskSet(m: u32) u32 {
     return @intCast(linux.syscall1(.umask, m));
+}
+
+test "mouse (M4): two linked daemons: A crosses with 0x50, B crosses back with 0x50, A gets its cursor back at B's entry point" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    var fa = capture.FakeBackend{};
+    var fbk = capture.FakeBackend{};
+    const ma = withMouse(r, 0, &fa, .{ .cross_grace_ms = 0 });
+    const mb = withMouse(r, 1, &fbk, .{ .cross_grace_ms = 0, .edge = .left });
+    r.runUntil(3_000);
+    for ([_]*capture.FakeBackend{ &fa, &fbk }) |f| {
+        f.push(.{ .ready = .{ .restored = false } });
+        f.push(.{ .zones = &mouse_screen });
+    }
+    r.runUntil(r.bridge.now + 5);
+    fa.push(.{ .barriers_set = .{ .failed = 0 } });
+    fbk.push(.{ .barriers_set = .{ .failed = 0 } });
+    r.runUntil(r.bridge.now + 5);
+    try testing.expectEqual(capture.State.armed, ma.state);
+    try testing.expectEqual(capture.State.armed, mb.state);
+    // B follows the Master's arrangement (Left -> mirrored Right = exit left): set above.
+    // A crosses: 0x50 first, then forwarding.
+    fa.push(.{ .activated = .{ .activation_id = 1, .cursor = .{ .x = 1920, .y = 270 }, .barrier_id = 1 } });
+    fa.push(.{ .motion = .{ .dx = 50, .dy = 0 } });
+    r.runUntil(r.bridge.now + 400);
+    try testing.expectEqual(capture.State.forwarding, ma.state);
+    try testing.expectEqual(@as(u64, 1), r.d[0].sess.counters.cross_out);
+    try testing.expectEqual(@as(u64, 1), r.d[1].sess.counters.cross_in);
+    try testing.expectEqual(@as(u64, 1), mb.counters.peer_crosses);
+    // B's cursor (driven by A's reports) hits B's left barrier: B crosses back.
+    fbk.push(.{ .activated = .{ .activation_id = 7, .cursor = .{ .x = 0, .y = 810 }, .barrier_id = 1 } });
+    fbk.push(.{ .motion = .{ .dx = -50, .dy = 0 } });
+    r.runUntil(r.bridge.now + 400);
+    try testing.expectEqual(capture.State.forwarding, mb.state);
+    try testing.expectEqual(capture.State.armed, ma.state);
+    try testing.expectEqual(capture.Reason.peer_took, ma.last_return);
+    // A's cursor reappears on A's right edge at B's height: 810 / 1080 of the screen.
+    const rel = fa.last().release;
+    try testing.expectEqual(@as(f64, 1914), rel.cursor.?.x);
+    try testing.expect(@abs(rel.cursor.?.y - 810) < 1);
+    try testing.expect(r.d[0].sess.stream == null);
+    try testing.expect(r.d[1].sess.stream != null);
 }
