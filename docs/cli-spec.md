@@ -300,12 +300,16 @@ send in progress). Phase 3b: text only (`--image` comes later).
 ### 3.10 `files` (phase 3)
 
 ```
-ugreen-link files send <PATH>... [--policy ignore|overwrite|rename]
-ugreen-link files paste [DIR] [--policy …]
+ugreen-link files send <PATH>...
+ugreen-link files paste [DIR] [--policy ignore|overwrite|rename] [--no-wait]
 ugreen-link files cancel
 ugreen-link files status
 ugreen-link files policy ignore|overwrite|rename     # = config set FileMode
 ```
+
+Phase 3c implements this; details and differences from the app: docs/files.md. `send` offers
+the paths (the policy is the receiving side's, so `send` has no `--policy`); there is no file
+manager integration yet (the app's placeholder-file paste): `paste` or `AutoPasteDir` instead.
 
 Maps to the app's file copy between PCs: copy files in Finder on one PC and paste them on the other
 (clipboard file list + a dummy file the receiver watches with FSEvents, `fileCreateCallback`

@@ -546,7 +546,7 @@ Sent by the PC that owns the files, all in one stream S (the id assigned to the 
 | 0x04 | u32 | 0x800 (next packet) |
 | 0x0E | u8 | flags 0x02 |
 | 0x10 | u64 | total bytes of all files |
-| 0x18 | u32 | entry count |
+| 0x18 | u32 | number of files (folders not counted; files-re 2.1) |
 | 0x1C | u16 | name prefix to skip, UTF-16 units (1 = the leading `\`) |
 
 0x87 FolderInfo / 0x86 FileInfo:
@@ -561,7 +561,7 @@ Sent by the PC that owns the files, all in one stream S (the id assigned to the 
 | 0x28 | u64 | 0 | FILETIME of st_ctime (status change; INFERRED bug, should be mtime) |
 | 0x30 | u32 | 0 | attributes 0x20 (ARCHIVE) |
 | 0x34 | u32 | name length, UTF-16 units | same |
-| 0x38 | n | `relpath\` in UTF-16LE, `\` separators, no terminator | `relpath` in UTF-16LE |
+| 0x38 | n | `\relpath\` in UTF-16LE (leading and trailing `\`, files-re 2.2), no terminator | `\relpath` in UTF-16LE (leading `\`) |
 
 FILETIME = seconds × 10⁷ + 116444736000000000 (seconds only). OBSERVED @0x15c64..0x15cad.
 

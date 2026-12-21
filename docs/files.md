@@ -1,0 +1,105 @@
+# File transfer (phase 3c)
+
+You can copy files and folders from one PC to the other through the link, with the macOS app's
+protocol. One PC offers the files and the other PC pastes them. The protocol details and their
+fw.asm evidence are in `docs/files-re.md` and protocol.md 8.10–8.11.
+
+## Use
+
+On the PC that has the files:
+
+```sh
+ugreen-link files send ~/Pictures/trip ~/notes.txt    # offer them (0x41 format 1 to the other PC)
+```
+
+On the other PC:
+
+```sh
+ugreen-link files paste ~/Downloads                   # 0x42: "send me your files"; shows progress
+ugreen-link files paste . --policy rename --no-wait   # rename copies; do not wait
+ugreen-link files status                              # what is offered, the running job, its progress
+ugreen-link files cancel                              # stop the running job (either side)
+ugreen-link files policy rename                       # = config set FileMode (ignore | overwrite | rename)
+```
+
+- **What gets offered:** `send` replaces the previous offer, which lasts until the daemon stops.
+  The other PC can paste it any number of times.
+- **Automatic paste:** with `[ugreen-link] AutoPasteDir=/home/you/Incoming`, each new offer from the
+  other PC is pasted there at once.
+- **Existing files** follow `FileMode`, as in the app:
+  - `ignore` skips them.
+  - `overwrite` replaces them. This is the app's default.
+  - `rename` keeps both copies, with the number before the last dot: `a.txt` becomes
+    `a(0001).txt`, and a folder becomes `Name(0001)`.
+- **What is sent:**
+  - Regular files and folders, including hidden files (only `.DS_Store` is skipped, as in the app).
+  - Symlinks, devices and FIFOs are skipped, as are unreadable entries.
+  - Modification and access times are kept, to the second.
+- **Progress:** `paste` prints `N / M files copied, X MB of Y MB size copied, P%, R MB/sec` lines.
+  With `--json` it prints status objects instead. `watch --events transfer` shows `offered`,
+  `paste_requested` and `done` / `canceled` / `error` events.
+- **Exit codes:** 0 done, 6 not linked, 7 busy, 8 the other PC sent nothing within 10 s,
+  10 cancelled, 1 error.
+- **Errors** use the app's wording: "Not enough space on disk to copy", "File(s) not found",
+  "Filename is too long", "File size is larger than 4GB" (FAT targets), "Error writing file".
+
+## How it works
+
+1. **The offer.** `send` walks the paths in the app's order:
+   1. The selected folders, each one pre-order: the folder itself, then its subfolders, then its
+      files (sorted by name).
+   2. Then the selected files.
+
+   It sends 0x41 format 1, which says "I have files" without any names.
+2. **The paste.** The other PC sends 0x42. It accepts a job only within 10 s of its own 0x42; any
+   other 0x44 is refused.
+3. **The job.** The PC with the files sends it on one stream, with TxSeq 1, 2, …, 255, 1, …:
+   1. 0x44: the totals.
+   2. For each folder, 0x87; for each file, 0x86 followed by its 0x88 data.
+   3. 0x07 at the end. The receiver acks it with 0x85 code 4.
+
+   Every packet announces the next one's length, so the data goes out in the open stream without
+   a grant.
+4. **Interleaving.** Other packets can go out between job packets: mouse crossing, clipboard,
+   acks. After one of them the job continues with a new grant, and a 0x84 StreamAnnounce comes
+   before a long packet (`GlTransmitPacket` @0x18959).
+5. **Pause and resume.** If the other PC does not take a packet (the app's receiver pauses about
+   every 0.4 s), the same packet goes out again every second, with the same TxSeq, for up to 40 s.
+   - 0x85 code 0 resends it at once.
+   - Code 1 skips the file.
+   - Code 2 cancels the job.
+6. **Cancel.**
+   - The sender marks its next packet as the last one (flags 0x03) and sends no 0x07.
+   - The receiver sends type 5 (abort) and then 0x85 code 2, as the app's Cancel button does. The
+     partial file is removed.
+
+## Safety
+
+- **Received names.** The app's receiver joins the received names as they come (files-re 4.2). Ours
+  never writes outside the folder you paste into:
+  - `..`, `.`, `/`, NUL or control characters in a name cancel the job.
+  - Every folder below the target is opened with O_NOFOLLOW, so a symlink planted there is never
+    followed.
+  - Files are created with O_NOFOLLOW, and new ones with O_EXCL.
+- **Unrequested jobs.** A peer cannot push files without your paste: an unrequested 0x44 is
+  refused.
+- **Checks taken from the app:**
+  - Free space must be greater than the job's total.
+  - On FAT, a file of 4 GiB or more cancels the job.
+  - Names are limited to 255 bytes per component and 4095 bytes in all.
+- **Gate.** Every packet goes through the gate in the exact shape the app builds. See
+  `docs/safety.md`, "Phase 3c widening".
+
+## Differences from the app
+
+- **Modification time.** [0x28] of 0x86 carries the real modification time. The app sends the
+  status-change time there and its receiver applies it as the modification time.
+- **Unrequested jobs.** A 0x44 we did not ask for is refused. The app accepts any.
+- **Unsafe names.** Names that would leave the target folder cancel the job (see above).
+- **Ignore policy.** With `ignore`, the receiver discards an existing file's data instead of
+  sending 0x85 code 1 (our gate allows only codes 2 and 4).
+- **Alive packets.** During a job, the PC sending it treats its own job packets as traffic, so it
+  sends no 0xC3 between them.
+- **File manager integration.** There is none yet. The app's receiver detects a paste in Finder of
+  a placeholder file (`~/genelink/sharelink.txt`, FSEvents on `/`). Here the paste is the
+  `files paste` command or `AutoPasteDir`.
