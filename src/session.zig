@@ -44,6 +44,9 @@ pub const Timing = struct {
     reinit_switch_delay: u64 = 10000,
     /// Retry a failed INQUIRY after this long.
     inquiry_retry: u64 = 1000,
+    /// Largest packet we send in a stream: the peer's MaxPacketSize ([0x10] of its DpConnect)
+    /// and this cap (tests lower it to exercise multi-packet streams).
+    max_packet: u32 = packet.max_len,
 };
 
 /// Local settings (ini keys).
@@ -102,6 +105,9 @@ pub const Counters = struct {
     cross_out: u64 = 0,
     cross_in: u64 = 0,
     /// 0x53 sent / received, 0x85 acks sent / received.
+    /// Clipboard streams sent / received (headers).
+    clip_out: u64 = 0,
+    clip_in: u64 = 0,
     orien_out: u64 = 0,
     orien_in: u64 = 0,
     acks_out: u64 = 0,
@@ -140,6 +146,7 @@ pub const TxKind = enum {
     mouse_cross,
     chg_orien,
     ack,
+    clipboard,
 
     pub fn ty(self: TxKind) packet.Type {
         return switch (self) {
@@ -149,6 +156,7 @@ pub const TxKind = enum {
             .mouse_cross => .mouse_cross,
             .chg_orien => .chg_orien,
             .ack => .response,
+            .clipboard => .clipboard,
         };
     }
 };
@@ -179,6 +187,15 @@ pub const RequestState = enum { idle, pending, sent, failed };
 /// usleep(10000) @0x17df4 runs only after a release-all (@0x17dba); `ReceiveCtrlAltDel` sleeps
 /// 10 ms between its reports (@0x17c20). ugreen-link never piggybacks mouse or keyboard reports.
 pub const hid_gap_ms: u64 = 10;
+
+/// Where received clipboard streams go (`ReceiveDpClipboard` @0x17844): the header, then the
+/// data of each 0x88 packet of the same StreamId. Called synchronously while receiving; the
+/// bytes are only valid during the call.
+pub const ClipSink = struct {
+    ctx: *anyopaque,
+    begin: *const fn (ctx: *anyopaque, stream: u32, format: u8, total: u64) void,
+    data: *const fn (ctx: *anyopaque, stream: u32, bytes: []const u8, last: bool) void,
+};
 
 /// A stream of HID reports (mouse crossing): the session pulls one report per slot, after any
 /// batch request. The session owns the release guarantee: when the stream ends on its side (send
@@ -287,6 +304,13 @@ pub fn Session(comptime Bus: type) type {
         cross_x: u16 = 0,
         cross_y: u16 = 0,
         cross_err: ?anyerror = null,
+        /// Clipboard text to send (format 7, UTF-16LE + NUL; owned by the caller until
+        /// `clip_req` is no longer pending) and where to build data packets (`clip_buf`, 0x80000).
+        clip_req: RequestState = .idle,
+        clip_data: []const u8 = &.{},
+        clip_err: ?anyerror = null,
+        clip_buf: ?[]u8 = null,
+        clip_sink: ?ClipSink = null,
         /// A 0x53 ChgOrien to send (local arrangement / clipboard change while linked).
         orien_pending: bool = false,
         /// End-of-stream acks (0x85 code 4) to send, by the StreamId they answer.
@@ -334,6 +358,7 @@ pub fn Session(comptime Bus: type) type {
             if (self.switch_req == .pending) self.finishSwitch(error.DeviceLost);
             if (self.km_req == .pending) self.finishKm(error.DeviceLost);
             if (self.cross_req == .pending) self.finishCross(error.DeviceLost);
+            if (self.clip_req == .pending) self.finishClip(error.DeviceLost);
             self.endStream(error.DeviceLost);
             if (self.hid_req == .pending) self.finishHid(error.DeviceLost);
             if (self.stopping) self.stop_done = true;
@@ -554,6 +579,54 @@ pub fn Session(comptime Bus: type) type {
             self.cross_x = x;
             self.cross_y = y;
             self.cross_err = null;
+        }
+
+        /// Send clipboard text (`SendDpClipboard` @0x17631, format 7): `data` is UTF-16LE with the
+        /// 2-byte NUL, at most `packet.max_clip_bytes`. Linked only. Result in `clip_req`.
+        pub fn requestClipboard(self: *Self, data: []const u8) error{ NotLinked, Busy, NoBuffer, TooLarge }!void {
+            if (self.t == null or !self.connected) return error.NotLinked;
+            if (self.clip_req == .pending) return error.Busy;
+            if (self.clip_buf == null) return error.NoBuffer;
+            if (data.len == 0 or data.len > packet.max_clip_bytes) return error.TooLarge;
+            self.clip_req = .pending;
+            self.clip_data = data;
+            self.clip_err = null;
+        }
+
+        fn finishClip(self: *Self, e: ?anyerror) void {
+            self.clip_req = if (e == null) .sent else .failed;
+            self.clip_err = e;
+            self.clip_data = &.{};
+        }
+
+        /// Data bytes per packet: the peer's MaxPacketSize (and our cap) minus the 0x18 header.
+        fn clipChunk(self: *const Self) u32 {
+            var m: u32 = self.timing.max_packet;
+            if (self.peer) |p| if (p.max_transfer >= packet.min_len) {
+                m = @min(m, p.max_transfer);
+            };
+            m = @min(m, @as(u32, @intCast(if (self.clip_buf) |b| b.len else packet.min_len)));
+            return (m - packet.data_offset) / 2 * 2; // whole UTF-16 code units
+        }
+
+        /// The data packets of the clipboard stream, after its header went out with a grant: the
+        /// stream is active, so they go out without SendCmd (`GlTransmitPacket` @0x189cb).
+        fn sendClipData(self: *Self, stream: u32) !void {
+            const t = self.t.?;
+            const chunk = self.clipChunk();
+            var pos: usize = 0;
+            var seq: u8 = 2;
+            while (pos < self.clip_data.len) {
+                const n = @min(chunk, self.clip_data.len - pos);
+                const rest = self.clip_data.len - pos - n;
+                const next: u32 = @intCast(@min(chunk, rest));
+                const p = packet.clipData(self.clip_buf.?, stream, seq, self.clip_data[pos..][0..n], next);
+                try t.transmitLong(p);
+                self.counters.packets_out += 1;
+                pos += n;
+                seq +%= 1;
+                if (seq == 0) seq = 1;
+            }
         }
 
         fn finishCross(self: *Self, e: ?anyerror) void {
@@ -777,6 +850,14 @@ pub fn Session(comptime Bus: type) type {
                 self.startTx(.ack, now);
                 return;
             }
+            if (self.clip_req == .pending) {
+                if (!self.connected) {
+                    self.finishClip(error.NotLinked);
+                } else {
+                    self.startTx(.clipboard, now);
+                    return;
+                }
+            }
             if (self.connected and self.orien_pending) {
                 self.orien_pending = false;
                 self.startTx(.chg_orien, now);
@@ -827,7 +908,7 @@ pub fn Session(comptime Bus: type) type {
         /// `GlTransmitPacket` step 2: SendCmd(0x10), then wait up to 4 s for GetState bit 7.
         fn startTx(self: *Self, kind: TxKind, now: u64) void {
             // While disconnected only 0xC1 and 0xC2 may be sent (@0x188c1).
-            if (!self.connected and (kind == .alive or kind == .mouse_cross or kind == .chg_orien or kind == .ack)) return;
+            if (!self.connected and (kind == .alive or kind == .mouse_cross or kind == .chg_orien or kind == .ack or kind == .clipboard)) return;
             self.tx = .{ .kind = kind, .deadline = now + self.timing.grant_timeout, .send_cmds = 0 };
             self.issueSendCmd(now);
         }
@@ -855,6 +936,7 @@ pub fn Session(comptime Bus: type) type {
             // A HID sequence still releasing keeps the stop open (aliveProc completes it later).
             if (tx.kind == .disconnect and self.stopping and self.hid_req != .pending) self.stop_done = true;
             if (tx.kind == .mouse_cross) self.finishCross(error.NoGrant);
+            if (tx.kind == .clipboard and self.clip_req == .pending) self.finishClip(error.NoGrant);
         }
 
         /// Grant arrived: type 0 with the packet (`GlTransmitPacket` @0x18aa5).
@@ -870,6 +952,7 @@ pub fn Session(comptime Bus: type) type {
                 .mouse_cross => packet.mouseCross(id, self.cross_x, self.cross_y),
                 .chg_orien => packet.chgOrien(id, self.arrangement, self.clipboard),
                 .ack => packet.ackEndOfStream(id, self.acks[0]),
+                .clipboard => packet.clipHeader(id, self.clip_data.len, @intCast(@min(self.clipChunk(), self.clip_data.len))),
             };
             t.transmitPacket(&pkt) catch |e| {
                 self.cmdError("transmit", e);
@@ -901,6 +984,18 @@ pub fn Session(comptime Bus: type) type {
                     self.finishCross(null);
                 },
                 .chg_orien => self.counters.orien_out += 1,
+                .clipboard => {
+                    self.counters.clip_out += 1;
+                    self.sendClipData(id) catch |e| {
+                        self.cmdError("transmit", e);
+                        self.finishClip(e);
+                        // Close the half-sent stream on the device (FlushCmdReq, as after a failed
+                        // transmit, @0x18bc1); the link stays.
+                        if (!self.lost) self.cmdFlush() catch {};
+                        return;
+                    };
+                    self.finishClip(null);
+                },
                 .ack => {
                     self.counters.acks_out += 1;
                     std.mem.copyForwards(u32, self.acks[0 .. self.n_acks - 1], self.acks[1..self.n_acks]);
@@ -1033,6 +1128,20 @@ pub fn Session(comptime Bus: type) type {
                     return true;
                 },
                 // `ReceiveDpChgOrien` @0x1709a: arrangement = mirror([0x10] - 1), clipboard = [0x11] bit 0.
+                // `ReceiveDpClipboard` @0x17844 + the stream's 0x88 packets.
+                .clipboard => {
+                    self.alive_time = now;
+                    const ch = packet.parseClipHeader(buf) orelse return false;
+                    self.counters.clip_in += 1;
+                    if (self.clip_sink) |s| s.begin(s.ctx, h.stream_id, ch.format, ch.total);
+                    return true;
+                },
+                .data => {
+                    self.alive_time = now;
+                    const d = packet.dataPayload(buf) orelse return false;
+                    if (self.clip_sink) |s| s.data(s.ctx, h.stream_id, d, h.last());
+                    return true;
+                },
                 .chg_orien => {
                     self.alive_time = now;
                     const o = packet.parseChgOrien(buf) orelse return false;

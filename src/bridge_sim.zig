@@ -30,6 +30,9 @@ const transport = @import("transport.zig");
 const session = @import("session.zig");
 const hidout = @import("hidout.zig");
 
+/// The longest packet the model carries (clipboard tests cap their packets at this).
+pub const long_max: usize = 0x2000;
+
 pub const inquiry_template = [_]u8{ 0x05, 0x80, 0x00, 0x21, 0x32, 0, 0, 0 } ++ "Virtual CD-ROM DEVICE   0000".* ++
     [_]u8{ 0x05, 0xe3, 0x06, 0x27 } ++ "GENE".* ++ [_]u8{ 0x00, 0x2a, 'H', 0x02, 0x4a, 0x02, 0x78, 0, 0, 0, 0 };
 
@@ -58,7 +61,7 @@ pub const Side = struct {
     residue: u32 = 0,
     /// Data-in staging. Sized for the reads the tests make (the model keeps 0x800 packets),
     /// not for 0x80000, so a `Bridge` stays small enough to live on a test stack.
-    in_data: [2 * packet.min_len]u8 = undefined,
+    in_data: [long_max]u8 = undefined,
     in_len: usize = 0,
     in_stall: bool = false,
     reenum_after_csw: bool = false,
@@ -67,6 +70,15 @@ pub const Side = struct {
     request: bool = false,
     granted: bool = false,
     inbox: [8]packet.Packet = undefined,
+    /// Per inbox entry: 0xFF = an 0x800 packet in `inbox`, else the `long` slot holding it.
+    inbox_kind: [8]u8 = [_]u8{0xFF} ** 8,
+    /// Packets longer than 0x800 (clipboard data), up to `long_max`.
+    long: [4][long_max]u8 = undefined,
+    long_len: [4]u32 = undefined,
+    long_next: usize = 0,
+    /// A granted stream packet with [0x04] != 0 and no last flag keeps the stream open: its
+    /// next packets go out without SendCmd and grant (`GlTransmitPacket` @0x189cb).
+    stream_open: bool = false,
     inbox_head: usize = 0,
     inbox_len: usize = 0,
     last_poll: ?u64 = null,
@@ -157,6 +169,7 @@ pub const Bridge = struct {
             s.request = false;
             s.granted = false;
             s.inbox_len = 0;
+            s.stream_open = false;
             s.delivered = false;
             s.last_poll = null;
             s.stage = .cbw;
@@ -210,11 +223,13 @@ pub const Bridge = struct {
             },
             0 => {
                 c.detail = out[0x0C];
-                if (!s.granted) {
+                if (!s.granted and !s.stream_open) {
                     s.status = .failed;
                 } else {
                     s.granted = false;
                     s.request = false;
+                    const nx = std.mem.readInt(u32, out[4..8], .little);
+                    s.stream_open = nx != 0 and out[0x0E] & packet.flag_last == 0;
                     // Long runs keep the latest 128 packet types.
                     if (s.n_sent == s.sent_types.len) {
                         std.mem.copyForwards(u8, s.sent_types[0 .. s.sent_types.len - 128], s.sent_types[128..]);
@@ -226,7 +241,17 @@ pub const Bridge = struct {
                     @memcpy(&s.last_sent, out[0..packet.min_len]);
                     const p = &self.sides[side ^ 1];
                     if (p.present and p.inbox_len < p.inbox.len) {
-                        @memcpy(&p.inbox[(p.inbox_head + p.inbox_len) % p.inbox.len], out[0..packet.min_len]);
+                        const slot = (p.inbox_head + p.inbox_len) % p.inbox.len;
+                        @memcpy(&p.inbox[slot], out[0..packet.min_len]);
+                        p.inbox_kind[slot] = 0xFF;
+                        if (out.len > packet.min_len) {
+                            if (out.len > long_max) @panic("bridge sim: packet longer than the model supports");
+                            const l = p.long_next;
+                            p.long_next = (p.long_next + 1) % p.long.len;
+                            @memcpy(p.long[l][0..out.len], out);
+                            p.long_len[l] = @intCast(out.len);
+                            p.inbox_kind[slot] = @intCast(l);
+                        }
                         p.inbox_len += 1;
                         s.delivered = true;
                     }
@@ -239,7 +264,9 @@ pub const Bridge = struct {
                     s.status = .failed;
                     s.in_stall = true;
                 } else {
-                    const pk = &s.inbox[s.inbox_head];
+                    const kind = s.inbox_kind[s.inbox_head];
+                    const pk: []const u8 = if (kind == 0xFF) &s.inbox[s.inbox_head] else s.long[kind][0..s.long_len[kind]];
+                    s.inbox_kind[s.inbox_head] = 0xFF;
                     s.inbox_head = (s.inbox_head + 1) % s.inbox.len;
                     s.inbox_len -= 1;
                     const n = @min(len, pk.len);
@@ -1481,4 +1508,109 @@ test "0x85 end-of-stream ack: a received packet with flags 3 is acknowledged wit
     s1.inbox_len += 1;
     h.runUntil(h.bridge.now + 300);
     try testing.expectEqual(@as(u64, 1), h.sess(1).counters.acks_out);
+}
+
+const ClipRecorder = struct {
+    begins: usize = 0,
+    format: u8 = 0,
+    total: u64 = 0,
+    stream: u32 = 0,
+    data: [0x10000]u8 = undefined,
+    len: usize = 0,
+    lasts: usize = 0,
+
+    fn sink(self: *ClipRecorder) session.ClipSink {
+        return .{ .ctx = self, .begin = begin, .data = dataFn };
+    }
+    fn cast(p: *anyopaque) *ClipRecorder {
+        return @ptrCast(@alignCast(p));
+    }
+    fn begin(p: *anyopaque, stream: u32, format: u8, total: u64) void {
+        const s = cast(p);
+        s.begins += 1;
+        s.format = format;
+        s.total = total;
+        s.stream = stream;
+        s.len = 0;
+    }
+    fn dataFn(p: *anyopaque, stream: u32, bytes: []const u8, last: bool) void {
+        const s = cast(p);
+        if (stream != s.stream) return;
+        @memcpy(s.data[s.len..][0..bytes.len], bytes);
+        s.len += bytes.len;
+        if (last) s.lasts += 1;
+    }
+};
+
+test "clipboard text: header with a grant, data packets in the open stream, the peer gets every byte and acks" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    const buf = try testing.allocator.alloc(u8, long_max);
+    defer testing.allocator.free(buf);
+    h.sess(0).clip_buf = buf;
+    h.sess(0).timing.max_packet = long_max; // several data packets
+    var rec = ClipRecorder{};
+    h.sess(1).clip_sink = rec.sink();
+    // Device open, peer silent: not linked.
+    h.hosts[1].running = false;
+    h.runUntil(1_000);
+    try testing.expect(h.sess(0).hasDevice());
+    try testing.expectError(error.NotLinked, h.sess(0).requestClipboard("a\x00\x00\x00"));
+    h.hosts[1].running = true;
+    try testing.expect(h.runFor(5_000, bothConnected));
+    // 0x4800 bytes of UTF-16: three packets of up to 0x2000 - 0x18.
+    var text: [0x4800]u8 = undefined;
+    for (&text, 0..) |*b, i| b.* = @truncate(i * 7 + 1);
+    text[text.len - 2] = 0;
+    text[text.len - 1] = 0;
+    try h.sess(0).requestClipboard(&text);
+    try testing.expectError(error.Busy, h.sess(0).requestClipboard(&text));
+    h.runUntil(h.bridge.now + 500);
+    try testing.expectEqual(session.RequestState.sent, h.sess(0).clip_req);
+    try testing.expectEqual(@as(usize, 1), rec.begins);
+    try testing.expectEqual(@as(u8, 7), rec.format);
+    try testing.expectEqual(@as(u64, text.len), rec.total);
+    try testing.expectEqual(@as(usize, 1), rec.lasts);
+    try testing.expectEqualSlices(u8, &text, rec.data[0..rec.len]);
+    // Header + 3 data packets, one grant (the SendCmd count did not grow per packet).
+    const sent = h.side(0).sent();
+    try testing.expectEqualSlices(u8, &.{ 0x41, 0x88, 0x88, 0x88 }, sent[sent.len - 4 ..]);
+    // The receiver acknowledged the end of the stream.
+    h.runUntil(h.bridge.now + 300);
+    try testing.expectEqual(@as(u64, 1), h.sess(1).counters.acks_out);
+    try testing.expect(bothConnected(h));
+}
+
+test "clipboard text: refused without a buffer, too large, or empty; a short text is one data packet" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    try testing.expect(h.runFor(5_000, bothConnected));
+    try testing.expectError(error.NoBuffer, h.sess(0).requestClipboard("a\x00\x00\x00"));
+    const buf = try testing.allocator.alloc(u8, long_max);
+    defer testing.allocator.free(buf);
+    h.sess(0).clip_buf = buf;
+    try testing.expectError(error.TooLarge, h.sess(0).requestClipboard(""));
+    var rec = ClipRecorder{};
+    h.sess(1).clip_sink = rec.sink();
+    try h.sess(0).requestClipboard("h\x00i\x00\x00\x00");
+    h.runUntil(h.bridge.now + 500);
+    try testing.expectEqualSlices(u8, "h\x00i\x00\x00\x00", rec.data[0..rec.len]);
+    const sent = h.side(0).sent();
+    try testing.expectEqualSlices(u8, &.{ 0x41, 0x88 }, sent[sent.len - 2 ..]);
+}
+
+test "clipboard text: packets never exceed the build buffer, whatever the peer allows" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    const buf = try testing.allocator.alloc(u8, long_max); // smaller than the peer's 0x80000
+    defer testing.allocator.free(buf);
+    h.sess(0).clip_buf = buf;
+    var rec = ClipRecorder{};
+    h.sess(1).clip_sink = rec.sink();
+    try testing.expect(h.runFor(5_000, bothConnected));
+    var text = [_]u8{0x42} ** 0x3000;
+    try h.sess(0).requestClipboard(&text);
+    h.runUntil(h.bridge.now + 500);
+    try testing.expectEqual(session.RequestState.sent, h.sess(0).clip_req);
+    try testing.expectEqualSlices(u8, &text, rec.data[0..rec.len]);
 }
