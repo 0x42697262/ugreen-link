@@ -668,3 +668,41 @@ test "I2: status shows keys or buttons still held on the other PC" {
     try printStatus(&w2, clear);
     try testing.expect(std.mem.indexOf(u8, w2.buffered(), "HID held") == null);
 }
+
+test "mouse without a daemon: status exit 3; enable / disable save MouseCrossing; hotkey in the config; usage errors" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmp.dir.realpath(".", &pb);
+    var sb: [std.fs.max_path_bytes]u8 = undefined;
+    var cb: [std.fs.max_path_bytes]u8 = undefined;
+    const g = Global{ .socket = try std.fmt.bufPrint(&sb, "{s}/none.sock", .{root}), .config_path = try std.fmt.bufPrint(&cb, "{s}/config.ini", .{root}) };
+    var ob: [4096]u8 = undefined;
+    var eb: [4096]u8 = undefined;
+    var o = std.Io.Writer.fixed(&ob);
+    var e = std.Io.Writer.fixed(&eb);
+    try testing.expectEqual(Exit.no_daemon, try run(testing.allocator, g, "mouse", &.{}, &o, &e));
+    try testing.expectEqual(Exit.no_daemon, try run(testing.allocator, g, "mouse", &.{"enable"}, &o, &e));
+    var fb: [1024]u8 = undefined;
+    try testing.expect(std.mem.indexOf(u8, try std.fs.cwd().readFile(g.config_path.?, &fb), "MouseCrossing=1") != null);
+    try testing.expect(std.mem.indexOf(u8, e.buffered(), "MouseCrossing=1 saved") != null);
+    try testing.expectEqual(Exit.no_daemon, try run(testing.allocator, g, "mouse", &.{"off"}, &o, &e));
+    try testing.expect(std.mem.indexOf(u8, try std.fs.cwd().readFile(g.config_path.?, &fb), "MouseCrossing=0") != null);
+    try testing.expectEqual(Exit.ok, try run(testing.allocator, g, "mouse", &.{ "hotkey", "rctrl+rshift" }, &o, &e));
+    try testing.expect(std.mem.indexOf(u8, try std.fs.cwd().readFile(g.config_path.?, &fb), "ReturnHotkey=rctrl+rshift") != null);
+    try testing.expectEqual(Exit.usage, try run(testing.allocator, g, "mouse", &.{ "hotkey", "A" }, &o, &e));
+    try testing.expectEqual(Exit.usage, try run(testing.allocator, g, "mouse", &.{"jump"}, &o, &e));
+    try testing.expectEqual(Exit.usage, try run(testing.allocator, g, "mouse", &.{ "enable", "x" }, &o, &e));
+}
+
+test "mouse status line, also in status" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(),
+        \\{"device":{"present":true},"mouse":{"state":"off","reason":"escaped","last_return":"hotkey","backend":"portal","edge":"right","counters":{"crossings":4}}}
+    , .{});
+    var buf: [4096]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try printStatus(&w, v);
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "mouse       : mouse crossing: off (edge: right, backend: portal, reason: escaped, last return: hotkey, crossings: 4)\n") != null);
+}
