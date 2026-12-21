@@ -56,6 +56,9 @@ pub const Settings = struct {
     km_key: ?protocol.KmKey = .L_SHIFT,
     /// `[ugreen-link] AllowExtendedKmKeys`.
     extended_km_keys: bool = false,
+    /// Mouse crossing is enabled: after every device open, send all keys and buttons up to the
+    /// other PC first (covers a daemon that died while a key was held there).
+    hid_all_up_on_open: bool = false,
 };
 
 /// `GlGetHbConnectionStatus` @0x16664.
@@ -93,6 +96,8 @@ pub const Counters = struct {
     km_keys: u64 = 0,
     switches: u64 = 0,
     device_opens: u64 = 0,
+    /// Reports sent from the mouse-crossing stream.
+    hid_stream: u64 = 0,
 };
 
 pub const Peer = struct {
@@ -156,6 +161,19 @@ pub const RequestState = enum { idle, pending, sent, failed };
 /// usleep(10000) @0x17df4 runs only after a release-all (@0x17dba); `ReceiveCtrlAltDel` sleeps
 /// 10 ms between its reports (@0x17c20). ugreen-link never piggybacks mouse or keyboard reports.
 pub const hid_gap_ms: u64 = 10;
+
+/// A stream of HID reports (mouse crossing): the session pulls one report per slot, after any
+/// batch request. The session owns the release guarantee: when the stream ends on its side (send
+/// error, device lost, stop) it calls `ended` and sends the releases for what the wire holds.
+pub const HidSource = struct {
+    ctx: *anyopaque,
+    /// The next report, or null when nothing waits.
+    next: *const fn (ctx: *anyopaque) ?protocol.HidReport,
+    /// Something waits (the session wakes for the next slot).
+    pending: *const fn (ctx: *anyopaque) bool,
+    /// The session stopped pulling (send error, device lost, stop). The owner ends the capture.
+    ended: *const fn (ctx: *anyopaque, why: anyerror) void,
+};
 
 pub fn Session(comptime Bus: type) type {
     return struct {
@@ -244,6 +262,8 @@ pub fn Session(comptime Bus: type) type {
         hid_aborting: bool = false,
         hid_abort_err: ?anyerror = null,
         hid_retried: bool = false,
+        /// Mouse crossing: reports pulled one per slot when no batch is pending.
+        stream: ?HidSource = null,
         stopping: bool = false,
         stop_done: bool = false,
 
@@ -285,6 +305,7 @@ pub fn Session(comptime Bus: type) type {
             self.resetLink();
             if (self.switch_req == .pending) self.finishSwitch(error.DeviceLost);
             if (self.km_req == .pending) self.finishKm(error.DeviceLost);
+            self.endStream(error.DeviceLost);
             if (self.hid_req == .pending) self.finishHid(error.DeviceLost);
             if (self.stopping) self.stop_done = true;
             self.push(.device_lost);
@@ -350,6 +371,7 @@ pub fn Session(comptime Bus: type) type {
         pub fn requestHid(self: *Self, reports: []const protocol.HidReport) error{ NoDevice, Busy, TooManyReports }!void {
             if (self.t == null or self.phase == .idle) return error.NoDevice;
             if (self.hid_req == .pending) return error.Busy;
+            if (self.stream != null) return error.Busy;
             if (reports.len > self.hid_queue.len) return error.TooManyReports;
             @memcpy(self.hid_queue[0..reports.len], reports);
             self.hid_len = reports.len;
@@ -389,7 +411,8 @@ pub fn Session(comptime Bus: type) type {
         /// IssueHidCmd does not wait for the transmit lock (@0x8e07): HID reports go out
         /// between polls even while a transmit request waits for its grant.
         fn sendHid(self: *Self, now: u64) void {
-            if (self.hid_req != .pending or now < self.hid_next_at) return;
+            if (now < self.hid_next_at) return;
+            if (self.hid_req != .pending) return self.sendStream(now);
             const r = self.hid_queue[self.hid_pos];
             self.t.?.sendHidReport(r) catch |e| {
                 self.cmdError("IssueHidCmd", e);
@@ -427,6 +450,70 @@ pub fn Session(comptime Bus: type) type {
             if (self.hid_pos == self.hid_len) self.finishHid(if (self.hid_aborting) self.hid_abort_err else null);
         }
 
+        /// Start pulling reports from `src` (mouse crossing).
+        pub fn attachStream(self: *Self, src: HidSource) error{ NoDevice, Busy }!void {
+            if (self.t == null or self.phase == .idle) return error.NoDevice;
+            if (self.stream != null) return error.Busy;
+            if (self.hid_req == .pending and !self.hid_aborting) return error.Busy;
+            self.stream = src;
+        }
+
+        /// Stop pulling (the capture ended) and release what the wire holds. `ended` is not
+        /// called: the owner asked for it.
+        pub fn detachStream(self: *Self, why: anyerror) void {
+            if (self.stream == null) return;
+            self.stream = null;
+            if (self.hid_held.any() and !(self.hid_req == .pending and self.hid_aborting)) self.abortHid(why);
+        }
+
+        /// End the stream from the session's side: tell the owner, then release.
+        fn endStream(self: *Self, why: anyerror) void {
+            const s = self.stream orelse return;
+            self.stream = null;
+            s.ended(s.ctx, why);
+            if (self.t != null and !self.lost and self.hid_held.any() and !(self.hid_req == .pending and self.hid_aborting)) self.abortHid(why);
+        }
+
+        fn sendStream(self: *Self, now: u64) void {
+            const s = self.stream orelse return;
+            const r = s.next(s.ctx) orelse return;
+            self.t.?.sendHidReport(r) catch |e| {
+                self.cmdError("IssueHidCmd", e);
+                if (!isRefusal(e)) {
+                    var maybe = self.hid_held;
+                    maybe.noteSent(r);
+                    self.hid_held.key = self.hid_held.key or maybe.key;
+                    self.hid_held.button = self.hid_held.button or maybe.button;
+                }
+                self.hid_next_at = now + hid_gap_ms;
+                // Device gone: `hid_held` survives; the releases go out after the reopen.
+                self.endStream(e);
+                return;
+            };
+            self.hid_held.noteSent(r);
+            self.counters.hid_stream += 1;
+            self.hid_next_at = now + hid_gap_ms;
+        }
+
+        /// Crossing is enabled: all keys and buttons up after a device open (unless a release
+        /// sequence is already queued).
+        fn queueAllUp(self: *Self) void {
+            if (!self.settings.hid_all_up_on_open or self.hid_req == .pending) return;
+            self.hid_queue[0] = protocol.HidHeld.key_release;
+            self.hid_queue[1] = protocol.HidHeld.button_release;
+            self.hid_len = 2;
+            self.hid_pos = 0;
+            self.hid_next_at = 0;
+            self.hid_req = .pending;
+            self.hid_err = null;
+            self.hid_aborting = true;
+            self.hid_abort_err = null;
+            self.hid_retried = false;
+            // Both count as held until they are out (the ledger may not know what the peer holds).
+            self.hid_held = .{ .key = true, .button = true };
+            self.log("hid: all keys and buttons up after the device open (mouse crossing is enabled)", .{});
+        }
+
         pub fn requestKmKey(self: *Self, key: protocol.KmKey, extended: bool) error{NoDevice}!void {
             if (self.t == null) return error.NoDevice;
             self.km_req = .pending;
@@ -452,6 +539,7 @@ pub fn Session(comptime Bus: type) type {
             self.stopping = true;
             // A HID sequence in progress ends with its releases before the stop completes.
             if (self.hid_req == .pending and !self.hid_aborting) self.abortHid(error.Canceled);
+            self.endStream(error.Canceled);
             if (self.t == null or !self.connected) {
                 // Nothing to tell the peer; a pending DpConnect attempt is abandoned.
                 self.tx = null;
@@ -503,6 +591,7 @@ pub fn Session(comptime Bus: type) type {
                     self.phase = .running;
                     self.next_poll = now + self.timing.poll_start_delay;
                     self.alive_time = now;
+                    self.queueAllUp();
                     // AliveProc runs right away (cap: SendCmd 3 ms after the Flush).
                     self.aliveProc(now);
                     return;
@@ -538,6 +627,9 @@ pub fn Session(comptime Bus: type) type {
                 w = @min(w, now + self.timing.connect_gap);
                 if (self.reinit_switch_at) |r| w = @min(w, r);
                 if (self.hid_req == .pending) w = @min(w, self.hid_next_at);
+                if (self.stream) |s| if (s.pending(s.ctx)) {
+                    w = @min(w, self.hid_next_at);
+                };
             }
             return @max(w, now);
         }
@@ -581,6 +673,7 @@ pub fn Session(comptime Bus: type) type {
                 self.reinit_switch_at = now + self.timing.reinit_switch_delay;
                 // A press that went out before the device was lost: release it first.
                 if (self.hid_held.any() and !(self.hid_req == .pending and self.hid_aborting)) self.abortHid(error.DeviceLost);
+                self.queueAllUp();
             }
         }
 

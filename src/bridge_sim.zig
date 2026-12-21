@@ -28,6 +28,7 @@ const protocol = @import("protocol.zig");
 const packet = @import("packet.zig");
 const transport = @import("transport.zig");
 const session = @import("session.zig");
+const hidout = @import("hidout.zig");
 
 pub const inquiry_template = [_]u8{ 0x05, 0x80, 0x00, 0x21, 0x32, 0, 0, 0 } ++ "Virtual CD-ROM DEVICE   0000".* ++
     [_]u8{ 0x05, 0xe3, 0x06, 0x27 } ++ "GENE".* ++ [_]u8{ 0x00, 0x2a, 'H', 0x02, 0x4a, 0x02, 0x78, 0, 0, 0, 0 };
@@ -1157,4 +1158,193 @@ test "hid G6: when the key release is given up, the button release is still atte
     try testing.expect(!h.sess(0).hid_held.button);
     try testing.expectEqual(session.RequestState.failed, h.sess(0).hid_req);
     try testing.expectEqual(@as(?anyerror, error.Timeout), h.sess(0).hid_err);
+}
+
+/// A mouse-crossing stream for the session tests: an `HidOut` plus a record of `ended`.
+const TestStream = struct {
+    out: hidout.HidOut = .{},
+    ended_with: ?anyerror = null,
+    n_ended: usize = 0,
+
+    fn src(self: *TestStream) session.HidSource {
+        return .{ .ctx = self, .next = next, .pending = pending, .ended = ended };
+    }
+    fn cast(ctx: *anyopaque) *TestStream {
+        return @ptrCast(@alignCast(ctx));
+    }
+    fn next(ctx: *anyopaque) ?protocol.HidReport {
+        return cast(ctx).out.next();
+    }
+    fn pending(ctx: *anyopaque) bool {
+        return cast(ctx).out.pending();
+    }
+    fn ended(ctx: *anyopaque, why: anyerror) void {
+        const self = cast(ctx);
+        self.ended_with = why;
+        self.n_ended += 1;
+    }
+};
+
+fn typeTwoTimes(s: *const Side, out: []u64) []u64 {
+    var n: usize = 0;
+    for (s.commands()) |c| if (c.op == 2) {
+        out[n] = c.t;
+        n += 1;
+    };
+    return out[0..n];
+}
+
+test "hid stream: reports are pulled one per slot, 10 ms apart, after a batch; a batch is busy meanwhile" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    h.hosts[1].running = false; // ForceConnected
+    h.runUntil(1_000);
+    var ts = TestStream{};
+    try h.sess(0).attachStream(ts.src());
+    try testing.expectError(error.Busy, h.sess(0).attachStream(ts.src()));
+    try testing.expectError(error.Busy, h.sess(0).requestHid(&.{protocol.keyReport(0, 0)}));
+    ts.out.motion(300, 0);
+    ts.out.keyEvent(30, true);
+    ts.out.keyEvent(30, false);
+    // The session wakes for the next slot by itself.
+    try testing.expect(h.sess(0).step(h.bridge.now) <= h.bridge.now + session.hid_gap_ms);
+    h.runUntil(h.bridge.now + 100);
+    const s = h.side(0);
+    try testing.expectEqual(@as(usize, 5), s.n_hid);
+    // The key goes out after the motion that came before it.
+    try testing.expectEqualSlices(u8, &.{ 1, 0, 0, 127, 0, 0, 0, 0 }, &s.hid_reports[0]);
+    try testing.expectEqualSlices(u8, &.{ 1, 0, 0, 46, 0, 0, 0, 0 }, &s.hid_reports[2]);
+    try testing.expectEqualSlices(u8, &.{ 2, 0, 4, 0, 0, 0, 0, 0 }, &s.hid_reports[3]);
+    try testing.expectEqualSlices(u8, &.{ 2, 0, 0, 0, 0, 0, 0, 0 }, &s.hid_reports[4]);
+    var tb: [64]u64 = undefined;
+    const t = typeTwoTimes(s, &tb);
+    for (t[1..], t[0 .. t.len - 1]) |b, a| try testing.expect(b - a >= session.hid_gap_ms);
+    try testing.expectEqual(@as(u64, 5), h.sess(0).counters.hid_stream);
+    try testing.expect(!h.sess(0).hid_held.any());
+    try testing.expectEqual(@as(usize, 0), ts.n_ended);
+}
+
+test "hid stream: detaching with a key and a button held sends both releases" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    h.hosts[1].running = false;
+    h.runUntil(1_000);
+    var ts = TestStream{};
+    try h.sess(0).attachStream(ts.src());
+    ts.out.keyEvent(30, true);
+    ts.out.buttonEvent(0x110, true);
+    h.runUntil(h.bridge.now + 50);
+    const s = h.side(0);
+    try testing.expectEqual(@as(usize, 2), s.n_hid);
+    h.sess(0).detachStream(error.Canceled);
+    try testing.expectEqual(@as(usize, 0), ts.n_ended); // the owner asked: no callback
+    h.runUntil(h.bridge.now + 50);
+    try testing.expectEqual(@as(usize, 4), s.n_hid);
+    try testing.expectEqualSlices(u8, &.{ 2, 0, 0, 0, 0, 0, 0, 0 }, &s.hid_reports[2]);
+    try testing.expectEqualSlices(u8, &.{ 1, 0, 0, 0, 0, 0, 0, 0 }, &s.hid_reports[3]);
+    try testing.expect(!h.sess(0).hid_held.any());
+    // Nothing held: a detach sends nothing.
+    try h.sess(0).attachStream(ts.src());
+    h.sess(0).detachStream(error.Canceled);
+    h.runUntil(h.bridge.now + 50);
+    try testing.expectEqual(@as(usize, 4), s.n_hid);
+}
+
+test "hid stream: a send error ends the stream and releases what the wire may hold" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    h.hosts[1].running = false;
+    h.runUntil(1_000);
+    var ts = TestStream{};
+    try h.sess(0).attachStream(ts.src());
+    ts.out.buttonEvent(0x110, true);
+    ts.out.motion(10, 0);
+    const s = h.side(0);
+    while (s.n_hid == 0) h.runUntil(h.bridge.now + 1);
+    s.fail_hid = 1; // the drag motion fails
+    h.runUntil(h.bridge.now + 100);
+    try testing.expectEqual(@as(usize, 1), ts.n_ended);
+    try testing.expectEqual(@as(?anyerror, error.Timeout), ts.ended_with);
+    try testing.expect(h.sess(0).stream == null);
+    try testing.expectEqualSlices(u8, &.{ 1, 0, 0, 0, 0, 0, 0, 0 }, &lastHid(s));
+    try testing.expect(!h.sess(0).hid_held.any());
+}
+
+test "hid stream: device lost ends the stream; the release goes out first after the reopen" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    h.hosts[1].running = false;
+    h.runUntil(1_000);
+    var ts = TestStream{};
+    try h.sess(0).attachStream(ts.src());
+    ts.out.keyEvent(30, true);
+    const s = h.side(0);
+    while (s.n_hid == 0) h.runUntil(h.bridge.now + 1);
+    h.bridge.reenumerate();
+    h.runUntil(h.bridge.now + 100);
+    try testing.expectEqual(@as(?anyerror, error.DeviceLost), ts.ended_with);
+    try testing.expect(h.sess(0).stream == null);
+    try testing.expect(h.sess(0).hid_held.key);
+    h.runUntil(h.bridge.now + 3_000);
+    try testing.expectEqualSlices(u8, &.{ 2, 0, 0, 0, 0, 0, 0, 0 }, &lastHid(s));
+    try testing.expect(!h.sess(0).hid_held.any());
+}
+
+test "hid stream: a stop ends the stream and is not done before the release" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    h.hosts[1].running = false;
+    h.runUntil(1_000);
+    var ts = TestStream{};
+    try h.sess(0).attachStream(ts.src());
+    ts.out.keyEvent(30, true);
+    const s = h.side(0);
+    while (s.n_hid == 0) h.runUntil(h.bridge.now + 1);
+    h.sess(0).beginStop();
+    try testing.expectEqual(@as(?anyerror, error.Canceled), ts.ended_with);
+    try testing.expect(!h.sess(0).stop_done);
+    h.runUntil(h.bridge.now + 50);
+    try testing.expect(h.sess(0).stop_done);
+    try testing.expectEqualSlices(u8, &.{ 2, 0, 0, 0, 0, 0, 0, 0 }, &lastHid(s));
+}
+
+test "hid stream: with crossing enabled, every device open starts with all keys and buttons up" {
+    const h = try Harness.create(testing.allocator, .{ .{ .hid_all_up_on_open = true }, .{} });
+    defer h.destroy();
+    h.hosts[1].running = false;
+    h.runUntil(1_000);
+    const s = h.side(0);
+    try testing.expectEqual(@as(usize, 2), s.n_hid);
+    try testing.expectEqualSlices(u8, &.{ 2, 0, 0, 0, 0, 0, 0, 0 }, &s.hid_reports[0]);
+    try testing.expectEqualSlices(u8, &.{ 1, 0, 0, 0, 0, 0, 0, 0 }, &s.hid_reports[1]);
+    try testing.expect(!h.sess(0).hid_held.any());
+    // Again after a re-enumeration.
+    h.bridge.reenumerate();
+    h.runUntil(h.bridge.now + 3_000);
+    try testing.expect(h.sess(0).hasDevice());
+    try testing.expectEqual(@as(usize, 4), s.n_hid);
+    try testing.expectEqualSlices(u8, &.{ 1, 0, 0, 0, 0, 0, 0, 0 }, &lastHid(s));
+    // Crossing off: nothing is sent on open.
+    const h2 = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h2.destroy();
+    h2.hosts[1].running = false;
+    h2.runUntil(1_000);
+    try testing.expect(h2.sess(0).hasDevice());
+    try testing.expectEqual(@as(usize, 0), h2.side(0).n_hid);
+}
+
+test "hid stream: the press itself fails: it may have reached the other PC, so the release still goes out" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    h.hosts[1].running = false;
+    h.runUntil(1_000);
+    const s = h.side(0);
+    var ts = TestStream{};
+    try h.sess(0).attachStream(ts.src());
+    s.fail_hid = 1;
+    ts.out.keyEvent(30, true);
+    h.runUntil(h.bridge.now + 100);
+    try testing.expectEqual(@as(usize, 1), ts.n_ended);
+    try testing.expectEqual(@as(usize, 1), s.n_hid);
+    try testing.expectEqualSlices(u8, &.{ 2, 0, 0, 0, 0, 0, 0, 0 }, &lastHid(s));
 }
