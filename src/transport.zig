@@ -1,0 +1,526 @@
+//! Bulk-Only Transport state machine over an abstract bus, plus the usbfs-backed `Device`.
+//!
+//! Every command goes through `protocol.checkAllowed` right before its CBW is written; there is
+//! no other path to the wire. Error handling follows the BOT spec (section 6.7):
+//!   - data-phase STALL           -> clear halt on that endpoint, then read the CSW
+//!   - CSW STALL                  -> clear halt on bulk-in, read the CSW once more
+//!   - phase error / bad CSW / CBW failure / timeout -> Reset Recovery
+//!     (Bulk-Only Mass Storage Reset + clear halt on bulk-in and bulk-out)
+//! The device stalls bulk-in after a short INQUIRY data phase (55 of 72 bytes, seen in the
+//! real-app capture); that path returns the 55 bytes and the CSW normally.
+
+const std = @import("std");
+const posix = std.posix;
+const protocol = @import("protocol.zig");
+const bot = @import("bot.zig");
+const usbfs = @import("usbfs.zig");
+const device = @import("device.zig");
+
+pub const Error = usbfs.Error || protocol.AllowError || protocol.EncodeError || error{
+    /// A data buffer is missing or too small for the command.
+    BufferTooSmall,
+    /// The CBW could not be written in full (stall or short write).
+    CbwFailed,
+    /// CSW missing, malformed, stalled twice, or with the wrong tag.
+    InvalidCsw,
+    /// CSW status 1. No REQUEST SENSE follows: it is not in the app's command set.
+    CommandFailed,
+    /// CSW status 2.
+    PhaseError,
+};
+
+pub const Completion = struct {
+    /// Bytes received in the data-in phase.
+    actual_in: usize,
+    /// dCSWDataResidue.
+    residue: u32,
+};
+
+pub const Io = struct {
+    /// Data-out payload for commands whose payload is not fixed by the protocol
+    /// (transmit_packet, hid_cmd).
+    out: ?[]const u8 = null,
+    /// Data-in buffer; must hold the command's transfer length.
+    in: ?[]u8 = null,
+};
+
+/// Bulk-Only state machine. `Bus` provides:
+///   fn bulk(*Bus, ep: u8, buf: []u8, timeout_ms: u32) usbfs.Error!usbfs.BulkResult
+///   fn clearHalt(*Bus, ep: u8) usbfs.Error!void
+///   fn massStorageReset(*Bus, iface: u8) usbfs.Error!void
+pub fn Transport(comptime Bus: type) type {
+    return struct {
+        const Self = @This();
+
+        bus: Bus,
+        interface: u8,
+        ep_in: u8,
+        ep_out: u8,
+        tag: u32 = 0,
+
+        pub fn execute(self: *Self, cmd: protocol.Command, io: Io) Error!Completion {
+            const req = try protocol.encode(cmd);
+            return self.run(&req, io);
+        }
+
+        /// Send an encoded request. The allowlist check here is the last gate before the wire.
+        pub fn run(self: *Self, req: *const protocol.Request, io: Io) Error!Completion {
+            const out: ?[]const u8 = if (req.direction == .out)
+                (req.fixedOut() orelse io.out orelse return error.BufferTooSmall)
+            else
+                null;
+            try protocol.checkAllowed(req.cdb(), req.direction, req.data_len, out);
+
+            var in_buf: []u8 = &.{};
+            if (req.direction == .in) {
+                const b = io.in orelse return error.BufferTooSmall;
+                if (b.len < req.data_len) return error.BufferTooSmall;
+                in_buf = b[0..req.data_len];
+            }
+
+            self.tag +%= 1;
+            const tag = self.tag;
+            const t = req.timeout_ms;
+            var cbw = bot.encodeCbw(.{
+                .tag = tag,
+                .data_len = req.data_len,
+                .direction = switch (req.direction) {
+                    .none => .none,
+                    .in => .in,
+                    .out => .out,
+                },
+                .cb = req.cdb(),
+            }) catch return error.CbwFailed;
+
+            // Command phase.
+            const c = self.bus.bulk(self.ep_out, &cbw, t) catch |e| return self.recoverAfter(e);
+            if (c.stalled or c.actual != bot.cbw_len) {
+                try self.resetRecovery();
+                return error.CbwFailed;
+            }
+
+            // Data phase.
+            var actual_in: usize = 0;
+            switch (req.direction) {
+                .none => {},
+                .in => {
+                    const d = self.bus.bulk(self.ep_in, in_buf, t) catch |e| return self.recoverAfter(e);
+                    actual_in = d.actual;
+                    if (d.stalled) try self.bus.clearHalt(self.ep_in);
+                },
+                .out => {
+                    // usbfs only reads an OUT buffer; the cast does not lead to a write.
+                    const d = self.bus.bulk(self.ep_out, @constCast(out.?), t) catch |e| return self.recoverAfter(e);
+                    if (d.stalled) try self.bus.clearHalt(self.ep_out);
+                },
+            }
+
+            // Status phase.
+            const csw = try self.readCsw(t);
+            if (csw.tag != tag) {
+                try self.resetRecovery();
+                return error.InvalidCsw;
+            }
+            switch (csw.status) {
+                .passed => return .{ .actual_in = actual_in, .residue = csw.residue },
+                .failed => return error.CommandFailed,
+                .phase_error => {
+                    try self.resetRecovery();
+                    return error.PhaseError;
+                },
+            }
+        }
+
+        fn readCsw(self: *Self, t: u32) Error!bot.Csw {
+            var buf: [bot.csw_len]u8 = undefined;
+            var attempt: usize = 0;
+            while (attempt < 2) : (attempt += 1) {
+                const r = self.bus.bulk(self.ep_in, &buf, t) catch |e| return self.recoverAfter(e);
+                if (r.stalled) {
+                    try self.bus.clearHalt(self.ep_in);
+                    continue;
+                }
+                if (r.actual != bot.csw_len) break;
+                return bot.decodeCsw(&buf) catch break;
+            }
+            try self.resetRecovery();
+            return error.InvalidCsw;
+        }
+
+        /// Timeouts and bus errors leave the device in an unknown phase: reset it, then report
+        /// the original error. A lost device is reported as is.
+        fn recoverAfter(self: *Self, e: usbfs.Error) Error {
+            switch (e) {
+                error.DeviceLost, error.PermissionDenied, error.Busy => return e,
+                else => {
+                    self.resetRecovery() catch |re| if (re == error.DeviceLost) return re;
+                    return e;
+                },
+            }
+        }
+
+        pub fn resetRecovery(self: *Self) usbfs.Error!void {
+            try self.bus.massStorageReset(self.interface);
+            try self.bus.clearHalt(self.ep_in);
+            try self.bus.clearHalt(self.ep_out);
+        }
+
+        // ---- Commands -------------------------------------------------------------------
+
+        pub const Inquiry = struct {
+            buf: [protocol.vendor_inquiry_len]u8,
+            len: usize,
+            residue: u32,
+
+            pub fn data(self: *const Inquiry) []const u8 {
+                return self.buf[0..self.len];
+            }
+            pub fn info(self: *const Inquiry) protocol.InquiryInfo {
+                return protocol.parseInquiry(self.data());
+            }
+        };
+
+        pub fn inquiry(self: *Self) Error!Inquiry {
+            var r = Inquiry{ .buf = [_]u8{0} ** protocol.vendor_inquiry_len, .len = 0, .residue = 0 };
+            const c = try self.execute(.vendor_inquiry, .{ .in = &r.buf });
+            r.len = c.actual_in;
+            r.residue = c.residue;
+            return r;
+        }
+
+        pub fn getState(self: *Self) Error!protocol.State {
+            var b = [_]u8{0};
+            const c = try self.execute(.get_state, .{ .in = &b });
+            if (c.actual_in != 1) return error.InvalidCsw;
+            return .{ .raw = b[0] };
+        }
+
+        pub fn flushCmdReq(self: *Self) Error!void {
+            _ = try self.execute(.flush_cmd_req, .{});
+        }
+
+        pub fn switchUfp(self: *Self, arg: protocol.SwitchUfpArg) Error!void {
+            _ = try self.execute(.{ .switch_ufp = arg }, .{});
+        }
+
+        pub fn setKmKey(self: *Self, key: protocol.KmKey) Error!void {
+            _ = try self.execute(.{ .switch_km_key = key }, .{});
+        }
+    };
+}
+
+// ---------------------------------------------------------------------------------------------
+// usbfs-backed device
+// ---------------------------------------------------------------------------------------------
+
+pub const UsbfsBus = struct {
+    fd: posix.fd_t,
+
+    pub fn bulk(self: *UsbfsBus, ep: u8, buf: []u8, timeout_ms: u32) usbfs.Error!usbfs.BulkResult {
+        return usbfs.bulk(self.fd, ep, buf, timeout_ms);
+    }
+    pub fn clearHalt(self: *UsbfsBus, ep: u8) usbfs.Error!void {
+        return usbfs.clearHalt(self.fd, ep);
+    }
+    pub fn massStorageReset(self: *UsbfsBus, iface: u8) usbfs.Error!void {
+        // Class request, interface recipient: bmRequestType 0x21, bRequest 0xFF, no data.
+        _ = try usbfs.control(self.fd, .{
+            .request_type = 0x21,
+            .request = bot.request_mass_storage_reset,
+            .index = iface,
+        }, &.{}, 5000);
+    }
+};
+
+pub const OpenError = device.FindError || device.DescriptorError || usbfs.Error || error{
+    /// Another process (another ugreen-link, or anything using usbfs) owns interface 0.
+    InterfaceBusy,
+    OpenFailed,
+};
+
+pub const Device = struct {
+    transport: Transport(UsbfsBus),
+    location: device.Location,
+    endpoints: device.StorageEndpoints,
+    /// The kernel driver that was bound to interface 0 before we took it ("usb-storage").
+    detached_driver_buf: [usbfs.max_driver_name + 1]u8 = undefined,
+    detached_driver_len: usize = 0,
+
+    const iface = device.storage_interface;
+
+    pub fn detachedDriver(self: *const Device) ?[]const u8 {
+        if (self.detached_driver_len == 0) return null;
+        return self.detached_driver_buf[0..self.detached_driver_len];
+    }
+
+    /// Find 05e3:0627 by sysfs, open its usbfs node, read its descriptors, unbind the kernel
+    /// driver from interface 0 only, and claim interface 0. Interface 1 (HID) is never touched.
+    pub fn open() OpenError!Device {
+        const loc = try device.find(device.vendor_id, device.product_id);
+        var pbuf: [32]u8 = undefined;
+        const path = loc.devPath(&pbuf) catch return error.OpenFailed;
+        const fd = posix.openZ(path, .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0) catch |e| return switch (e) {
+            error.AccessDenied, error.PermissionDenied => error.PermissionDenied,
+            // The node vanished between the sysfs walk and open(): re-enumeration.
+            error.FileNotFound, error.NoDevice => error.DeviceLost,
+            else => error.OpenFailed,
+        };
+        errdefer posix.close(fd);
+
+        // usbfs read() returns the device descriptor plus all configuration descriptors.
+        var blob: [4096]u8 = undefined;
+        var n: usize = 0;
+        while (n < blob.len) {
+            const rc = std.os.linux.read(fd, blob[n..].ptr, blob.len - n);
+            switch (std.os.linux.E.init(rc)) {
+                .SUCCESS => {},
+                .INTR => continue,
+                .NODEV => return error.DeviceLost,
+                else => return error.OpenFailed,
+            }
+            if (rc == 0) break;
+            n += rc;
+        }
+        const eps = try device.parseStorageEndpoints(blob[0..n], device.vendor_id, device.product_id, loc.configuration, iface);
+
+        var dev = Device{
+            .transport = .{ .bus = .{ .fd = fd }, .interface = iface, .ep_in = eps.bulk_in, .ep_out = eps.bulk_out },
+            .location = loc,
+            .endpoints = eps,
+        };
+
+        var gd: usbfs.GetDriver = undefined;
+        if (try usbfs.getDriver(fd, iface, &gd)) |name| {
+            if (std.mem.eql(u8, name, "usbfs")) return error.InterfaceBusy;
+            if (try usbfs.disconnectDriver(fd, iface)) {
+                @memcpy(dev.detached_driver_buf[0..name.len], name);
+                dev.detached_driver_len = name.len;
+            }
+        }
+        errdefer if (dev.detached_driver_len != 0) usbfs.connectDriver(fd, iface) catch {};
+
+        usbfs.claimInterface(fd, iface) catch |e| return switch (e) {
+            error.Busy => error.InterfaceBusy,
+            else => e,
+        };
+        return dev;
+    }
+
+    /// Release interface 0 and give it back to the kernel driver we detached (usb-storage).
+    /// Returns the re-attach error, if any; the fd is closed either way. A lost device is not
+    /// an error: the re-enumerated device gets its drivers from the kernel anyway.
+    pub fn close(self: *Device) usbfs.Error!void {
+        const fd = self.transport.bus.fd;
+        defer posix.close(fd);
+        usbfs.releaseInterface(fd, iface) catch {};
+        if (self.detached_driver_len != 0) {
+            usbfs.connectDriver(fd, iface) catch |e| if (e != error.DeviceLost) return e;
+        }
+    }
+};
+
+// ---------------------------------------------------------------------------------------------
+// Tests: scripted fake bus
+// ---------------------------------------------------------------------------------------------
+
+const testing = std.testing;
+
+const FakeBus = struct {
+    const Step = union(enum) {
+        /// Expect an OUT transfer; reply with this result.
+        out: struct { stall: bool = false, short: bool = false },
+        /// Expect an IN transfer; fill `data`, optionally stall after it.
+        in: struct { data: []const u8, stall: bool = false },
+        /// Expect an IN transfer for the CSW; reply with a CSW for the last CBW's tag (+ offset).
+        csw: struct { status: bot.Status = .passed, residue: u32 = 0, tag_offset: u32 = 0, stall: bool = false },
+        /// Expect a transfer that fails with this error.
+        fail: usbfs.Error,
+    };
+
+    script: []const Step,
+    pos: usize = 0,
+    last_tag: u32 = 0,
+    cbws: [8][bot.cbw_len]u8 = undefined,
+    n_cbw: usize = 0,
+    out_payloads: [8][16]u8 = undefined,
+    out_lens: [8]usize = undefined,
+    n_out: usize = 0,
+    halts: [8]u8 = undefined,
+    n_halt: usize = 0,
+    resets: usize = 0,
+
+    fn next(self: *FakeBus) Step {
+        if (self.pos >= self.script.len) @panic("fake bus: script exhausted");
+        defer self.pos += 1;
+        return self.script[self.pos];
+    }
+
+    pub fn bulk(self: *FakeBus, ep: u8, buf: []u8, _: u32) usbfs.Error!usbfs.BulkResult {
+        const s = self.next();
+        switch (s) {
+            .fail => |e| return e,
+            .out => |o| {
+                if (ep & 0x80 != 0) @panic("fake bus: expected OUT");
+                if (buf.len == bot.cbw_len and std.mem.eql(u8, buf[0..4], "USBC")) {
+                    self.cbws[self.n_cbw] = buf[0..bot.cbw_len].*;
+                    self.n_cbw += 1;
+                    self.last_tag = std.mem.readInt(u32, buf[4..8], .little);
+                } else {
+                    const n = @min(buf.len, 16);
+                    @memcpy(self.out_payloads[self.n_out][0..n], buf[0..n]);
+                    self.out_lens[self.n_out] = buf.len;
+                    self.n_out += 1;
+                }
+                return .{ .actual = if (o.short) buf.len - 1 else if (o.stall) 0 else buf.len, .stalled = o.stall };
+            },
+            .in => |i| {
+                if (ep & 0x80 == 0) @panic("fake bus: expected IN");
+                const n = @min(buf.len, i.data.len);
+                @memcpy(buf[0..n], i.data[0..n]);
+                return .{ .actual = n, .stalled = i.stall };
+            },
+            .csw => |c| {
+                if (ep & 0x80 == 0) @panic("fake bus: expected IN");
+                if (c.stall) return .{ .actual = 0, .stalled = true };
+                const b = bot.encodeCsw(.{ .tag = self.last_tag +% c.tag_offset, .residue = c.residue, .status = c.status });
+                @memcpy(buf[0..bot.csw_len], &b);
+                return .{ .actual = bot.csw_len, .stalled = false };
+            },
+        }
+    }
+    pub fn clearHalt(self: *FakeBus, ep: u8) usbfs.Error!void {
+        self.halts[self.n_halt] = ep;
+        self.n_halt += 1;
+    }
+    pub fn massStorageReset(self: *FakeBus, iface: u8) usbfs.Error!void {
+        if (iface != 0) @panic("fake bus: reset on the wrong interface");
+        self.resets += 1;
+    }
+};
+
+fn fake(script: []const FakeBus.Step) Transport(FakeBus) {
+    return .{ .bus = .{ .script = script }, .interface = 0, .ep_in = 0x81, .ep_out = 0x02 };
+}
+
+const inquiry_55 = [_]u8{ 0x05, 0x80, 0x00, 0x21, 0x32, 0, 0, 0 } ++ "Virtual CD-ROM DEVICE   0000".* ++
+    [_]u8{ 0x05, 0xe3, 0x06, 0x27 } ++ "GENE".* ++ [_]u8{ 0x00, 0x2a, 'H', 0x02, 0x4a, 0x02, 0x78, 0, 0, 0, 0 };
+
+test "INQUIRY: short data + bulk-in stall, as in the capture" {
+    comptime std.debug.assert(inquiry_55.len == 55);
+    var t = fake(&.{ .{ .out = .{} }, .{ .in = .{ .data = &inquiry_55, .stall = true } }, .{ .csw = .{ .residue = 17 } } });
+    const r = try t.inquiry();
+    try testing.expectEqual(@as(usize, 55), r.len);
+    try testing.expectEqual(@as(u32, 17), r.residue);
+    try testing.expectEqual(protocol.Role.master, r.info().role.?);
+    try testing.expectEqualSlices(u8, &.{0x81}, t.bus.halts[0..t.bus.n_halt]);
+    try testing.expectEqual(@as(usize, 0), t.bus.resets);
+    // CBW as the app sent it (CB length 6, data-in 72).
+    const cbw = t.bus.cbws[0];
+    try testing.expectEqual(@as(u8, 0x80), cbw[12]);
+    try testing.expectEqual(@as(u8, 6), cbw[14]);
+    try testing.expectEqualSlices(u8, &protocol.vendor_inquiry_cdb, cbw[15..21]);
+}
+
+test "GetState, Flush, SwitchUFP, KmKey round trips" {
+    var t = fake(&.{
+        .{ .out = .{} }, .{ .in = .{ .data = &.{0x90} } }, .{ .csw = .{} }, // GetState
+        .{ .out = .{} }, .{ .csw = .{} }, // Flush
+        .{ .out = .{} }, .{ .csw = .{} }, // SwitchUFP 0x80
+        .{ .out = .{} }, .{ .out = .{} }, .{ .csw = .{} }, // KmKey
+    });
+    const s = try t.getState();
+    try testing.expect(s.grantSend() and s.peerData());
+    try t.flushCmdReq();
+    try t.switchUfp(.invoke);
+    try t.setKmKey(.R_ALT);
+    try testing.expectEqual(@as(usize, 4), t.bus.n_cbw);
+    try testing.expectEqualSlices(u8, &.{ 0xF2, 0x87, 0x07, 0x80 }, t.bus.cbws[2][15..19]);
+    try testing.expectEqual(@as(usize, 1), t.bus.n_out);
+    try testing.expectEqual(@as(usize, 11), t.bus.out_lens[0]);
+    try testing.expectEqual(@as(u8, 0x40), t.bus.out_payloads[0][0]);
+    // Tags increase per command.
+    try testing.expectEqual(@as(u32, 4), std.mem.readInt(u32, t.bus.cbws[3][4..8], .little));
+}
+
+test "disallowed commands never reach the bus" {
+    var t = fake(&.{});
+    var req = try protocol.encode(.{ .switch_ufp = .invoke });
+    req.cdb_buf[3] = 0x02; // port number the app never sends
+    req.cdb_buf[1] = protocol.checksum(&req.cdb_buf);
+    try testing.expectError(error.ArgumentNotAllowed, t.run(&req, .{}));
+    req.cdb_buf[2] = 0x0a;
+    req.cdb_buf[1] = protocol.checksum(&req.cdb_buf);
+    try testing.expectError(error.UnknownCommandType, t.run(&req, .{}));
+    var raw = try protocol.encode(.get_state);
+    raw.cdb_buf[1] +%= 1; // broken checksum
+    var b = [_]u8{0};
+    try testing.expectError(error.BadChecksum, t.run(&raw, .{ .in = &b }));
+    try testing.expectEqual(@as(usize, 0), t.bus.pos);
+}
+
+test "CSW stall: clear halt and retry once" {
+    var t = fake(&.{ .{ .out = .{} }, .{ .csw = .{ .stall = true } }, .{ .csw = .{} } });
+    try t.flushCmdReq();
+    try testing.expectEqualSlices(u8, &.{0x81}, t.bus.halts[0..t.bus.n_halt]);
+    try testing.expectEqual(@as(usize, 0), t.bus.resets);
+}
+
+test "CSW stalled twice: reset recovery" {
+    var t = fake(&.{ .{ .out = .{} }, .{ .csw = .{ .stall = true } }, .{ .csw = .{ .stall = true } } });
+    try testing.expectError(error.InvalidCsw, t.flushCmdReq());
+    try testing.expectEqual(@as(usize, 1), t.bus.resets);
+    try testing.expectEqualSlices(u8, &.{ 0x81, 0x81, 0x81, 0x02 }, t.bus.halts[0..t.bus.n_halt]);
+}
+
+test "phase error: reset recovery" {
+    var t = fake(&.{ .{ .out = .{} }, .{ .csw = .{ .status = .phase_error } } });
+    try testing.expectError(error.PhaseError, t.switchUfp(.init));
+    try testing.expectEqual(@as(usize, 1), t.bus.resets);
+    try testing.expectEqualSlices(u8, &.{ 0x81, 0x02 }, t.bus.halts[0..t.bus.n_halt]);
+}
+
+test "command failed: no reset, no REQUEST SENSE" {
+    var t = fake(&.{ .{ .out = .{} }, .{ .csw = .{ .status = .failed } } });
+    try testing.expectError(error.CommandFailed, t.flushCmdReq());
+    try testing.expectEqual(@as(usize, 0), t.bus.resets);
+    try testing.expectEqual(@as(usize, 1), t.bus.n_cbw);
+}
+
+test "wrong CSW tag: reset recovery" {
+    var t = fake(&.{ .{ .out = .{} }, .{ .csw = .{ .tag_offset = 1 } } });
+    try testing.expectError(error.InvalidCsw, t.flushCmdReq());
+    try testing.expectEqual(@as(usize, 1), t.bus.resets);
+}
+
+test "data-out stall: clear halt on bulk-out" {
+    var t = fake(&.{ .{ .out = .{} }, .{ .out = .{ .stall = true } }, .{ .csw = .{ .status = .failed } } });
+    try testing.expectError(error.CommandFailed, t.setKmKey(.L_SHIFT));
+    try testing.expectEqualSlices(u8, &.{0x02}, t.bus.halts[0..t.bus.n_halt]);
+}
+
+test "CBW stall: reset recovery" {
+    var t = fake(&.{.{ .out = .{ .stall = true } }});
+    try testing.expectError(error.CbwFailed, t.flushCmdReq());
+    try testing.expectEqual(@as(usize, 1), t.bus.resets);
+}
+
+test "timeout: reset recovery, then report the timeout" {
+    var t = fake(&.{ .{ .out = .{} }, .{ .fail = error.Timeout } });
+    try testing.expectError(error.Timeout, t.flushCmdReq());
+    try testing.expectEqual(@as(usize, 1), t.bus.resets);
+}
+
+test "lost device: clean error, no recovery attempt" {
+    var t = fake(&.{.{ .fail = error.DeviceLost }});
+    try testing.expectError(error.DeviceLost, t.getState());
+    try testing.expectEqual(@as(usize, 0), t.bus.resets);
+}
+
+test "buffers are checked before sending" {
+    var t = fake(&.{});
+    var small: [8]u8 = undefined;
+    try testing.expectError(error.BufferTooSmall, t.execute(.vendor_inquiry, .{ .in = &small }));
+    try testing.expectError(error.BufferTooSmall, t.execute(.hid_cmd, .{}));
+    try testing.expectError(error.TransferMismatch, t.execute(.hid_cmd, .{ .out = small[0..7] }));
+    try testing.expectEqual(@as(usize, 0), t.bus.pos);
+}

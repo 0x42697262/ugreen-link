@@ -4,7 +4,8 @@ pub const protocol = @import("protocol.zig");
 pub const bot = @import("bot.zig");
 pub const usbfs = @import("usbfs.zig");
 pub const device = @import("device.zig");
+pub const transport = @import("transport.zig");
 
 test {
-    @import("std").testing.refAllDecls(@This());
+    @import("std").testing.refAllDeclsRecursive(@This());
 }
