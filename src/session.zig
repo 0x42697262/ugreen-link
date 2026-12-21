@@ -409,7 +409,11 @@ pub fn Session(comptime Bus: type) type {
                         self.hid_retried = true;
                         return;
                     }
-                    self.finishHid(self.hid_abort_err orelse e);
+                    // Give this release up (it stays marked held) and go on with the next one: the
+                    // app runs its releases independently (HidCmdProc @0x17da9, @0x17de3).
+                    self.hid_pos += 1;
+                    self.hid_retried = false;
+                    if (self.hid_pos == self.hid_len) self.finishHid(self.hid_abort_err orelse e);
                     return;
                 }
                 self.abortHid(e);

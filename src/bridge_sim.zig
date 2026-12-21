@@ -1139,3 +1139,22 @@ test "hid G5 (session): a linked stop is not done before the release, DpDisconne
         };
     };
 }
+
+test "hid G6: when the key release is given up, the button release is still attempted" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    h.hosts[1].running = false;
+    h.runUntil(1_000);
+    h.sess(0).hid_held = .{ .key = true, .button = true };
+    const s = h.side(0);
+    s.fail_hid = 3; // the move, the key release, its retry
+    var buf: [8]protocol.HidReport = undefined;
+    try h.sess(0).requestHid(try protocol.mouseMove(10, 0, 0, 0, &buf));
+    h.runUntil(h.bridge.now + 200);
+    try testing.expectEqual(@as(usize, 1), s.n_hid);
+    try testing.expectEqualSlices(u8, &.{ 1, 0, 0, 0, 0, 0, 0, 0 }, &s.hid_reports[0]);
+    try testing.expect(h.sess(0).hid_held.key); // given up: still marked held
+    try testing.expect(!h.sess(0).hid_held.button);
+    try testing.expectEqual(session.RequestState.failed, h.sess(0).hid_req);
+    try testing.expectEqual(@as(?anyerror, error.Timeout), h.sess(0).hid_err);
+}

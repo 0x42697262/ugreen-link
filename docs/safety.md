@@ -235,7 +235,7 @@ Whenever a sequence is cut short, the rest is replaced by the matching release r
 | Path | What happens |
 |---|---|
 | `stop`, SIGTERM/SIGINT/SIGHUP (daemon) | `beginStop` cuts the queue to the releases; the stop completes only after they are out (or after the daemon's 5 s stop limit), linked or not: neither a sent nor a failed DpDisconnect ends the stop while releases are queued, and the daemon itself also waits for them. Nothing pressed yet: nothing is sent. |
-| Send error (daemon) | The failed report counts as possibly delivered (a press may have reached the other PC before the error), so its release is sent. A failed release is retried once after BOT recovery, then given up (`hid_held` stays set). A gate refusal never reached the wire and counts as nothing. |
+| Send error (daemon) | The failed report counts as possibly delivered (a press may have reached the other PC before the error), so its release is sent. A failed release is retried once after BOT recovery, then given up (`hid_held` stays set, shown in `status`); the next release (key, then button) is still attempted, as the app runs them independently (HidCmdProc @0x17da9, @0x17de3). A gate refusal never reached the wire and counts as nothing. |
 | Device lost (daemon) | `hid_held` survives the reopen. After the bridge re-enumerates and passes the INQUIRY check, the releases are the first type-2 commands sent. |
 | Client disconnects mid-request | The request keeps running; its releases go out. A request and EOF that arrive together are still executed. |
 | Send error (direct `debug hid`) | Before the device closes, the releases are sent best effort, each tried twice. Signals are blocked during the sequence, so Ctrl-C cannot interrupt it. |
