@@ -1,0 +1,416 @@
+# ugreen-link command-line specification
+
+`ugreen-link` is a Linux replacement for the UGREEN Data Link app (macOS v1.0.001, framework 1.03) for
+the UGREEN CM691 USB-C Sharing Switch (Genesys host bridge 05e3:0627). It mirrors the app's
+user-facing features (see `docs/ui-inventory.md`) as commands. Protocol details: `docs/protocol.md`.
+
+Status: specification. Each command names the build phase that delivers it:
+
+| Phase | Delivers |
+|---|---|
+| 1 transport | usbfs Bulk-Only transport, command allowlist, `debug …` commands (direct device access) |
+| 2 session / link | `daemon`, unix socket, startup sequence, GetState polling, DpConnect / alive / disconnect, `status`, `switch`, `hotkey`, `config`, `watch`, `version`, `stop` |
+| 3 clipboard / file / CAD | `clipboard …`, `files …`, `cad` |
+| 3b mouse crossing | `arrangement` effect, `mouse …`, keyboard/mouse forwarding, boundary |
+
+## 1. Architecture (decided)
+
+- One process, `ugreen-link daemon`, owns the USB device (interface 0 only) and runs the session:
+  GetState polling, DpConnect / alive, packet receive, clipboard and file transfer, mouse crossing.
+- Every other command is a thin client that sends one request over a unix socket and prints the reply.
+- Config: `~/.config/ugreen-link/config.ini` (`$XDG_CONFIG_HOME` honored). Keys use the app's ini key
+  names and numeric values where the app has them, so the values mean the same as in
+  `~/Library/Application Support/USB-C Sharing Switch.ini` on macOS.
+- Mouse crossing is in scope but built last (phase 3b).
+
+### Socket
+
+- Path: `$XDG_RUNTIME_DIR/ugreen-link/control.sock`; fallback `/tmp/ugreen-link-$UID/control.sock`.
+  Directory mode 0700, socket mode 0600. Override with `--socket PATH` or `UGREEN_LINK_SOCKET`.
+- Wire format: one JSON object per line (UTF-8, `\n`-terminated), request then reply:
+  `{"id":1,"cmd":"switch","args":{}}` → `{"id":1,"ok":true,"result":{…}}` or
+  `{"id":1,"ok":false,"error":{"code":"not_linked","message":"…"}}`.
+  `watch` keeps the connection open and streams events, one JSON object per line.
+- The `--json` output of every client command is the `result` object (or the `error` object) of
+  that reply, so scripts see the same shape either way.
+
+## 2. Global syntax
+
+```
+ugreen-link [GLOBAL OPTIONS] <command> [ARGS]
+```
+
+| Option | Meaning |
+|---|---|
+| `--json` | Machine-readable output: one JSON object on stdout (streams: one per line) |
+| `--socket PATH` | Control socket path (see above) |
+| `--config PATH` | Config file (daemon and `config` command) |
+| `-q, --quiet` | Print nothing on success; errors still go to stderr |
+| `-v, --verbose` | More detail (repeatable) |
+| `-h, --help`, `--version` | Help / program version |
+
+Human output goes to stdout; diagnostics and errors to stderr. With `--json`, errors are also printed
+as `{"ok":false,"error":{…}}` on stdout so scripts need one parser.
+
+### Exit codes (all commands)
+
+| Code | Name | Meaning |
+|---|---|---|
+| 0 | ok | Success |
+| 1 | error | Unspecified failure (message on stderr) |
+| 2 | usage | Bad command line or bad value (for example an unknown key name) |
+| 3 | no_daemon | Socket missing or connection refused: the daemon is not running |
+| 4 | no_device | 05e3:0627 not present (unplugged, or this PC is between re-enumerations) |
+| 5 | permission | Cannot open the device (udev rule missing; see `docs/udev.md`) |
+| 6 | not_linked | Command needs a Data Link session with the peer and there is none |
+| 7 | busy | Device owned by another process, or a transfer is already running |
+| 8 | timeout | Device or peer did not answer in time |
+| 9 | refused | The transport allowlist rejected a command (should never happen from normal commands) |
+| 10 | canceled | A transfer was canceled (by this side or the peer) |
+| 11 | mismatch | Device reports MisMatch (INQUIRY check or peer version check failed) |
+
+### Value names (from the app's UI strings)
+
+| Setting | Ini key | Values (CLI name = ini number) | App label |
+|---|---|---|---|
+| Monitor arrangement | `BoundaryMode` | `left`=0, `right`=1, `top`=2, `down`=3 | Monitor Arrangement: Left Side / Right Side / Top Side / Down Side |
+| Clipboard sharing | `ClipboardMode` | `off`=0, `on`=1 | Share Clipboard (checkmark) |
+| Duplicate file names | `FileMode` | `ignore`=0, `overwrite`=1, `rename`=2 | Duplicate Filename Policy: Always Ignore / Always Overwrite / Always Rename |
+| KM switching hotkey | `KmKey` | `L_CTRL`=0, `L_SHIFT`=1, `L_ALT`=2, `R_CTRL`=4, `R_SHIFT`=5, `R_ALT`=6 | Advanced Setting → HW Switching Key → "KM Function Keys:" |
+
+Names are case-insensitive on input (`l_shift`, `L_SHIFT`, `left`, `Left`). Output always uses the
+spelling in this table. Defaults are the app's: `BoundaryMode=0`, `ClipboardMode=1`, `FileMode=1`,
+`KmKey=1` (L_SHIFT).
+
+## 3. Commands
+
+### 3.1 `daemon` (phase 2; phase 1 has `debug` instead)
+
+```
+ugreen-link daemon [--foreground] [--device BUS:DEV|auto] [--no-reattach]
+```
+
+Owns the device and runs the session. Maps to the whole app lifetime:
+`applicationDidFinishLaunching` → `GlInitHostBridgeAp` / `GlExecuteHostBridgeAp`.
+
+Behavior:
+1. Refuses to start if another daemon holds the socket (the app's single-instance check is a UDP bind
+   to 127.0.0.1:49001, `appHasOpened` app:0x100003ed1; we use the socket instead). Exit 7.
+2. Reads the config, finds 05e3:0627 by VID:PID in sysfs, detaches usb-storage from interface 0 only,
+   claims it.
+3. Runs the app's startup sequence (protocol.md section 5): vendor INQUIRY, KmKey when the status
+   changes, SwitchUFP(0x01), FlushCmdReq, GetState polling, DpConnect while the role is Master.
+4. When the device disappears (every hardware switch re-enumerates it), keeps running, waits for it to
+   come back, reopens it and runs the re-init path (SwitchUFP(0x01) after 10 s, like
+   `DelaySendSwitchUFP` @0x9cd3).
+5. On SIGTERM / `stop`: sends DpDisconnect if linked, releases interface 0, re-attaches usb-storage
+   (unless `--no-reattach`), removes the socket.
+
+| Option | Meaning |
+|---|---|
+| `--foreground` | Default. Logs to stderr. (Run it under systemd `--user` for background use.) |
+| `--device auto\|BUS:DEV` | Pick a specific device; default first 05e3:0627 found |
+| `--no-reattach` | Do not re-bind usb-storage to interface 0 on exit |
+
+Output: log lines (`--json`: one JSON event per line, same events as `watch`). Exit codes: 0 clean
+stop, 4 no device at start (unless `--wait`, see below), 5 permission, 7 busy.
+
+`--wait` makes the daemon start even without a device and wait for it (useful at login, when the KM
+is on the other PC and the bridge is in the inactive state).
+
+### 3.2 `status` (phase 2)
+
+```
+ugreen-link status
+```
+
+Maps to: the status-bar icon (`connect.png` / `disconnect.png` / `error.png`, `setConnectIcon:`
+app:0x100004155), `GlGetHbConnectionStatus` @0x16664, the FIFO commands `GetConnectState`,
+`GetRole`, `GetFileTransferState`.
+
+Human output:
+
+```
+device      : 05e3:0627 at 4-2.1 (bus 4, dev 31), firmware bcd 7802
+role        : Master (H)            # this PC has the keyboard and mouse
+link        : Disconnected          # Connected | ForceConnected | MisMatch | Disconnected
+peer        : -                     # when linked: clipboard on/off, arrangement, connect type
+keyboard LED: num off, caps off, scroll off
+transfer    : idle
+config      : arrangement=left clipboard=on files=overwrite hotkey=L_SHIFT
+```
+
+`--json`:
+
+```json
+{"device":{"present":true,"port":"4-2.1","busnum":4,"devnum":31,"bcd_device":"7802",
+           "inquiry":{"vendor_check":true,"role_byte":"H","version_byte":2}},
+ "role":"Master","link":{"status":"Disconnected","code":0,"connect_error":0},
+ "peer":null,"leds":{"num":false,"caps":false,"scroll":false},
+ "transfer":{"active":false},
+ "config":{"BoundaryMode":0,"ClipboardMode":1,"FileMode":1,"KmKey":1}}
+```
+
+`link.code` is the app's numeric status: 0 Disconnected, 1 Connected (Slave), 3 Connected (Master),
+4 ForceConnected, 0x10 / 0x20 MisMatch. Exit codes: 0 (status printed, whatever the link state),
+3, 4 (daemon running, no device; JSON still printed with `"present":false`).
+
+### 3.3 `switch` (phase 2; phase 1: `debug switch`)
+
+```
+ugreen-link switch [--require-link] [--wait SECONDS]
+```
+
+Maps to: menu item **"Invoke Port-Switching"** → `-[AppDelegate SwitchUFP:]` app:0x100005552 →
+`GlSwitchUfp` @0x16b17 → `GlSwitchUFP(0x80)`: CDB `F2 87 07 80 00…`. Same as FIFO command `SwitchUFP`.
+
+- The app sends this whether or not a peer is linked. We do the same by default, but print a warning
+  when not linked, because captures show the firmware ignores it without a session (UNKNOWN why).
+- `--require-link`: refuse with exit 6 unless the link status is Connected.
+- `--wait N`: after sending, wait up to N seconds for the device to disappear (the KM moved and the
+  bridge re-enumerated) and report whether that happened. Default 0 (do not wait).
+
+Output: `switch sent (link: Connected)`, then with `--wait`: `KM moved to the other PC` or
+`no switch observed within N s`. JSON: `{"sent":true,"link":"Connected","moved":true|false|null}`.
+Exit codes: 0 sent (and moved, when `--wait`), 6, 8 (with `--wait`: sent but no move observed), 3, 4.
+
+### 3.4 `hotkey` (phase 2; phase 1: `debug kmkey`)
+
+```
+ugreen-link hotkey                 # show
+ugreen-link hotkey set <KEY>       # KEY: L_CTRL | L_SHIFT | L_ALT | R_CTRL | R_SHIFT | R_ALT
+```
+
+Maps to: **Advanced Setting → HW Switching Key** (window "UGREEN Setup", label "KM Function Keys:",
+combo box with exactly these six items) → `ChangeKmkey:` app:0x100003a9a → `GlSetKmKey(index)`
+@0x16b2c → command type 8, 11-byte payload `[modifier, 0, 0, 0…]`. Writes `KmKey=` to the config.
+
+- `set` sends the command immediately (the app sends it on combo change) and saves the config.
+- The daemon re-sends it whenever the link status changes, like `checkStatus` app:0x1000042d5.
+- The app only enables the combo box when the status is 3 (Connected, Master). We allow `set` in any
+  state but print the link state; `--require-link` refuses unless Connected/Master (exit 6).
+- The framework supports more keys (CapsLock, Insert, F1..F12, Home, PgUp, Delete, End, PgDn) but the
+  app never offers them. They are not accepted (allowlist).
+
+Output: `hotkey: L_SHIFT (sent)`. JSON: `{"KmKey":1,"name":"L_SHIFT","sent":true}`.
+Exit codes: 0, 2 (unknown key), 6, 3, 4.
+
+### 3.5 `config` (phase 2)
+
+```
+ugreen-link config                         # list all
+ugreen-link config get <KEY>
+ugreen-link config set <KEY> <VALUE>
+ugreen-link config path
+```
+
+KEY is an ini key name (`BoundaryMode`, `ClipboardMode`, `FileMode`, `KmKey`, or a `[ugreen-link]`
+key from section 4). VALUE is the CLI name or the ini number from the value table. `set` writes the file
+and, when the daemon runs, applies it live (`GlSetHbConfig`, like the menu actions do). Works without
+a daemon (edits the file only).
+
+Maps to: `getSetupIni` app:0x10000576e / `updateSetupIni` app:0x100005ac0 and every menu action that
+calls `updateSetupIni`.
+
+Output: `KEY=VALUE (name)` lines. JSON: `{"BoundaryMode":{"value":0,"name":"left"},…}`.
+Exit codes: 0, 2 (unknown key or value), 1 (file not writable).
+
+Shortcut commands with the app's menu names (each is `config set` + live apply):
+
+| Command | Same as | App menu |
+|---|---|---|
+| `ugreen-link arrangement left\|right\|top\|down` | `config set BoundaryMode …` | Monitor Arrangement (phase 2 setting, phase 3b effect) |
+| `ugreen-link clipboard share on\|off` | `config set ClipboardMode …` | Share Clipboard (phase 3) |
+| `ugreen-link files policy ignore\|overwrite\|rename` | `config set FileMode …` | Duplicate Filename Policy (phase 3) |
+
+### 3.6 `watch` (phase 2)
+
+```
+ugreen-link watch [--events link,device,leds,transfer,clipboard,config]
+```
+
+Streams state changes until Ctrl-C, like the app's 100 ms `checkStatus` loop that updates the icon
+and menu. Human: one line per event with a timestamp. JSON: one object per line, for example
+`{"t":"2026-12-21T10:35:39.021Z","event":"link","status":"Connected","code":3}`.
+
+Events: `device` (appeared / disappeared / reopened), `link` (status change), `leds` (GetState bits
+0..2), `transfer` (start / progress / end / error, see `files`), `clipboard` (sent / received, size
+and kind only, never contents), `config` (changed by this or another client).
+
+### 3.7 `version` (phase 2; `--version` works in every phase)
+
+```
+ugreen-link version
+```
+
+Maps to: **About** window, title "About(Version:" + "1.0.005" + ")" (`AboutWindowController`).
+Prints the ugreen-link version, the protocol version we announce in DpConnect (0x0300 / 0x0102, the
+values `GlGetHbVersion` @0x1696b reports for framework 1.03), the app version we mirror (1.0.001 /
+"1.0.005"), and the device's INQUIRY identity (vendor "GENE", VID/PID, bcd) if the daemon has it.
+
+### 3.8 `stop` (phase 2)
+
+```
+ugreen-link stop
+```
+
+Maps to: **Quit** (`quit:` app:0x100005311 → `GlDestroyHostBridgeAp`). Asks the daemon to shut down
+cleanly (see `daemon` step 5). The app disables Quit while a file transfer runs; `stop` refuses with
+exit 7 during a transfer unless `--force`.
+
+### 3.9 `clipboard` (phase 3)
+
+```
+ugreen-link clipboard share on|off       # = config set ClipboardMode
+ugreen-link clipboard send [--text TEXT | --stdin | --image FILE.png]
+ugreen-link clipboard recv [--out FILE]
+```
+
+Maps to: **Share Clipboard** and the framework's pasteboard polling (`PollPasteboard` @0xeb3b) →
+`SendDpClipboard` @0x17631 (packet 0x41); receive: `ReceiveDpClipboard` @0x17844 → `SetClipboard`
+@0x70de.
+
+- With `ClipboardMode=1` the daemon syncs automatically: it watches the desktop clipboard
+  (Wayland `wl-paste --watch`, or X11 selection events) and sends changes; it sets the local clipboard
+  when a 0x41 packet arrives. Backend selection: `[ugreen-link] ClipboardBackend`.
+- `send` / `recv` are for headless use and tests: push one item now, or print / save the last item
+  received from the peer.
+- Text, image and file-list items follow the app's formats (protocol.md, packet 0x41). File-list
+  items are announcements only; use `files` to copy the files.
+
+Output: `sent 42 bytes (text)` / the text itself for `recv`. JSON: `{"kind":"text","bytes":42}`.
+Exit codes: 0, 6 (not linked), 2, 7 (clipboard sharing off: `send` refused unless `--force`).
+
+### 3.10 `files` (phase 3)
+
+```
+ugreen-link files send <PATH>... [--policy ignore|overwrite|rename]
+ugreen-link files paste [DIR] [--policy …]
+ugreen-link files cancel
+ugreen-link files status
+ugreen-link files policy ignore|overwrite|rename     # = config set FileMode
+```
+
+Maps to the app's file copy between PCs: copy files in Finder on one PC and paste them on the other
+(clipboard file list + a dummy file the receiver watches with FSEvents, `fileCreateCallback`
+@0x7bf8), or drag them across the screen edge (`OSXDragView`, `SendDraggedPasteFileCmd` @0xab5e).
+Packets 0x42 PasteFiles, 0x43 AbortFiles, 0x44 SendFiles (protocol.md).
+
+- `send` offers the paths to the peer and streams them when the peer pastes (or immediately, if the
+  peer daemon runs `files paste` with auto-accept; see `[ugreen-link] AutoPasteDir`).
+- `paste` asks the peer to send its currently copied files into DIR (default: current directory).
+- `cancel` = the **Cancel** button of the "Copy Files" window (`cancel:` → `SetPasteCancelStatus`),
+  sends AbortFiles.
+- `--policy` overrides `FileMode` for this transfer only.
+- Limits copied from the app: a single file larger than 4 GB is refused when the target is FAT32
+  ("File size is larger than 4GB"); file names longer than the target filesystem allows are refused
+  ("Filename is too long").
+
+Progress output mirrors the "Copy Files" window labels: file name, `N / M files copied`,
+`X MB of Y MB size copied`, percent, `MB/sec` or `About N Sec|Min|Hour|Day` remaining.
+JSON with `--json`: one progress object per line
+`{"event":"progress","file":"a.bin","files_done":1,"files_total":10,"bytes_done":…,"bytes_total":…,"percent":10.0,"rate_mb_s":38.2}`
+and a final `{"event":"done"|"error"|"canceled",…}`.
+
+Error messages reuse the app's strings (`Ui.strings`): "Not enough space on disk to copy",
+"File(s) not found", "Error opening file", "Error reading file", "Error writing file",
+"write file time out", "Filename is too long", "File size is larger than 4GB".
+
+Exit codes: 0, 6, 7 (transfer already running), 8 (peer timeout), 10 (canceled), 1 (I/O error).
+
+### 3.11 `cad` (phase 3)
+
+```
+ugreen-link cad
+```
+
+Maps to the framework's Ctrl-Alt-Del forwarding: packet 0x52 (`ReceiveCtrlAltDel` @0x17bde on the
+receiving side). Sends Ctrl+Alt+Delete to the peer PC. Exit codes: 0, 6.
+(Which side sends 0x52 and how the receiver injects it: see protocol.md, packet 0x52.)
+
+### 3.12 `mouse` (phase 3b)
+
+```
+ugreen-link mouse on|off          # enable / disable mouse crossing at the screen edge
+ugreen-link mouse jump            # move the cursor (and keyboard focus) to the other PC now
+ugreen-link mouse status
+```
+
+Maps to: the event-tap based mouse crossing (`MyCGEventCallback` @0xf7ef, packets 0x50 MouseCross /
+0x51 MouseCrossRsp), `GlCursorJumpToOtherPC` @0x16d47, the boundary window
+(`BoundaryWindowController`), and Monitor Arrangement (`BoundaryMode`) which picks the screen edge.
+The macOS app has no on/off menu item for crossing: it is active whenever the link is Connected. We add
+`[ugreen-link] MouseCrossing` (default 1 once phase 3b ships) because Linux needs input-capture
+permissions (uinput / libei) that the user may not grant.
+
+Output: `mouse crossing: on (edge: left, link: Connected)`. Exit codes: 0, 6, 5 (no permission for
+input capture or uinput).
+
+### 3.13 `debug` (phase 1)
+
+Direct device access without a daemon, for hardware tests. Refuses to run while the daemon owns the
+device (exit 7). Every command goes through the same allowlist as the daemon.
+
+```
+ugreen-link debug find                   # locate 05e3:0627 in sysfs, check write access (no I/O)
+ugreen-link debug keys                   # list KmKey names and payloads (no I/O)
+ugreen-link debug probe                  # vendor INQUIRY + GetState; prints role H/S and raw bytes
+ugreen-link debug state                  # GetState (1 byte, as the app reads it)
+ugreen-link debug flush                  # FlushCmdReq
+ugreen-link debug switch [--arg 0x80|0x01]
+ugreen-link debug kmkey <KEY>
+```
+
+`debug kmkey` accepts the six UI names plus the other names the framework's index table knows
+(L_GUI, R_GUI, CAPS_LOCK, INSERT, F1..F12, HOME, PAGE_UP, DELETE, END, PAGE_DOWN), for hardware tests only;
+`hotkey set` accepts only the six UI names.
+
+Output: the CDB sent, the CSW status, data bytes as hex. JSON: `{"cdb":"f2…","status":0,"data":"…"}`.
+Exit codes: 0, 2, 4, 5, 7, 8, 9, 1.
+
+## 4. Config file
+
+`~/.config/ugreen-link/config.ini`. The four app keys sit at the top level, exactly as the app writes
+them (`BoundaryMode=%d\nClipboardMode=%d\nFileMode=%d\nKmKey=%d`), so a file copied from macOS
+works. Unlike the app, we accept the keys in any order and ignore unknown keys. ugreen-link-only
+settings live in a `[ugreen-link]` section.
+
+```ini
+BoundaryMode=0
+ClipboardMode=1
+FileMode=1
+KmKey=1
+
+[ugreen-link]
+# auto | wayland | x11 | none
+ClipboardBackend=auto
+# directory for incoming files when the peer pushes without an explicit paste
+AutoPasteDir=
+# 0 | 1 (phase 3b)
+MouseCrossing=1
+# error | warn | info | debug
+LogLevel=info
+```
+
+The macOS app falls back to the defaults (0, 1, 1, and KmKey unchanged = 1) and rewrites the file when
+any line is missing or out of order; ugreen-link only fills in missing keys.
+
+## 5. Feature map (app → CLI)
+
+| App feature (exact label) | CLI | Phase |
+|---|---|---|
+| Status-bar icon (connected / disconnected / error / android) | `status`, `watch` | 2 |
+| Invoke Port-Switching | `switch` | 2 (1: `debug switch`) |
+| Monitor Arrangement: Left Side / Right Side / Top Side / Down Side | `arrangement …` | 2 setting, 3b effect |
+| Duplicate Filename Policy: Always Ignore / Always Overwrite / Always Rename | `files policy …` | 3 |
+| Share Clipboard | `clipboard share on\|off` | 3 |
+| Advanced Setting → HW Switching Key → KM Function Keys: L_CTRL … R_ALT | `hotkey set …` | 2 (1: `debug kmkey`) |
+| Help (hidden in the shipped app) | `--help` | 1 |
+| About ("About(Version: 1.0.005)") | `version` | 2 |
+| Quit | `stop` | 2 |
+| Copy Files window (progress, Cancel) | `files status`, progress output, `files cancel` | 3 |
+| Copy / paste files between PCs, drag-and-drop | `files send`, `files paste` | 3 |
+| Clipboard sync | daemon + `clipboard send/recv` | 3 |
+| Ctrl-Alt-Del forwarding | `cad` | 3 |
+| Mouse crossing at the screen edge, boundary window | daemon + `mouse …` | 3b |
+| Local FIFO control (`/tmp/PIPE_HOSTBRIDGE_CTOS`) | unix socket | 2 |
