@@ -1,0 +1,13 @@
+# ugreen-link: user access to the UGREEN CM691 USB-C Sharing Switch host bridge
+# (Genesys Logic 05e3:0627) through usbfs (/dev/bus/usb/BBB/DDD), without root.
+#
+# TAG+="uaccess" gives the user of the active local session an ACL on the device node
+# (systemd-logind; applied by 73-seat-late.rules, so this file must sort before 73).
+# MODE/GROUP is the fallback for sessions without logind: members of group "ugreen-link"
+# get read/write. If that group does not exist udev ignores GROUP and uaccess still applies.
+#
+# The bridge re-enumerates with a new address after every hardware switch; the rule matches
+# by vendor/product ID, so it applies to every new node.
+# See docs/udev.md for install steps (NixOS and CachyOS/Arch).
+
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="05e3", ATTR{idProduct}=="0627", TAG+="uaccess", MODE="0660", GROUP="ugreen-link"
