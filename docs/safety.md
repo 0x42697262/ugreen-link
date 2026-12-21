@@ -1,0 +1,51 @@
+# Safety rules in the transport
+
+ugreen-link talks to the CM691 host bridge (05e3:0627) through usbfs. These rules hold for every
+code path, including the `debug` commands.
+
+## Allowlist (vendor commands)
+
+Only the commands the UGREEN app sends can reach the wire (protocol.md section 2, the real-app
+capture in `tests/fixtures/`):
+
+- vendor INQUIRY `12 00 00 55 48 00`, 72 bytes in;
+- F2 commands, checksum computed by the encoder, never passed in:
+  GetState (type 4, 1 byte in), SendCmd 0x10 (type 3), FlushCmdReq (type 6),
+  SwitchUFP 0x01 / 0x80 (type 7), SwitchKmKey (type 8, payload from the key table), and the
+  packet-layer types with their protocol.md arguments.
+
+## Non-app traffic (the only exceptions)
+
+These are USB / Bulk-Only housekeeping, not vendor commands:
+
+| What | When | Evidence |
+|---|---|---|
+| CLEAR_FEATURE(ENDPOINT_HALT) via `USBDEVFS_CLEAR_HALT` on interface 0's bulk-in / bulk-out | after a STALL (BOT 6.7), and in Reset Recovery | the real-app capture shows CLEAR_HALT after the bulk-in stall of the short INQUIRY |
+| Bulk-Only Mass Storage Reset, setup `21 FF 0000 0000 0000` (class request, interface 0) | Reset Recovery only: phase error, invalid CSW, CBW failure, timeout | standard BOT; **not** seen in the capture (no error happened there) |
+
+Host-side usbfs operations (no USB traffic of their own) on interface 0 only: GETDRIVER,
+DISCONNECT (unbind usb-storage), CLAIMINTERFACE, RELEASEINTERFACE, CONNECT (rebind usb-storage).
+
+Never sent: REQUEST SENSE, TEST UNIT READY, GET MAX LUN, any other SCSI opcode, SET_CONFIGURATION,
+SET_INTERFACE, port reset (`USBDEVFS_RESET`), anything on interface 1.
+
+## Interface 1 (HID) is never touched
+
+The other PC's keyboard and mouse reach this PC through interface 1 (usbhid). `src/usbfs.zig`
+hard-wires every interface-level operation to interface 0; interface 1 cannot be named through it.
+Tests assert the interface number of every recorded ioctl.
+
+## Code structure
+
+- `src/usbfs.zig` keeps raw ioctls and control transfers file-private. Its public `Port` offers
+  only the narrow operations above.
+- Only `src/transport.zig` drives a `Port` (bulk, clear halt, reset). A test fails if another
+  source file calls them.
+
+## usb-storage is always given back
+
+- Interface 0 is detached from usb-storage only while ugreen-link holds the device.
+- `Device.close` always sends CONNECT after RELEASE (EBUSY = a driver is already bound = fine).
+- Every error path after the detach re-attaches.
+- A URB that cannot be reaped poisons the port: the fd is closed (killing the URB), and close
+  reopens the node only to re-attach usb-storage.

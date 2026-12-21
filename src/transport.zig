@@ -635,3 +635,20 @@ test "Device: a poisoned port is reopened to re-attach the driver" {
     try testing.expectEqual(@as(posix.fd_t, 9), f.events[f.n - 2].fd); // CONNECT on the fresh fd
     try testing.expectEqualStrings("usb-storage", f.driver.?);
 }
+
+test "only transport.zig drives the bus (bulk, clear halt, reset, raw ioctls)" {
+    const others = [_]struct { name: []const u8, src: []const u8 }{
+        .{ .name = "main.zig", .src = @embedFile("main.zig") },
+        .{ .name = "protocol.zig", .src = @embedFile("protocol.zig") },
+        .{ .name = "bot.zig", .src = @embedFile("bot.zig") },
+        .{ .name = "device.zig", .src = @embedFile("device.zig") },
+        .{ .name = "root.zig", .src = @embedFile("root.zig") },
+    };
+    const forbidden = [_][]const u8{ ".bulk(", ".clearHalt(", ".massStorageReset(", "linux.ioctl(", "usbfs.Port", ".bus." };
+    for (others) |o| for (forbidden) |needle| {
+        if (std.mem.indexOf(u8, o.src, needle) != null) {
+            std.debug.print("{s} contains '{s}': only transport.zig may drive the bus\n", .{ o.name, needle });
+            return error.TestUnexpectedResult;
+        }
+    };
+}
