@@ -269,3 +269,29 @@ test "Transport.run writes the captured CBWs byte for byte (tag replaced)" {
     }
     try testing.expectEqual(@as(usize, 7), checked);
 }
+
+test "Transport.run puts exactly the golden data-out payload on the wire" {
+    const alloc = testing.allocator;
+    const vectors = try parseVectors(alloc, protocol_md);
+    defer freeVectors(alloc, vectors);
+    const T = ugreen.transport.Transport(ugreen.transport.FakeBus);
+    var checked: usize = 0;
+    for (vectors) |v| {
+        if (!std.mem.eql(u8, v.kind, "out")) continue;
+        const cmd = (try commandFromName(v.name)).?;
+        var t = T{
+            .bus = .{ .script = &.{ .{ .out = .{} }, .{ .out = .{} }, .{ .csw = .{} } } },
+            .ep_in = 0x81,
+            .ep_out = 0x02,
+            .policy = .{ .extended_km_keys = true },
+        };
+        _ = try t.execute(cmd, .{});
+        errdefer std.debug.print("payload mismatch for {s}\n", .{v.name});
+        try testing.expectEqual(@as(usize, 1), t.bus.n_out);
+        try testing.expectEqualSlices(u8, v.bytes, t.bus.outPayload(0));
+        // The CBW declared exactly that many bytes.
+        try testing.expectEqual(@as(u32, @intCast(v.bytes.len)), std.mem.readInt(u32, t.bus.cbws[0][8..12], .little));
+        checked += 1;
+    }
+    try testing.expectEqual(@as(usize, 2 + 27), checked); // SendCmd, HID report, 27 KM keys
+}

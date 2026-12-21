@@ -376,6 +376,10 @@ const testing = std.testing;
 
 /// Scripted bus for tests (also used by tests/golden_test.zig).
 pub const FakeBus = struct {
+    pub fn outPayload(self: *const FakeBus, i: usize) []const u8 {
+        return self.out_payloads[i][0..self.out_lens[i]];
+    }
+
     pub const Step = union(enum) {
         /// Expect an OUT transfer; reply with this result.
         out: struct { stall: bool = false, short: bool = false },
@@ -403,7 +407,8 @@ pub const FakeBus = struct {
     last_tag: u32 = 0,
     cbws: [8][bot.cbw_len]u8 = undefined,
     n_cbw: usize = 0,
-    out_payloads: [8][16]u8 = undefined,
+    /// Every non-CBW OUT transfer, recorded in full (payloads here are at most 64 bytes).
+    out_payloads: [8][64]u8 = undefined,
     out_lens: [8]usize = undefined,
     n_out: usize = 0,
     halts: [8]u8 = undefined,
@@ -429,8 +434,8 @@ pub const FakeBus = struct {
                     self.n_cbw += 1;
                     self.last_tag = std.mem.readInt(u32, buf[4..8], .little);
                 } else {
-                    const n = @min(buf.len, 16);
-                    @memcpy(self.out_payloads[self.n_out][0..n], buf[0..n]);
+                    if (buf.len > 64) @panic("fake bus: OUT payload larger than the recorder");
+                    @memcpy(self.out_payloads[self.n_out][0..buf.len], buf);
                     self.out_lens[self.n_out] = buf.len;
                     self.n_out += 1;
                 }
