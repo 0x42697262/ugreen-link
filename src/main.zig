@@ -317,8 +317,18 @@ pub fn blockSignals() linux.sigset_t {
     for (fault_signals) |s| linux.sigdelset(&set, s);
     var old: linux.sigset_t = undefined;
     _ = linux.sigprocmask(linux.SIG.BLOCK, &set, &old);
+    // The mask is inherited across fork and exec: if our parent started us with fault signals
+    // blocked, a real fault would be force-delivered with SIG_DFL and skip the re-attach.
+    // Unblock them for the detached window (the caller's SETMASK restores the original mask).
+    // ABRT is left as inherited: `panic` re-attaches before it aborts.
+    var faults = linux.sigemptyset();
+    for (unblocked_while_detached) |s| linux.sigaddset(&faults, s);
+    _ = linux.sigprocmask(linux.SIG.UNBLOCK, &faults, null);
     return old;
 }
+
+/// Fault signals `blockSignals` actively unblocks (all of `fault_signals` except ABRT).
+pub const unblocked_while_detached = [_]u6{ linux.SIG.SEGV, linux.SIG.BUS, linux.SIG.ILL, linux.SIG.FPE, linux.SIG.TRAP, linux.SIG.SYS };
 
 /// Signals that end the process abnormally without passing through `panic`: the synchronous
 /// faults (Zig's own segfault handler dumps and aborts, it never calls `panic`), plus TRAP, SYS
@@ -329,30 +339,62 @@ pub const fault_signals = [_]u6{ linux.SIG.SEGV, linux.SIG.BUS, linux.SIG.ILL, l
 /// in safe builds, SIG_DFL otherwise), chained after the re-attach.
 var previous_fault_actions: [fault_signals.len]linux.Sigaction = undefined;
 
+/// Signals that are ignored when inherited as SIG_IGN: we do not install over that (a `kill`
+/// must stay a no-op). SEGV/BUS/ILL/FPE are always installed: their kernel-generated (fault)
+/// form cannot be ignored anyway.
+const keep_inherited_ign = [_]u6{ linux.SIG.TRAP, linux.SIG.SYS, linux.SIG.ABRT };
+
 /// Install `faultHandler` for every signal in `fault_signals` (SA_SIGINFO | SA_RESETHAND, all
-/// other signals blocked while it runs). Call once at startup, after Zig installed its own.
-pub fn installFaultHandlers() void {
-    var act = linux.Sigaction{
+/// other signals blocked while it runs), except TRAP/SYS/ABRT when they were inherited as
+/// SIG_IGN. Call once at startup, after Zig installed its own handlers.
+fn faultAction() linux.Sigaction {
+    return .{
         .handler = .{ .sigaction = faultHandler },
         .mask = linux.sigfillset(),
         .flags = linux.SA.SIGINFO | linux.SA.RESETHAND,
     };
-    for (fault_signals, 0..) |s, i| _ = linux.sigaction(s, &act, &previous_fault_actions[i]);
+}
+
+pub fn installFaultHandlers() void {
+    var act = faultAction();
+    for (fault_signals, 0..) |s, i| {
+        _ = linux.sigaction(s, null, &previous_fault_actions[i]);
+        if (isIgnored(previous_fault_actions[i]) and std.mem.indexOfScalar(u6, &keep_inherited_ign, s) != null) continue;
+        _ = linux.sigaction(s, &act, null);
+    }
     _ = &act;
+}
+
+fn isIgnored(a: linux.Sigaction) bool {
+    return @intFromPtr(a.handler.handler) == @intFromPtr(linux.SIG.IGN);
 }
 
 /// Async-signal-safe: `transport.panicReattach` uses only ioctl/open/close. Then hand the signal
 /// to the previous handler (Zig's dump, which aborts) or, with SA_RESETHAND having restored
 /// SIG_DFL, re-raise it so the default action (core dump / termination) happens.
+/// A signal the process ignored before (previous SIG_IGN) that was sent by kill/tkill/sigqueue
+/// (si_code <= 0) is ignored again: no re-attach, the command keeps running, handler re-armed.
 fn faultHandler(sig: i32, info: *const linux.siginfo_t, ctx: ?*anyopaque) callconv(.c) void {
-    transport.panicReattach();
     const idx = for (fault_signals, 0..) |s, i| {
         if (s == sig) break i;
     } else null;
     if (idx) |i| {
         const prev = previous_fault_actions[i];
+        if (isIgnored(prev) and info.code <= 0) {
+            // Re-arm our handler (SA_RESETHAND removed it): `previous_fault_actions` stays IGN,
+            // so later kills are ignored again and a later real fault still re-attaches.
+            var act = faultAction();
+            _ = linux.sigaction(@intCast(sig), &act, null);
+            return;
+        }
+    }
+    transport.panicReattach();
+    if (idx) |i| {
+        const prev = previous_fault_actions[i];
         const raw = @intFromPtr(prev.handler.handler);
         if (raw == @intFromPtr(linux.SIG.IGN)) {
+            // Kernel-generated fault: restore IGN; the faulting instruction runs again and the
+            // kernel force-delivers the fault with the default action.
             _ = linux.sigaction(@intCast(sig), &prev, null);
             return;
         }
@@ -804,9 +846,25 @@ fn fakePreviousHandler(_: i32) callconv(.c) void {
     linux.exit_group(42);
 }
 
-/// Child process: attach a scripted device, install the fault handlers over `previous`
-/// (SIG_DFL or a fake "Zig" handler), raise `sig`. Never returns.
-fn faultChild(sig: u6, pipe_w: i32, chain: bool) noreturn {
+fn fakePreviousSiginfo(sig: i32, info: *const linux.siginfo_t, ctx: ?*anyopaque) callconv(.c) void {
+    // Proves the 3-argument SA_SIGINFO form was called with the real siginfo and context.
+    const b = [_]u8{ 'P', @intCast(info.signo), if (ctx != null) 'X' else '-' };
+    if (info.signo != sig) linux.exit_group(43);
+    _ = linux.write(chain_pipe_fd, &b, b.len);
+    linux.exit_group(42);
+}
+
+/// What the previous disposition of the signal is when `installFaultHandlers` runs.
+/// `keep`: whatever is installed (Zig's real segfault handler for SEGV in a test binary).
+const PrevKind = enum { dfl, plain, siginfo, ign, keep };
+/// How the signal arrives: `tkill` (si_code SI_TKILL < 0), `kill` (SI_USER = 0), or a real fault
+/// (write to address 8, si_code > 0).
+const Trigger = enum { tkill, kill, fault, illegal };
+
+/// Child process: attach a scripted device (CONNECT writes `C` to the pipe), set the previous
+/// disposition, install the fault handlers, deliver `sig`. If the process survives, it writes
+/// `R` and exits 33. Never returns.
+fn faultChild(sig: u6, pipe_w: i32, prev_kind: PrevKind, trigger: Trigger) noreturn {
     _ = linux.prctl(@intFromEnum(linux.PR.SET_DUMPABLE), 0, 0, 0, 0); // no core files
     _ = linux.syscall1(.alarm, 5); // a looping handler must fail the test, not hang it
     var ps = PipeSys{ .pipe_fd = pipe_w };
@@ -814,41 +872,120 @@ fn faultChild(sig: u6, pipe_w: i32, chain: bool) noreturn {
     var dev = transport.attachWithSys(&s) catch linux.exit_group(10);
     _ = &dev;
     chain_pipe_fd = pipe_w;
-    var prev = linux.Sigaction{ .handler = .{ .handler = if (chain) fakePreviousHandler else linux.SIG.DFL }, .mask = linux.sigemptyset(), .flags = 0 };
-    _ = linux.sigaction(sig, &prev, null);
+    // Note: SIG.DFL is the null handler, so `.keep` is a separate case, not a null.
+    if (prev_kind != .keep) {
+        const handler: ?linux.Sigaction.handler_fn = switch (prev_kind) {
+            .dfl => linux.SIG.DFL,
+            .plain => fakePreviousHandler,
+            .siginfo => null,
+            .ign => linux.SIG.IGN,
+            .keep => unreachable,
+        };
+        var prev = linux.Sigaction{ .handler = .{ .handler = handler }, .mask = linux.sigemptyset(), .flags = 0 };
+        if (prev_kind == .siginfo) {
+            prev.handler = .{ .sigaction = fakePreviousSiginfo };
+            prev.flags = linux.SA.SIGINFO;
+        }
+        _ = linux.sigaction(sig, &prev, null);
+    } else {
+        // Zig's own handler must be there, or this test proves nothing.
+        var cur: linux.Sigaction = undefined;
+        _ = linux.sigaction(sig, null, &cur);
+        const raw = @intFromPtr(cur.handler.handler);
+        if (raw == @intFromPtr(linux.SIG.DFL) or raw == @intFromPtr(linux.SIG.IGN) or cur.flags & linux.SA.SIGINFO == 0) linux.exit_group(12);
+        // Zig's dump goes to stderr: keep the test output clean.
+        const devnull = linux.open("/dev/null", .{ .ACCMODE = .WRONLY }, 0);
+        if (linux.E.init(devnull) == .SUCCESS) _ = linux.dup2(@intCast(devnull), 2);
+    }
     installFaultHandlers();
     var set = linux.sigemptyset();
     linux.sigaddset(&set, sig);
     _ = linux.sigprocmask(linux.SIG.UNBLOCK, &set, null);
-    _ = linux.tkill(linux.gettid(), sig);
-    linux.exit_group(11); // not reached if the signal terminated us
+    switch (trigger) {
+        .tkill => _ = linux.tkill(linux.gettid(), sig),
+        .kill => _ = linux.kill(linux.getpid(), sig),
+        .fault => {
+            const p: *volatile u8 = @ptrFromInt(8);
+            p.* = 1;
+        },
+        .illegal => asm volatile ("ud2"), // SIGILL, si_code ILL_ILLOPN > 0
+    }
+    _ = linux.write(pipe_w, "R", 1);
+    linux.exit_group(33);
+}
+
+const ChildResult = struct { status: u32, pipe_buf: [8]u8, pipe_len: usize };
+
+fn runFaultChild(sig: u6, prev_kind: PrevKind, trigger: Trigger) !ChildResult {
+    var fds: [2]i32 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), linux.pipe(&fds));
+    const pid = linux.fork();
+    if (pid == 0) {
+        _ = linux.close(fds[0]);
+        faultChild(sig, fds[1], prev_kind, trigger);
+    }
+    _ = linux.close(fds[1]);
+    var r = ChildResult{ .status = 0, .pipe_buf = undefined, .pipe_len = 0 };
+    _ = linux.waitpid(@intCast(pid), &r.status, 0);
+    const n = linux.read(fds[0], &r.pipe_buf, r.pipe_buf.len);
+    _ = linux.close(fds[0]);
+    r.pipe_len = @min(n, r.pipe_buf.len);
+    return r;
 }
 
 test "fault signals re-attach usb-storage, then chain to the previous handler or die by the signal" {
     for (fault_signals) |sig| for ([_]bool{ false, true }) |chain| {
-        var fds: [2]i32 = undefined;
-        try std.testing.expectEqual(@as(usize, 0), linux.pipe(&fds));
-        const pid = linux.fork();
-        if (pid == 0) {
-            _ = linux.close(fds[0]);
-            faultChild(sig, fds[1], chain);
-        }
-        _ = linux.close(fds[1]);
-        var status: u32 = 0;
-        _ = linux.waitpid(@intCast(pid), &status, 0);
-        var buf: [8]u8 = undefined;
-        const n = linux.read(fds[0], &buf, buf.len);
-        _ = linux.close(fds[0]);
-        const got = buf[0..@min(n, buf.len)];
-        errdefer std.debug.print("signal {d} chain={} status=0x{x} pipe='{s}'\n", .{ sig, chain, status, got });
+        const r = try runFaultChild(sig, if (chain) .plain else .dfl, .tkill);
+        const got = r.pipe_buf[0..r.pipe_len];
+        errdefer std.debug.print("signal {d} chain={} status=0x{x} pipe='{s}'\n", .{ sig, chain, r.status, got });
         if (chain) {
-            try std.testing.expect(linux.W.IFEXITED(status) and linux.W.EXITSTATUS(status) == 42);
+            try std.testing.expect(linux.W.IFEXITED(r.status) and linux.W.EXITSTATUS(r.status) == 42);
             try std.testing.expectEqualStrings("CP", got); // re-attach first, then the old handler
         } else {
-            try std.testing.expect(linux.W.IFSIGNALED(status) and linux.W.TERMSIG(status) == sig);
+            try std.testing.expect(linux.W.IFSIGNALED(r.status) and linux.W.TERMSIG(r.status) == sig);
             try std.testing.expectEqualStrings("C", got);
         }
     };
+}
+
+test "a signal inherited as SIG_IGN and sent with kill stays ignored: no re-attach, command continues" {
+    for (fault_signals) |sig| for ([_]Trigger{ .tkill, .kill }) |trigger| {
+        const r = try runFaultChild(sig, .ign, trigger);
+        const got = r.pipe_buf[0..r.pipe_len];
+        errdefer std.debug.print("signal {d} status=0x{x} pipe='{s}'\n", .{ sig, r.status, got });
+        try std.testing.expect(linux.W.IFEXITED(r.status) and linux.W.EXITSTATUS(r.status) == 33);
+        try std.testing.expectEqualStrings("R", got);
+    };
+}
+
+test "TRAP/SYS/ABRT inherited as SIG_IGN keep SIG_IGN (no handler installed over it)" {
+    var saved: [fault_signals.len]linux.Sigaction = undefined;
+    for (fault_signals, 0..) |s, i| _ = linux.sigaction(s, null, &saved[i]);
+    defer for (fault_signals, 0..) |s, i| {
+        _ = linux.sigaction(s, &saved[i], null);
+    };
+    var ign = linux.Sigaction{ .handler = .{ .handler = linux.SIG.IGN }, .mask = linux.sigemptyset(), .flags = 0 };
+    for (fault_signals) |s| _ = linux.sigaction(s, &ign, null);
+    installFaultHandlers();
+    for (fault_signals) |s| {
+        var cur: linux.Sigaction = undefined;
+        _ = linux.sigaction(s, null, &cur);
+        const keep = s == linux.SIG.TRAP or s == linux.SIG.SYS or s == linux.SIG.ABRT;
+        errdefer std.debug.print("signal {d}\n", .{s});
+        if (keep) {
+            try std.testing.expect(isIgnored(cur));
+        } else {
+            try std.testing.expect(cur.handler.sigaction == faultHandler);
+        }
+    }
+}
+
+test "a real fault with SIG_IGN as the previous disposition still re-attaches, then dies by SEGV" {
+    const r = try runFaultChild(linux.SIG.SEGV, .ign, .fault);
+    const got = r.pipe_buf[0..r.pipe_len];
+    errdefer std.debug.print("status=0x{x} pipe='{s}'\n", .{ r.status, got });
+    try std.testing.expect(linux.W.IFSIGNALED(r.status) and linux.W.TERMSIG(r.status) == linux.SIG.SEGV);
+    try std.testing.expectEqualStrings("C", got);
 }
 
 test "fault handlers are installed for every listed signal with SA_RESETHAND" {
@@ -871,4 +1008,128 @@ test "fault handlers are installed for every listed signal with SA_RESETHAND" {
     const m = std.mem.indexOf(u8, src, "pub fn main() !u8 {").?;
     const first_stmt = std.mem.indexOf(u8, src[m..], "installFaultHandlers();").?;
     try std.testing.expect(first_stmt < std.mem.indexOf(u8, src[m..], "argsAlloc").?);
+}
+
+test "a real SIGILL with SIG_IGN as the previous disposition re-attaches, then dies by SIGILL itself" {
+    const r = try runFaultChild(linux.SIG.ILL, .ign, .illegal);
+    const got = r.pipe_buf[0..r.pipe_len];
+    errdefer std.debug.print("status=0x{x} pipe='{s}'\n", .{ r.status, got });
+    // Dying by SIGILL (not SIGSEGV) shows the handler restored IGN and returned, so the kernel
+    // force-delivered the re-executed fault; it never jumped to the IGN "handler" address.
+    try std.testing.expect(linux.W.IFSIGNALED(r.status) and linux.W.TERMSIG(r.status) == linux.SIG.ILL);
+    try std.testing.expectEqualStrings("C", got);
+}
+
+test "SA_SIGINFO previous handler (the form Zig's handler uses) gets signo, info and context" {
+    for (fault_signals) |sig| {
+        const r = try runFaultChild(sig, .siginfo, .tkill);
+        const got = r.pipe_buf[0..r.pipe_len];
+        errdefer std.debug.print("signal {d} status=0x{x} pipe='{any}'\n", .{ sig, r.status, got });
+        try std.testing.expect(linux.W.IFEXITED(r.status) and linux.W.EXITSTATUS(r.status) == 42);
+        try std.testing.expectEqualSlices(u8, &.{ 'C', 'P', sig, 'X' }, got);
+    }
+}
+
+test "real null-page write with Zig's real segfault handler: re-attach first, then Zig aborts" {
+    const r = try runFaultChild(linux.SIG.SEGV, .keep, .fault);
+    const got = r.pipe_buf[0..r.pipe_len];
+    errdefer std.debug.print("status=0x{x} pipe='{s}'\n", .{ r.status, got });
+    // Zig's handler dumps (to /dev/null here) and calls abort(); abort() runs inside our handler
+    // with every signal masked, resets SIGABRT to SIG_DFL and unblocks it, so the process dies
+    // by SIGABRT without our ABRT handler running again.
+    try std.testing.expect(linux.W.IFSIGNALED(r.status) and linux.W.TERMSIG(r.status) == linux.SIG.ABRT);
+    try std.testing.expectEqualStrings("C", got);
+}
+
+/// Child for the inherited-mask test: start with `sig` blocked (as a parent could leave it),
+/// install the handlers, attach, enter the detached window via `blockSignals`, fault for real.
+fn blockedFaultChild(sig: u6, pipe_w: i32) noreturn {
+    _ = linux.prctl(@intFromEnum(linux.PR.SET_DUMPABLE), 0, 0, 0, 0);
+    _ = linux.syscall1(.alarm, 5);
+    var blocked = linux.sigemptyset();
+    linux.sigaddset(&blocked, sig);
+    _ = linux.sigprocmask(linux.SIG.BLOCK, &blocked, null);
+    var dfl = linux.Sigaction{ .handler = .{ .handler = linux.SIG.DFL }, .mask = linux.sigemptyset(), .flags = 0 };
+    _ = linux.sigaction(sig, &dfl, null);
+    installFaultHandlers();
+    var ps = PipeSys{ .pipe_fd = pipe_w };
+    const s = ps.sys();
+    var dev = transport.attachWithSys(&s) catch linux.exit_group(10);
+    _ = &dev;
+    _ = blockSignals();
+    switch (sig) {
+        linux.SIG.SEGV => {
+            const p: *volatile u8 = @ptrFromInt(8);
+            p.* = 1;
+        },
+        linux.SIG.ILL => asm volatile ("ud2"),
+        else => _ = linux.tkill(linux.gettid(), sig),
+    }
+    _ = linux.write(pipe_w, "R", 1);
+    linux.exit_group(33);
+}
+
+test "fault signals inherited as blocked are unblocked while detached: real fault re-attaches" {
+    for (unblocked_while_detached) |sig| {
+        var fds: [2]i32 = undefined;
+        try std.testing.expectEqual(@as(usize, 0), linux.pipe(&fds));
+        const pid = linux.fork();
+        if (pid == 0) {
+            _ = linux.close(fds[0]);
+            blockedFaultChild(sig, fds[1]);
+        }
+        _ = linux.close(fds[1]);
+        var status: u32 = 0;
+        _ = linux.waitpid(@intCast(pid), &status, 0);
+        var buf: [8]u8 = undefined;
+        const n = linux.read(fds[0], &buf, buf.len);
+        _ = linux.close(fds[0]);
+        const got = buf[0..@min(n, buf.len)];
+        errdefer std.debug.print("signal {d} status=0x{x} pipe='{s}'\n", .{ sig, status, got });
+        try std.testing.expect(linux.W.IFSIGNALED(status) and linux.W.TERMSIG(status) == sig);
+        try std.testing.expectEqualStrings("C", got);
+    }
+    try std.testing.expectEqualSlices(u6, &.{ linux.SIG.SEGV, linux.SIG.BUS, linux.SIG.ILL, linux.SIG.FPE, linux.SIG.TRAP, linux.SIG.SYS }, &unblocked_while_detached);
+}
+
+/// Child for the re-arm test: SIGSEGV inherited as SIG_IGN; two user-sent SEGVs (ignored), then a
+/// real fault, which must still re-attach.
+fn rearmChild(pipe_w: i32) noreturn {
+    _ = linux.prctl(@intFromEnum(linux.PR.SET_DUMPABLE), 0, 0, 0, 0);
+    _ = linux.syscall1(.alarm, 5);
+    var ign = linux.Sigaction{ .handler = .{ .handler = linux.SIG.IGN }, .mask = linux.sigemptyset(), .flags = 0 };
+    _ = linux.sigaction(linux.SIG.SEGV, &ign, null);
+    installFaultHandlers();
+    var ps = PipeSys{ .pipe_fd = pipe_w };
+    const s = ps.sys();
+    var dev = transport.attachWithSys(&s) catch linux.exit_group(10);
+    _ = &dev;
+    _ = blockSignals();
+    _ = linux.tkill(linux.gettid(), linux.SIG.SEGV);
+    _ = linux.kill(linux.getpid(), linux.SIG.SEGV);
+    _ = linux.write(pipe_w, "K", 1); // survived both kills
+    const p: *volatile u8 = @ptrFromInt(8);
+    p.* = 1;
+    _ = linux.write(pipe_w, "R", 1);
+    linux.exit_group(33);
+}
+
+test "after ignored kills our handler is re-armed: a later real fault still re-attaches" {
+    var fds: [2]i32 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), linux.pipe(&fds));
+    const pid = linux.fork();
+    if (pid == 0) {
+        _ = linux.close(fds[0]);
+        rearmChild(fds[1]);
+    }
+    _ = linux.close(fds[1]);
+    var status: u32 = 0;
+    _ = linux.waitpid(@intCast(pid), &status, 0);
+    var buf: [8]u8 = undefined;
+    const n = linux.read(fds[0], &buf, buf.len);
+    _ = linux.close(fds[0]);
+    const got = buf[0..@min(n, buf.len)];
+    errdefer std.debug.print("status=0x{x} pipe='{s}'\n", .{ status, got });
+    try std.testing.expect(linux.W.IFSIGNALED(status) and linux.W.TERMSIG(status) == linux.SIG.SEGV);
+    try std.testing.expectEqualStrings("KC", got);
 }

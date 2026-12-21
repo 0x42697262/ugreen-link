@@ -88,13 +88,30 @@ Tests assert the interface number of every recorded ioctl.
   Ctrl-\, Ctrl-Z, SIGTERM or SIGHUP cannot end or stop the process with usb-storage unbound.
   Pending signals are delivered after the re-attach.
 - SEGV, BUS, ILL, FPE, TRAP, SYS and ABRT stay unblocked (a blocked synchronous fault is
-  force-delivered with the default action, so no handler would run). `main` installs a
+  force-delivered with the default action, so no handler would run). The signal mask is inherited
+  across fork and exec, so `blockSignals` also actively unblocks SEGV, BUS, ILL, FPE, TRAP and SYS
+  for the detached window, in case the parent started us with them blocked (ABRT is left as
+  inherited: `panic` re-attaches before it aborts). The caller's mask is restored afterwards. `main` installs a
   `sigaction` for each of them at startup (SA_SIGINFO | SA_RESETHAND, all other signals masked).
   The handler calls `transport.panicReattach()`, which uses only ioctl, open and close
   (async-signal-safe). It then chains to the handler that was there before (Zig's segfault
   handler for SEGV/BUS/ILL/FPE in safe builds, which prints the fault and aborts) or, where that
   was SIG_DFL, re-raises the signal so the default action (termination, core dump) happens.
+  Zig's `abort()` runs inside our handler with every signal masked; it resets SIGABRT to SIG_DFL
+  and unblocks it, so the process dies by SIGABRT and our ABRT handler does not run again (the
+  re-attach already happened).
   This covers faults in our code and the same signals sent by another process with `kill`.
+- Inherited SIG_IGN: a process started with TRAP, SYS or ABRT ignored (dispositions survive
+  exec) keeps them ignored; no handler is installed over that, so `kill -TRAP/-SYS/-ABRT` stays a
+  no-op. SEGV/BUS/ILL/FPE are always handled. In safe builds (Debug, ReleaseSafe: what `zig build`
+  and the flake produce) Zig's own segfault handler has already replaced an inherited SIG_IGN on
+  those four before ours is installed, so the following only applies to ReleaseFast/ReleaseSmall.
+  If one of them was ignored before and arrives from `kill`/`tkill`/`sigqueue` (si_code <= 0),
+  the handler re-arms itself and returns without re-attaching, so the command keeps running on
+  its claimed interface; later kills are ignored the same way and a later real fault still
+  re-attaches. A real fault (si_code > 0)
+  re-attaches first; then SIG_IGN is restored and the re-executed instruction faults again, which
+  the kernel delivers with the default action.
 - Note: Zig's segfault handler never calls the root `panic`; without our handler a fault would
   leave interface 0 detached.
 - The panic handler (`src/main.zig`) first calls `transport.panicReattach()`: release interface 0
