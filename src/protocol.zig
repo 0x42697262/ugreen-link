@@ -31,6 +31,117 @@ pub const hid_report_len: u32 = 8;
 /// deliberately, with evidence.
 pub const hid_report_dp_connect = [hid_report_len]u8{ 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
 
+pub const HidReport = [hid_report_len]u8;
+
+/// Report ID 1: relative mouse, `[01, buttons, wheel, dX, dY, 00, 00, 00]`
+/// (`SlaveMouseMoveCommand` @0xe6a6..0xe6c6; buttons from `monitorStruct`).
+pub const hid_report_id_mouse: u8 = 0x01;
+/// Report ID 2: boot keyboard, one key slot, `[02, modifiers, usage, 00 x 5]`
+/// (`SendKeyboardCommand` @0x10bb2..0x10bc5; key-up has usage 0, @0x10bff).
+pub const hid_report_id_keyboard: u8 = 0x02;
+
+/// Mouse button byte: one value at a time, never ORed (`SlaveMouseButtonCommand`
+/// @0x107ac..0x10831 stores 1, 2 or 4 in `monitorStruct`, 0 on release).
+pub const mouse_buttons = [_]u8{ 0x00, 0x01, 0x02, 0x04 };
+
+/// Every HID usage in the app's `KeyCodeTable` @0x1b6e0 (108 entries of {macOS keycode,
+/// usage}, byte 4 of each; 106 distinct values). The only usages the app can put in a keyboard
+/// report besides 0 (key-up).
+pub const key_usages = [_]u8{
+    0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13,
+    0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20, 0x21, 0x22, 0x23,
+    0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f, 0x30, 0x31, 0x33, 0x34,
+    0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e, 0x3f, 0x40, 0x41, 0x42, 0x43, 0x44,
+    0x45, 0x46, 0x47, 0x48, 0x49, 0x4a, 0x4b, 0x4c, 0x4d, 0x4e, 0x4f, 0x50, 0x51, 0x52, 0x53, 0x54,
+    0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x5b, 0x5c, 0x5d, 0x5e, 0x5f, 0x60, 0x61, 0x62, 0x63, 0x65,
+    0x6b, 0x6c, 0x6d, 0x6e, 0xe0, 0xe1, 0xe2, 0xe3, 0xe5, 0xe7,
+};
+
+pub fn isAppKeyUsage(u: u8) bool {
+    return std.mem.indexOfScalar(u8, &key_usages, u) != null;
+}
+
+/// The type-2 report rule: the DpConnect report, or a mouse / keyboard report in exactly the
+/// shape the app builds. Mouse: buttons one of `mouse_buttons`, wheel/dX/dY any int8, bytes 5..7
+/// zero. Keyboard: any modifier mask, usage 0 or one of `key_usages`, bytes 3..7 zero.
+pub fn isAllowedHidReport(r: []const u8) bool {
+    if (r.len != hid_report_len) return false;
+    if (std.mem.eql(u8, r, &hid_report_dp_connect)) return true;
+    switch (r[0]) {
+        hid_report_id_mouse => {
+            if (std.mem.indexOfScalar(u8, &mouse_buttons, r[1]) == null) return false;
+            for (r[5..]) |b| if (b != 0) return false;
+            return true;
+        },
+        hid_report_id_keyboard => {
+            if (r[2] != 0 and !isAppKeyUsage(r[2])) return false;
+            for (r[3..]) |b| if (b != 0) return false;
+            return true;
+        },
+        else => return false,
+    }
+}
+
+pub fn mouseReport(buttons: u8, wheel: i8, dx: i8, dy: i8) HidReport {
+    return .{ hid_report_id_mouse, buttons, @bitCast(wheel), @bitCast(dx), @bitCast(dy), 0, 0, 0 };
+}
+
+pub fn keyReport(modifiers: u8, usage: u8) HidReport {
+    return .{ hid_report_id_keyboard, modifiers, usage, 0, 0, 0, 0, 0 };
+}
+
+pub const MouseError = error{ ButtonsNotAllowed, TooManyReports };
+
+/// What `debug hid` asks for.
+pub const HidRequest = union(enum) {
+    mouse: struct { dx: i32, dy: i32, buttons: u8 = 0, wheel: i8 = 0 },
+    /// Press, then release all keys (`02 00 00..`).
+    key: struct { usage: u8, modifiers: u8 = 0 },
+
+    pub const Error = MouseError || error{UsageNotAllowed};
+
+    pub fn reports(self: HidRequest, out: []HidReport) Error![]HidReport {
+        switch (self) {
+            .mouse => |m| return mouseMove(m.dx, m.dy, m.buttons, m.wheel, out),
+            .key => |k| {
+                if (k.usage != 0 and !isAppKeyUsage(k.usage)) return error.UsageNotAllowed;
+                if (out.len < 2) return error.TooManyReports;
+                out[0] = keyReport(k.modifiers, k.usage);
+                out[1] = keyReport(0, 0);
+                return out[0..2];
+            },
+        }
+    }
+};
+
+/// Reports for a relative move of (dx, dy) with an optional button held and a wheel step:
+/// deltas are split into steps of at most 127 (int8, protocol.md 9.1: the app truncates; we
+/// split). With a button, a final release report `01 00 00..` follows.
+pub fn mouseMove(dx: i32, dy: i32, buttons: u8, wheel: i8, out: []HidReport) MouseError![]HidReport {
+    if (std.mem.indexOfScalar(u8, &mouse_buttons, buttons) == null) return error.ButtonsNotAllowed;
+    var n: usize = 0;
+    var rx = dx;
+    var ry = dy;
+    var w = wheel;
+    while (true) {
+        const sx: i8 = @intCast(std.math.clamp(rx, -127, 127));
+        const sy: i8 = @intCast(std.math.clamp(ry, -127, 127));
+        if (n == out.len) return error.TooManyReports;
+        out[n] = mouseReport(buttons, w, sx, sy);
+        n += 1;
+        rx -= sx;
+        ry -= sy;
+        w = 0;
+        if (rx == 0 and ry == 0) break;
+    }
+    if (buttons != 0) {
+        if (n == out.len) return error.TooManyReports;
+        out[n] = mouseReport(0, 0, 0, 0);
+        n += 1;
+    }
+    return out[0..n];
+}
+
 /// Command types the app has but no phase uses yet. The allowlist rejects them
 /// (error.CommandNotEnabled) until a phase needs them: abort (5), file transfer (9).
 /// Phase 2 enables packet transmit (0) and receive (1), each restricted further below.
@@ -174,8 +285,10 @@ pub const KmKey = enum(u8) {
 pub const Command = union(enum) {
     /// INQUIRY `12 00 00 55 48 00`, 72 bytes in.
     vendor_inquiry,
-    /// Type 2: data-out HID report `00 01 00 00 00 00 00 00` (the only evidenced one).
+    /// Type 2: data-out HID report `00 01 00 00 00 00 00 00` (queued after a DpConnect).
     hid_cmd,
+    /// Type 2 with a mouse or keyboard report (`isAllowedHidReport`).
+    hid_report: HidReport,
     /// Type 3: SendCmd(0x10), 1 byte out.
     send_cmd,
     /// Type 4: GetState, 1 byte in (the app always reads 1 byte).
@@ -255,6 +368,7 @@ pub fn encode(cmd: Command) EncodeError!Request {
             return r;
         },
         .hid_cmd => return simple(.hid_cmd, 0, .out, hid_report_len, &hid_report_dp_connect),
+        .hid_report => |r| return simple(.hid_cmd, 0, .out, hid_report_len, &r),
         .send_cmd => return simple(.send_cmd, 0, .out, 1, &.{send_cmd_request_transmit}),
         .get_state => return simple(.get_state, 0, .in, 1, &.{}),
         .get_state_hid => {
@@ -384,7 +498,7 @@ pub fn checkAllowedWith(policy: Policy, cdb: []const u8, direction: Direction, d
             const key = KmKey.fromPayload(data_out.?) orelse return error.PayloadNotAllowed;
             if (!key.isUiChoice() and !policy.extended_km_keys) return error.KmKeyNotEnabled;
         },
-        .hid_cmd => if (!std.mem.eql(u8, data_out.?, &hid_report_dp_connect)) return error.PayloadNotAllowed,
+        .hid_cmd => if (!isAllowedHidReport(data_out.?)) return error.PayloadNotAllowed,
         .transmit_packet => packet.checkOutbound(data_out.?) catch return error.PacketNotAllowed,
         else => {},
     }
@@ -544,14 +658,70 @@ test "type 1 reads 0x800 .. 0x80000 in steps of 0x800" {
     try testing.expectEqualSlices(u8, &.{ 0xF2, 0x05, 0x01, 0x00, 0x00, 0x00, 0x08, 0x00 }, req.cdb()[0..8]);
 }
 
-test "hid_cmd carries only the evidenced report 00 01 00 00 00 00 00 00" {
+test "hid_cmd: the DpConnect report, and mouse/keyboard reports only in the app's shapes" {
     const req = try encode(.hid_cmd);
     try testing.expectEqualSlices(u8, &.{ 0, 1, 0, 0, 0, 0, 0, 0 }, req.fixedOut().?);
     const c = cdbWith(2, 0, 8);
     try checkAllowed(&c, .out, 8, &hid_report_dp_connect);
-    // Any other report would be keyboard/mouse injection into the other PC.
-    try testing.expectError(error.PayloadNotAllowed, checkAllowed(&c, .out, 8, &.{ 0x02, 0, 0x04, 0, 0, 0, 0, 0 }));
-    try testing.expectError(error.PayloadNotAllowed, checkAllowed(&c, .out, 8, &.{ 0, 0, 0, 0, 0, 0, 0, 0 }));
+    // Mouse: [01, buttons in {0,1,2,4}, wheel, dX, dY, 0, 0, 0], any int8 deltas.
+    try checkAllowed(&c, .out, 8, &.{ 0x01, 0, 0, 100, 0, 0, 0, 0 });
+    try checkAllowed(&c, .out, 8, &.{ 0x01, 4, 0xFF, 0x81, 0x7F, 0, 0, 0 });
+    try checkAllowed(&c, .out, 8, &.{ 0x01, 1, 0, 0, 0, 0, 0, 0 });
+    // Keyboard: [02, any modifier mask, usage 0 or in KeyCodeTable, 0 x 5].
+    try checkAllowed(&c, .out, 8, &.{ 0x02, 0, 0x04, 0, 0, 0, 0, 0 });
+    try checkAllowed(&c, .out, 8, &.{ 0x02, 0xFF, 0xE7, 0, 0, 0, 0, 0 });
+    try checkAllowed(&c, .out, 8, &.{ 0x02, 0x02, 0, 0, 0, 0, 0, 0 });
+    const bad = [_][8]u8{
+        .{ 0, 0, 0, 0, 0, 0, 0, 0 }, // report ID 0 other than the DpConnect report
+        .{ 0, 1, 0, 0, 0, 0, 0, 1 },
+        .{ 0x03, 0, 0, 0, 0, 0, 0, 0 }, // unknown report ID
+        .{ 0x01, 3, 0, 0, 0, 0, 0, 0 }, // ORed buttons (the app sends one value)
+        .{ 0x01, 8, 0, 0, 0, 0, 0, 0 }, // button 4/5
+        .{ 0x01, 0, 0, 1, 1, 1, 0, 0 }, // byte 5 (horizontal wheel?) not in the app's report
+        .{ 0x01, 0, 0, 1, 1, 0, 0, 1 },
+        .{ 0x02, 0, 0x32, 0, 0, 0, 0, 0 }, // usage not in KeyCodeTable (Non-US #)
+        .{ 0x02, 0, 0x66, 0, 0, 0, 0, 0 }, // Power
+        .{ 0x02, 0, 0xE4, 0, 0, 0, 0, 0 }, // RCtrl usage: the table has 0x10 there (app bug)
+        .{ 0x02, 0, 0x04, 0x05, 0, 0, 0, 0 }, // a second key slot
+        .{ 0x02, 0, 0x04, 0, 0, 0, 0, 0x01 },
+    };
+    for (bad) |r| {
+        checkAllowed(&c, .out, 8, &r) catch continue;
+        std.debug.print("report {x} accepted\n", .{r});
+        return error.TestExpectedError;
+    }
+    // The encoder puts the report in the data-out phase of the app's CDB.
+    const kr = try encode(.{ .hid_report = keyReport(0x02, 0x04) });
+    try testing.expectEqualSlices(u8, &c, kr.cdb());
+    try testing.expectEqualSlices(u8, &.{ 2, 2, 4, 0, 0, 0, 0, 0 }, kr.fixedOut().?);
+    try checkRequest(&kr, null);
+}
+
+test "key usages are exactly KeyCodeTable @0x1b6e0 (106 distinct values)" {
+    try testing.expectEqual(@as(usize, 106), key_usages.len);
+    for (key_usages[1..], 0..) |u, i| try testing.expect(u > key_usages[i]); // sorted, distinct
+    try testing.expect(isAppKeyUsage(0x29)); // Escape, the table's first entry (keycode 0x35)
+    try testing.expect(isAppKeyUsage(0x65)); // the last entry (keycode 0x6e)
+    try testing.expect(!isAppKeyUsage(0x00));
+    try testing.expect(!isAppKeyUsage(0x32));
+}
+
+test "mouse moves split into int8 steps; a held button is released at the end" {
+    var buf: [16]HidReport = undefined;
+    const one = try mouseMove(100, 0, 0, 0, &buf);
+    try testing.expectEqual(@as(usize, 1), one.len);
+    try testing.expectEqualSlices(u8, &.{ 1, 0, 0, 100, 0, 0, 0, 0 }, &one[0]);
+    const big = try mouseMove(300, -130, 0, -1, &buf);
+    try testing.expectEqual(@as(usize, 3), big.len);
+    try testing.expectEqualSlices(u8, &.{ 1, 0, 0xFF, 127, 0x81, 0, 0, 0 }, &big[0]); // wheel once
+    try testing.expectEqualSlices(u8, &.{ 1, 0, 0, 127, 0xFD, 0, 0, 0 }, &big[1]);
+    try testing.expectEqualSlices(u8, &.{ 1, 0, 0, 46, 0, 0, 0, 0 }, &big[2]);
+    const click = try mouseMove(0, 0, 1, 0, &buf);
+    try testing.expectEqual(@as(usize, 2), click.len);
+    try testing.expectEqualSlices(u8, &.{ 1, 1, 0, 0, 0, 0, 0, 0 }, &click[0]);
+    try testing.expectEqualSlices(u8, &.{ 1, 0, 0, 0, 0, 0, 0, 0 }, &click[1]);
+    try testing.expectError(error.ButtonsNotAllowed, mouseMove(0, 0, 3, 0, &buf));
+    for (big) |r| try testing.expect(isAllowedHidReport(&r));
 }
 
 fn cdbWith(ty: u8, arg: u8, len: u32) [16]u8 {

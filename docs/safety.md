@@ -170,3 +170,32 @@ the same:
 - `status` reports MisMatch (0x10) with `"rejected": true`.
 - That device instance (same bus address) is not opened again. The check runs again only after
   the bridge re-enumerates or is plugged in again.
+
+## HID reports (type 2), for mouse-crossing groundwork
+
+A type-2 report shows up on the **other** PC as input from the bridge's keyboard and mouse
+(INFERRED, protocol.md 9.2). The allowlist (`protocol.isAllowedHidReport`, checked by the gate on the
+8-byte data-out) accepts exactly these shapes and nothing else:
+
+| Report | Rule | Evidence |
+|---|---|---|
+| DpConnect report | `00 01 00 00 00 00 00 00` | `SendDpConnect` @0x16f2d |
+| Mouse (ID 1) | `01 b w dx dy 00 00 00`. b ∈ {0, 1, 2, 4}: one button value, never ORed. w, dx, dy: any int8. Bytes 5..7 zero. | `SlaveMouseMoveCommand` @0xe6a6..0xe6c6 (`[01, monitorStruct, wheel, dX, dY]`); `SlaveMouseButtonCommand` @0x107ac..0x1083a (`monitorStruct` = 1, 2, 4 or 0; drag `01 01` @0x107ed) |
+| Keyboard (ID 2) | `02 m u 00 00 00 00 00`. m: any modifier mask. u: 0 (key-up) or one of the 106 usages in `KeyCodeTable` @0x1b6e0 (108 entries of {macOS keycode, usage}). Bytes 3..7 zero (one key slot). | `SendKeyboardCommand` @0x10bb2..0x10bc5 (down), @0x10bff (up), table lookup @0x10b8b..0x10ba6 |
+
+Still refused:
+- other report IDs, and ORed or extra mouse buttons;
+- bytes 5..7 of a mouse report (no horizontal wheel);
+- usages outside the table: 0x32, 0x64, 0x66..0x6A, 0xE4 and 0xE6 (the app maps RCtrl and
+  ROption to 0x10/0x40);
+- a second key slot;
+- any piggyback other than the DpConnect report.
+
+Only an explicit user command sends these. `ugreen-link debug hid mouse|key` sends type-2
+commands, never piggybacked, 10 ms apart (the app offers each report for 10 ms, @0x8eb0).
+- When a daemon runs, the request goes through its socket (`hid` command). The session sends the
+  reports between polls, and does not wait for a pending transmit grant: `IssueHidCmd` @0x8e07
+  takes no transmit lock.
+- Without a daemon, the command opens the device like the other `debug` commands.
+- Moves larger than 127 are split into steps. A held button is released with a final
+  `01 00 00…`. A key is pressed, then released with `02 00 00…`.

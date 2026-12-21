@@ -218,7 +218,7 @@ pub const EventMask = struct {
 
 const Pending = struct {
     id: i64,
-    kind: enum { switch_ufp, hotkey },
+    kind: enum { switch_ufp, hotkey, hid },
     wait_ms: u64 = 0,
     sent_at: ?u64 = null,
     link_at_request: session.LinkStatus = .disconnected,
@@ -615,6 +615,7 @@ pub fn Daemon(comptime Provider: type) type {
             if (std.mem.eql(u8, cmd, "hotkey_get")) return self.replyJson(cl, id, writeHotkey);
             if (std.mem.eql(u8, cmd, "switch")) return self.cmdSwitch(cl, id, args);
             if (std.mem.eql(u8, cmd, "hotkey_set")) return self.cmdHotkeySet(cl, id, args);
+            if (std.mem.eql(u8, cmd, "hid")) return self.cmdHid(cl, id, args);
             if (std.mem.eql(u8, cmd, "config_reload")) return self.cmdReload(cl, id);
             if (std.mem.eql(u8, cmd, "watch")) return self.cmdWatch(cl, id, args);
             if (std.mem.eql(u8, cmd, "stop")) {
@@ -688,6 +689,26 @@ pub fn Daemon(comptime Provider: type) type {
             cl.pending = .{ .id = id, .kind = .hotkey, .key = key };
         }
 
+        /// `debug hid` routed through the daemon: {"kind":"mouse","dx","dy","buttons","wheel"}
+        /// or {"kind":"key","usage","mod"}.
+        fn cmdHid(self: *Self, cl: *Client, id: i64, args: ?std.json.ObjectMap) void {
+            const req = hidRequestFromArgs(args) orelse return self.replyErr(cl, id, .usage, "hid: kind mouse (dx, dy, buttons 0|1|2|4, wheel -127..127) or key (usage 0..255, mod 0..255)");
+            var buf: [32]protocol.HidReport = undefined;
+            const reports = req.reports(&buf) catch |e| return switch (e) {
+                error.UsageNotAllowed => self.replyErr(cl, id, .refused, "usage not in the app's KeyCodeTable (refused by the allowlist)"),
+                error.ButtonsNotAllowed => self.replyErr(cl, id, .usage, "buttons must be 0, 1, 2 or 4"),
+                error.TooManyReports => self.replyErr(cl, id, .usage, "move too large (at most 31 steps of 127)"),
+            };
+            if (self.stopping) return self.replyErr(cl, id, .busy, "the daemon is stopping");
+            if (self.anyPending(.hid)) return self.replyErr(cl, id, .busy, "a hid request is already pending");
+            self.sess.requestHid(reports) catch |e| return switch (e) {
+                error.NoDevice => self.replyErr(cl, id, .no_device, "05e3:0627 is not open"),
+                error.Busy => self.replyErr(cl, id, .busy, "a hid request is already pending"),
+                error.TooManyReports => self.replyErr(cl, id, .usage, "too many reports"),
+            };
+            cl.pending = .{ .id = id, .kind = .hid, .link_at_request = self.sess.status() };
+        }
+
         fn cmdReload(self: *Self, cl: *Client, id: i64) void {
             var buf: [64 * 1024]u8 = undefined;
             const p = config.loadFrom(self.opts.config_path, &buf);
@@ -755,6 +776,27 @@ pub fn Daemon(comptime Provider: type) type {
                             self.replyOk(cl, p.id, r);
                             cl.pending = null;
                             self.sess.km_req = .idle;
+                        },
+                    },
+                    .hid => switch (self.sess.hid_req) {
+                        .pending => {},
+                        .failed => {
+                            const e = self.sess.hid_err orelse error.Unexpected;
+                            self.replyErr(cl, p.id, errorCodeFor(e), @errorName(e));
+                            cl.pending = null;
+                            self.sess.hid_req = .idle;
+                        },
+                        .sent, .idle => {
+                            var b: [512]u8 = undefined;
+                            var w = std.Io.Writer.fixed(&b);
+                            w.print("{{\"sent\":{d},\"link\":\"{s}\",\"reports\":[", .{ self.sess.hid_len, p.link_at_request.name() }) catch continue;
+                            for (self.sess.hid_queue[0..self.sess.hid_len], 0..) |r, i| {
+                                w.print("{s}\"{x}\"", .{ if (i == 0) "" else ",", &r }) catch continue;
+                            }
+                            w.writeAll("]}") catch continue;
+                            self.replyOk(cl, p.id, w.buffered());
+                            cl.pending = null;
+                            self.sess.hid_req = .idle;
                         },
                     },
                 }
@@ -1046,6 +1088,36 @@ pub fn Daemon(comptime Provider: type) type {
             if (self.log_out) |o| o.flush() catch {};
         }
     };
+}
+
+fn argInt(args: ?std.json.ObjectMap, name: []const u8, min: i64, max: i64, default: ?i64) ?i64 {
+    const a = args orelse return default;
+    const v = a.get(name) orelse return default;
+    if (v != .integer) return null;
+    if (v.integer < min or v.integer > max) return null;
+    return v.integer;
+}
+
+/// The `hid` socket request's arguments as a `protocol.HidRequest` (null = usage error).
+pub fn hidRequestFromArgs(args: ?std.json.ObjectMap) ?protocol.HidRequest {
+    const a = args orelse return null;
+    const k = a.get("kind") orelse return null;
+    if (k != .string) return null;
+    if (std.mem.eql(u8, k.string, "mouse")) {
+        return .{ .mouse = .{
+            .dx = @intCast(argInt(args, "dx", -32767, 32767, 0) orelse return null),
+            .dy = @intCast(argInt(args, "dy", -32767, 32767, 0) orelse return null),
+            .buttons = @intCast(argInt(args, "buttons", 0, 255, 0) orelse return null),
+            .wheel = @intCast(argInt(args, "wheel", -127, 127, 0) orelse return null),
+        } };
+    }
+    if (std.mem.eql(u8, k.string, "key")) {
+        return .{ .key = .{
+            .usage = @intCast(argInt(args, "usage", 0, 255, null) orelse return null),
+            .modifiers = @intCast(argInt(args, "mod", 0, 255, 0) orelse return null),
+        } };
+    }
+    return null;
 }
 
 /// The longest `switch --wait` the CLI accepts, in seconds.
@@ -1536,4 +1608,24 @@ test "switch while the daemon is stopping is refused (busy)" {
     const line = try r.readLine(b, 200, &buf);
     try testing.expect(has(line, "\"id\":2,\"ok\":false,\"error\":{\"code\":\"busy\""));
     try testing.expectEqual(@as(usize, 0), r.bridge.sides[1].count(7, 0x80));
+}
+
+test "hid over the socket: mouse and key reports sent as type 2; bad shapes refused before the device" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    r.running[1] = false; // ForceConnected, no peer software
+    r.runUntil(1_000);
+    var buf: [4096]u8 = undefined;
+    const m = try r.request(0, "{\"id\":1,\"cmd\":\"hid\",\"args\":{\"kind\":\"mouse\",\"dx\":100,\"dy\":0}}", 200, &buf);
+    try testing.expect(has(m, "\"result\":{\"sent\":1,\"link\":\"ForceConnected\",\"reports\":[\"0100006400000000\"]}"));
+    const k = try r.request(0, "{\"id\":2,\"cmd\":\"hid\",\"args\":{\"kind\":\"key\",\"usage\":4,\"mod\":2}}", 200, &buf);
+    try testing.expect(has(k, "\"reports\":[\"0202040000000000\",\"0200000000000000\"]"));
+    try testing.expectEqual(@as(usize, 3), r.bridge.sides[0].n_hid);
+    const ref = try r.request(0, "{\"id\":3,\"cmd\":\"hid\",\"args\":{\"kind\":\"key\",\"usage\":102}}", 100, &buf);
+    try testing.expect(has(ref, "\"code\":\"refused\""));
+    const b = try r.request(0, "{\"id\":4,\"cmd\":\"hid\",\"args\":{\"kind\":\"mouse\",\"dx\":1,\"buttons\":3}}", 100, &buf);
+    try testing.expect(has(b, "\"code\":\"usage\""));
+    const w = try r.request(0, "{\"id\":5,\"cmd\":\"hid\",\"args\":{\"kind\":\"mouse\",\"wheel\":200}}", 100, &buf);
+    try testing.expect(has(w, "\"code\":\"usage\""));
+    try testing.expectEqual(@as(usize, 3), r.bridge.sides[0].n_hid);
 }

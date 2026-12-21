@@ -370,6 +370,8 @@ ugreen-link debug state                  # GetState (1 byte, as the app reads it
 ugreen-link debug flush                  # FlushCmdReq
 ugreen-link debug switch [--arg 0x80|0x01]
 ugreen-link debug kmkey <KEY> [--extended]
+ugreen-link debug hid mouse <dx> <dy> [--buttons 0|1|2|4] [--wheel N]
+ugreen-link debug hid key <usage> [--mod MASK]   # press + release
 ```
 
 `debug kmkey` follows the same KmKey policy as `hotkey set`: by default only the six macOS menu
@@ -459,3 +461,8 @@ What the phase-2 code does where this spec left room or differs:
   again (the macOS app keeps `s_bConnected` across a re-enumeration).
 - A bridge that fails the INQUIRY check is released at once and only re-checked after it
   re-enumerates. `status` shows `link: MisMatch (code 16)` and `device.rejected: true` (safety.md).
+- `debug hid mouse|key` sends mouse or keyboard reports through IssueHidCmd (type 2). They
+  appear on the **other** PC as bridge input. Allowed shapes: safety.md "HID reports". When a
+  daemon runs, the command goes through its socket (`{"cmd":"hid","args":{"kind":"mouse","dx":100,
+  "dy":0,"buttons":0,"wheel":0}}` or `{"kind":"key","usage":4,"mod":2}`). Otherwise it opens the
+  device directly. Exit 9 for a usage outside the app's KeyCodeTable.

@@ -150,6 +150,9 @@ pub const Phase = enum {
 
 pub const RequestState = enum { idle, pending, sent, failed };
 
+/// Gap between HID reports (the app offers each report for 10 ms, IssueHidCmd @0x8eb0).
+pub const hid_gap_ms: u64 = 10;
+
 pub fn Session(comptime Bus: type) type {
     return struct {
         const Self = @This();
@@ -222,6 +225,13 @@ pub fn Session(comptime Bus: type) type {
         km_req_key: protocol.KmKey = .L_SHIFT,
         km_req_extended: bool = false,
         km_err: ?anyerror = null,
+        /// `debug hid`: reports sent one per type-2 command, `hid_gap` apart.
+        hid_queue: [32]protocol.HidReport = undefined,
+        hid_len: usize = 0,
+        hid_pos: usize = 0,
+        hid_next_at: u64 = 0,
+        hid_req: RequestState = .idle,
+        hid_err: ?anyerror = null,
         stopping: bool = false,
         stop_done: bool = false,
 
@@ -263,6 +273,7 @@ pub fn Session(comptime Bus: type) type {
             self.resetLink();
             if (self.switch_req == .pending) self.finishSwitch(error.DeviceLost);
             if (self.km_req == .pending) self.finishKm(error.DeviceLost);
+            if (self.hid_req == .pending) self.finishHid(error.DeviceLost);
             if (self.stopping) self.stop_done = true;
             self.push(.device_lost);
             self.checkStatus();
@@ -322,6 +333,39 @@ pub fn Session(comptime Bus: type) type {
         }
 
         /// `hotkey set`: send SwitchKmKey now (the app sends on combo change) and keep it.
+        /// `debug hid`: send these reports through IssueHidCmd (type 2), in order, 10 ms apart.
+        /// Not bound to the link: the app's ForceConnected crossing sends them without one.
+        pub fn requestHid(self: *Self, reports: []const protocol.HidReport) error{ NoDevice, Busy, TooManyReports }!void {
+            if (self.t == null or self.phase == .idle) return error.NoDevice;
+            if (self.hid_req == .pending) return error.Busy;
+            if (reports.len > self.hid_queue.len) return error.TooManyReports;
+            @memcpy(self.hid_queue[0..reports.len], reports);
+            self.hid_len = reports.len;
+            self.hid_pos = 0;
+            self.hid_next_at = 0;
+            self.hid_req = .pending;
+            self.hid_err = null;
+        }
+
+        fn finishHid(self: *Self, e: ?anyerror) void {
+            self.hid_req = if (e == null) .sent else .failed;
+            self.hid_err = e;
+        }
+
+        /// IssueHidCmd does not wait for the transmit lock (@0x8e07): HID reports go out
+        /// between polls even while a transmit request waits for its grant.
+        fn sendHid(self: *Self, now: u64) void {
+            if (self.hid_req != .pending or now < self.hid_next_at) return;
+            self.t.?.sendHidReport(self.hid_queue[self.hid_pos]) catch |e| {
+                self.cmdError("IssueHidCmd", e);
+                self.finishHid(e);
+                return;
+            };
+            self.hid_pos += 1;
+            self.hid_next_at = now + hid_gap_ms;
+            if (self.hid_pos == self.hid_len) self.finishHid(null);
+        }
+
         pub fn requestKmKey(self: *Self, key: protocol.KmKey, extended: bool) error{NoDevice}!void {
             if (self.t == null) return error.NoDevice;
             self.km_req = .pending;
@@ -413,6 +457,8 @@ pub fn Session(comptime Bus: type) type {
                 self.poll(now);
                 if (self.lost) return;
             }
+            self.sendHid(now);
+            if (self.lost) return;
             self.aliveProc(now);
         }
 
@@ -428,6 +474,7 @@ pub fn Session(comptime Bus: type) type {
                 // AliveProc runs every 100 ms.
                 w = @min(w, now + self.timing.connect_gap);
                 if (self.reinit_switch_at) |r| w = @min(w, r);
+                if (self.hid_req == .pending) w = @min(w, self.hid_next_at);
             }
             return @max(w, now);
         }

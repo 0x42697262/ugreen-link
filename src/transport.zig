@@ -260,6 +260,11 @@ pub fn Transport(comptime Bus: type) type {
             return .{ .raw = b[0] };
         }
 
+        /// Type 2: one mouse or keyboard report (the gate checks its shape).
+        pub fn sendHidReport(self: *Self, r: protocol.HidReport) Error!void {
+            _ = try self.execute(.{ .hid_report = r }, .{});
+        }
+
         /// SendCmd(0x10): request to transmit (type 3).
         pub fn sendCmd(self: *Self) Error!void {
             _ = try self.execute(.send_cmd, .{});

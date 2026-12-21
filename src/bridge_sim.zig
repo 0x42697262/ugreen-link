@@ -80,6 +80,9 @@ pub const Side = struct {
     n_sent: usize = 0,
     last_connect: packet.Packet = undefined,
     resets: usize = 0,
+    /// Type-2 reports this side sent, in order.
+    hid_reports: [64][8]u8 = undefined,
+    n_hid: usize = 0,
     /// The next bulk transfer on this side fails with this error (fault injection).
     fail_next: ?usbfs.Error = null,
 
@@ -239,7 +242,15 @@ pub const Bridge = struct {
                 if (!self.switch_needs_link or linked) s.reenum_after_csw = true;
             },
             8 => c.detail = out[0],
-            2 => {},
+            2 => {
+                // The bridge presents the report on the other PC's HID interface (INFERRED,
+                // protocol.md 9.2); the model just records it on the sending side.
+                c.detail = out[0];
+                if (s.n_hid < s.hid_reports.len) {
+                    @memcpy(&s.hid_reports[s.n_hid], out[0..8]);
+                    s.n_hid += 1;
+                }
+            },
             else => @panic("bridge sim: command type the gate should have refused"),
         }
         s.record(c);
@@ -914,4 +925,41 @@ test "unlinked: a dropped stream packet is not followed (ReceiveData leaves at @
     try testing.expectEqual(@as(usize, 2), reads);
     try testing.expectEqual(@as(u64, 2), h.sess(1).counters.dropped);
     try testing.expectEqual(@as(u8, 0), h.sess(1).statusCode());
+}
+
+test "debug hid: reports go out as type 2, in order, 10 ms apart, linked or not, even during a grant wait" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    h.hosts[1].running = false; // ForceConnected: no peer software
+    h.runUntil(1_000);
+    try testing.expect(h.sess(0).tx != null); // a DpConnect attempt holds the transmit lock
+    var buf: [8]protocol.HidReport = undefined;
+    const moves = try protocol.mouseMove(300, 0, 0, 0, &buf);
+    try h.sess(0).requestHid(moves);
+    try testing.expectError(error.Busy, h.sess(0).requestHid(moves));
+    h.runUntil(1_100);
+    try testing.expectEqual(session.RequestState.sent, h.sess(0).hid_req);
+    const s = h.side(0);
+    try testing.expectEqual(@as(usize, 3), s.n_hid);
+    for (moves, 0..) |r, i| try testing.expectEqualSlices(u8, &r, &s.hid_reports[i]);
+    var last: ?u64 = null;
+    for (s.commands()) |c| if (c.op == 2) {
+        if (last) |l| try testing.expect(c.t - l >= session.hid_gap_ms);
+        last = c.t;
+    };
+    try testing.expect(h.sess(0).tx != null); // the DpConnect attempt was not disturbed
+    // Linked: the same path.
+    h.hosts[1].running = true;
+    try testing.expect(h.runFor(5_000, bothConnected));
+    try h.sess(0).requestHid(&.{ protocol.keyReport(0, 0x04), protocol.keyReport(0, 0) });
+    h.runUntil(h.bridge.now + 50);
+    try testing.expectEqual(@as(usize, 5), s.n_hid);
+    try testing.expectEqualSlices(u8, &.{ 2, 0, 4, 0, 0, 0, 0, 0 }, &s.hid_reports[3]);
+    try testing.expectEqualSlices(u8, &.{ 2, 0, 0, 0, 0, 0, 0, 0 }, &s.hid_reports[4]);
+    // A report outside the app's shapes is refused by the gate, not sent.
+    try h.sess(0).requestHid(&.{.{ 0x02, 0, 0x66, 0, 0, 0, 0, 0 }});
+    h.runUntil(h.bridge.now + 50);
+    try testing.expectEqual(session.RequestState.failed, h.sess(0).hid_req);
+    try testing.expectEqual(@as(?anyerror, error.PayloadNotAllowed), h.sess(0).hid_err);
+    try testing.expectEqual(@as(usize, 5), s.n_hid);
 }

@@ -92,3 +92,28 @@ ugreen-link watch                               # stream link/device events
 ugreen-link switch --require-link --wait 10     # hint: exit 0 = device re-enumerated, 8 = it did not; 6 = not linked
 ugreen-link stop
 ```
+
+## (d) HID injection: does a type-2 report reach the other PC?
+
+This is the first step toward mouse crossing. The KM must be on NixOS (role H, `ugreen-link
+status` shows Master). Watch the CachyOS screen while you run each command on NixOS.
+
+1. **Without a link** (no ugreen-link running on CachyOS):
+   ```sh
+   ./result/bin/ugreen-link debug hid mouse 100 0       # expect the CachyOS cursor to move right ~100 units
+   ./result/bin/ugreen-link debug hid key 0x04          # expect an "a" in a focused text field on CachyOS
+   ```
+   With no daemon on NixOS this opens the device directly (usb-storage is detached and then
+   re-attached, as with every `debug` command). With the NixOS daemon running, the command goes
+   through it. Both paths send the same bytes.
+2. **With the link:** run the hardware test script (or `ugreen-link daemon`) on both laptops until
+   both show Connected, then run the same two commands on NixOS.
+3. Optional: `--buttons 1` with `mouse 0 0` is a left click; `key 0x04 --mod 0x02` is "A".
+
+Record for each case:
+- whether the cursor moved or the letter appeared (yes/no);
+- the command's output (`IssueHidCmd report … ok (CSW passed)`, or the daemon reply);
+- the NixOS `trace.log` lines with `cdb=f2040200000000080000…` and the `OUT 8:` report.
+
+Open question this answers: does the firmware forward type-2 reports to the other PC in
+ForceConnected (no session), or only with the link? Also: is the report ID passed through?
