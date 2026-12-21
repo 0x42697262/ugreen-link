@@ -1,11 +1,23 @@
 //! ~/.config/ugreen-link/config.ini (or $XDG_CONFIG_HOME/ugreen-link/config.ini).
 //!
-//! Phase 1 reads one key: `[ugreen-link] AllowExtendedKmKeys` (0/1). The top-level app keys
-//! (BoundaryMode, ClipboardMode, FileMode, KmKey) and unknown keys are ignored here.
+//! The four app keys sit at the top level with the app's names and numeric values
+//! (`BoundaryMode=%d\nClipboardMode=%d\nFileMode=%d\nKmKey=%d`, `updateSetupIni`
+//! app:0x100005ac0), so a file copied from macOS works. ugreen-link-only keys live in a
+//! `[ugreen-link]` section. Keys are accepted in any order; unknown keys are ignored and kept
+//! when the file is edited.
 
 const std = @import("std");
+const protocol = @import("protocol.zig");
 
 pub const Config = struct {
+    /// BoundaryMode: 0 Left, 1 Right, 2 Top, 3 Down (app default 0).
+    boundary_mode: u32 = 0,
+    /// ClipboardMode (app default 1).
+    clipboard_mode: bool = true,
+    /// FileMode: 0 Ignore, 1 Overwrite, 2 Rename (app default 1).
+    file_mode: u32 = 1,
+    /// KmKey: GlSetKmKey index (app default 1 = L_SHIFT); null = 8 ("none", nothing is sent).
+    km_key: ?protocol.KmKey = .L_SHIFT,
     /// Allow all 27 KM hotkeys, not only the 6 the macOS UI offers. Default off.
     allow_extended_km_keys: bool = false,
 };
@@ -21,6 +33,128 @@ pub const Parsed = struct {
     warning: ?Warning = null,
 };
 
+pub const Section = enum { top, ugreen_link };
+
+/// Every key `config get/set` knows, with its section.
+pub const Key = enum {
+    BoundaryMode,
+    ClipboardMode,
+    FileMode,
+    KmKey,
+    AllowExtendedKmKeys,
+    ClipboardBackend,
+    AutoPasteDir,
+    MouseCrossing,
+    LogLevel,
+
+    pub fn section(self: Key) Section {
+        return switch (self) {
+            .BoundaryMode, .ClipboardMode, .FileMode, .KmKey => .top,
+            else => .ugreen_link,
+        };
+    }
+
+    pub fn parse(name: []const u8) ?Key {
+        inline for (@typeInfo(Key).@"enum".fields) |f| {
+            if (std.ascii.eqlIgnoreCase(name, f.name)) return @enumFromInt(f.value);
+        }
+        return null;
+    }
+
+    /// Default value as written in the file.
+    pub fn default(self: Key) []const u8 {
+        return switch (self) {
+            .BoundaryMode => "0",
+            .ClipboardMode => "1",
+            .FileMode => "1",
+            .KmKey => "1",
+            .AllowExtendedKmKeys => "0",
+            .ClipboardBackend => "auto",
+            .AutoPasteDir => "",
+            .MouseCrossing => "1",
+            .LogLevel => "info",
+        };
+    }
+};
+
+const boundary_names = [_][]const u8{ "left", "right", "top", "down" };
+const clipboard_names = [_][]const u8{ "off", "on" };
+const file_names = [_][]const u8{ "ignore", "overwrite", "rename" };
+const backend_names = [_][]const u8{ "auto", "wayland", "x11", "none" };
+const level_names = [_][]const u8{ "error", "warn", "info", "debug" };
+
+fn indexOfName(names: []const []const u8, v: []const u8) ?usize {
+    for (names, 0..) |n, i| if (std.ascii.eqlIgnoreCase(n, v)) return i;
+    return null;
+}
+
+/// A normalized value for a key: what goes into the file (`file`) and its display name.
+pub const Value = struct {
+    buf: [256]u8 = undefined,
+    len: usize = 0,
+    name: []const u8 = "",
+
+    pub fn file(self: *const Value) []const u8 {
+        return self.buf[0..self.len];
+    }
+
+    fn set(self: *Value, s: []const u8, name: []const u8) void {
+        @memcpy(self.buf[0..s.len], s);
+        self.len = s.len;
+        self.name = name;
+    }
+};
+
+/// Parse a CLI or file value: the CLI name or the ini number (cli-spec.md "Value names").
+pub fn normalize(key: Key, v: []const u8) ?Value {
+    var out = Value{};
+    const t = std.mem.trim(u8, v, " \t");
+    switch (key) {
+        .BoundaryMode, .FileMode, .ClipboardMode => {
+            const names: []const []const u8 = switch (key) {
+                .BoundaryMode => &boundary_names,
+                .FileMode => &file_names,
+                else => &clipboard_names,
+            };
+            const i = indexOfName(names, t) orelse blk: {
+                const n = std.fmt.parseInt(usize, t, 10) catch return null;
+                if (n >= names.len) return null;
+                break :blk n;
+            };
+            const digits = "0123";
+            out.set(digits[i .. i + 1], names[i]);
+        },
+        .KmKey => {
+            if (std.mem.eql(u8, t, "8") or std.ascii.eqlIgnoreCase(t, "none")) {
+                out.set("8", "none");
+                return out;
+            }
+            const k = protocol.KmKey.parse(t) orelse return null;
+            const s = std.fmt.bufPrint(&out.buf, "{d}", .{k.index()}) catch return null;
+            out.len = s.len;
+            out.name = @tagName(k);
+        },
+        .AllowExtendedKmKeys, .MouseCrossing => {
+            const b = parseBool(t) orelse return null;
+            out.set(if (b) "1" else "0", if (b) "on" else "off");
+        },
+        .ClipboardBackend => {
+            const i = indexOfName(&backend_names, t) orelse return null;
+            out.set(backend_names[i], backend_names[i]);
+        },
+        .LogLevel => {
+            const i = indexOfName(&level_names, t) orelse return null;
+            out.set(level_names[i], level_names[i]);
+        },
+        .AutoPasteDir => {
+            if (t.len > out.buf.len or std.mem.indexOfAny(u8, t, "\r\n") != null) return null;
+            out.set(t, "");
+            out.name = out.buf[0..t.len];
+        },
+    }
+    return out;
+}
+
 fn parseBool(v: []const u8) ?bool {
     const t = [_][]const u8{ "1", "true", "yes", "on" };
     const f = [_][]const u8{ "0", "false", "no", "off" };
@@ -29,35 +163,156 @@ fn parseBool(v: []const u8) ?bool {
     return null;
 }
 
+/// Iterate `key=value` lines with their section.
+const LineIter = struct {
+    lines: std.mem.SplitIterator(u8, .scalar),
+    section: ?Section = .top,
+    n: usize = 0,
+
+    const Entry = struct { line: usize, section: ?Section, key: []const u8, value: []const u8, header_error: bool = false };
+
+    fn init(text: []const u8) LineIter {
+        return .{ .lines = std.mem.splitScalar(u8, text, '\n') };
+    }
+
+    fn next(self: *LineIter) ?Entry {
+        while (self.lines.next()) |raw| {
+            self.n += 1;
+            const line = std.mem.trim(u8, raw, " \t\r");
+            if (line.len == 0 or line[0] == '#' or line[0] == ';') continue;
+            if (line[0] == '[') {
+                const end = std.mem.indexOfScalar(u8, line, ']') orelse {
+                    self.section = null;
+                    return .{ .line = self.n, .section = null, .key = "", .value = "", .header_error = true };
+                };
+                const name = std.mem.trim(u8, line[1..end], " \t");
+                self.section = if (std.ascii.eqlIgnoreCase(name, "ugreen-link")) .ugreen_link else null;
+                continue;
+            }
+            const eq = std.mem.indexOfScalar(u8, line, '=') orelse continue;
+            return .{
+                .line = self.n,
+                .section = self.section,
+                .key = std.mem.trim(u8, line[0..eq], " \t"),
+                .value = std.mem.trim(u8, line[eq + 1 ..], " \t"),
+            };
+        }
+        return null;
+    }
+};
+
 pub fn parse(text: []const u8) Parsed {
     var out = Parsed{};
-    var section: []const u8 = "";
-    var lines = std.mem.splitScalar(u8, text, '\n');
-    var n: usize = 0;
-    while (lines.next()) |raw| {
-        n += 1;
-        const line = std.mem.trim(u8, raw, " \t\r");
-        if (line.len == 0 or line[0] == '#' or line[0] == ';') continue;
-        if (line[0] == '[') {
-            const end = std.mem.indexOfScalar(u8, line, ']') orelse {
-                if (out.warning == null) out.warning = .{ .line = n, .message = "unterminated section header" };
-                continue;
-            };
-            section = std.mem.trim(u8, line[1..end], " \t");
+    var it = LineIter.init(text);
+    while (it.next()) |e| {
+        if (e.header_error) {
+            if (out.warning == null) out.warning = .{ .line = e.line, .message = "unterminated section header" };
             continue;
         }
-        const eq = std.mem.indexOfScalar(u8, line, '=') orelse continue;
-        const key = std.mem.trim(u8, line[0..eq], " \t");
-        const value = std.mem.trim(u8, line[eq + 1 ..], " \t");
-        if (std.ascii.eqlIgnoreCase(section, "ugreen-link") and std.ascii.eqlIgnoreCase(key, "AllowExtendedKmKeys")) {
-            if (parseBool(value)) |b| {
-                out.config.allow_extended_km_keys = b;
-            } else if (out.warning == null) {
-                out.warning = .{ .line = n, .message = "AllowExtendedKmKeys must be 0 or 1; using 0" };
-            }
+        const sec = e.section orelse continue;
+        const key = Key.parse(e.key) orelse continue;
+        if (key.section() != sec) continue;
+        const v = normalize(key, e.value) orelse {
+            if (out.warning == null) out.warning = .{ .line = e.line, .message = switch (key) {
+                .AllowExtendedKmKeys => "AllowExtendedKmKeys must be 0 or 1; using 0",
+                else => "invalid value; using the default",
+            } };
+            continue;
+        };
+        const f = v.file();
+        switch (key) {
+            .BoundaryMode => out.config.boundary_mode = f[0] - '0',
+            .ClipboardMode => out.config.clipboard_mode = f[0] == '1',
+            .FileMode => out.config.file_mode = f[0] - '0',
+            .KmKey => out.config.km_key = if (std.mem.eql(u8, f, "8")) null else protocol.KmKey.parse(f),
+            .AllowExtendedKmKeys => out.config.allow_extended_km_keys = f[0] == '1',
+            else => {},
         }
     }
     return out;
+}
+
+/// The raw value of `key` in `text` (last one wins), or null.
+pub fn rawValue(text: []const u8, key: Key) ?[]const u8 {
+    var it = LineIter.init(text);
+    var found: ?[]const u8 = null;
+    while (it.next()) |e| {
+        if (e.header_error) continue;
+        const sec = e.section orelse continue;
+        if (sec != key.section()) continue;
+        if (std.ascii.eqlIgnoreCase(e.key, @tagName(key))) found = e.value;
+    }
+    return found;
+}
+
+/// Write `text` with `key` set to `value` into `out`: existing lines are replaced in place
+/// (all of them, if the key repeats); a missing top-level key goes after the last top-level
+/// key line (or at the top); a missing `[ugreen-link]` key goes at the end of that section,
+/// which is created at the end of the file when needed. Everything else is kept.
+pub fn withKey(out: *std.Io.Writer, text: []const u8, key: Key, value: []const u8) std.Io.Writer.Error!void {
+    const want = key.section();
+    // Pass 1: where to insert if the key is missing.
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    var section: ?Section = .top;
+    var present = false;
+    var last_in_section: ?usize = null; // line index after which to insert
+    var section_seen = want == .top;
+    var idx: usize = 0;
+    var n_lines: usize = 0;
+    while (lines.next()) |raw| : (idx += 1) {
+        n_lines += 1;
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len > 0 and line[0] == '[') {
+            const end = std.mem.indexOfScalar(u8, line, ']') orelse line.len;
+            const name = std.mem.trim(u8, line[1..end], " \t");
+            section = if (std.ascii.eqlIgnoreCase(name, "ugreen-link")) .ugreen_link else null;
+            if (section == want) {
+                section_seen = true;
+                last_in_section = idx;
+            }
+            continue;
+        }
+        if (section != want) continue;
+        if (line.len == 0 or line[0] == '#' or line[0] == ';') continue;
+        const eq = std.mem.indexOfScalar(u8, line, '=') orelse continue;
+        last_in_section = idx;
+        if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, line[0..eq], " \t"), @tagName(key))) present = true;
+    }
+    // A trailing newline gives one empty last element; do not emit an extra line for it.
+    const ends_nl = text.len > 0 and text[text.len - 1] == '\n';
+    const emit_lines = if (text.len == 0) 0 else if (ends_nl) n_lines - 1 else n_lines;
+
+    if (!present and want == .top and last_in_section == null) {
+        try out.print("{s}={s}\n", .{ @tagName(key), value });
+    }
+    lines = std.mem.splitScalar(u8, text, '\n');
+    section = .top;
+    idx = 0;
+    while (lines.next()) |raw| : (idx += 1) {
+        if (idx >= emit_lines) break;
+        const line = std.mem.trim(u8, raw, " \t\r");
+        var replaced = false;
+        if (line.len > 0 and line[0] == '[') {
+            const end = std.mem.indexOfScalar(u8, line, ']') orelse line.len;
+            const name = std.mem.trim(u8, line[1..end], " \t");
+            section = if (std.ascii.eqlIgnoreCase(name, "ugreen-link")) .ugreen_link else null;
+        } else if (section == want and line.len > 0 and line[0] != '#' and line[0] != ';') {
+            if (std.mem.indexOfScalar(u8, line, '=')) |eq| {
+                if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, line[0..eq], " \t"), @tagName(key))) {
+                    try out.print("{s}={s}\n", .{ @tagName(key), value });
+                    replaced = true;
+                }
+            }
+        }
+        if (!replaced) try out.print("{s}\n", .{raw});
+        if (!present and last_in_section != null and idx == last_in_section.?) {
+            try out.print("{s}={s}\n", .{ @tagName(key), value });
+        }
+    }
+    if (!present and !section_seen) {
+        if (emit_lines > 0) try out.writeAll("\n");
+        try out.print("[ugreen-link]\n{s}={s}\n", .{ @tagName(key), value });
+    }
 }
 
 /// Path of the config file into `buf`, or null when neither XDG_CONFIG_HOME nor HOME is set.
@@ -68,15 +323,43 @@ pub fn path(buf: []u8) ?[]const u8 {
     return std.fmt.bufPrint(buf, "{s}/.config/ugreen-link/config.ini", .{home}) catch null;
 }
 
-/// Read and parse the config file. A missing file gives the defaults.
-pub fn load(file_buf: []u8) Parsed {
+/// Read and parse the config file at `p` (or the default path). A missing file gives the
+/// defaults.
+pub fn loadFrom(p_opt: ?[]const u8, file_buf: []u8) Parsed {
     var pbuf: [std.fs.max_path_bytes]u8 = undefined;
-    const p = path(&pbuf) orelse return .{};
+    const p = p_opt orelse (path(&pbuf) orelse return .{});
     const text = std.fs.cwd().readFile(p, file_buf) catch |e| return switch (e) {
         error.FileNotFound => .{},
         else => .{ .warning = .{ .line = 0, .message = "cannot read the config file; using defaults" } },
     };
     return parse(text);
+}
+
+pub fn load(file_buf: []u8) Parsed {
+    return loadFrom(null, file_buf);
+}
+
+pub const SaveError = error{ NoPath, ReadFailed, WriteFailed, TooLarge };
+
+/// Set one key in the file at `p` (default path when null), creating the file and its
+/// directory when needed. Written through a temporary file and rename.
+pub fn save(p_opt: ?[]const u8, key: Key, value: []const u8) SaveError!void {
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const p = p_opt orelse (path(&pbuf) orelse return error.NoPath);
+    var in_buf: [64 * 1024]u8 = undefined;
+    const text = std.fs.cwd().readFile(p, &in_buf) catch |e| switch (e) {
+        error.FileNotFound => "",
+        error.FileTooBig => return error.TooLarge,
+        else => return error.ReadFailed,
+    };
+    var out_buf: [72 * 1024]u8 = undefined;
+    var w = std.Io.Writer.fixed(&out_buf);
+    withKey(&w, text, key, value) catch return error.TooLarge;
+    if (std.fs.path.dirname(p)) |d| std.fs.cwd().makePath(d) catch return error.WriteFailed;
+    var tbuf: [std.fs.max_path_bytes + 8]u8 = undefined;
+    const tmp = std.fmt.bufPrint(&tbuf, "{s}.tmp", .{p}) catch return error.NoPath;
+    std.fs.cwd().writeFile(.{ .sub_path = tmp, .data = w.buffered() }) catch return error.WriteFailed;
+    std.fs.cwd().rename(tmp, p) catch return error.WriteFailed;
 }
 
 const testing = std.testing;
@@ -97,4 +380,85 @@ test "bad values warn and stay off" {
     const p = parse("[ugreen-link]\nAllowExtendedKmKeys=maybe\n");
     try testing.expect(!p.config.allow_extended_km_keys);
     try testing.expectEqual(@as(usize, 2), p.warning.?.line);
+}
+
+test "app keys: the macOS ini as written by updateSetupIni, any order, defaults" {
+    const c = parse("BoundaryMode=2\nClipboardMode=0\nFileMode=2\nKmKey=6\n").config;
+    try testing.expectEqual(@as(u32, 2), c.boundary_mode);
+    try testing.expect(!c.clipboard_mode);
+    try testing.expectEqual(@as(u32, 2), c.file_mode);
+    try testing.expectEqual(protocol.KmKey.R_ALT, c.km_key.?);
+    const d = parse("KmKey=8\nFileMode=0\n").config;
+    try testing.expectEqual(@as(?protocol.KmKey, null), d.km_key);
+    try testing.expectEqual(@as(u32, 0), d.file_mode);
+    try testing.expectEqual(@as(u32, 0), d.boundary_mode);
+    try testing.expect(d.clipboard_mode);
+    // App keys inside [ugreen-link] do not count; out-of-range values warn and keep defaults.
+    try testing.expectEqual(@as(u32, 0), parse("[ugreen-link]\nBoundaryMode=3\n").config.boundary_mode);
+    const bad = parse("BoundaryMode=7\n");
+    try testing.expectEqual(@as(u32, 0), bad.config.boundary_mode);
+    try testing.expect(bad.warning != null);
+    try testing.expectEqual(protocol.KmKey.L_SHIFT, parse("").config.km_key.?);
+}
+
+test "value names: CLI names and ini numbers, case-insensitive" {
+    try testing.expectEqualStrings("1", normalize(.BoundaryMode, "Right").?.file());
+    try testing.expectEqualStrings("right", normalize(.BoundaryMode, "1").?.name);
+    try testing.expectEqualStrings("3", normalize(.BoundaryMode, "down").?.file());
+    try testing.expect(normalize(.BoundaryMode, "4") == null);
+    try testing.expect(normalize(.BoundaryMode, "bottom") == null);
+    try testing.expectEqualStrings("0", normalize(.ClipboardMode, "OFF").?.file());
+    try testing.expectEqualStrings("2", normalize(.FileMode, "rename").?.file());
+    try testing.expectEqualStrings("5", normalize(.KmKey, "r_shift").?.file());
+    try testing.expectEqualStrings("R_SHIFT", normalize(.KmKey, "5").?.name);
+    try testing.expectEqualStrings("11", normalize(.KmKey, "F1").?.file());
+    try testing.expectEqualStrings("8", normalize(.KmKey, "none").?.file());
+    try testing.expect(normalize(.KmKey, "SHIFT") == null);
+    try testing.expectEqualStrings("1", normalize(.AllowExtendedKmKeys, "yes").?.file());
+    try testing.expectEqualStrings("debug", normalize(.LogLevel, "DEBUG").?.file());
+    try testing.expect(Key.parse("kmkey") == .KmKey);
+    try testing.expect(Key.parse("Nope") == null);
+}
+
+fn edited(text: []const u8, key: Key, value: []const u8) ![]const u8 {
+    const S = struct {
+        var buf: [4096]u8 = undefined;
+    };
+    var w = std.Io.Writer.fixed(&S.buf);
+    try withKey(&w, text, key, value);
+    return w.buffered();
+}
+
+test "editing: replace in place, insert app keys after the last app key, create the section" {
+    const mac = "BoundaryMode=0\nClipboardMode=1\nFileMode=1\nKmKey=1\n";
+    try testing.expectEqualStrings("BoundaryMode=0\nClipboardMode=1\nFileMode=1\nKmKey=5\n", try edited(mac, .KmKey, "5"));
+    try testing.expectEqualStrings("BoundaryMode=0\nClipboardMode=1\nFileMode=1\nKmKey=1\n\n[ugreen-link]\nLogLevel=debug\n", try edited(mac, .LogLevel, "debug"));
+    try testing.expectEqualStrings("KmKey=2\n", try edited("", .KmKey, "2"));
+    try testing.expectEqualStrings("[ugreen-link]\nAllowExtendedKmKeys=1\n", try edited("", .AllowExtendedKmKeys, "1"));
+    // Missing app key with only a section in the file: inserted at the top.
+    try testing.expectEqualStrings("BoundaryMode=3\n[ugreen-link]\nLogLevel=info\n", try edited("[ugreen-link]\nLogLevel=info\n", .BoundaryMode, "3"));
+    // Section key appended to the existing section, before a following foreign section.
+    try testing.expectEqualStrings("KmKey=1\n[ugreen-link]\nLogLevel=info\nMouseCrossing=0\n[other]\nx=1\n", try edited("KmKey=1\n[ugreen-link]\nLogLevel=info\n[other]\nx=1\n", .MouseCrossing, "0"));
+    // App key after the section: replaced only at top level; the one in the section is kept.
+    try testing.expectEqualStrings("KmKey=4\n# c\n[ugreen-link]\nKmKey=9\n", try edited("KmKey=1\n# c\n[ugreen-link]\nKmKey=9\n", .KmKey, "4"));
+    // Unknown keys and comments are kept; no trailing newline in the input is fine.
+    try testing.expectEqualStrings("Foo=bar\nKmKey=0\n", try edited("Foo=bar\nKmKey=1", .KmKey, "0"));
+    // Round trip through the parser.
+    try testing.expectEqual(protocol.KmKey.L_CTRL, parse(try edited(mac, .KmKey, "0")).config.km_key.?);
+}
+
+test "save writes through a temporary file and creates the directory" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmp.dir.realpath(".", &pbuf);
+    var fbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const p = try std.fmt.bufPrint(&fbuf, "{s}/sub/config.ini", .{root});
+    try save(p, .KmKey, "6");
+    try save(p, .BoundaryMode, "2");
+    var rbuf: [1024]u8 = undefined;
+    const c = loadFrom(p, &rbuf).config;
+    try testing.expectEqual(protocol.KmKey.R_ALT, c.km_key.?);
+    try testing.expectEqual(@as(u32, 2), c.boundary_mode);
+    try testing.expectEqualStrings("6", rawValue(try std.fs.cwd().readFile(p, &rbuf), .KmKey).?);
 }
