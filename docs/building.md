@@ -38,11 +38,13 @@ Without Nix, download Zig 0.15.2 from <https://ziglang.org/download/> and run th
 
 | Path | Contents |
 |---|---|
-| `src/protocol.zig` | vendor CDB encoder (checksum), command allowlist, KM key table, INQUIRY/GetState decoding |
+| `src/protocol.zig` | vendor CDB encoder (checksum), command allowlist and opt-in `Policy`, KM key table, INQUIRY/GetState decoding |
+| `src/gate.zig` | final gate on the exact CBW bytes and data-out slice before the wire |
+| `src/config.zig` | `~/.config/ugreen-link/config.ini` (`[ugreen-link] AllowExtendedKmKeys`) |
 | `src/bot.zig` | Bulk-Only CBW/CSW encode/decode |
-| `src/usbfs.zig` | usbfs ioctl bindings; bulk transfers as URBs (a STALL keeps the received byte count) |
+| `src/usbfs.zig` | usbfs ioctls behind a narrow interface-0-only `Port`; URB bulk transfers (never returned while in flight); `FakeSys` for tests |
 | `src/device.zig` | sysfs lookup by 05e3:0627, descriptor parsing (endpoints are read, not hard-coded) |
-| `src/transport.zig` | Bulk-Only state machine (stall, reset recovery), `Device` open/close |
+| `src/transport.zig` | Bulk-Only state machine (stall, reset recovery), `Device` open/attach/close, panic re-attach |
 | `src/main.zig` | `ugreen-link debug ...` CLI |
 | `tests/golden_test.zig` | golden-vector tests over `tests/fixtures/*.hex` |
 | `tests/fixtures/` | hex text extracted from the real-app capture, protocol.md and the device descriptors |
@@ -51,7 +53,9 @@ Without Nix, download Zig 0.15.2 from <https://ziglang.org/download/> and run th
 
 `zig build test` runs three test binaries: the library unit tests (`src/`), the CLI tests
 (`src/main.zig`) and the golden-vector tests (`tests/`). None of them touches hardware; the
-Bulk-Only error paths run against a scripted fake bus in `src/transport.zig`.
+Bulk-Only error paths run against a scripted fake bus in `src/transport.zig`, and the usbfs
+layer, driver detach/re-attach and the CLI run against a scripted kernel (`usbfs.FakeSys`).
+Safety rules and the non-app traffic are described in [safety.md](safety.md).
 
 The fixtures are plain text, one vector per line: `<kind> <name> <hex bytes...>`. The capture
 fixture lists every distinct F2 CDB the real app sent, the matching CBW/CSW bytes and payloads.
