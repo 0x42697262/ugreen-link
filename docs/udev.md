@@ -93,7 +93,8 @@ sudo udevadm trigger --subsystem-match=usb --attr-match=idVendor=05e3 --attr-mat
 ugreen-link debug find        # access: read/write (ok)
 ```
 
-NixOS checks rules at build time with `udevadm verify --resolve-names=late`; both rules pass.
+NixOS checks rules at build time with `udevadm verify --resolve-names=late --no-style`
+(`nixos/modules/services/hardware/udev.nix` in nixpkgs); both rules pass that exact command.
 
 ## CachyOS / Arch
 

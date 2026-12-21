@@ -211,7 +211,10 @@ Still refused:
 - any piggyback other than the DpConnect report.
 
 Only an explicit user command sends these. `ugreen-link debug hid mouse|key` sends type-2
-commands, never piggybacked, 10 ms apart (the app offers each report for 10 ms, @0x8eb0).
+commands, 10 ms apart, like `HidCmdProc` (usleep(10000) @0x17df4) and `ReceiveCtrlAltDel`
+(@0x17c20). They are never piggybacked: the app can piggyback a mouse/key report on the next
+GetState (IssueHidCmd offers it for 10 ms, @0x8eb0, then sends it as type 2, @0x8ebd..0x8f01);
+ugreen-link piggybacks only the DpConnect report, which is narrower.
 - When a daemon runs, the request goes through its socket (`hid` command). The session sends the
   reports between polls, and does not wait for a pending transmit grant: `IssueHidCmd` @0x8e07
   takes no transmit lock.

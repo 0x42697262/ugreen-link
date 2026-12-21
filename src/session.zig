@@ -150,7 +150,10 @@ pub const Phase = enum {
 
 pub const RequestState = enum { idle, pending, sent, failed };
 
-/// Gap between HID reports (the app offers each report for 10 ms, IssueHidCmd @0x8eb0).
+/// Gap between HID reports: `HidCmdProc` sleeps 10 ms between reports (usleep(10000) @0x17df4),
+/// and so does `ReceiveCtrlAltDel` (@0x17c20). (IssueHidCmd's own 10 ms wait @0x8eb0 is how long
+/// it offers a report for a GetState piggyback before sending it as type 2; ugreen-link never
+/// piggybacks mouse or keyboard reports, only the DpConnect report.)
 pub const hid_gap_ms: u64 = 10;
 
 pub fn Session(comptime Bus: type) type {

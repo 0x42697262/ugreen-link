@@ -246,26 +246,34 @@ test "descriptor parsing: no bulk pair in alt 0 is an error even if alt 1 has on
     try testing.expectError(error.MissingBulkEndpoints, parseStorageEndpoints(&blob, vendor_id, product_id, 1, storage_interface));
 }
 
-/// The one non-comment line of a rules file.
-fn ruleLine(text: []const u8) []const u8 {
-    var found: []const u8 = "";
+/// The non-comment line of a rules file; an error unless there is exactly one (so a second rule,
+/// e.g. a GROUP= line added above the uaccess one, cannot slip past the test).
+fn ruleLine(text: []const u8) ![]const u8 {
+    var found: ?[]const u8 = null;
     var it = std.mem.splitScalar(u8, text, '\n');
     while (it.next()) |l| {
         const t = std.mem.trim(u8, l, " \t\r");
         if (t.len == 0 or t[0] == '#') continue;
+        if (found != null) return error.MoreThanOneRule;
         found = t;
     }
-    return found;
+    return found orelse error.NoRule;
 }
 
 test "udev: the default rule grants uaccess only; the group rule is a separate optional file" {
     const o = @import("lint_files");
     const match = "SUBSYSTEM==\"usb\", ENV{DEVTYPE}==\"usb_device\", ATTR{idVendor}==\"05e3\", ATTR{idProduct}==\"0627\", ";
-    const def = ruleLine(o.udev_rule);
+    const def = try ruleLine(o.udev_rule);
     try testing.expectEqualStrings(match ++ "TAG+=\"uaccess\"", def);
     // A GROUP= naming a missing group makes systemd-udevd drop the whole line, uaccess with it.
     try testing.expect(std.mem.indexOf(u8, def, "GROUP=") == null);
     try testing.expect(std.mem.indexOf(u8, def, "MODE=") == null);
-    const grp = ruleLine(o.udev_group_rule);
+    const grp = try ruleLine(o.udev_group_rule);
     try testing.expectEqualStrings(match ++ "MODE=\"0660\", GROUP=\"ugreen-link\"", grp);
+}
+
+test "ruleLine rejects a file with a second rule line" {
+    try testing.expectError(error.MoreThanOneRule, ruleLine("# c\nA==\"1\", GROUP=\"x\"\nB==\"2\"\n"));
+    try testing.expectError(error.NoRule, ruleLine("# only comments\n\n"));
+    try testing.expectEqualStrings("B==\"2\"", try ruleLine("# c\n\nB==\"2\"\n"));
 }
