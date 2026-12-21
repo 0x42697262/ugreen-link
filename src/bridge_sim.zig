@@ -1353,3 +1353,58 @@ test "hid stream: the press itself fails: it may have reached the other PC, so t
     try testing.expectEqual(@as(usize, 1), s.n_hid);
     try testing.expectEqualSlices(u8, &.{ 2, 0, 0, 0, 0, 0, 0, 0 }, &lastHid(s));
 }
+
+fn nextCross(h: *Harness, i: u1) ?packet.CrossInfo {
+    while (h.sess(i).nextEvent()) |e| switch (e) {
+        .mouse_cross => |c| return c,
+        else => {},
+    };
+    return null;
+}
+
+test "MouseCross 0x50: linked, either side sends it after a grant; the peer gets the entry point" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    // Device open, peer silent (ForceConnected): not linked, refused.
+    h.hosts[1].running = false;
+    h.runUntil(1_000);
+    try testing.expect(h.sess(0).hasDevice());
+    try testing.expectError(error.NotLinked, h.sess(0).requestMouseCross(3, 100));
+    h.hosts[1].running = true;
+    try testing.expect(h.runFor(5_000, bothConnected));
+    while (h.sess(1).nextEvent()) |_| {}
+    try h.sess(0).requestMouseCross(3, 2048);
+    try testing.expectError(error.Busy, h.sess(0).requestMouseCross(3, 2048));
+    h.runUntil(h.bridge.now + 300);
+    try testing.expectEqual(session.RequestState.sent, h.sess(0).cross_req);
+    try testing.expectEqual(@as(u8, 0x50), h.side(0).sent()[h.side(0).n_sent - 1]);
+    const c = nextCross(h, 1).?;
+    try testing.expectEqual(@as(u16, 3), c.x);
+    try testing.expectEqual(@as(u16, 2048), c.y);
+    try testing.expectEqual(@as(u64, 1), h.sess(1).counters.cross_in);
+    // The Slave sends one back.
+    try h.sess(1).requestMouseCross(0xFFC, 10);
+    h.runUntil(h.bridge.now + 300);
+    try testing.expectEqual(session.RequestState.sent, h.sess(1).cross_req);
+    try testing.expectEqual(@as(u16, 0xFFC), nextCross(h, 0).?.x);
+    // Still linked afterwards.
+    try testing.expect(bothConnected(h));
+}
+
+test "MouseCross 0x50: no grant fails the request (and the link, as in GlTransmitPacket); device loss fails it" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    try testing.expect(h.runFor(5_000, bothConnected));
+    try h.sess(0).requestMouseCross(3, 1);
+    h.side(0).fail_send_cmd = 1;
+    h.runUntil(h.bridge.now + 300);
+    try testing.expectEqual(session.RequestState.failed, h.sess(0).cross_req);
+    try testing.expectEqual(@as(?anyerror, error.NoGrant), h.sess(0).cross_err);
+    try testing.expect(nextCross(h, 1) == null);
+    try testing.expect(h.runFor(10_000, bothConnected));
+    try h.sess(0).requestMouseCross(3, 1);
+    h.bridge.reenumerate();
+    h.runUntil(h.bridge.now + 100);
+    try testing.expectEqual(session.RequestState.failed, h.sess(0).cross_req);
+    try testing.expectEqual(@as(?anyerror, error.DeviceLost), h.sess(0).cross_err);
+}

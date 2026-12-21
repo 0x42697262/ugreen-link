@@ -208,10 +208,11 @@ pub const EventMask = struct {
     pub const config: u8 = 8;
     pub const @"switch": u8 = 16;
     pub const hotkey: u8 = 32;
+    pub const mouse: u8 = 64;
     pub const all: u8 = 0xFF;
 
     pub fn parse(name: []const u8) ?u8 {
-        inline for (.{ "device", "link", "leds", "config", "switch", "hotkey" }) |n| {
+        inline for (.{ "device", "link", "leds", "config", "switch", "hotkey", "mouse" }) |n| {
             if (std.mem.eql(u8, name, n)) return @field(EventMask, n);
         }
         // Phase 3 kinds: accepted, nothing is emitted yet.
@@ -780,7 +781,7 @@ pub fn Daemon(comptime Provider: type) type {
                 if (l != .array) return self.replyErr(cl, id, .usage, "\"events\" must be an array of names");
                 for (l.array.items) |v| {
                     if (v != .string) return self.replyErr(cl, id, .usage, "event names are strings");
-                    mask |= EventMask.parse(v.string) orelse return self.replyErr(cl, id, .usage, "unknown event name (device, link, leds, transfer, clipboard, config, switch, hotkey)");
+                    mask |= EventMask.parse(v.string) orelse return self.replyErr(cl, id, .usage, "unknown event name (device, link, leds, transfer, clipboard, config, switch, hotkey, mouse)");
                 }
             } else mask = EventMask.all;
             cl.watch = mask;
@@ -859,7 +860,7 @@ pub fn Daemon(comptime Provider: type) type {
 
         // ---- events ----------------------------------------------------------------------
 
-        const Kind = enum { device, link, leds, config, @"switch", hotkey };
+        const Kind = enum { device, link, leds, config, @"switch", hotkey, mouse };
 
         fn kindOf(e: session.Event) Kind {
             return switch (e) {
@@ -868,6 +869,7 @@ pub fn Daemon(comptime Provider: type) type {
                 .leds => .leds,
                 .switch_sent => .@"switch",
                 .km_key_sent => .hotkey,
+                .mouse_cross => .mouse,
             };
         }
 
@@ -904,6 +906,15 @@ pub fn Daemon(comptime Provider: type) type {
                 .switch_sent => {
                     try s.objectField("sent");
                     try s.write(true);
+                },
+                .mouse_cross => |c| {
+                    try s.objectField("cross_in");
+                    try s.beginObject();
+                    try s.objectField("x");
+                    try s.write(c.x);
+                    try s.objectField("y");
+                    try s.write(c.y);
+                    try s.endObject();
                 },
                 .km_key_sent => |k| {
                     try s.objectField("KmKey");

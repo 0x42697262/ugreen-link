@@ -98,6 +98,9 @@ pub const Counters = struct {
     device_opens: u64 = 0,
     /// Reports sent from the mouse-crossing stream.
     hid_stream: u64 = 0,
+    /// 0x50 MouseCross sent / received.
+    cross_out: u64 = 0,
+    cross_in: u64 = 0,
 };
 
 pub const Peer = struct {
@@ -114,6 +117,8 @@ pub const Event = union(enum) {
     leds: u3,
     switch_sent,
     km_key_sent: protocol.KmKey,
+    /// The peer's 0x50 MouseCross: the cursor comes to this PC (only while linked).
+    mouse_cross: packet.CrossInfo,
 };
 
 pub const Logger = struct {
@@ -125,12 +130,14 @@ pub const TxKind = enum {
     connect,
     alive,
     disconnect,
+    mouse_cross,
 
     pub fn ty(self: TxKind) packet.Type {
         return switch (self) {
             .connect => .dp_connect,
             .alive => .dp_alive,
             .disconnect => .dp_disconnect,
+            .mouse_cross => .mouse_cross,
         };
     }
 };
@@ -264,6 +271,11 @@ pub fn Session(comptime Bus: type) type {
         hid_retried: bool = false,
         /// Mouse crossing: reports pulled one per slot when no batch is pending.
         stream: ?HidSource = null,
+        /// Mouse crossing: a 0x50 to send (`SendDpMouseCross` @0x17372).
+        cross_req: RequestState = .idle,
+        cross_x: u16 = 0,
+        cross_y: u16 = 0,
+        cross_err: ?anyerror = null,
         stopping: bool = false,
         stop_done: bool = false,
 
@@ -305,6 +317,7 @@ pub fn Session(comptime Bus: type) type {
             self.resetLink();
             if (self.switch_req == .pending) self.finishSwitch(error.DeviceLost);
             if (self.km_req == .pending) self.finishKm(error.DeviceLost);
+            if (self.cross_req == .pending) self.finishCross(error.DeviceLost);
             self.endStream(error.DeviceLost);
             if (self.hid_req == .pending) self.finishHid(error.DeviceLost);
             if (self.stopping) self.stop_done = true;
@@ -514,6 +527,22 @@ pub fn Session(comptime Bus: type) type {
             self.log("hid: all keys and buttons up after the device open (mouse crossing is enabled)", .{});
         }
 
+        /// Send a 0x50 MouseCross with the entry point (0..4095 each). Linked only: the app sends it
+        /// only while connected (`checkMouseState` @0xfd98). The result is `cross_req`.
+        pub fn requestMouseCross(self: *Self, x: u16, y: u16) error{ NotLinked, Busy }!void {
+            if (self.t == null or !self.connected) return error.NotLinked;
+            if (self.cross_req == .pending) return error.Busy;
+            self.cross_req = .pending;
+            self.cross_x = x;
+            self.cross_y = y;
+            self.cross_err = null;
+        }
+
+        fn finishCross(self: *Self, e: ?anyerror) void {
+            self.cross_req = if (e == null) .sent else .failed;
+            self.cross_err = e;
+        }
+
         pub fn requestKmKey(self: *Self, key: protocol.KmKey, extended: bool) error{NoDevice}!void {
             if (self.t == null) return error.NoDevice;
             self.km_req = .pending;
@@ -715,6 +744,14 @@ pub fn Session(comptime Bus: type) type {
                 if (self.hid_req != .pending) self.stop_done = true;
                 return;
             }
+            if (self.cross_req == .pending) {
+                if (!self.connected) {
+                    self.finishCross(error.NotLinked);
+                } else {
+                    self.startTx(.mouse_cross, now);
+                    return;
+                }
+            }
             if (self.answer_connect) {
                 self.answer_connect = false;
                 self.startTx(.connect, now);
@@ -760,7 +797,7 @@ pub fn Session(comptime Bus: type) type {
         /// `GlTransmitPacket` step 2: SendCmd(0x10), then wait up to 4 s for GetState bit 7.
         fn startTx(self: *Self, kind: TxKind, now: u64) void {
             // While disconnected only 0xC1 and 0xC2 may be sent (@0x188c1).
-            if (!self.connected and kind == .alive) return;
+            if (!self.connected and (kind == .alive or kind == .mouse_cross)) return;
             self.tx = .{ .kind = kind, .deadline = now + self.timing.grant_timeout, .send_cmds = 0 };
             self.issueSendCmd(now);
         }
@@ -787,6 +824,7 @@ pub fn Session(comptime Bus: type) type {
             self.cmdFlush() catch {};
             // A HID sequence still releasing keeps the stop open (aliveProc completes it later).
             if (tx.kind == .disconnect and self.stopping and self.hid_req != .pending) self.stop_done = true;
+            if (tx.kind == .mouse_cross) self.finishCross(error.NoGrant);
         }
 
         /// Grant arrived: type 0 with the packet (`GlTransmitPacket` @0x18aa5).
@@ -799,9 +837,11 @@ pub fn Session(comptime Bus: type) type {
                 .connect => packet.dpConnect(id, .{ .clipboard = self.clipboard, .arrangement = self.arrangement }),
                 .alive => packet.dpAlive(id),
                 .disconnect => packet.dpDisconnect(id),
+                .mouse_cross => packet.mouseCross(id, self.cross_x, self.cross_y),
             };
             t.transmitPacket(&pkt) catch |e| {
                 self.cmdError("transmit", e);
+                if (tx.kind == .mouse_cross and self.cross_req == .pending) self.finishCross(e);
                 if (!self.lost) self.txFailed(now);
                 return;
             };
@@ -823,6 +863,10 @@ pub fn Session(comptime Bus: type) type {
                 .disconnect => {
                     self.connected = false;
                     if (self.stopping and self.hid_req != .pending) self.stop_done = true;
+                },
+                .mouse_cross => {
+                    self.counters.cross_out += 1;
+                    self.finishCross(null);
                 },
             }
         }
@@ -942,6 +986,14 @@ pub fn Session(comptime Bus: type) type {
                     self.log("peer sent 0xC2: disconnected", .{});
                     self.connected = false;
                     return true;
+                },
+                // `ReceiveData` @0x190c8: 0x50 goes to `RcvMouseCrossThread` (no sequence check).
+                .mouse_cross => {
+                    self.alive_time = now;
+                    const c = packet.parseMouseCross(buf) orelse return false;
+                    self.counters.cross_in += 1;
+                    self.push(.{ .mouse_cross = c });
+                    return false;
                 },
                 else => {
                     self.counters.dropped += 1;
