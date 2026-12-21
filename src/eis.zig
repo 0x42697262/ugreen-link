@@ -36,6 +36,12 @@
 //! - On ei_device.done of a device with version >= 3 we send ei_device.ready (libei does this when
 //!   the DEVICE_ADDED event is released; libeis does not resume a v3 device before it).
 //! - Received keymap fds are closed immediately; the keymap is not needed to forward evdev codes.
+//!   An fd is kept only until every message starting in the read that delivered it has been
+//!   handled (the sender attaches it to the first byte of its message): the fd of a skipped
+//!   message is closed then, so it can never be taken for a later message.
+//! - `onReadable` reads at most `max_read_per_call` bytes (the socket stays readable for the
+//!   rest) and writes the automatic answers (pongs, sync, bind, ready) between reads, so a
+//!   flood of pings cannot overflow the output buffer while the peer keeps reading.
 //! - Versions: the version of each interface is min(ours, the server's interface_version event).
 //!   A server-created object with version 0 or above that is a protocol error (libei:
 //!   DISCONNECT_IF_INVALID_VERSION), as is a known event whose `since` exceeds the object version.
@@ -70,6 +76,8 @@ pub const max_fds = 8;
 /// Longest client name sent in ei_handshake.name (longer names are truncated).
 pub const max_name_len = 255;
 const in_buf_len = 2 * max_message_len;
+/// Bytes read per `onReadable` call.
+pub const max_read_per_call = 64 * 1024;
 const out_buf_len = 8192;
 const event_capacity = 256;
 /// Parsing pauses while fewer queue slots than this are free: one message can emit at most one
@@ -417,9 +425,13 @@ pub const Receiver = struct {
     server_reason: ?u32 = null,
     in_buf: [in_buf_len]u8 = undefined,
     in_len: usize = 0,
+    /// Stream offset of in_buf[0].
+    in_base: u64 = 0,
     out_buf: [out_buf_len]u8 = undefined,
     out_len: usize = 0,
     fds: [max_fds]posix.fd_t = undefined,
+    /// Stream offset just past the read that delivered each of `fds`.
+    fd_end: [max_fds]u64 = undefined,
     fd_count: usize = 0,
     events: [event_capacity]Event = undefined,
     ev_head: usize = 0,
@@ -514,17 +526,22 @@ pub const Receiver = struct {
         }
     }
 
-    /// Reads everything available, parses it, queues the automatic answers (pingpong, bind,
-    /// sync, device ready) and the events. Errors end the connection with `.disconnected`.
-    /// Stops early while the event queue is nearly full; `nextEvent` resumes parsing buffered
-    /// bytes and the socket stays readable for the rest.
+    /// Reads what is available (at most `max_read_per_call` bytes), parses it, sends the
+    /// automatic answers (pingpong, bind, sync, device ready) as they are produced and queues
+    /// the events. Errors end the connection with `.disconnected`. Stops early while the event
+    /// queue is nearly full or the read budget is used up; `nextEvent` resumes parsing buffered
+    /// bytes and the socket stays readable for the rest. Call `flush` after it as well (the
+    /// last answers may still be queued when the socket was full).
     pub fn onReadable(self: *Receiver) void {
+        var budget: usize = max_read_per_call;
         while (!self.dead) {
             self.parseBuffered();
-            if (self.dead or self.eventRoom() < event_reserve) return;
+            if (self.dead) return;
+            if (self.out_len > 0) self.writeOut() catch return self.fail(.transport);
+            if (self.eventRoom() < event_reserve or budget == 0) return;
             if (self.in_len == self.in_buf.len) return self.fail(.bad_length); // unreachable: a full message fits
-            switch (self.readSome()) {
-                .data => {},
+            switch (self.readSome(budget)) {
+                .data => |n| budget -= n,
                 .again => return,
                 .eof => return self.fail(.eof),
                 .err => return self.fail(.transport),
@@ -533,8 +550,8 @@ pub const Receiver = struct {
         }
     }
 
-    fn readSome(self: *Receiver) enum { data, again, eof, err, fds } {
-        var iov = [1]posix.iovec{.{ .base = self.in_buf[self.in_len..].ptr, .len = self.in_buf.len - self.in_len }};
+    fn readSome(self: *Receiver, limit: usize) union(enum) { data: usize, again, eof, err, fds } {
+        var iov = [1]posix.iovec{.{ .base = self.in_buf[self.in_len..].ptr, .len = @min(self.in_buf.len - self.in_len, limit) }};
         var cbuf: [cmsg_hdr_len + 4 * max_fds]u8 align(@alignOf(usize)) = undefined;
         var msg = linux.msghdr{
             .name = null,
@@ -571,6 +588,7 @@ pub const Receiver = struct {
                     const new_fd = std.mem.bytesToValue(i32, cbuf[p..][0..4]);
                     if (self.fd_count < max_fds) {
                         self.fds[self.fd_count] = new_fd;
+                        self.fd_end[self.fd_count] = self.in_base + self.in_len + rc;
                         self.fd_count += 1;
                     } else {
                         closeFd(new_fd);
@@ -584,7 +602,7 @@ pub const Receiver = struct {
         if (fd_overflow) return .fds;
         if (rc == 0) return .eof;
         self.in_len += rc;
-        return .data;
+        return .{ .data = rc };
     }
 
     fn eventRoom(self: *const Receiver) usize {
@@ -598,6 +616,7 @@ pub const Receiver = struct {
                 const rest = self.in_len - pos;
                 std.mem.copyForwards(u8, self.in_buf[0..rest], self.in_buf[pos..self.in_len]);
                 self.in_len = rest;
+                self.in_base += pos;
             }
         }
         while (!self.dead and self.in_len - pos >= header_len and self.eventRoom() >= event_reserve) {
@@ -611,7 +630,20 @@ pub const Receiver = struct {
                 return self.fail(failureOf(err));
             };
             pos += len;
+            self.closeFdsBefore(self.in_base + pos);
         }
+    }
+
+    /// Closes the held fds whose read ended at or before stream offset `off`: every message
+    /// starting in that read has been handled, and none took them.
+    fn closeFdsBefore(self: *Receiver, off: u64) void {
+        var n: usize = 0;
+        while (n < self.fd_count and self.fd_end[n] <= off) : (n += 1) closeFd(self.fds[n]);
+        if (n == 0) return;
+        const rest = self.fd_count - n;
+        std.mem.copyForwards(posix.fd_t, self.fds[0..rest], self.fds[n..self.fd_count]);
+        std.mem.copyForwards(u64, self.fd_end[0..rest], self.fd_end[n..self.fd_count]);
+        self.fd_count = rest;
     }
 
     /// The next queued event; `.disconnected` is the last one.
@@ -648,6 +680,7 @@ pub const Receiver = struct {
         if (self.fd_count == 0) return null;
         const f = self.fds[0];
         std.mem.copyForwards(posix.fd_t, self.fds[0 .. self.fd_count - 1], self.fds[1..self.fd_count]);
+        std.mem.copyForwards(u64, self.fd_end[0 .. self.fd_count - 1], self.fd_end[1..self.fd_count]);
         self.fd_count -= 1;
         return f;
     }
@@ -2269,23 +2302,72 @@ test "nextEvent resumes parsing input buffered during backpressure" {
     try testing.expect(p.r.failure == null);
 }
 
-test "unflushed output overflow ends the connection" {
+fn pingFlood(comptime n: usize) [n * 28]u8 {
+    var pings: [n * 28]u8 = undefined;
+    for (0..n) |i| {
+        var m = Msg.init(CONN, connection_ev.ping);
+        m.putU64(0xff00000000001000 + @as(u64, i));
+        m.putU32(1);
+        @memcpy(pings[i * 28 ..][0..28], m.bytes().?);
+    }
+    return pings;
+}
+
+test "output overflow ends the connection when the socket takes nothing more" {
     if (!isLittle()) return error.SkipZigTest;
     var p: RawPair = undefined;
     try p.init();
     defer p.deinit();
+    // The smallest send buffer: the pongs cannot all be written, the peer never reads.
+    try posix.setsockopt(p.r.sock, posix.SOL.SOCKET, posix.SO.SNDBUF, &std.mem.toBytes(@as(c_int, 1)));
     try p.feed(&(hdr(0, 32, 2) ++ le32(1) ++ le64(CONN) ++ le32(1)));
-    // 400 pings in one send (many small sends would fill the socket's skb budget).
-    var pings: [400 * 28]u8 = undefined;
-    for (0..400) |i| {
-        var m = Msg.init(CONN, connection_ev.ping);
-        m.putU64(0xff00000000001000 + i);
-        m.putU32(1);
-        @memcpy(pings[i * 28 ..][0..28], m.bytes().?);
-    }
-    try p.feed(&pings);
-    p.r.onReadable(); // never flushed
+    // 1000 pings in one send (many small sends would fill the socket's skb budget).
+    try p.feed(&pingFlood(1000));
+    p.r.onReadable();
     try testing.expectEqual(@as(?Failure, .output_overflow), p.r.failure);
+}
+
+test "a ping flood in one onReadable: pongs are written between reads" {
+    if (!isLittle()) return error.SkipZigTest;
+    var p: RawPair = undefined;
+    try p.init();
+    defer p.deinit();
+    var buf: [2048]u8 = undefined;
+    _ = try p.output(&buf); // the handshake
+    try p.feed(&(hdr(0, 32, 2) ++ le32(1) ++ le64(CONN) ++ le32(1)));
+    // 1000 pings: 24000 bytes of pongs, three times out_buf.
+    try p.feed(&pingFlood(1000));
+    p.r.onReadable(); // once, and no flush by the caller
+    try testing.expect(p.r.failure == null);
+    var got: [32 * 1024]u8 = undefined;
+    var n: usize = 0;
+    while (n < got.len) {
+        const rc = linux.recvfrom(p.peer, got[n..].ptr, got.len - n, linux.MSG.DONTWAIT, null, null);
+        if (sysErr(rc) != .SUCCESS or rc == 0) break;
+        n += rc;
+    }
+    // sync (28) and 1000 pongs (24 each); maybe a last part still queued.
+    try testing.expect(n + p.r.out_len == 28 + 1000 * 24);
+    try testing.expect(p.r.out_len < out_buf_len);
+}
+
+test "onReadable reads at most max_read_per_call bytes" {
+    if (!isLittle()) return error.SkipZigTest;
+    var p: RawPair = undefined;
+    try p.init();
+    defer p.deinit();
+    // 96 KiB of messages for an unknown object: skipped, no events, no answers.
+    var junk: [96 * 1024]u8 = undefined;
+    var i: usize = 0;
+    while (i < junk.len) : (i += 16) junk[i..][0..16].* = hdr(0xff0000000000abcd, 16, 1);
+    try p.feed(&junk);
+    p.r.onReadable();
+    var b: [1]u8 = undefined;
+    try testing.expectEqual(@as(usize, 1), linux.recvfrom(p.r.sock, &b, 1, linux.MSG.DONTWAIT | linux.MSG.PEEK, null, null));
+    p.r.onReadable();
+    try testing.expectEqual(linux.E.AGAIN, sysErr(linux.recvfrom(p.r.sock, &b, 1, linux.MSG.DONTWAIT | linux.MSG.PEEK, null, null)));
+    try testing.expect(p.r.failure == null);
+    try testing.expectEqual(@as(usize, 0), p.r.in_len);
 }
 
 test "non-finite floats become 0" {
@@ -2444,7 +2526,8 @@ test "unconsumed fds are closed on deinit" {
     defer f.deinit();
     const pair = try socketPair();
     defer closeFd(pair[1]);
-    try f.sendWithFd(&(hdr(0, 20, 0) ++ le32(1)), pair[0]);
+    // With the first half of a message, which never completes.
+    try f.sendWithFd(hdr(0, 20, 0)[0..8], pair[0]);
     closeFd(pair[0]);
     r.onReadable();
     try testing.expectEqual(@as(usize, 1), r.fd_count);
@@ -2462,9 +2545,11 @@ test "too many unconsumed fds end the connection and are closed" {
     var f = FakeEis{ .sock = fds[1] };
     defer f.deinit();
     var peers: [max_fds + 1]posix.fd_t = undefined;
-    for (&peers) |*peer| {
+    // One fd with each of the first bytes of a message: all held until it completes.
+    const head = hdr(0, 20, 0);
+    for (&peers, 0..) |*peer, i| {
         const pair = try socketPair();
-        try f.sendWithFd(&(hdr(0, 20, 0) ++ le32(1)), pair[0]);
+        try f.sendWithFd(head[i..][0..1], pair[0]);
         closeFd(pair[0]);
         peer.* = pair[1];
     }
@@ -2473,6 +2558,101 @@ test "too many unconsumed fds end the connection and are closed" {
     try testing.expectEqual(@as(?Failure, .too_many_fds), r.failure);
     var b: [1]u8 = undefined;
     for (peers) |peer| try testing.expectEqual(@as(usize, 0), linux.read(peer, &b, 1));
+}
+
+/// sendmsg `bytes` with `fds` attached.
+fn sendFds(sock: posix.fd_t, bytes: []const u8, fds: []const posix.fd_t) !void {
+    var cbuf: [cmsg_hdr_len + 4 * 16]u8 align(@alignOf(usize)) = [_]u8{0} ** (cmsg_hdr_len + 4 * 16);
+    @memcpy(cbuf[0..@sizeOf(usize)], &std.mem.toBytes(@as(usize, cmsg_hdr_len + 4 * fds.len)));
+    @memcpy(cbuf[@sizeOf(usize)..][0..4], &std.mem.toBytes(@as(i32, linux.SOL.SOCKET)));
+    @memcpy(cbuf[@sizeOf(usize) + 4 ..][0..4], &std.mem.toBytes(scm_rights));
+    for (fds, 0..) |f, i| @memcpy(cbuf[cmsg_hdr_len + 4 * i ..][0..4], &std.mem.toBytes(@as(i32, f)));
+    const iov = [1]posix.iovec_const{.{ .base = bytes.ptr, .len = bytes.len }};
+    const clen = std.mem.alignForward(usize, cmsg_hdr_len + 4 * fds.len, @sizeOf(usize));
+    const msg = linux.msghdr_const{ .name = null, .namelen = 0, .iov = &iov, .iovlen = 1, .control = &cbuf, .controllen = clen, .flags = 0 };
+    if (linux.sendmsg(sock, &msg, linux.MSG.NOSIGNAL) != bytes.len) return error.Io;
+}
+
+/// True once every copy of the other end of `peer`'s socket pair is closed.
+fn peerClosed(peer: posix.fd_t) bool {
+    var b: [1]u8 = undefined;
+    return linux.recvfrom(peer, &b, 1, linux.MSG.DONTWAIT, null, null) == 0;
+}
+
+test "fds the kernel truncated (MSG_CTRUNC) end the connection" {
+    if (!isLittle()) return error.SkipZigTest;
+    var p: RawPair = undefined;
+    try p.init();
+    defer p.deinit();
+    var ends: [max_fds + 1]posix.fd_t = undefined;
+    var peers: [max_fds + 1]posix.fd_t = undefined;
+    for (&ends, &peers) |*e, *peer| {
+        const pair = try socketPair();
+        e.* = pair[0];
+        peer.* = pair[1];
+    }
+    defer for (peers) |peer| closeFd(peer);
+    // One send with more fds than the control buffer holds; the first bytes of a message.
+    try sendFds(p.peer, hdr(0, 20, 0)[0..8], &ends);
+    for (ends) |e| closeFd(e);
+    p.r.onReadable();
+    try testing.expectEqual(@as(?Failure, .too_many_fds), p.r.failure);
+    for (peers) |peer| try testing.expect(peerClosed(peer));
+}
+
+test "the fd of a skipped message is closed and not given to a later keymap" {
+    if (!isLittle()) return error.SkipZigTest;
+    var p: RawPair = undefined;
+    try p.init();
+    defer p.deinit();
+    try p.feed(&golden_setup);
+    p.r.onReadable();
+    const a = try socketPair();
+    defer closeFd(a[1]);
+    const b = try socketPair();
+    defer closeFd(b[1]);
+    // A keymap for an unknown keyboard (skipped) with fd a, then the real keymap with fd b.
+    try sendFds(p.peer, &(hdr(0xff0000000000abcd, 24, keyboard_ev.keymap) ++ le32(1) ++ le32(4096)), &.{a[0]});
+    try sendFds(p.peer, &(hdr(KBD, 24, keyboard_ev.keymap) ++ le32(1) ++ le32(4096)), &.{b[0]});
+    closeFd(a[0]);
+    closeFd(b[0]);
+    p.r.onReadable();
+    try testing.expect(p.r.failure == null);
+    try testing.expectEqual(@as(usize, 0), p.r.fd_count);
+    try testing.expect(peerClosed(a[1]));
+    try testing.expect(peerClosed(b[1]));
+}
+
+test "seat destroyed: its devices and their interfaces go with it" {
+    if (!isLittle()) return error.SkipZigTest;
+    var p: RawPair = undefined;
+    try p.init();
+    defer p.deinit();
+    try p.feed(&(golden_setup ++
+        hdr(SEAT, 20, seat_ev.destroyed) ++ le32(30) ++
+        hdr(PTR, 24, 1) ++ le32(0) ++ le32(0) ++ // skipped: the pointer is gone
+        hdr(PDEV, 28, 11) ++ le32(31) ++ le64(5)));
+    p.r.onReadable();
+    var got: [16]Event = undefined;
+    const n = p.collect(&got);
+    try expectEvents(&[_]Event{
+        .ready,
+        .{ .start_emulating = .{ .sequence = 7 } },
+        .{ .start_emulating = .{ .sequence = 7 } },
+        .stop_emulating,
+        .stop_emulating,
+    }, got[0..n]);
+    try testing.expect(p.r.failure == null);
+    for ([_]u64{ SEAT, PDEV, PTR, SCR, BTN, KDEV, KBD }) |id| try testing.expect(p.r.find(id) == null);
+}
+
+test "a device announcing the same interface twice is a protocol error" {
+    if (!isLittle()) return error.SkipZigTest;
+    try expectFailure(&(hdr(0, 32, 2) ++ le32(1) ++ le64(CONN) ++ le32(1) ++
+        hdr(CONN, 28, 1) ++ le64(SEAT) ++ le32(2) ++
+        hdr(SEAT, 28, 4) ++ le64(PDEV) ++ le32(2) ++
+        hdr(PDEV, 44, 5) ++ le64(PTR) ++ le32(11) ++ "ei_pointer\x00\x00".* ++ le32(1) ++
+        hdr(PDEV, 44, 5) ++ le64(SCR) ++ le32(11) ++ "ei_pointer\x00\x00".* ++ le32(1)), .protocol);
 }
 
 test "FakeEis: ei_device v3 sends ready and devices resume after it" {
