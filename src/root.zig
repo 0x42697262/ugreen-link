@@ -16,6 +16,7 @@ pub const capture_backend = @import("capture_backend.zig");
 pub const keymap = @import("keymap.zig");
 pub const hidout = @import("hidout.zig");
 pub const capture = @import("capture.zig");
+pub const eis = @import("eis.zig");
 
 test {
     @import("std").testing.refAllDeclsRecursive(@This());
