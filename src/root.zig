@@ -12,6 +12,8 @@ pub const session = @import("session.zig");
 pub const bridge_sim = @import("bridge_sim.zig");
 pub const ipc = @import("ipc.zig");
 pub const daemon = @import("daemon.zig");
+pub const capture_backend = @import("capture_backend.zig");
+pub const keymap = @import("keymap.zig");
 
 test {
     @import("std").testing.refAllDeclsRecursive(@This());
