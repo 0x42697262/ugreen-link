@@ -110,6 +110,8 @@ pub const VTable = struct {
     next_event: *const fn (ptr: *anyopaque) ?Event,
     /// Short name for status and logs ("portal").
     name: *const fn (ptr: *anyopaque) []const u8,
+    /// Why the last session failed, in words (D-Bus error name and message), or "".
+    detail: ?*const fn (ptr: *anyopaque) []const u8 = null,
 };
 
 pub const CaptureBackend = struct {
@@ -142,6 +144,10 @@ pub const CaptureBackend = struct {
     }
     pub fn nextEvent(self: CaptureBackend) ?Event {
         return self.vtable.next_event(self.ptr);
+    }
+    pub fn detail(self: CaptureBackend) []const u8 {
+        const f = self.vtable.detail orelse return "";
+        return f(self.ptr);
     }
     pub fn name(self: CaptureBackend) []const u8 {
         return self.vtable.name(self.ptr);

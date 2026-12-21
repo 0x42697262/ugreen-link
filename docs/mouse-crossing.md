@@ -124,6 +124,14 @@ Per-host crossing states (the daemon's `capture` module):
    `$XDG_STATE_HOME/ugreen-link/inputcapture.token` (0600; the directory is created 0700 the way F3 does it).
    The first time, KDE shows the "Input Capture Requested" dialog. After that the token restores the
    session without a dialog.
+   **Impl version 1 (Hyprland, xdph 1.5.0):** the 1.22 frontend leaves `CreateSession2` and `Start`
+   unhandled when its impl is older than version 2 (`input-capture.c` `handle_create_session2` and
+   `handle_start`: `impl_version < 2` → `G_DBUS_METHOD_INVOCATION_UNHANDLED`, i.e. UnknownMethod),
+   although introspection lists them, and its `version` property reads 1. On UnknownMethod for
+   `CreateSession2` we call the legacy `CreateSession("", {handle_token, session_handle_token,
+   capabilities: 3})` instead; its Request `Response` carries `session_handle` and `capabilities`
+   (the session is then STARTED: no `Start`, no restore token, no dialog). Fixed after the CachyOS
+   test showed `off (unavailable)` (reports/mouse-hyprland-fix.md).
 4. `ConnectToEIS(session, {})` → a unix fd (passed with SCM_RIGHTS; the connection negotiates `NEGOTIATE_UNIX_FD`).
 5. `GetZones` → `zones a(uuii)`, `zone_set`.
 6. `SetPointerBarriers(session, {}, barriers, zone_set)`: one barrier per screen whose edge lies on the outer
@@ -185,7 +193,7 @@ touching `capture.zig`. Only the portal backend (`portal.zig` + `dbus.zig` + `ei
 | Desktop | Portal backend | InputCapture | Permission flow | Compositor escape | Tag |
 |---|---|---|---|---|---|
 | KDE Plasma 6.8 (NixOS laptop) | xdg-desktop-portal-kde 6.8.2 | yes, impl **version 2** (`Start`, `persist_mode`, restore data) | dialog "Input Capture Requested" on `Start`; restore token afterwards | **Meta+Shift+Esc**, built in, works even if unbound | SOURCE (1.3), OBSERVED busctl |
-| Hyprland 0.57.2 (CachyOS laptop) | xdg-desktop-portal-hyprland 1.5.0 | yes, impl **version 1** (only `CreateSession`; the 1.22 frontend maps our `CreateSession2` + `Start` onto it, input-capture.c `impl_version < 2`) | **no dialog** in the portal. Hyprland checks its own permission `input-capture` for the portal's Wayland client, and only when `ecosystem:enforce_permissions` is on (default **off**) | **none by default.** The user must bind the dispatcher `release_input_capture` with `allow_input_capture = true` (section 3a.3) | SOURCE xdph `src/portals/InputCapture.cpp`, Hyprland `src/protocols/InputCapture.cpp`, `src/config/values/ConfigValues.cpp`, `src/keybinds/Manager.cpp` |
+| Hyprland 0.57.2 (CachyOS laptop) | xdg-desktop-portal-hyprland 1.5.0 | yes, impl **version 1** (only `CreateSession`; the 1.22 frontend then answers `CreateSession2` and `Start` with UnknownMethod and exposes `version` 1, input-capture.c `impl_version < 2`: we fall back to the legacy `CreateSession`, step 2 of 3.1) | **no dialog** in the portal. Hyprland checks its own permission `input-capture` for the portal's Wayland client, and only when `ecosystem:enforce_permissions` is on (default **off**) | **none by default.** The user must bind the dispatcher `release_input_capture` with `allow_input_capture = true` (section 3a.3) | SOURCE xdph `src/portals/InputCapture.cpp`, Hyprland `src/protocols/InputCapture.cpp`, `src/config/values/ConfigValues.cpp`, `src/keybinds/Manager.cpp` |
 | GNOME 45+ | xdg-desktop-portal-gnome + mutter | yes (from memory: added in GNOME 45, the reference implementation by the libei authors) | dialog | UNKNOWN | not checked here |
 | wlroots compositors (Sway, ...) | xdg-desktop-portal-wlr | no (from memory) | — | — | not checked here |
 | COSMIC, Niri, others | — | UNKNOWN | — | — | not checked here |

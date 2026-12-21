@@ -306,7 +306,7 @@ pub const Capture = struct {
 
     fn log(self: *Capture, comptime fmt: []const u8, args: anytype) void {
         const f = self.log_fn orelse return;
-        var buf: [256]u8 = undefined;
+        var buf: [512]u8 = undefined;
         const msg = std.fmt.bufPrint(&buf, "mouse: " ++ fmt, args) catch return;
         f(self.log_ctx, msg);
     }
@@ -514,6 +514,9 @@ pub const Capture = struct {
                     .io_error => .io_error,
                 };
                 self.goOff(r);
+                const d = self.backend.detail();
+                if (d.len > 0) self.log("why: {s}", .{d});
+                if (r == .unavailable) self.log("{s} offers no usable InputCapture; mouse crossing stays off until `ugreen-link mouse enable`", .{self.backend.name()});
                 // A session that broke is reopened after a pause; a refusal is final.
                 if (self.wanted and (r == .session_closed or r == .io_error)) self.retry_at = now + 5000;
                 if (r == .denied or r == .unavailable) self.wanted = false;
@@ -1118,6 +1121,8 @@ pub const FakeBackend = struct {
     calls: [64]Call = undefined,
     n: usize = 0,
     fail_start: bool = false,
+    /// What `detail` returns (the reason for the log).
+    detail_text: []const u8 = "",
     /// Events handed out by `nextEvent` (daemon tests push them).
     events: [64]backend_mod.Event = undefined,
     ev_head: usize = 0,
@@ -1194,6 +1199,10 @@ pub const FakeBackend = struct {
     fn nameFn(_: *anyopaque) []const u8 {
         return "fake";
     }
+    fn detailFn(p: *anyopaque) []const u8 {
+        const self: *FakeBackend = @ptrCast(@alignCast(p));
+        return self.detail_text;
+    }
     const vtable = backend_mod.VTable{
         .start = start,
         .stop = stop,
@@ -1205,6 +1214,7 @@ pub const FakeBackend = struct {
         .dispatch = dispatch,
         .next_event = nextEvent,
         .name = nameFn,
+        .detail = detailFn,
     };
     pub fn backend(self: *FakeBackend) CaptureBackend {
         return .{ .ptr = self, .vtable = &vtable };
@@ -2201,4 +2211,30 @@ test "capture (gate E2): user motion during the slam goes out after it and is tr
     try testing.expectEqual(@as(i64, -(1920 + 254)), slam);
     try testing.expectEqual(@as(i64, 100), user);
     try testing.expectEqual(@as(f64, 100), r.cap.virt.?);
+}
+
+const LogSink = struct {
+    var buf: [4096]u8 = undefined;
+    var len: usize = 0;
+    fn f(_: ?*anyopaque, msg: []const u8) void {
+        const n = @min(msg.len, buf.len - len);
+        @memcpy(buf[len..][0..n], msg[0..n]);
+        len += n;
+    }
+    fn text() []const u8 {
+        return buf[0..len];
+    }
+};
+
+test "capture: 'off (unavailable)' is logged with the backend's exact reason" {
+    var r = Rig{};
+    try r.arm(.{});
+    LogSink.len = 0;
+    r.cap.log_fn = LogSink.f;
+    const why = "InputCapture.CreateSession (version 1) failed: org.freedesktop.DBus.Error.UnknownMethod: " ++ ("x" ** 200);
+    r.fb.detail_text = why;
+    r.cap.onEvent(10, .{ .closed = .unavailable });
+    try testing.expectEqual(State.off, r.cap.state);
+    try testing.expect(std.mem.indexOf(u8, LogSink.text(), "mouse: why: " ++ why) != null);
+    try testing.expect(std.mem.indexOf(u8, LogSink.text(), "offers no usable InputCapture") != null);
 }

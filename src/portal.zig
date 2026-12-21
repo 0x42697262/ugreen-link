@@ -5,9 +5,13 @@
 //! signals Activated, Deactivated, Disabled, ZonesChanged, Session.Closed.
 //! EIS side (`eis.zig`): the input events while a capture is active.
 //!
-//! Works with the portal frontend 1.22 on KDE (impl version 2: a permission dialog on Start) and
-//! on Hyprland (xdph 1.5.0, impl version 1: the frontend maps CreateSession2 + Start onto the
-//! impl's CreateSession; no dialog). Everything is asynchronous: `dispatch` never blocks.
+//! Works with the portal frontend 1.22 on KDE (impl version 2: CreateSession2 + Start, a permission
+//! dialog on Start, restore tokens) and on Hyprland (xdph 1.5.0, impl version 1). With an impl of
+//! version 1 the frontend (1.22.2 `input-capture.c`) leaves CreateSession2 and Start unhandled
+//! (`impl_version < 2` → UnknownMethod) although its introspection lists them, and exposes
+//! `version` 1: there the session comes from the legacy `CreateSession(parent_window, options)`,
+//! whose Request Response carries `session_handle` and `capabilities` (no Start, no restore
+//! token, no dialog). Everything is asynchronous: `dispatch` never blocks.
 
 const std = @import("std");
 const posix = std.posix;
@@ -42,7 +46,7 @@ pub const Options = struct {
     test_fd: ?posix.fd_t = null,
 };
 
-const Op = enum { start_service, name_owner, register, create_session, start, connect_eis, get_zones, set_barriers, enable, disable, release, close };
+const Op = enum { start_service, name_owner, register, create_session, create_session_v1, start, connect_eis, get_zones, set_barriers, enable, disable, release, close };
 
 const Pending = struct { serial: u32, op: Op };
 
@@ -61,6 +65,11 @@ pub const PortalBackend = struct {
 
     session_buf: [256]u8 = undefined,
     session_len: usize = 0,
+    /// The portal's impl is version 1: the session came from the legacy CreateSession.
+    legacy: bool = false,
+    /// Why the session failed (or how it runs), for the log.
+    detail_buf: [320]u8 = undefined,
+    detail_len: usize = 0,
     /// Request paths we wait a Response on.
     start_req: [256]u8 = undefined,
     start_req_len: usize = 0,
@@ -121,6 +130,7 @@ pub const PortalBackend = struct {
         .dispatch = vDispatch,
         .next_event = vNextEvent,
         .name = vName,
+        .detail = vDetail,
     };
 
     fn cast(p: *anyopaque) *PortalBackend {
@@ -153,14 +163,19 @@ pub const PortalBackend = struct {
     fn vNextEvent(p: *anyopaque) ?cb.Event {
         return cast(p).nextEvent();
     }
-    fn vName(_: *anyopaque) []const u8 {
-        return "portal";
+    fn vName(p: *anyopaque) []const u8 {
+        return if (cast(p).legacy) "portal (InputCapture version 1)" else "portal";
+    }
+    fn vDetail(p: *anyopaque) []const u8 {
+        return cast(p).detail();
     }
 
     // ---- control ---------------------------------------------------------------------------
 
     pub fn start(self: *PortalBackend) !void {
         self.teardown();
+        self.legacy = false;
+        self.detail_len = 0;
         self.loadToken();
         var c = if (self.opts.test_fd) |fd| try dbus.Conn.fromFd(self.gpa, fd, .{}) else blk: {
             const addr = dbus.sessionAddressFromEnv() catch return error.NoSessionBus;
@@ -437,8 +452,26 @@ pub const PortalBackend = struct {
 
     /// End the session: local input comes back (the compositor ends a capture whose session
     /// closes), then report it.
+    /// Fail with a reason for the log (`detail`).
+    fn failWith(self: *PortalBackend, why: cb.CloseReason, comptime fmt: []const u8, args: anytype) void {
+        if (self.phase == .dead) return;
+        self.setDetail(fmt, args);
+        self.fail(why);
+    }
+
+    fn setDetail(self: *PortalBackend, comptime fmt: []const u8, args: anytype) void {
+        const s = std.fmt.bufPrint(&self.detail_buf, fmt, args) catch self.detail_buf[0..];
+        self.detail_len = s.len;
+    }
+
+    /// Why the session ended (or how it runs), for the log; empty if nothing is known.
+    pub fn detail(self: *const PortalBackend) []const u8 {
+        return self.detail_buf[0..self.detail_len];
+    }
+
     fn fail(self: *PortalBackend, why: cb.CloseReason) void {
         if (self.phase == .dead) return;
+        if (self.detail_len == 0) self.setDetail("{s}", .{@tagName(why)});
         self.stop();
         self.phase = .dead;
         self.push(.{ .closed = why });
@@ -452,7 +485,7 @@ pub const PortalBackend = struct {
                 const rs = m.reply_serial orelse return;
                 const op = self.takePending(rs) orelse return;
                 if (m.type == .@"error") return self.onError(op, m);
-                self.onReturn(op, m) catch self.fail(.io_error);
+                self.onReturn(op, m) catch |e| self.failWith(.io_error, "unexpected answer to {s}: {s}", .{ opMethod(op), @errorName(e) });
             },
             .signal => self.onSignal(m) catch {
                 // Malformed (or a call we could not queue): ignore it; a broken connection is
@@ -465,20 +498,46 @@ pub const PortalBackend = struct {
 
     fn onError(self: *PortalBackend, op: Op, m: *dbus.Message) void {
         const name = m.error_name orelse "";
+        var br = m.body();
+        const text: []const u8 = if (m.signature.len > 0 and m.signature[0] == 's') (br.readString() catch "") else "";
+        const why: cb.CloseReason = if (isMissing(name)) .unavailable else .io_error;
         switch (op) {
             // Registration is optional (no .desktop file, or already registered).
             .register => self.createSession() catch self.fail(.io_error),
-            .create_session => self.fail(if (isMissing(name)) .unavailable else .io_error),
+            // Frontend 1.22 with an impl of version 1 (xdph 1.5.0): CreateSession2 is not handled
+            // there; use the legacy CreateSession.
+            .create_session => if (std.mem.eql(u8, name, "org.freedesktop.DBus.Error.UnknownMethod")) {
+                self.createSessionV1() catch |e| self.failWith(.io_error, "CreateSession (version 1) could not be sent: {s}", .{@errorName(e)});
+            } else self.failWith(why, "InputCapture.CreateSession2 failed: {s}: {s}", .{ name, text }),
+            .create_session_v1 => self.failWith(why, "InputCapture.CreateSession (version 1) failed: {s}: {s}", .{ name, text }),
             // A Release or Disable for a capture that is gone is harmless.
             // A Release the portal refused leaves the capture on: close the session, which
             // always releases.
-            .release => self.fail(.io_error),
+            .release => self.failWith(.io_error, "InputCapture.Release failed: {s}: {s}", .{ name, text }),
             // Started or not (already running, or no activation file): ask for the owner anyway.
             .start_service => self.askOwner() catch self.fail(.io_error),
-            .name_owner => self.fail(.unavailable),
+            .name_owner => self.failWith(.unavailable, "no portal: GetNameOwner(" ++ portal_dest ++ ") failed: {s}: {s}", .{ name, text }),
             .disable, .close => {},
-            else => self.fail(if (isMissing(name)) .unavailable else .io_error),
+            else => self.failWith(why, "InputCapture.{s} failed: {s}: {s}", .{ opMethod(op), name, text }),
         }
+    }
+
+    fn opMethod(op: Op) []const u8 {
+        return switch (op) {
+            .start_service => "StartServiceByName",
+            .name_owner => "GetNameOwner",
+            .register => "Register",
+            .create_session => "CreateSession2",
+            .create_session_v1 => "CreateSession",
+            .start => "Start",
+            .connect_eis => "ConnectToEIS",
+            .get_zones => "GetZones",
+            .set_barriers => "SetPointerBarriers",
+            .enable => "Enable",
+            .disable => "Disable",
+            .release => "Release",
+            .close => "Session.Close",
+        };
     }
 
     fn isMissing(name: []const u8) bool {
@@ -510,13 +569,13 @@ pub const PortalBackend = struct {
                 self.session_len = sh.len;
                 try self.startSession();
             },
-            .start, .get_zones, .set_barriers => {
+            .start, .create_session_v1, .get_zones, .set_barriers => {
                 // The Request object path; the Response signal carries the result. The portal
                 // may use another path than the one we predicted (old frontends): follow it.
                 var r = m.body();
                 const p = try r.readObjectPath();
                 const slot: struct { *[256]u8, *usize } = switch (op) {
-                    .start => .{ &self.start_req, &self.start_req_len },
+                    .start, .create_session_v1 => .{ &self.start_req, &self.start_req_len },
                     .get_zones => .{ &self.zones_req, &self.zones_req_len },
                     else => .{ &self.barriers_req, &self.barriers_req_len },
                 };
@@ -551,6 +610,26 @@ pub const PortalBackend = struct {
         try b.entry("session_handle_token", self.newToken(&tok));
         try b.endVardict();
         try self.call(.create_session, portal_path, ic_iface, "CreateSession2", &b);
+    }
+
+    /// The legacy call for an impl of version 1: the session and the "start" in one Request.
+    fn createSessionV1(self: *PortalBackend) !void {
+        self.phase = .starting;
+        self.legacy = true;
+        var b = dbus.Builder.init(self.gpa);
+        defer b.deinit();
+        try b.string("");
+        var tok: [32]u8 = undefined;
+        var stok: [32]u8 = undefined;
+        const t = self.newToken(&tok);
+        try b.beginVardict();
+        try b.entry("handle_token", t);
+        try b.entry("session_handle_token", self.newToken(&stok));
+        try b.entry("capabilities", capabilities);
+        try b.endVardict();
+        self.sent_token = false;
+        self.start_req_len = self.requestPath(&self.start_req, t);
+        try self.call(.create_session_v1, portal_path, ic_iface, "CreateSession", &b);
     }
 
     fn startSession(self: *PortalBackend) !void {
@@ -605,10 +684,19 @@ pub const PortalBackend = struct {
             const code = try r.readU32();
             if (self.start_req_len > 0 and std.mem.eql(u8, path, self.start_req[0..self.start_req_len])) {
                 self.start_req_len = 0;
-                if (code != 0) return self.fail(if (code == 1) .denied else .io_error);
+                if (code != 0) return self.failWith(if (code == 1) .denied else .io_error, "InputCapture.{s}: the portal answered {d} ({s})", .{ if (self.legacy) "CreateSession" else "Start", code, if (code == 1) "cancelled by the user" else "other error" });
                 var vd = try r.enterVardict();
                 self.remembered = false;
-                if (try vd.get("restore_token", []const u8)) |t| {
+                if (self.legacy) {
+                    var shr = (try vd.find("session_handle")) orelse return error.NoSessionHandle;
+                    const sh = try shr.readObjectPath();
+                    if (sh.len == 0 or sh.len > self.session_buf.len) return error.PathTooLong;
+                    @memcpy(self.session_buf[0..sh.len], sh);
+                    self.session_len = sh.len;
+                    const caps = (try vd.get("capabilities", u32)) orelse 0;
+                    if (caps & capabilities != capabilities) return self.failWith(.unavailable, "InputCapture.CreateSession (version 1) granted capabilities {d}, need keyboard and pointer (3)", .{caps});
+                    self.setDetail("InputCapture version 1 (legacy CreateSession; no restore token)", .{});
+                } else if (try vd.get("restore_token", []const u8)) |t| {
                     self.saveToken(t);
                     self.remembered = true;
                 } else {
@@ -797,6 +885,11 @@ const FakePortal = struct {
     fail_release: bool = false,
     /// Answer Start without a restore token (the user did not tick "remember").
     no_token: bool = false,
+    /// The impl is version 1 (xdph 1.5.0): CreateSession2 and Start are unknown, the legacy
+    /// CreateSession works (frontend 1.22.2 `handle_create_session`).
+    impl_v1: bool = false,
+    /// Capabilities the legacy CreateSession grants.
+    v1_caps: u32 = 3,
     /// Extra zones (beyond the 1920x1080 one) for GetZones.
     extra_zone: ?[4]i64 = null,
 
@@ -870,8 +963,8 @@ const FakePortal = struct {
             if (std.mem.eql(u8, member, "Register")) {
                 try self.srv.replyError(&m, "org.freedesktop.portal.Error.Failed", "no desktop file");
             } else if (std.mem.eql(u8, member, "CreateSession2")) {
-                if (self.no_input_capture) {
-                    try self.srv.replyError(&m, "org.freedesktop.DBus.Error.UnknownMethod", "no");
+                if (self.no_input_capture or self.impl_v1) {
+                    try self.srv.replyError(&m, "org.freedesktop.DBus.Error.UnknownMethod", "No such method CreateSession2");
                     continue;
                 }
                 var vd = try r.enterVardict();
@@ -882,7 +975,36 @@ const FakePortal = struct {
                 try b.entryObjectPath("session_handle", p);
                 try b.endVardict();
                 try self.srv.reply(&m, &b);
+            } else if (std.mem.eql(u8, member, "CreateSession")) {
+                if (!self.impl_v1) {
+                    try self.srv.replyError(&m, "org.freedesktop.DBus.Error.UnknownMethod", "no");
+                    continue;
+                }
+                if (!std.mem.eql(u8, try r.readString(), "")) return error.BadParentWindow;
+                var vd = try r.enterVardict();
+                const tok = (try vd.get("handle_token", []const u8)) orelse "x";
+                const stok = (try vd.get("session_handle_token", []const u8)) orelse "s";
+                self.last_capabilities = try vd.get("capabilities", u32);
+                const sp = try std.fmt.bufPrint(&self.session_path, "/org/freedesktop/portal/desktop/session/1_42/{s}", .{stok});
+                self.session_len = sp.len;
+                var pb: [160]u8 = undefined;
+                const rp = self.requestPathFrom(&pb, tok);
+                try b.objectPath(rp);
+                try self.srv.reply(&m, &b);
+                var res = dbus.Builder.init(a);
+                defer res.deinit();
+                try res.beginVardict();
+                if (!self.deny) {
+                    try res.entryObjectPath("session_handle", sp);
+                    try res.entry("capabilities", self.v1_caps);
+                }
+                try res.endVardict();
+                try self.response(rp, if (self.deny) 2 else 0, &res);
             } else if (std.mem.eql(u8, member, "Start")) {
+                if (self.impl_v1) {
+                    try self.srv.replyError(&m, "org.freedesktop.DBus.Error.UnknownMethod", "No such method Start");
+                    continue;
+                }
                 _ = try r.readObjectPath();
                 _ = try r.readString();
                 var vd = try r.enterVardict();
@@ -1495,4 +1617,63 @@ test "portal (gate tests): the trusted portal's Closed for another session and a
     try r.pump();
     try testing.expectEqual(@as(usize, 0), r.count(.closed));
     try testing.expectEqual(Phase.running, r.pb.phase);
+}
+
+test "portal (Hyprland, impl version 1): CreateSession2 is unknown, the legacy CreateSession gives the session; barriers, Enable and signals work" {
+    var r = Rig{};
+    try r.init(.{});
+    defer r.deinit();
+    r.fp.impl_v1 = true;
+    try r.pb.start();
+    try r.pump();
+    try testing.expectEqual(@as(usize, 1), r.fp.called("CreateSession2"));
+    try testing.expectEqual(@as(usize, 1), r.fp.called("CreateSession"));
+    try testing.expectEqual(@as(usize, 0), r.fp.called("Start"));
+    try testing.expectEqual(@as(?u32, 3), r.fp.last_capabilities);
+    try testing.expectEqual(@as(usize, 1), r.fp.called("ConnectToEIS"));
+    try testing.expectEqual(@as(usize, 1), r.count(.ready));
+    try testing.expect(!r.lastOf(.ready).?.ready.restored);
+    try testing.expectEqual(@as(usize, 0), r.count(.closed));
+    try testing.expectEqual(Phase.running, r.pb.phase);
+    try testing.expectEqualStrings(r.fp.session(), r.pb.session());
+    try testing.expectEqualStrings("portal (InputCapture version 1)", r.pb.backend().name());
+    try r.pb.setBarriers(&.{.{ .id = 1, .x1 = 1920, .y1 = 0, .x2 = 1920, .y2 = 1079 }});
+    try r.pump();
+    try testing.expectEqual(@as(usize, 1), r.count(.barriers_set));
+    try r.pb.backend().enable();
+    try r.pump();
+    try testing.expectEqual(@as(usize, 1), r.fp.called("Enable"));
+    // The session's Closed signal (on the path from the Response) still ends it.
+    try r.fp.srv.signal(r.fp.session(), session_iface, "Closed", null);
+    try r.pump();
+    try testing.expectEqual(cb.CloseReason.closed, r.lastOf(.closed).?.closed);
+}
+
+test "portal: the exact reason is kept for the log when InputCapture is unusable" {
+    var u = Rig{};
+    try u.init(.{});
+    defer u.deinit();
+    u.fp.no_input_capture = true;
+    try u.pb.start();
+    try u.pump();
+    try testing.expectEqual(cb.CloseReason.unavailable, u.lastOf(.closed).?.closed);
+    try testing.expect(std.mem.indexOf(u8, u.pb.backend().detail(), "InputCapture.CreateSession (version 1) failed: org.freedesktop.DBus.Error.UnknownMethod") != null);
+    // A version-1 session without the pointer capability.
+    var c = Rig{};
+    try c.init(.{});
+    defer c.deinit();
+    c.fp.impl_v1 = true;
+    c.fp.v1_caps = 1;
+    try c.pb.start();
+    try c.pump();
+    try testing.expectEqual(cb.CloseReason.unavailable, c.lastOf(.closed).?.closed);
+    try testing.expect(std.mem.indexOf(u8, c.pb.backend().detail(), "granted capabilities 1") != null);
+    // A failing Start on KDE names the call and the answer.
+    var d = Rig{};
+    try d.init(.{});
+    defer d.deinit();
+    d.fp.deny = true;
+    try d.pb.start();
+    try d.pump();
+    try testing.expect(std.mem.indexOf(u8, d.pb.backend().detail(), "InputCapture.Start: the portal answered 1") != null);
 }
