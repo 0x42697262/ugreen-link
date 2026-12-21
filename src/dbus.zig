@@ -1815,6 +1815,12 @@ pub const TestServer = struct {
                 defer b.deinit();
                 try b.string(self.unique_name);
                 _ = try self.conn.send(.{ .type = .method_return, .reply_serial = msg.serial, .destination = self.unique_name, .sender = bus_name }, &b);
+            } else if (std.mem.eql(u8, m, "GetNameOwner")) {
+                // Every well-known name is owned by the fake service.
+                var b = Builder.init(gpa);
+                defer b.deinit();
+                try b.string(self.service_name);
+                _ = try self.conn.send(.{ .type = .method_return, .reply_serial = msg.serial, .destination = self.unique_name, .sender = bus_name }, &b);
             } else if (std.mem.eql(u8, m, "AddMatch") or std.mem.eql(u8, m, "RemoveMatch")) {
                 if (std.mem.eql(u8, m, "AddMatch")) {
                     var r = msg.body();
@@ -1856,6 +1862,12 @@ pub const TestServer = struct {
 
     pub fn signal(self: *TestServer, path: []const u8, interface: []const u8, member: []const u8, body: ?*const Builder) ConnError!void {
         _ = try self.conn.send(.{ .type = .signal, .path = path, .interface = interface, .member = member, .sender = self.service_name }, body);
+        try self.conn.flush();
+    }
+
+    /// A signal from another sender than the service (spoofing tests).
+    pub fn signalFrom(self: *TestServer, sender: []const u8, path: []const u8, interface: []const u8, member: []const u8, body: ?*const Builder) ConnError!void {
+        _ = try self.conn.send(.{ .type = .signal, .path = path, .interface = interface, .member = member, .sender = sender }, body);
         try self.conn.flush();
     }
 
