@@ -275,24 +275,27 @@ exit 7 during a transfer unless `--force`.
 
 ```
 ugreen-link clipboard share on|off       # = config set ClipboardMode
-ugreen-link clipboard send [--text TEXT | --stdin | --image FILE.png]
-ugreen-link clipboard recv [--out FILE]
+ugreen-link clipboard [status]
+ugreen-link clipboard send [--text TEXT | --stdin] [--force]
+ugreen-link clipboard recv
 ```
 
 Maps to: **Share Clipboard** and the framework's pasteboard polling (`PollPasteboard` @0xeb3b) →
 `SendDpClipboard` @0x17631 (packet 0x41); receive: `ReceiveDpClipboard` @0x17844 → `SetClipboard`
 @0x70de.
 
-- With `ClipboardMode=1` the daemon syncs automatically: it watches the desktop clipboard
-  (Wayland `wl-paste --watch`, or X11 selection events) and sends changes; it sets the local clipboard
-  when a 0x41 packet arrives. Backend selection: `[ugreen-link] ClipboardBackend`.
+- With `ClipboardMode=1` the daemon syncs automatically through the Wayland `ext_data_control_v1`
+  clipboard (docs/clipboard.md): it sends new text while linked and while this PC owns the cursor,
+  never secret-marked items, and sets the local clipboard when text arrives. `ClipboardBackend=none`
+  turns that off. X11 is not built.
 - `send` / `recv` are for headless use and tests: push one item now, or print / save the last item
   received from the peer.
 - Text, image and file-list items follow the app's formats (protocol.md, packet 0x41). File-list
   items are announcements only; use `files` to copy the files.
 
 Output: `sent 42 bytes (text)` / the text itself for `recv`. JSON: `{"kind":"text","bytes":42}`.
-Exit codes: 0, 6 (not linked), 2, 7 (clipboard sharing off: `send` refused unless `--force`).
+Exit codes: 0, 6 (not linked), 2, 9 (clipboard sharing off: `send` refused unless `--force`), 7 (a
+send in progress). Phase 3b: text only (`--image` comes later).
 
 ### 3.10 `files` (phase 3)
 
