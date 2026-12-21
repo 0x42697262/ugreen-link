@@ -828,8 +828,17 @@ fn fakePreviousHandler(_: i32) callconv(.c) void {
     linux.exit_group(42);
 }
 
+fn fakePreviousSiginfo(sig: i32, info: *const linux.siginfo_t, ctx: ?*anyopaque) callconv(.c) void {
+    // Proves the 3-argument SA_SIGINFO form was called with the real siginfo and context.
+    const b = [_]u8{ 'P', @intCast(info.signo), if (ctx != null) 'X' else '-' };
+    if (info.signo != sig) linux.exit_group(43);
+    _ = linux.write(chain_pipe_fd, &b, b.len);
+    linux.exit_group(42);
+}
+
 /// What the previous disposition of the signal is when `installFaultHandlers` runs.
-const PrevKind = enum { dfl, plain, ign, keep };
+/// `keep`: whatever is installed (Zig's real segfault handler for SEGV in a test binary).
+const PrevKind = enum { dfl, plain, siginfo, ign, keep };
 /// How the signal arrives: `tkill` (si_code SI_TKILL < 0), `kill` (SI_USER = 0), or a real fault
 /// (write to address 8, si_code > 0).
 const Trigger = enum { tkill, kill, fault, illegal };
@@ -850,11 +859,25 @@ fn faultChild(sig: u6, pipe_w: i32, prev_kind: PrevKind, trigger: Trigger) noret
         const handler: ?linux.Sigaction.handler_fn = switch (prev_kind) {
             .dfl => linux.SIG.DFL,
             .plain => fakePreviousHandler,
+            .siginfo => null,
             .ign => linux.SIG.IGN,
             .keep => unreachable,
         };
         var prev = linux.Sigaction{ .handler = .{ .handler = handler }, .mask = linux.sigemptyset(), .flags = 0 };
+        if (prev_kind == .siginfo) {
+            prev.handler = .{ .sigaction = fakePreviousSiginfo };
+            prev.flags = linux.SA.SIGINFO;
+        }
         _ = linux.sigaction(sig, &prev, null);
+    } else {
+        // Zig's own handler must be there, or this test proves nothing.
+        var cur: linux.Sigaction = undefined;
+        _ = linux.sigaction(sig, null, &cur);
+        const raw = @intFromPtr(cur.handler.handler);
+        if (raw == @intFromPtr(linux.SIG.DFL) or raw == @intFromPtr(linux.SIG.IGN) or cur.flags & linux.SA.SIGINFO == 0) linux.exit_group(12);
+        // Zig's dump goes to stderr: keep the test output clean.
+        const devnull = linux.open("/dev/null", .{ .ACCMODE = .WRONLY }, 0);
+        if (linux.E.init(devnull) == .SUCCESS) _ = linux.dup2(@intCast(devnull), 2);
     }
     installFaultHandlers();
     var set = linux.sigemptyset();
@@ -976,5 +999,26 @@ test "a real SIGILL with SIG_IGN as the previous disposition re-attaches, then d
     // Dying by SIGILL (not SIGSEGV) shows the handler restored IGN and returned, so the kernel
     // force-delivered the re-executed fault; it never jumped to the IGN "handler" address.
     try std.testing.expect(linux.W.IFSIGNALED(r.status) and linux.W.TERMSIG(r.status) == linux.SIG.ILL);
+    try std.testing.expectEqualStrings("C", got);
+}
+
+test "SA_SIGINFO previous handler (the form Zig's handler uses) gets signo, info and context" {
+    for (fault_signals) |sig| {
+        const r = try runFaultChild(sig, .siginfo, .tkill);
+        const got = r.pipe_buf[0..r.pipe_len];
+        errdefer std.debug.print("signal {d} status=0x{x} pipe='{any}'\n", .{ sig, r.status, got });
+        try std.testing.expect(linux.W.IFEXITED(r.status) and linux.W.EXITSTATUS(r.status) == 42);
+        try std.testing.expectEqualSlices(u8, &.{ 'C', 'P', sig, 'X' }, got);
+    }
+}
+
+test "real null-page write with Zig's real segfault handler: re-attach first, then Zig aborts" {
+    const r = try runFaultChild(linux.SIG.SEGV, .keep, .fault);
+    const got = r.pipe_buf[0..r.pipe_len];
+    errdefer std.debug.print("status=0x{x} pipe='{s}'\n", .{ r.status, got });
+    // Zig's handler dumps (to /dev/null here) and calls abort(); abort() runs inside our handler
+    // with every signal masked, resets SIGABRT to SIG_DFL and unblocks it, so the process dies
+    // by SIGABRT without our ABRT handler running again.
+    try std.testing.expect(linux.W.IFSIGNALED(r.status) and linux.W.TERMSIG(r.status) == linux.SIG.ABRT);
     try std.testing.expectEqualStrings("C", got);
 }

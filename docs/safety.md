@@ -77,6 +77,9 @@ Tests assert the interface number of every recorded ioctl.
   (async-signal-safe). It then chains to the handler that was there before (Zig's segfault
   handler for SEGV/BUS/ILL/FPE in safe builds, which prints the fault and aborts) or, where that
   was SIG_DFL, re-raises the signal so the default action (termination, core dump) happens.
+  Zig's `abort()` runs inside our handler with every signal masked; it resets SIGABRT to SIG_DFL
+  and unblocks it, so the process dies by SIGABRT and our ABRT handler does not run again (the
+  re-attach already happened).
   This covers faults in our code and the same signals sent by another process with `kill`.
 - Inherited SIG_IGN: a process started with TRAP, SYS or ABRT ignored (dispositions survive
   exec) keeps them ignored; no handler is installed over that, so `kill -TRAP/-SYS/-ABRT` stays a
