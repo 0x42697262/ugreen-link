@@ -213,10 +213,11 @@ pub const EventMask = struct {
     pub const @"switch": u8 = 16;
     pub const hotkey: u8 = 32;
     pub const mouse: u8 = 64;
+    pub const cad: u8 = 128;
     pub const all: u8 = 0xFF;
 
     pub fn parse(name: []const u8) ?u8 {
-        inline for (.{ "device", "link", "leds", "config", "switch", "hotkey", "mouse" }) |n| {
+        inline for (.{ "device", "link", "leds", "config", "switch", "hotkey", "mouse", "cad" }) |n| {
             if (std.mem.eql(u8, name, n)) return @field(EventMask, n);
         }
         // Phase 3 kinds: accepted, nothing is emitted yet.
@@ -899,7 +900,7 @@ pub fn Daemon(comptime Provider: type) type {
 
         // ---- events ----------------------------------------------------------------------
 
-        const Kind = enum { device, link, leds, config, @"switch", hotkey, mouse };
+        const Kind = enum { device, link, leds, config, @"switch", hotkey, mouse, cad };
 
         fn kindOf(e: session.Event) Kind {
             return switch (e) {
@@ -910,6 +911,7 @@ pub fn Daemon(comptime Provider: type) type {
                 .km_key_sent => .hotkey,
                 .mouse_cross => .mouse,
                 .chg_orien => .config,
+                .ctrl_alt_del => .cad,
             };
         }
 
@@ -946,6 +948,10 @@ pub fn Daemon(comptime Provider: type) type {
                 .switch_sent => {
                     try s.objectField("sent");
                     try s.write(true);
+                },
+                .ctrl_alt_del => {
+                    try s.objectField("source");
+                    try s.write("peer");
                 },
                 .chg_orien => |o| {
                     try s.objectField("source");

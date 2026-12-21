@@ -110,6 +110,8 @@ pub const Counters = struct {
     clip_in: u64 = 0,
     orien_out: u64 = 0,
     orien_in: u64 = 0,
+    /// Received 0x52 CtrlAltDel packets (typed to the peer through the bridge keyboard).
+    cad_in: u64 = 0,
     acks_out: u64 = 0,
     acks_in: u64 = 0,
 };
@@ -132,6 +134,8 @@ pub const Event = union(enum) {
     mouse_cross: packet.CrossInfo,
     /// The peer's 0x53 ChgOrien: its arrangement (mirrored here) and clipboard setting.
     chg_orien: struct { arrangement: u32, clipboard: bool },
+    /// The peer's 0x52 CtrlAltDel: Ctrl+Alt+Delete is being typed to it through the bridge.
+    ctrl_alt_del,
 };
 
 pub const Logger = struct {
@@ -187,6 +191,19 @@ pub const RequestState = enum { idle, pending, sent, failed };
 /// usleep(10000) @0x17df4 runs only after a release-all (@0x17dba); `ReceiveCtrlAltDel` sleeps
 /// 10 ms between its reports (@0x17c20). ugreen-link never piggybacks mouse or keyboard reports.
 pub const hid_gap_ms: u64 = 10;
+
+/// What `ReceiveCtrlAltDel` @0x17bde types to the peer through the bridge keyboard, 10 ms apart,
+/// in the shape our HID rule allows: Ctrl, + Alt, + Delete, Delete up, all up. The app's own
+/// reports put Ctrl and Alt also in the key slot (`02 01 E0`, `02 05 E2`; the bridge ignores
+/// E0..E7 in a slot) and its fifth report types Ctrl+Alt+A (`02 05 04`, @0x17c81, a slip): both
+/// left out.
+pub const cad_reports = [_]protocol.HidReport{
+    protocol.keyReport(0x01, 0),
+    protocol.keyReport(0x05, 0),
+    protocol.keyReport(0x05, 0x4C),
+    protocol.keyReport(0x05, 0),
+    protocol.keyReport(0, 0),
+};
 
 /// Where received clipboard streams go (`ReceiveDpClipboard` @0x17844): the header, then the
 /// data of each 0x88 packet of the same StreamId. Called synchronously while receiving; the
@@ -288,6 +305,8 @@ pub fn Session(comptime Bus: type) type {
         hid_pos: usize = 0,
         hid_next_at: u64 = 0,
         hid_req: RequestState = .idle,
+        /// Next report of a Ctrl+Alt+Delete sequence (0x52), or null.
+        cad_pos: ?usize = null,
         hid_err: ?anyerror = null,
         /// Keys / buttons held on the other PC by reports already sent (survives a device loss:
         /// the releases go out first after the reopen).
@@ -362,6 +381,7 @@ pub fn Session(comptime Bus: type) type {
             if (self.clip_req == .pending) self.finishClip(error.DeviceLost);
             self.endStream(error.DeviceLost);
             if (self.hid_req == .pending) self.finishHid(error.DeviceLost);
+            self.cad_pos = null;
             if (self.stopping) self.stop_done = true;
             self.push(.device_lost);
             self.checkStatus();
@@ -476,7 +496,10 @@ pub fn Session(comptime Bus: type) type {
         /// between polls even while a transmit request waits for its grant.
         fn sendHid(self: *Self, now: u64) void {
             if (now < self.hid_next_at) return;
-            if (self.hid_req != .pending) return self.sendStream(now);
+            if (self.hid_req != .pending) {
+                if (self.cad_pos != null) return self.sendCad(now);
+                return self.sendStream(now);
+            }
             const r = self.hid_queue[self.hid_pos];
             self.t.?.sendHidReport(r) catch |e| {
                 self.cmdError("IssueHidCmd", e);
@@ -512,6 +535,25 @@ pub fn Session(comptime Bus: type) type {
             self.hid_retried = false;
             self.hid_next_at = now + hid_gap_ms;
             if (self.hid_pos == self.hid_len) self.finishHid(if (self.hid_aborting) self.hid_abort_err else null);
+        }
+
+        /// One report of the Ctrl+Alt+Delete sequence; it goes between the reports of a mouse
+        /// stream, like the app's IssueHidCmd calls (they bypass the forwarding gate).
+        fn sendCad(self: *Self, now: u64) void {
+            const i = self.cad_pos.?;
+            const r = cad_reports[i];
+            self.hid_next_at = now + hid_gap_ms;
+            self.t.?.sendHidReport(r) catch |e| {
+                self.cmdError("IssueHidCmd", e);
+                self.cad_pos = null;
+                if (!isRefusal(e)) self.hid_held.key = true;
+                if (self.lost) return;
+                // Whatever got through is released (the ledger's all-up).
+                if (self.hid_held.any()) self.abortHid(e);
+                return;
+            };
+            self.hid_held.noteSent(r);
+            self.cad_pos = if (i + 1 < cad_reports.len) i + 1 else null;
         }
 
         /// Start pulling reports from `src` (mouse crossing).
@@ -770,6 +812,7 @@ pub fn Session(comptime Bus: type) type {
                 w = @min(w, now + self.timing.connect_gap);
                 if (self.reinit_switch_at) |r| w = @min(w, r);
                 if (self.hid_req == .pending) w = @min(w, self.hid_next_at);
+                if (self.cad_pos != null) w = @min(w, self.hid_next_at);
                 if (self.stream) |s| if (s.pending(s.ctx)) {
                     w = @min(w, self.hid_next_at);
                 };
@@ -1187,6 +1230,19 @@ pub fn Session(comptime Bus: type) type {
                     self.counters.acks_in += 1;
                     if (packet.parseResponse(buf)) |r| if (r.code != packet.resp_end_of_stream)
                         self.log("peer response code {d} for stream {d}", .{ r.code, r.target });
+                    return false;
+                },
+                // `ReceiveCtrlAltDel` @0x17bde (dispatched while connected): type Ctrl+Alt+Delete to
+                // the peer. One sequence at a time; another 0x52 meanwhile is dropped (the app's
+                // 7-slot HID ring would drop most of it too).
+                .ctrl_alt_del => {
+                    self.alive_time = now;
+                    self.counters.cad_in += 1;
+                    if (self.cad_pos == null) {
+                        self.cad_pos = 0;
+                        self.log("peer asked for Ctrl+Alt+Delete (0x52): typing it to the peer through the bridge", .{});
+                        self.push(.ctrl_alt_del);
+                    }
                     return false;
                 },
                 // `ReceiveData` @0x190c8: 0x50 goes to `RcvMouseCrossThread` (no sequence check).

@@ -336,13 +336,14 @@ Exit codes: 0, 6, 7 (transfer already running), 8 (peer timeout), 10 (canceled),
 
 ### 3.11 `cad` (phase 3)
 
-```
-ugreen-link cad
-```
+Phase 3d implements the **receiving** side only, as the macOS app does (it has no sender): when the
+peer sends 0x52 (the Windows build, INFERRED), the daemon types Ctrl+Alt+Delete to the peer through
+the bridge keyboard (`ReceiveCtrlAltDel` @0x17bde, protocol.md 8.8). No command: the daemon log says
+"peer asked for Ctrl+Alt+Delete (0x52)", `status --json` counts `cad_in`, and `events --filter cad`
+reports it.
 
-Maps to the framework's Ctrl-Alt-Del forwarding: packet 0x52 (`ReceiveCtrlAltDel` @0x17bde on the
-receiving side). Sends Ctrl+Alt+Delete to the peer PC. Exit codes: 0, 6.
-(Which side sends 0x52 and how the receiver injects it: see protocol.md, packet 0x52.)
+A `ugreen-link cad` sender stays out: no build we have sends 0x52, so its exact shape is not
+evidenced (the gate refuses type 0x52).
 
 ### 3.12 `mouse` (phase 3b)
 

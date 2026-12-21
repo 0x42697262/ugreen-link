@@ -92,7 +92,7 @@ pub const StreamIds = struct {
 
 pub const Packet = [min_len]u8;
 
-fn header(ty: Type, stream_id: u32) Packet {
+pub fn header(ty: Type, stream_id: u32) Packet {
     var p = [_]u8{0} ** min_len;
     std.mem.writeInt(u32, p[0..4], min_len, .little); // Length
     // [0x04] NextPacketSize = 0 (8-byte store of 0x800 at [0x00]).

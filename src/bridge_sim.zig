@@ -107,6 +107,16 @@ pub const Side = struct {
     /// The next `fail_send_cmd` SendCmd (type 3) commands on this side fail at their CBW.
     fail_send_cmd: usize = 0,
 
+    /// A packet from a peer that is not one of our sessions (an app build, for example the
+    /// Windows one): it waits in the inbox as if the other side had sent it.
+    pub fn deliver(self: *Side, p: packet.Packet) void {
+        std.debug.assert(self.inbox_len < self.inbox.len);
+        const slot = (self.inbox_head + self.inbox_len) % self.inbox.len;
+        self.inbox[slot] = p;
+        self.inbox_kind[slot] = 0xFF;
+        self.inbox_len += 1;
+    }
+
     fn record(self: *Side, c: Cmd) void {
         if (self.n_log < self.log.len) {
             self.log[self.n_log] = c;
@@ -1654,4 +1664,50 @@ test "0x85 acks and 0x53 (gate G1): nothing queued for a link survives its loss"
     try testing.expect(!s.connected);
     try testing.expectEqual(@as(usize, 0), s.n_acks);
     try testing.expect(!s.orien_pending);
+}
+
+test "0x52 CtrlAltDel (ReceiveCtrlAltDel @0x17bde): Ctrl+Alt+Delete goes to the peer as HID reports, 10 ms apart; one at a time" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    try testing.expect(h.runFor(5_000, bothConnected));
+    const before = h.side(1).n_hid;
+    var p = packet.header(.ctrl_alt_del, 77);
+    h.side(1).deliver(p);
+    h.runUntil(h.bridge.now + 15);
+    try testing.expect(h.sess(1).hid_held.key); // Ctrl is down on the peer: the ledger knows
+    p = packet.header(.ctrl_alt_del, 78);
+    h.side(1).deliver(p); // while the first sequence runs: dropped
+    h.runUntil(h.bridge.now + 300);
+    try testing.expectEqual(@as(u64, 2), h.sess(1).counters.cad_in);
+    const got = h.side(1).hid_reports[before..h.side(1).n_hid];
+    try testing.expectEqual(session.cad_reports.len, got.len);
+    const want = [_][8]u8{
+        .{ 2, 0x01, 0, 0, 0, 0, 0, 0 }, .{ 2, 0x05, 0, 0, 0, 0, 0, 0 }, .{ 2, 0x05, 0x4C, 0, 0, 0, 0, 0 },
+        .{ 2, 0x05, 0, 0, 0, 0, 0, 0 }, .{ 2, 0, 0, 0, 0, 0, 0, 0 },
+    };
+    for (want, got) |w, g| try testing.expectEqualSlices(u8, &w, &g);
+    try testing.expect(!h.sess(1).hid_held.any());
+    // Gaps of at least 10 ms between the reports.
+    var last: ?u64 = null;
+    for (h.side(1).commands()) |c| if (c.op == 2) {
+        if (last) |l| try testing.expect(c.t - l >= 10);
+        last = c.t;
+    };
+}
+
+test "0x52 CtrlAltDel: a failed report is followed by the all-up release" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    try testing.expect(h.runFor(5_000, bothConnected));
+    const before = h.side(1).n_hid;
+    h.side(1).deliver(packet.header(.ctrl_alt_del, 77));
+    // Let Ctrl and Ctrl+Alt out, then fail the next report.
+    var i: usize = 0;
+    while (h.side(1).n_hid < before + 2 and i < 500) : (i += 1) h.runUntil(h.bridge.now + 1);
+    try testing.expectEqual(before + 2, h.side(1).n_hid);
+    h.side(1).fail_hid = 1;
+    h.runUntil(h.bridge.now + 300);
+    const got = h.side(1).hid_reports[before..h.side(1).n_hid];
+    try testing.expectEqualSlices(u8, &protocol.keyReport(0, 0), &got[got.len - 1]);
+    try testing.expect(h.sess(1).cad_pos == null);
 }

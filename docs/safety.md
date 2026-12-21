@@ -331,3 +331,13 @@ Receiving 0x53 and 0x85 needs no widening (type-1 reads). Both are accepted only
 Formats other than 7 (files placeholder 1, images 2 / 5) stay refused. Text is sent only while
 clipboard sharing is on, the link is Connected and this PC owns the cursor, never for items marked
 `x-kde-passwordManagerHint: secret` (docs/clipboard.md).
+
+### Phase 3d: 0x52 CtrlAltDel received, no widening
+
+Receiving 0x52 needs no change: type-1 reads were already allowed, and `ReceiveData` dispatches it
+only while connected. The answer is five keyboard reports to the peer (`02 01 00`, `02 05 00`,
+`02 05 4C`, `02 05 00`, `02 00 00`), all inside the existing HID rule (modifiers in the modifier
+byte, usage 0x4C Delete is one of the app's key usages). The app's own reports with E0/E2 in the
+key slot and its stray Ctrl+Alt+A (`ReceiveCtrlAltDel` @0x17c0c, @0x17c81) are not sent. Effect:
+only the PC that asked gets Ctrl+Alt+Delete; this PC's input is untouched. The press is released
+by the sequence itself or, on an error, by the ledger's all-up. Sending 0x52 stays refused.

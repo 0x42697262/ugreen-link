@@ -485,6 +485,11 @@ INFERRED purpose: a Windows peer cannot synthesize the Secure Attention Sequence
 this PC to type it through the bridge's hardware keyboard. ugreen-link should send a clean sequence
 (skip report 5) when it implements the receiver, and may send 0x52 to a Windows peer (open question).
 
+ugreen-link (phase 3d) implements the receiver with a clean sequence that fits the HID rule:
+`02 01 00`, `02 05 00`, `02 05 4C`, `02 05 00`, `02 00 00`, 10 ms apart, between the reports of a
+mouse stream; one sequence at a time (a 0x52 during one is dropped); a failed report is followed by
+the all-up release. It does not send 0x52.
+
 ### 8.9 0x41 Clipboard (+ 0x88 data)
 
 Trigger: `PollPasteboard` @0xeb3b sees the pasteboard change count grow (polled about every 200 ms), and
