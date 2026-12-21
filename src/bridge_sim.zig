@@ -1,0 +1,792 @@
+//! Bridge simulator for tests: an in-process model of the CM691 host bridge with two host
+//! sides, so two `Session`s can link up, time out, switch and re-enumerate without hardware.
+//!
+//! Each side is a Bulk-Only device (`SimBus`, the bus type `transport.Transport` drives): it
+//! decodes the CBW the transport wrote after the gate, runs the vendor command against the
+//! shared firmware model and answers with data and a CSW, including the short INQUIRY with a
+//! bulk-in stall the real device does.
+//!
+//! Firmware model. The real firmware is a black box; this is what the model assumes:
+//!   - INQUIRY returns the captured 55 bytes with role 'H' on the side that owns the KM and
+//!     'S' on the other (OBSERVED on hardware, journey step 12).
+//!   - SendCmd(0x10) records a transmit request. GetState bit 7 (grant) is set once the
+//!     request is pending and the other side is active (it polled GetState within
+//!     `peer_active_ms`). INFERRED from the one-sided capture, where no grant ever came;
+//!     `grant_needs_peer = false` grants without a peer.
+//!   - Type 0 with a grant moves the packet into the other side's inbox; GetState bit 4 is set
+//!     while the inbox is not empty; type 1 pops it. Type 0 without a grant fails (CSW 1).
+//!   - FlushCmdReq drops a pending request and grant.
+//!   - SwitchUFP(0x80) moves the KM only once packets went both ways since the last
+//!     enumeration (`switch_needs_link`; the open question this phase answers on hardware).
+//!     Then both sides disappear (every command fails with DeviceLost) and come back after
+//!     `reenum_ms` with a new generation and swapped roles.
+
+const std = @import("std");
+const bot = @import("bot.zig");
+const usbfs = @import("usbfs.zig");
+const protocol = @import("protocol.zig");
+const packet = @import("packet.zig");
+const transport = @import("transport.zig");
+const session = @import("session.zig");
+
+pub const inquiry_template = [_]u8{ 0x05, 0x80, 0x00, 0x21, 0x32, 0, 0, 0 } ++ "Virtual CD-ROM DEVICE   0000".* ++
+    [_]u8{ 0x05, 0xe3, 0x06, 0x27 } ++ "GENE".* ++ [_]u8{ 0x00, 0x2a, 'H', 0x02, 0x4a, 0x02, 0x78, 0, 0, 0, 0 };
+
+pub const Cmd = struct {
+    t: u64,
+    /// 0x12 for INQUIRY, else the F2 command type.
+    op: u8,
+    arg: u8 = 0,
+    /// GetState carried the piggyback report.
+    piggyback: bool = false,
+    /// Type 0: packet type; type 8: first payload byte.
+    detail: u8 = 0,
+};
+
+pub const Side = struct {
+    present: bool = true,
+    generation: u32 = 1,
+
+    // Bulk-Only state.
+    stage: enum { cbw, data_in, data_out, csw } = .cbw,
+    tag: u32 = 0,
+    cb: [16]u8 = undefined,
+    cb_len: u8 = 0,
+    data_len: u32 = 0,
+    status: bot.Status = .passed,
+    residue: u32 = 0,
+    in_data: [packet.max_len]u8 = undefined,
+    in_len: usize = 0,
+    in_stall: bool = false,
+    reenum_after_csw: bool = false,
+
+    // Firmware.
+    request: bool = false,
+    granted: bool = false,
+    inbox: [8]packet.Packet = undefined,
+    inbox_head: usize = 0,
+    inbox_len: usize = 0,
+    last_poll: ?u64 = null,
+    leds: u3 = 0,
+    /// A packet from this side reached the other side since the last enumeration.
+    delivered: bool = false,
+
+    log: [4096]Cmd = undefined,
+    n_log: usize = 0,
+    /// Every packet this side transmitted, in order (type byte), and the full DpConnects.
+    sent_types: [256]u8 = undefined,
+    n_sent: usize = 0,
+    last_connect: packet.Packet = undefined,
+    resets: usize = 0,
+
+    fn record(self: *Side, c: Cmd) void {
+        if (self.n_log < self.log.len) {
+            self.log[self.n_log] = c;
+            self.n_log += 1;
+        }
+    }
+
+    pub fn commands(self: *const Side) []const Cmd {
+        return self.log[0..self.n_log];
+    }
+
+    pub fn count(self: *const Side, op: u8, arg: ?u8) usize {
+        var n: usize = 0;
+        for (self.commands()) |c| {
+            if (c.op == op and (arg == null or c.arg == arg.?)) n += 1;
+        }
+        return n;
+    }
+
+    pub fn sent(self: *const Side) []const u8 {
+        return self.sent_types[0..self.n_sent];
+    }
+};
+
+pub const Bridge = struct {
+    sides: [2]Side = .{ .{}, .{} },
+    /// Side that owns the keyboard and mouse ('H').
+    owner: u1 = 0,
+    now: u64 = 0,
+    grant_needs_peer: bool = true,
+    peer_active_ms: u64 = 200,
+    switch_needs_link: bool = true,
+    /// INQUIRY byte 0x2f (the app requires 2).
+    inquiry_version: u8 = 2,
+    reenum_ms: u64 = 1500,
+    back_at: ?u64 = null,
+    /// KM moves done (SwitchUFP 0x80 that took effect).
+    switches: usize = 0,
+
+    pub fn open(self: *Bridge, side: u1) error{DeviceNotFound}!SimBus {
+        if (!self.sides[side].present) return error.DeviceNotFound;
+        self.sides[side].stage = .cbw;
+        return .{ .bridge = self, .side = side, .generation = self.sides[side].generation };
+    }
+
+    /// Advance the clock: finishes a pending re-enumeration.
+    pub fn setTime(self: *Bridge, now: u64) void {
+        self.now = now;
+        if (self.back_at) |b| if (now >= b) {
+            self.back_at = null;
+            for (&self.sides) |*s| s.present = true;
+        };
+    }
+
+    /// Both sides drop off the bus and come back with new addresses (a hardware switch).
+    pub fn reenumerate(self: *Bridge) void {
+        for (&self.sides) |*s| {
+            s.present = false;
+            s.generation += 1;
+            s.request = false;
+            s.granted = false;
+            s.inbox_len = 0;
+            s.delivered = false;
+            s.last_poll = null;
+            s.stage = .cbw;
+        }
+        self.back_at = self.now + self.reenum_ms;
+    }
+
+    fn peerActive(self: *const Bridge, side: u1) bool {
+        const p = &self.sides[side ^ 1];
+        if (!p.present) return false;
+        const lp = p.last_poll orelse return false;
+        return self.now -| lp <= self.peer_active_ms;
+    }
+
+    fn role(self: *const Bridge, side: u1) u8 {
+        return if (side == self.owner) 'H' else 'S';
+    }
+
+    /// The command is fully known (CBW, plus data-out when there is one): run it.
+    fn execute(self: *Bridge, side: u1, out: []const u8) void {
+        const s = &self.sides[side];
+        const cb = s.cb[0..s.cb_len];
+        s.status = .passed;
+        s.in_len = 0;
+        s.in_stall = false;
+        if (cb[0] == 0x12) {
+            s.record(.{ .t = self.now, .op = 0x12 });
+            @memcpy(s.in_data[0..inquiry_template.len], &inquiry_template);
+            s.in_data[0x2e] = self.role(side);
+            s.in_data[0x2f] = self.inquiry_version;
+            s.in_len = inquiry_template.len;
+            s.in_stall = true; // 55 of 72 bytes, then the bulk-in endpoint stalls
+            return;
+        }
+        if (cb[0] != 0xF2 or protocol.byteSum(cb) != 0) @panic("bridge sim: not a vendor CDB (the gate should have refused it)");
+        const ty = cb[2];
+        var c = Cmd{ .t = self.now, .op = ty, .arg = cb[3] };
+        switch (ty) {
+            4 => {
+                c.piggyback = cb[3] == 8;
+                c.arg = 0;
+                if (s.request and !s.granted and (!self.grant_needs_peer or self.peerActive(side))) s.granted = true;
+                s.last_poll = self.now;
+                s.in_data[0] = (if (s.granted) @as(u8, 0x80) else 0) | (if (s.inbox_len > 0) @as(u8, 0x10) else 0) | s.leds;
+                s.in_len = 1;
+            },
+            3 => {
+                if (out.len != 1 or out[0] != 0x10) @panic("bridge sim: SendCmd payload");
+                s.request = true;
+                s.granted = false;
+            },
+            0 => {
+                c.detail = out[0x0C];
+                if (!s.granted) {
+                    s.status = .failed;
+                } else {
+                    s.granted = false;
+                    s.request = false;
+                    s.sent_types[s.n_sent] = out[0x0C];
+                    s.n_sent += 1;
+                    if (out[0x0C] == 0xC1) @memcpy(&s.last_connect, out[0..packet.min_len]);
+                    const p = &self.sides[side ^ 1];
+                    if (p.present and p.inbox_len < p.inbox.len) {
+                        @memcpy(&p.inbox[(p.inbox_head + p.inbox_len) % p.inbox.len], out[0..packet.min_len]);
+                        p.inbox_len += 1;
+                        s.delivered = true;
+                    }
+                }
+            },
+            1 => {
+                const len = std.mem.readInt(u32, cb[4..8], .big);
+                if (s.inbox_len == 0) {
+                    s.status = .failed;
+                    s.in_stall = true;
+                } else {
+                    const pk = &s.inbox[s.inbox_head];
+                    s.inbox_head = (s.inbox_head + 1) % s.inbox.len;
+                    s.inbox_len -= 1;
+                    const n = @min(len, pk.len);
+                    @memcpy(s.in_data[0..n], pk[0..n]);
+                    @memset(s.in_data[n..len], 0);
+                    s.in_len = len;
+                }
+            },
+            6 => {
+                s.request = false;
+                s.granted = false;
+            },
+            7 => if (cb[3] == 0x80) {
+                const linked = self.sides[0].delivered and self.sides[1].delivered;
+                if (!self.switch_needs_link or linked) s.reenum_after_csw = true;
+            },
+            8 => c.detail = out[0],
+            2 => {},
+            else => @panic("bridge sim: command type the gate should have refused"),
+        }
+        s.record(c);
+    }
+
+    fn doSwitch(self: *Bridge) void {
+        self.switches += 1;
+        self.owner ^= 1;
+        self.reenumerate();
+    }
+};
+
+/// The bus one host sees (one side of the bridge).
+pub const SimBus = struct {
+    bridge: *Bridge,
+    side: u1,
+    generation: u32,
+
+    fn state(self: *SimBus) usbfs.Error!*Side {
+        const s = &self.bridge.sides[self.side];
+        if (!s.present or s.generation != self.generation) return error.DeviceLost;
+        return s;
+    }
+
+    pub fn bulk(self: *SimBus, ep: u8, buf: []u8, _: u32) usbfs.Error!usbfs.BulkResult {
+        const s = try self.state();
+        const in = ep & 0x80 != 0;
+        switch (s.stage) {
+            .cbw => {
+                if (in) @panic("bridge sim: IN while waiting for a CBW");
+                const d = bot.decodeCbw(buf) catch @panic("bridge sim: bad CBW");
+                s.tag = d.tag;
+                s.cb = d.cb;
+                s.cb_len = d.cb_len;
+                s.data_len = d.data_len;
+                s.residue = 0;
+                if (d.data_len == 0) {
+                    self.bridge.execute(self.side, &.{});
+                    s.stage = .csw;
+                } else if (d.flags & 0x80 != 0) {
+                    self.bridge.execute(self.side, &.{});
+                    s.stage = .data_in;
+                } else s.stage = .data_out;
+                return .{ .actual = buf.len, .stalled = false };
+            },
+            .data_out => {
+                if (in) @panic("bridge sim: IN during the data-out phase");
+                if (buf.len != s.data_len) @panic("bridge sim: data-out length differs from the CBW");
+                self.bridge.execute(self.side, buf);
+                s.residue = 0;
+                s.stage = .csw;
+                return .{ .actual = buf.len, .stalled = false };
+            },
+            .data_in => {
+                if (!in) @panic("bridge sim: OUT during the data-in phase");
+                const n = @min(buf.len, s.in_len);
+                @memcpy(buf[0..n], s.in_data[0..n]);
+                s.residue = s.data_len - @as(u32, @intCast(n));
+                s.stage = .csw;
+                return .{ .actual = n, .stalled = s.in_stall };
+            },
+            .csw => {
+                if (!in) @panic("bridge sim: OUT while the CSW is due");
+                const csw = bot.encodeCsw(.{ .tag = s.tag, .residue = if (s.status == .passed) s.residue else s.data_len, .status = s.status });
+                @memcpy(buf[0..bot.csw_len], &csw);
+                s.stage = .cbw;
+                if (s.reenum_after_csw) {
+                    s.reenum_after_csw = false;
+                    self.bridge.doSwitch();
+                }
+                return .{ .actual = bot.csw_len, .stalled = false };
+            },
+        }
+    }
+
+    pub fn clearHalt(self: *SimBus, ep: u8) usbfs.Error!void {
+        _ = ep;
+        _ = try self.state();
+    }
+
+    pub fn massStorageReset(self: *SimBus) usbfs.Error!void {
+        const s = try self.state();
+        s.resets += 1;
+        s.stage = .cbw;
+    }
+};
+
+// ---------------------------------------------------------------------------------------------
+// Harness: two hosts, each a Session on its side of the bridge, under a virtual clock
+// ---------------------------------------------------------------------------------------------
+
+pub const S = session.Session(SimBus);
+
+pub const Host = struct {
+    sess: S,
+    t: S.T = undefined,
+    /// Whether this host's daemon is running.
+    running: bool = true,
+    next_open: u64 = 0,
+    log_lines: usize = 0,
+};
+
+pub const Harness = struct {
+    bridge: Bridge = .{},
+    hosts: [2]Host,
+    rx: [2][]u8,
+    alloc: std.mem.Allocator,
+    /// Retry interval for opening a missing device (the daemon's rescan).
+    reopen_ms: u64 = 200,
+    /// Print session logs (debugging).
+    verbose: bool = false,
+
+    pub fn create(alloc: std.mem.Allocator, settings: [2]session.Settings) !*Harness {
+        const h = try alloc.create(Harness);
+        errdefer alloc.destroy(h);
+        const rx0 = try alloc.alloc(u8, packet.max_len);
+        errdefer alloc.free(rx0);
+        const rx1 = try alloc.alloc(u8, packet.max_len);
+        h.* = .{
+            .hosts = .{ .{ .sess = S.init(settings[0], rx0) }, .{ .sess = S.init(settings[1], rx1) } },
+            .rx = .{ rx0, rx1 },
+            .alloc = alloc,
+        };
+        for (&h.hosts) |*host| host.sess.logger = .{ .ctx = h, .func = logFn };
+        return h;
+    }
+
+    pub fn destroy(self: *Harness) void {
+        self.alloc.free(self.rx[0]);
+        self.alloc.free(self.rx[1]);
+        self.alloc.destroy(self);
+    }
+
+    fn logFn(ctx: ?*anyopaque, msg: []const u8) void {
+        const self: *Harness = @ptrCast(@alignCast(ctx.?));
+        if (self.verbose) std.debug.print("[{d:>7}] {s}\n", .{ self.bridge.now, msg });
+    }
+
+    pub fn sess(self: *Harness, which: u1) *S {
+        return &self.hosts[which].sess;
+    }
+
+    pub fn side(self: *Harness, s: u1) *Side {
+        return &self.bridge.sides[s];
+    }
+
+    /// Run both hosts until virtual time `until` (ms).
+    pub fn runUntil(self: *Harness, until: u64) void {
+        while (self.bridge.now < until) {
+            const now = self.bridge.now;
+            var wake: u64 = until;
+            for (&self.hosts, 0..) |*h, i| {
+                if (!h.running) continue;
+                const sd: u1 = @intCast(i);
+                if (!h.sess.hasDevice() and now >= h.next_open) {
+                    if (self.bridge.open(sd)) |b| {
+                        h.t = .{ .bus = b, .ep_in = 0x81, .ep_out = 0x02 };
+                        h.sess.attach(&h.t, now);
+                    } else |_| h.next_open = now + self.reopen_ms;
+                }
+                var w = h.sess.step(now);
+                if (h.sess.lost) {
+                    h.sess.detach();
+                    h.next_open = now + self.reopen_ms;
+                    w = now;
+                }
+                if (!h.sess.hasDevice()) w = @min(w, h.next_open);
+                wake = @min(wake, w);
+            }
+            if (self.bridge.back_at) |b| wake = @min(wake, b);
+            self.bridge.setTime(@max(wake, now + 1));
+        }
+    }
+
+    /// Run until `cond` holds or `limit` ms pass; returns whether it held.
+    pub fn runFor(self: *Harness, limit: u64, cond: *const fn (*Harness) bool) bool {
+        const end = self.bridge.now + limit;
+        while (self.bridge.now < end) {
+            if (cond(self)) return true;
+            self.runUntil(@min(end, self.bridge.now + 10));
+        }
+        return cond(self);
+    }
+};
+
+// ---------------------------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------------------------
+
+const testing = std.testing;
+
+fn bothConnected(h: *Harness) bool {
+    return h.sess(0).status() == .connected and h.sess(1).status() == .connected;
+}
+
+fn opsAfter(side: *const Side, from: u64, buf: []u8) []u8 {
+    var n: usize = 0;
+    for (side.commands()) |c| {
+        if (c.t < from) continue;
+        if (n == buf.len) break;
+        buf[n] = c.op;
+        n += 1;
+    }
+    return buf[0..n];
+}
+
+test "startup on one PC: the capture's sequence and timing, then a DpConnect attempt every ~4.1 s" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    h.hosts[1].running = false; // no software on the other PC, as in the capture
+    h.runUntil(9_000);
+    const s = h.side(0);
+    const cmds = s.commands();
+    // cap:351 INQUIRY, cap:363 KmKey L_SHIFT, cap:369 SwitchUFP 01 (+400 ms), cap:373 Flush
+    // (+100 ms), cap:377 SendCmd, cap:383 GetState (+100 ms).
+    try testing.expectEqual(@as(u8, 0x12), cmds[0].op);
+    try testing.expectEqual(@as(u8, 8), cmds[1].op);
+    try testing.expectEqual(@as(u8, 0x02), cmds[1].detail);
+    try testing.expectEqual(@as(u8, 7), cmds[2].op);
+    try testing.expectEqual(@as(u8, 0x01), cmds[2].arg);
+    try testing.expectEqual(@as(u64, 400), cmds[2].t - cmds[0].t);
+    try testing.expectEqual(@as(u8, 6), cmds[3].op);
+    try testing.expectEqual(@as(u64, 100), cmds[3].t - cmds[2].t);
+    try testing.expectEqual(@as(u8, 3), cmds[4].op);
+    try testing.expectEqual(cmds[3].t, cmds[4].t);
+    try testing.expectEqual(@as(u8, 4), cmds[5].op);
+    try testing.expectEqual(@as(u64, 100), cmds[5].t - cmds[3].t);
+    // No grant: after 4 s, Flush, then the next SendCmd 100 ms later (cap:1439, cap:1471).
+    var flushes: [4]u64 = undefined;
+    var sendcmds: [4]u64 = undefined;
+    var nf: usize = 0;
+    var ns: usize = 0;
+    for (cmds) |c| {
+        if (c.op == 6 and nf < 4) {
+            flushes[nf] = c.t;
+            nf += 1;
+        }
+        if (c.op == 3 and ns < 4) {
+            sendcmds[ns] = c.t;
+            ns += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 3), nf); // startup + two timeouts
+    try testing.expectEqual(@as(usize, 3), ns);
+    try testing.expectEqual(@as(u64, 4000), flushes[1] - sendcmds[0]);
+    try testing.expectEqual(@as(u64, 100), sendcmds[1] - flushes[1]);
+    try testing.expectEqual(@as(u64, 4000), flushes[2] - sendcmds[1]);
+    // Never a transmit, never a grant; the status is ForceConnected (4) all along.
+    try testing.expectEqual(@as(usize, 0), s.count(0, null));
+    try testing.expectEqual(@as(u64, 2), h.sess(0).counters.timeouts);
+    try testing.expectEqual(@as(u8, 4), h.sess(0).statusCode());
+    // GetState gaps: 20 ms when idle, 10 ms right after a SendCmd.
+    var max_gap: u64 = 0;
+    var last: ?u64 = null;
+    for (cmds) |c| if (c.op == 4) {
+        if (last) |l| max_gap = @max(max_gap, c.t - l);
+        last = c.t;
+    };
+    try testing.expectEqual(@as(u64, 20), max_gap);
+    // Only one KmKey (status 0 -> 4); nothing else but INQUIRY, 3, 4, 6, 7, 8.
+    try testing.expectEqual(@as(usize, 1), s.count(8, null));
+    for (cmds) |c| try testing.expect(std.mem.indexOfScalar(u8, &.{ 0x12, 3, 4, 6, 7, 8 }, c.op) != null);
+}
+
+test "Master + Slave link up: DpConnect, the Slave's answer, Connected 3 / 1, HID piggyback after each DpConnect" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{ .arrangement = 2 } });
+    defer h.destroy();
+    try testing.expect(h.runFor(3_000, bothConnected));
+    try testing.expectEqual(@as(u8, 3), h.sess(0).statusCode());
+    try testing.expectEqual(@as(u8, 1), h.sess(1).statusCode());
+    // The Master sent the golden DpConnect (protocol.md 8.1: Left, clipboard on).
+    const m = h.side(0);
+    try testing.expectEqual(@as(u8, 0xC1), m.sent()[0]);
+    const want = packet.dpConnect(std.mem.readInt(u32, m.last_connect[8..12], .little), .{ .clipboard = true, .arrangement = 0 });
+    try testing.expectEqualSlices(u8, &want, &m.last_connect);
+    // The Slave answered with 0xC1 and the mirrored arrangement: the Master's Left (0) -> Right (1).
+    const sl = h.side(1);
+    try testing.expectEqual(@as(u8, 0xC1), sl.sent()[0]);
+    try testing.expectEqual(@as(u8, 2), sl.last_connect[0x19]);
+    try testing.expectEqual(@as(u32, 1), h.sess(1).arrangement);
+    // Each side piggybacked the report on a GetState after its DpConnect.
+    try testing.expect(m.commands().len > 0);
+    var pig = [2]usize{ 0, 0 };
+    for (0..2) |i| for (h.side(@intCast(i)).commands()) |c| {
+        if (c.piggyback) pig[i] += 1;
+    };
+    try testing.expectEqual(h.side(0).count(0, null), pig[0]);
+    try testing.expectEqual(h.side(1).count(0, null), pig[1]);
+    // The piggyback rides on the GetState right after the transmit.
+    const cmds = m.commands();
+    for (cmds, 0..) |c, i| if (c.op == 0) {
+        try testing.expectEqual(@as(u8, 4), cmds[i + 1].op);
+        try testing.expect(cmds[i + 1].piggyback);
+    };
+    // KmKey: Master 0 -> 4 -> 3 (enable changed), Slave 0 -> 1 (key changed).
+    try testing.expectEqual(@as(usize, 2), m.count(8, null));
+    try testing.expectEqual(@as(usize, 1), sl.count(8, null));
+    // The Slave never initiates: its first transmit request follows the Master's packet.
+    try testing.expect(sl.count(3, null) <= sl.count(0, null) + 1);
+}
+
+test "linked sessions stay up with DpAlive every ~3 s; the Slave drops after 13 s without the Master" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    try testing.expect(h.runFor(3_000, bothConnected));
+    const t0 = h.bridge.now;
+    h.runUntil(t0 + 30_000);
+    try testing.expect(bothConnected(h));
+    var alives: usize = 0;
+    for (h.side(0).sent()) |ty| alives += @intFromBool(ty == 0xC3);
+    try testing.expect(alives >= 9 and alives <= 10);
+    for (h.side(1).sent()) |ty| try testing.expect(ty == 0xC1); // the Slave sends no alive
+    // The Master's daemon stops (no DpDisconnect): the Slave times out 13 s after the last
+    // packet it received.
+    h.hosts[0].running = false;
+    var last_alive: u64 = 0;
+    for (h.side(0).commands()) |c| if (c.op == 0) {
+        last_alive = c.t;
+    };
+    h.runUntil(last_alive + 12_900);
+    try testing.expectEqual(session.LinkStatus.connected, h.sess(1).status());
+    h.runUntil(last_alive + 13_100);
+    try testing.expectEqual(session.LinkStatus.disconnected, h.sess(1).status());
+}
+
+test "a restarted Slave answers the Master's DpAlive with DpDisconnect, then both link again" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    try testing.expect(h.runFor(3_000, bothConnected));
+    // Restart the Slave's session (fresh state, same bridge side).
+    h.hosts[1].sess.detach();
+    h.hosts[1].sess = S.init(.{}, h.rx[1]);
+    h.hosts[1].sess.logger = h.hosts[0].sess.logger;
+    h.hosts[1].next_open = h.bridge.now;
+    const before = h.side(1).n_sent;
+    try testing.expect(h.runFor(5_000, struct {
+        fn f(x: *Harness) bool {
+            return x.side(1).n_sent > 0 and std.mem.indexOfScalar(u8, x.side(1).sent(), 0xC2) != null;
+        }
+    }.f));
+    try testing.expect(h.side(1).n_sent > before);
+    try testing.expect(h.runFor(3_000, bothConnected));
+}
+
+test "switch on a linked pair: SwitchUFP 0x80, both sides re-enumerate, roles swap, link again, SwitchUFP 01 after 10 s" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    try testing.expect(h.runFor(3_000, bothConnected));
+    const km_before = [2]usize{ h.side(0).count(8, null), h.side(1).count(8, null) };
+    try h.sess(0).requestSwitch();
+    const t0 = h.bridge.now;
+    h.runUntil(t0 + 100);
+    try testing.expectEqual(session.RequestState.sent, h.sess(0).switch_req);
+    try testing.expectEqual(@as(usize, 1), h.bridge.switches);
+    try testing.expectEqual(@as(usize, 1), h.side(0).count(7, 0x80));
+    // Both lost the device.
+    try testing.expect(!h.sess(0).hasDevice() and !h.sess(1).hasDevice());
+    try testing.expectEqual(@as(u8, 0), h.sess(0).statusCode());
+    // After re-enumeration: side 1 is now 'H' and initiates; both Connected again.
+    try testing.expect(h.runFor(5_000, bothConnected));
+    try testing.expectEqual(protocol.Role.slave, h.sess(0).role.?);
+    try testing.expectEqual(protocol.Role.master, h.sess(1).role.?);
+    try testing.expectEqual(@as(u8, 1), h.sess(0).statusCode());
+    try testing.expectEqual(@as(u8, 3), h.sess(1).statusCode());
+    // A fresh handshake on the new devices (the link state does not survive re-enumeration):
+    // the new Master (side 1) sent a DpConnect after the switch, and so did the new Slave.
+    var c1_after = [2]usize{ 0, 0 };
+    for (0..2) |i| for (h.side(@intCast(i)).commands()) |c| {
+        if (c.t > t0 and c.op == 0 and c.detail == 0xC1) c1_after[i] += 1;
+    };
+    try testing.expect(c1_after[0] >= 1 and c1_after[1] >= 1);
+    // KmKey re-send follows SetKmkey: side 0 went 3 -> 0 (no device: nothing sent) -> 1 (key
+    // and flag unchanged: skipped); side 1 went 1 -> 0 -> 4 (unchanged) -> 3 (flag on: sent).
+    try testing.expectEqual(km_before[0], h.side(0).count(8, null));
+    try testing.expectEqual(km_before[1] + 1, h.side(1).count(8, null));
+    // Re-init path: one INQUIRY each, no second Flush/SwitchUFP 01 at once, SwitchUFP 01 10 s later.
+    const back = h.bridge.now;
+    try testing.expectEqual(@as(usize, 1), h.side(0).count(7, 0x01)); // from the first start only
+    h.runUntil(back + 10_500);
+    try testing.expectEqual(@as(usize, 2), h.side(0).count(7, 0x01));
+    try testing.expectEqual(@as(usize, 2), h.side(1).count(7, 0x01));
+    try testing.expectEqual(@as(usize, 2), h.side(0).count(0x12, null));
+    try testing.expect(bothConnected(h));
+    // And back: switch from the new Master.
+    try h.sess(1).requestSwitch();
+    try testing.expect(h.runFor(6_000, struct {
+        fn f(x: *Harness) bool {
+            return x.bridge.switches == 2 and bothConnected(x);
+        }
+    }.f));
+    try testing.expectEqual(protocol.Role.master, h.sess(0).role.?);
+}
+
+test "switch without a link: sent, but the (modelled) firmware ignores it" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    h.hosts[1].running = false;
+    h.runUntil(700);
+    try h.sess(0).requestSwitch();
+    // The DpConnect attempt holds the device: the switch waits for the 4 s timeout (cap:1443
+    // went out 1.3 ms after the Flush).
+    h.runUntil(4_600);
+    try testing.expectEqual(session.RequestState.sent, h.sess(0).switch_req);
+    var flush_t: u64 = 0;
+    var switch_t: u64 = 0;
+    for (h.side(0).commands()) |c| {
+        if (c.op == 6) flush_t = c.t;
+        if (c.op == 7 and c.arg == 0x80) switch_t = c.t;
+    }
+    try testing.expect(switch_t >= 4_000);
+    try testing.expect(switch_t - flush_t <= 1);
+    try testing.expectEqual(@as(usize, 0), h.bridge.switches);
+    try testing.expect(h.sess(0).hasDevice());
+}
+
+test "peer DpConnect with another version: MisMatch (0x20); the Slave still answers" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    h.hosts[0].running = false;
+    h.runUntil(700);
+    // Hand the Slave a DpConnect with version B 0x0103 (as a different app build would send).
+    var p = packet.dpConnect(1, .{ .clipboard = true, .arrangement = 0 });
+    p[0x16] = 0x03;
+    const s1 = h.side(1);
+    @memcpy(&s1.inbox[0], &p);
+    s1.inbox_len = 1;
+    h.side(0).last_poll = h.bridge.now; // the Master side looks active, so the answer gets a grant
+    h.runUntil(h.bridge.now + 30);
+    h.side(0).last_poll = h.bridge.now;
+    h.runUntil(h.bridge.now + 30);
+    try testing.expectEqual(@as(u8, 0x20), h.sess(1).statusCode());
+    try testing.expectEqual(session.LinkStatus.mismatch, h.sess(1).status());
+    try testing.expectEqualSlices(u8, &.{0xC1}, s1.sent());
+}
+
+test "a wrong INQUIRY (byte 0x2f != 2) is MisMatch 0x10 and the Master never requests a transmit" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    h.bridge.inquiry_version = 3;
+    h.runUntil(6_000);
+    try testing.expectEqual(@as(u8, 0x10), h.sess(0).statusCode());
+    try testing.expectEqual(session.LinkStatus.mismatch, h.sess(0).status());
+    try testing.expectEqual(@as(usize, 0), h.side(0).count(3, null));
+    // Polling still runs (the app keeps polling; only AliveProc stops connecting).
+    try testing.expect(h.side(0).count(4, null) > 100);
+}
+
+test "the Slave sends nothing until it receives a DpConnect" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    h.hosts[0].running = false;
+    h.runUntil(10_000);
+    var buf: [4096]u8 = undefined;
+    const ops = opsAfter(h.side(1), 0, &buf);
+    try testing.expect(std.mem.indexOfScalar(u8, ops, 3) == null);
+    try testing.expect(std.mem.indexOfScalar(u8, ops, 0) == null);
+    try testing.expectEqual(@as(u8, 0), h.sess(1).statusCode());
+    // Its KmKey goes out only when its status changes (it stays 0 here).
+    try testing.expectEqual(@as(usize, 0), h.side(1).count(8, null));
+}
+
+test "stop while linked: DpDisconnect goes out and the peer drops the link at once" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    try testing.expect(h.runFor(3_000, bothConnected));
+    h.sess(1).beginStop();
+    try testing.expect(h.runFor(1_000, struct {
+        fn f(x: *Harness) bool {
+            return x.sess(1).stop_done;
+        }
+    }.f));
+    try testing.expectEqual(@as(u8, 0xC2), h.side(1).sent()[h.side(1).n_sent - 1]);
+    h.hosts[1].running = false;
+    h.runUntil(h.bridge.now + 100);
+    try testing.expectEqual(@as(u8, 4), h.sess(0).statusCode());
+}
+
+test "hotkey set sends SwitchKmKey once the device is free and keeps the key" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    try testing.expect(h.runFor(3_000, bothConnected));
+    const before = h.side(0).count(8, null);
+    try h.sess(0).requestKmKey(.R_ALT, false);
+    h.runUntil(h.bridge.now + 50);
+    try testing.expectEqual(session.RequestState.sent, h.sess(0).km_req);
+    try testing.expectEqual(before + 1, h.side(0).count(8, null));
+    var last_key: u8 = 0;
+    for (h.side(0).commands()) |c| if (c.op == 8) {
+        last_key = c.detail;
+    };
+    try testing.expectEqual(@as(u8, 0x40), last_key);
+    // Extended keys: refused by the gate unless opted in.
+    try h.sess(0).requestKmKey(.F1, false);
+    h.runUntil(h.bridge.now + 50);
+    try testing.expectEqual(session.RequestState.failed, h.sess(0).km_req);
+    try testing.expectEqual(@as(?anyerror, error.KmKeyNotEnabled), h.sess(0).km_err);
+    try h.sess(0).requestKmKey(.F1, true);
+    h.runUntil(h.bridge.now + 50);
+    try testing.expectEqual(session.RequestState.sent, h.sess(0).km_req);
+}
+
+test "re-enumeration while waiting for a grant: the session drops the device, reopens and starts over" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    h.hosts[1].running = false;
+    h.runUntil(1_000);
+    try testing.expect(h.sess(0).tx != null);
+    h.bridge.reenumerate();
+    h.runUntil(1_100);
+    try testing.expect(!h.sess(0).hasDevice());
+    try testing.expectEqual(@as(u8, 0), h.sess(0).statusCode());
+    h.runUntil(3_000);
+    try testing.expect(h.sess(0).hasDevice());
+    try testing.expectEqual(@as(u8, 4), h.sess(0).statusCode());
+    try testing.expectEqual(@as(usize, 2), h.side(0).count(0x12, null));
+    // Polling resumed and DpConnect attempts continue on the new device.
+    const t = h.bridge.now;
+    h.runUntil(t + 500);
+    var buf: [256]u8 = undefined;
+    const ops = opsAfter(h.side(0), t, &buf);
+    try testing.expect(std.mem.indexOfScalar(u8, ops, 4) != null);
+    try testing.expectEqual(@as(u64, 2), h.sess(0).counters.device_opens);
+}
+
+test "peer data while waiting for a grant: a dropped packet re-issues SendCmd; a received one while unlinked fails it" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    h.hosts[1].running = false;
+    h.runUntil(1_000);
+    try testing.expect(h.sess(0).tx != null);
+    // A stray non-link packet while unlinked is dropped without SetDataReceived (@0x1960a), so
+    // the woken SendCmd just asks again (@0x187d9..0x187e9).
+    var p = packet.dpAlive(9);
+    p[0x0C] = 0x41;
+    @memcpy(&h.side(0).inbox[0], &p);
+    h.side(0).inbox_len = 1;
+    const flushes = h.side(0).count(6, null);
+    const sends = h.side(0).count(3, null);
+    h.runUntil(1_050);
+    try testing.expect(h.sess(0).tx != null);
+    try testing.expectEqual(flushes, h.side(0).count(6, null));
+    try testing.expectEqual(sends + 1, h.side(0).count(3, null));
+    try testing.expectEqual(@as(u64, 1), h.sess(0).counters.dropped);
+    // A DpDisconnect from the peer while unlinked is also dropped: same path.
+    // A DpConnect with a bad version is processed (DataReceived) but leaves us unlinked:
+    // (!Connected && DataReceived) fails the transmit and flushes (@0x18851, @0x18bc1).
+    var q = packet.dpConnect(9, .{ .clipboard = true, .arrangement = 0 });
+    q[0x14] = 0x01;
+    @memcpy(&h.side(0).inbox[0], &q);
+    h.side(0).inbox_head = 0;
+    h.side(0).inbox_len = 1;
+    h.runUntil(1_100);
+    try testing.expect(h.sess(0).tx == null);
+    try testing.expectEqual(flushes + 1, h.side(0).count(6, null));
+}

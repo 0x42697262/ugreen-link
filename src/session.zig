@@ -1,0 +1,835 @@
+//! Data Link session: the app's startup sequence, GetState polling, transmit requests and
+//! grants, packet receive, DpConnect / DpAlive / DpDisconnect, link status and the KM hotkey
+//! re-send, as a single-threaded state machine.
+//!
+//! The macOS framework runs this on several threads (`ReceiveCmdProc` @0x182d5 polls,
+//! `AliveProc` @0x46a0 connects and keeps alive, `ReceiveThread` dispatches, `SendCmd`
+//! @0x1861e waits for the grant). Here `step(now)` does one round of the same work and returns
+//! when it wants to run next; nothing blocks except the USB command itself. Time is passed in
+//! (milliseconds, monotonic), so tests drive it with a virtual clock.
+//!
+//! Every command goes through `transport.Transport`, i.e. through the gate.
+
+const std = @import("std");
+const protocol = @import("protocol.zig");
+const packet = @import("packet.zig");
+const transport = @import("transport.zig");
+
+/// The app's timing, in milliseconds.
+pub const Timing = struct {
+    /// `InitSlotCmd` @0x8b37: usleep(400 ms) before SwitchUFP(1).
+    init_switch_delay: u64 = 400,
+    /// `InitSlotCmd` @0x8b4d: usleep(100 ms) after it; then `InitDataTransfer` flushes.
+    init_flush_delay: u64 = 100,
+    /// `ReceiveCmdProc` @0x18319: usleep(100 ms) before the first GetState.
+    poll_start_delay: u64 = 100,
+    /// `RcvCmdInterval`: 20 ms idle (@0x18444), 10 ms busy (@0x1845a, @0x18470).
+    poll_idle: u64 = 20,
+    poll_busy: u64 = 10,
+    /// Back to idle after this many quiet polls (@0x18439..0x18442).
+    busy_polls: u32 = 10,
+    /// protocol.md 6.1: 50 ms after a failed GetState.
+    poll_after_failure: u64 = 50,
+    /// `SendCmd` @0x18746: wait 4000 ms for the grant.
+    grant_timeout: u64 = 4000,
+    /// `SendCmd` @0x187de..0x187e9: at most 30 requests per transmit.
+    max_send_cmds: u32 = 30,
+    /// `AliveProc` @0x48b4..0x4855: usleep(100 ms) after each DpConnect attempt.
+    connect_gap: u64 = 100,
+    /// `AliveProc` @0x4876: Master sends DpAlive after 3 s without traffic.
+    alive_idle: u64 = 3000,
+    /// `AliveProc` @0x47e9: 13 s without traffic -> disconnected.
+    alive_timeout: u64 = 13000,
+    /// `DelaySendSwitchUFP` @0x9cd7: SwitchUFP(1) 10 s after the device re-appeared.
+    reinit_switch_delay: u64 = 10000,
+    /// Retry a failed INQUIRY after this long.
+    inquiry_retry: u64 = 1000,
+};
+
+/// Local settings (ini keys).
+pub const Settings = struct {
+    /// BoundaryMode: 0 Left, 1 Right, 2 Top, 3 Down.
+    arrangement: u32 = 0,
+    /// ClipboardMode.
+    clipboard: bool = true,
+    /// KmKey; null = index 8 ("none": GlSetKmKey sends nothing).
+    km_key: ?protocol.KmKey = .L_SHIFT,
+    /// `[ugreen-link] AllowExtendedKmKeys`.
+    extended_km_keys: bool = false,
+};
+
+/// `GlGetHbConnectionStatus` @0x16664.
+pub const LinkStatus = enum {
+    disconnected,
+    connected,
+    force_connected,
+    mismatch,
+
+    pub fn name(self: LinkStatus) []const u8 {
+        return switch (self) {
+            .disconnected => "Disconnected",
+            .connected => "Connected",
+            .force_connected => "ForceConnected",
+            .mismatch => "MisMatch",
+        };
+    }
+};
+
+pub const Counters = struct {
+    get_state: u64 = 0,
+    send_cmds: u64 = 0,
+    grants: u64 = 0,
+    /// Transmit requests that got no grant within 4 s.
+    timeouts: u64 = 0,
+    packets_out: u64 = 0,
+    packets_in: u64 = 0,
+    /// Received packets dropped (not a link packet, or not linked).
+    dropped: u64 = 0,
+    flushes: u64 = 0,
+    /// USB command errors other than a lost device.
+    errors: u64 = 0,
+    /// Commands the allowlist refused (a bug if it ever happens).
+    refused: u64 = 0,
+    km_keys: u64 = 0,
+    switches: u64 = 0,
+    device_opens: u64 = 0,
+};
+
+pub const Peer = struct {
+    clipboard: bool,
+    arrangement_byte: u8,
+    connect_type: u8,
+    max_transfer: u32,
+};
+
+pub const Event = union(enum) {
+    device_opened: struct { role: ?protocol.Role },
+    device_lost,
+    link: struct { status: LinkStatus, code: u8 },
+    leds: u3,
+    switch_sent,
+    km_key_sent: protocol.KmKey,
+};
+
+pub const Logger = struct {
+    ctx: ?*anyopaque = null,
+    func: *const fn (ctx: ?*anyopaque, msg: []const u8) void,
+};
+
+const TxKind = enum {
+    connect,
+    alive,
+    disconnect,
+
+    fn ty(self: TxKind) packet.Type {
+        return switch (self) {
+            .connect => .dp_connect,
+            .alive => .dp_alive,
+            .disconnect => .dp_disconnect,
+        };
+    }
+};
+
+const Tx = struct {
+    kind: TxKind,
+    deadline: u64,
+    send_cmds: u32,
+};
+
+pub const Phase = enum {
+    /// No device.
+    idle,
+    /// Device attached, INQUIRY next.
+    inquiry,
+    /// First start: SwitchUFP(1) at `deadline` (InitSlotCmd).
+    init_switch,
+    /// First start: FlushCmdReq at `deadline` (InitDataTransfer).
+    init_flush,
+    running,
+};
+
+pub const RequestState = enum { idle, pending, sent, failed };
+
+pub fn Session(comptime Bus: type) type {
+    return struct {
+        const Self = @This();
+        pub const T = transport.Transport(Bus);
+
+        t: ?*T = null,
+        timing: Timing = .{},
+        settings: Settings,
+        logger: ?Logger = null,
+        /// Receive buffer, at least 0x800 bytes; 0x80000 to follow streams in full.
+        rx_buf: []u8,
+
+        // ---- device --------------------------------------------------------------------
+        phase: Phase = .idle,
+        deadline: u64 = 0,
+        /// The first device open runs the full startup; later ones the re-appear path.
+        started_once: bool = false,
+        /// Set when a command reported the device gone; the owner closes and detaches.
+        lost: bool = false,
+        inquiry_buf: [protocol.vendor_inquiry_len]u8 = [_]u8{0} ** protocol.vendor_inquiry_len,
+        inquiry_len: usize = 0,
+        role: ?protocol.Role = null,
+        /// `ConnectError`: bit0 INQUIRY check failed, bit1 peer DpConnect version mismatch.
+        connect_error: u8 = 0,
+        reinit_switch_at: ?u64 = null,
+
+        // ---- polling -------------------------------------------------------------------
+        next_poll: u64 = 0,
+        poll_interval: u64 = 20,
+        quiet_polls: u32 = 0,
+        last_state: ?u8 = null,
+        leds: u3 = 0,
+        grant: bool = false,
+        /// HID report `00 01 00..` queued after a DpConnect: rides on the next GetState.
+        hid_pending: bool = false,
+
+        // ---- link ----------------------------------------------------------------------
+        connected: bool = false,
+        alive_time: u64 = 0,
+        tx: ?Tx = null,
+        last_tx_end: u64 = 0,
+        answer_connect: bool = false,
+        answer_disconnect: bool = false,
+        stream_ids: packet.StreamIds = .{},
+        peer: ?Peer = null,
+        /// Effective arrangement / clipboard after the peer's DpConnect (the app keeps them in
+        /// memory; the ini is not rewritten).
+        arrangement: u32 = 0,
+        clipboard: bool = true,
+
+        // ---- status / hotkey (app `checkStatus` + `SetKmkey`) ---------------------------
+        status_seen: u8 = 0,
+        km_last: u8 = 0,
+        km_enable_last: bool = false,
+        /// `hotkey set KEY --extended`: allow this key for the rest of the session.
+        km_extended_override: bool = false,
+
+        // ---- requests ------------------------------------------------------------------
+        switch_req: RequestState = .idle,
+        switch_err: ?anyerror = null,
+        km_req: RequestState = .idle,
+        km_req_key: protocol.KmKey = .L_SHIFT,
+        km_req_extended: bool = false,
+        km_err: ?anyerror = null,
+        stopping: bool = false,
+        stop_done: bool = false,
+
+        counters: Counters = .{},
+        events: [64]Event = undefined,
+        ev_head: usize = 0,
+        ev_len: usize = 0,
+
+        pub fn init(settings: Settings, rx_buf: []u8) Self {
+            std.debug.assert(rx_buf.len >= packet.min_len);
+            return .{ .settings = settings, .rx_buf = rx_buf, .arrangement = settings.arrangement, .clipboard = settings.clipboard };
+        }
+
+        // ---- public API ----------------------------------------------------------------
+
+        /// A device was opened (first start or re-appearance after a switch).
+        pub fn attach(self: *Self, t: *T, now: u64) void {
+            self.t = t;
+            t.policy = self.policy();
+            self.lost = false;
+            self.phase = .inquiry;
+            self.deadline = now;
+            self.counters.device_opens += 1;
+            self.resetLink();
+        }
+
+        /// The device is gone (or closed). The link state is reset: both sides handshake again.
+        pub fn detach(self: *Self) void {
+            self.t = null;
+            self.lost = false;
+            self.phase = .idle;
+            self.role = null;
+            self.inquiry_len = 0;
+            self.reinit_switch_at = null;
+            self.resetLink();
+            if (self.switch_req == .pending) self.finishSwitch(error.DeviceLost);
+            if (self.km_req == .pending) self.finishKm(error.DeviceLost);
+            if (self.stopping) self.stop_done = true;
+            self.push(.device_lost);
+            self.checkStatus();
+        }
+
+        fn resetLink(self: *Self) void {
+            self.connected = false;
+            self.tx = null;
+            self.grant = false;
+            self.hid_pending = false;
+            self.answer_connect = false;
+            self.answer_disconnect = false;
+            self.peer = null;
+            self.last_state = null;
+            self.quiet_polls = 0;
+            self.poll_interval = self.timing.poll_idle;
+            self.arrangement = self.settings.arrangement;
+            self.clipboard = self.settings.clipboard;
+        }
+
+        pub fn hasDevice(self: *const Self) bool {
+            return self.t != null;
+        }
+
+        /// `GlGetHbConnectionStatus` @0x16664.
+        pub fn statusCode(self: *const Self) u8 {
+            if (self.t == null or self.phase == .idle) return 0;
+            if (self.connect_error & 1 != 0) return 0x10;
+            if (self.connect_error != 0) return 0x20;
+            const master = self.role == .master;
+            if (self.connected) return if (master) 3 else 1;
+            // `s_cfg+0xC` (ForceConnected enable) is always 1 in the macOS app.
+            if (master) return 4;
+            return 0;
+        }
+
+        pub fn status(self: *const Self) LinkStatus {
+            return switch (self.statusCode()) {
+                1, 3 => .connected,
+                4 => .force_connected,
+                0x10, 0x20 => .mismatch,
+                else => .disconnected,
+            };
+        }
+
+        pub fn inquiryData(self: *const Self) []const u8 {
+            return self.inquiry_buf[0..self.inquiry_len];
+        }
+
+        /// "Invoke Port-Switching": SwitchUFP(0x80) as soon as no transmit holds the device
+        /// (`GlSwitchUFP` waits for `OwnershipGrantedEvent`, @0x197ed).
+        pub fn requestSwitch(self: *Self) error{NoDevice}!void {
+            if (self.t == null) return error.NoDevice;
+            self.switch_req = .pending;
+            self.switch_err = null;
+        }
+
+        /// `hotkey set`: send SwitchKmKey now (the app sends on combo change) and keep it.
+        pub fn requestKmKey(self: *Self, key: protocol.KmKey, extended: bool) error{NoDevice}!void {
+            if (self.t == null) return error.NoDevice;
+            self.km_req = .pending;
+            self.km_req_key = key;
+            self.km_req_extended = extended;
+            self.km_err = null;
+        }
+
+        /// Live config change (`GlSetHbConfig`). Arrangement / clipboard changes would send
+        /// 0x53 ChgOrien when linked; phase 2 does not send it (not in the allowlist).
+        pub fn applySettings(self: *Self, s: Settings) void {
+            self.settings = s;
+            if (!self.connected) {
+                self.arrangement = s.arrangement;
+                self.clipboard = s.clipboard;
+            }
+            if (self.t) |t| t.policy = self.policy();
+        }
+
+        /// Quit: DpDisconnect if linked (`GlDestroyHostBridgeAp`), then done.
+        pub fn beginStop(self: *Self) void {
+            if (self.stopping) return;
+            self.stopping = true;
+            if (self.t == null or !self.connected) {
+                // Nothing to tell the peer; a pending DpConnect attempt is abandoned.
+                self.tx = null;
+                self.stop_done = true;
+                return;
+            }
+            self.answer_disconnect = true;
+        }
+
+        pub fn nextEvent(self: *Self) ?Event {
+            if (self.ev_len == 0) return null;
+            const e = self.events[self.ev_head];
+            self.ev_head = (self.ev_head + 1) % self.events.len;
+            self.ev_len -= 1;
+            return e;
+        }
+
+        // ---- the loop ------------------------------------------------------------------
+
+        /// Do the work that is due at `now`; returns the time of the next work.
+        pub fn step(self: *Self, now: u64) u64 {
+            self.stepInner(now);
+            self.checkStatus();
+            return self.nextWake(now);
+        }
+
+        fn stepInner(self: *Self, now: u64) void {
+            if (self.t == null or self.lost) return;
+            switch (self.phase) {
+                .idle => return,
+                .inquiry => {
+                    if (now < self.deadline) return;
+                    self.doInquiry(now);
+                    return;
+                },
+                .init_switch => {
+                    if (now < self.deadline) return;
+                    // The app goes on whatever the result (InitSlotCmd @0x8b46).
+                    self.cmdSwitchUfp(.init) catch {};
+                    if (self.lost) return;
+                    self.phase = .init_flush;
+                    self.deadline = now + self.timing.init_flush_delay;
+                    return;
+                },
+                .init_flush => {
+                    if (now < self.deadline) return;
+                    self.cmdFlush() catch {};
+                    if (self.lost) return;
+                    self.phase = .running;
+                    self.next_poll = now + self.timing.poll_start_delay;
+                    self.alive_time = now;
+                    // AliveProc runs right away (cap: SendCmd 3 ms after the Flush).
+                    self.aliveProc(now);
+                    return;
+                },
+                .running => {},
+            }
+            // Transmit timeout (`SendCmd` @0x18802: "The other side disconnected.").
+            if (self.tx) |tx| if (now >= tx.deadline) {
+                self.counters.timeouts += 1;
+                self.log("transmit request for 0x{x:0>2}: no grant within {d} ms", .{ @intFromEnum(tx.kind.ty()), self.timing.grant_timeout });
+                self.txFailed(now);
+                if (self.lost) return;
+            };
+            if (now >= self.next_poll) {
+                self.poll(now);
+                if (self.lost) return;
+            }
+            self.aliveProc(now);
+        }
+
+        fn nextWake(self: *const Self, now: u64) u64 {
+            if (self.t == null or self.lost) return now + 1000;
+            var w: u64 = switch (self.phase) {
+                .idle => now + 1000,
+                .inquiry, .init_switch, .init_flush => self.deadline,
+                .running => self.next_poll,
+            };
+            if (self.phase == .running) {
+                if (self.tx) |tx| w = @min(w, tx.deadline);
+                // AliveProc runs every 100 ms.
+                w = @min(w, now + self.timing.connect_gap);
+                if (self.reinit_switch_at) |r| w = @min(w, r);
+            }
+            return @max(w, now);
+        }
+
+        // ---- startup -------------------------------------------------------------------
+
+        fn doInquiry(self: *Self, now: u64) void {
+            const t = self.t.?;
+            const r = t.inquiry() catch |e| {
+                self.cmdError("INQUIRY", e);
+                self.deadline = now + self.timing.inquiry_retry;
+                return;
+            };
+            @memcpy(&self.inquiry_buf, &r.buf);
+            self.inquiry_len = r.len;
+            const info = r.info();
+            self.role = info.role;
+            // `checkFwContent` @0xa299: "GENE" and byte 0x2f == 2, else ConnectError |= 1.
+            // A new INQUIRY starts a new device session: the peer-version bit is cleared too.
+            self.connect_error = if (info.matchesApp() and info.gene_offset.? == 0x28) 0 else 1;
+            self.push(.{ .device_opened = .{ .role = self.role } });
+            self.log("device: INQUIRY {d} bytes, role {c}, check {s}", .{
+                r.len, if (self.role) |ro| ro.letter() else '?', if (self.connect_error == 0) "ok" else "FAILED (MisMatch)",
+            });
+            if (!self.started_once) {
+                self.started_once = true;
+                self.phase = .init_switch;
+                self.deadline = now + self.timing.init_switch_delay;
+            } else {
+                // Re-appearance: polling and AliveProc continue; SwitchUFP(1) after 10 s.
+                self.phase = .running;
+                self.next_poll = now;
+                self.alive_time = now;
+                self.reinit_switch_at = now + self.timing.reinit_switch_delay;
+            }
+        }
+
+        // ---- AliveProc + the work that waits for the device to be free ----------------
+
+        fn aliveProc(self: *Self, now: u64) void {
+            if (self.phase != .running or self.lost) return;
+            // Connected: 13 s without traffic -> disconnected (@0x47e9).
+            if (self.connected and now -| self.alive_time >= self.timing.alive_timeout) {
+                self.log("link: no traffic for {d} ms, disconnected", .{now -| self.alive_time});
+                self.connected = false;
+            }
+            if (self.tx != null) return;
+            // Ownership is free: user and delayed commands first (they wait on the same lock).
+            if (self.km_req == .pending) {
+                self.doKmRequest();
+                if (self.lost) return;
+            }
+            if (self.switch_req == .pending) {
+                self.counters.switches += 1;
+                self.cmdSwitchUfp(.invoke) catch |e| {
+                    self.finishSwitch(e);
+                    return;
+                };
+                self.finishSwitch(null);
+                self.push(.switch_sent);
+                return;
+            }
+            if (self.reinit_switch_at) |r| if (now >= r) {
+                self.reinit_switch_at = null;
+                self.cmdSwitchUfp(.init) catch return;
+            };
+            if (self.answer_disconnect) {
+                self.answer_disconnect = false;
+                self.startTx(.disconnect, now);
+                return;
+            }
+            if (self.stopping) {
+                self.stop_done = true;
+                return;
+            }
+            if (self.answer_connect) {
+                self.answer_connect = false;
+                self.startTx(.connect, now);
+                return;
+            }
+            if (self.role != .master) return;
+            if (!self.connected) {
+                if (self.connect_error != 0) return;
+                if (now < self.last_tx_end + self.timing.connect_gap) return;
+                self.startTx(.connect, now);
+            } else if (now -| self.alive_time >= self.timing.alive_idle) {
+                self.startTx(.alive, now);
+            }
+        }
+
+        fn doKmRequest(self: *Self) void {
+            const t = self.t.?;
+            const saved = t.policy;
+            if (self.km_req_extended) t.policy.extended_km_keys = true;
+            defer t.policy = saved;
+            self.sendKmKey(self.km_req_key) catch |e| {
+                self.finishKm(e);
+                return;
+            };
+            self.km_last = self.km_req_key.index();
+            if (self.km_req_extended) self.km_extended_override = true;
+            self.settings.km_key = self.km_req_key;
+            self.finishKm(null);
+        }
+
+        fn finishSwitch(self: *Self, e: ?anyerror) void {
+            self.switch_req = if (e == null) .sent else .failed;
+            self.switch_err = e;
+        }
+
+        fn finishKm(self: *Self, e: ?anyerror) void {
+            self.km_req = if (e == null) .sent else .failed;
+            self.km_err = e;
+        }
+
+        // ---- transmit ------------------------------------------------------------------
+
+        /// `GlTransmitPacket` step 2: SendCmd(0x10), then wait up to 4 s for GetState bit 7.
+        fn startTx(self: *Self, kind: TxKind, now: u64) void {
+            // While disconnected only 0xC1 and 0xC2 may be sent (@0x188c1).
+            if (!self.connected and kind == .alive) return;
+            self.tx = .{ .kind = kind, .deadline = now + self.timing.grant_timeout, .send_cmds = 0 };
+            self.issueSendCmd(now);
+        }
+
+        fn issueSendCmd(self: *Self, now: u64) void {
+            const t = self.t.?;
+            self.grant = false;
+            self.counters.send_cmds += 1;
+            self.tx.?.send_cmds += 1;
+            self.tx.?.deadline = now + self.timing.grant_timeout;
+            t.sendCmd() catch |e| {
+                self.cmdError("SendCmd", e);
+                if (!self.lost) self.txFailed(now);
+            };
+        }
+
+        /// SendCmd failure path in `GlTransmitPacket` @0x18b9d: disconnected, FlushCmdReq.
+        fn txFailed(self: *Self, now: u64) void {
+            const tx = self.tx orelse return;
+            self.tx = null;
+            self.grant = false;
+            self.last_tx_end = now;
+            self.connected = false;
+            self.cmdFlush() catch {};
+            if (tx.kind == .disconnect and self.stopping) self.stop_done = true;
+        }
+
+        /// Grant arrived: type 0 with the packet (`GlTransmitPacket` @0x18aa5).
+        fn transmitGranted(self: *Self, now: u64) void {
+            const t = self.t.?;
+            var tx = self.tx.?;
+            self.grant = false;
+            const id = self.stream_ids.next();
+            const pkt = switch (tx.kind) {
+                .connect => packet.dpConnect(id, .{ .clipboard = self.clipboard, .arrangement = self.arrangement }),
+                .alive => packet.dpAlive(id),
+                .disconnect => packet.dpDisconnect(id),
+            };
+            t.transmitPacket(&pkt) catch |e| {
+                self.cmdError("transmit", e);
+                if (!self.lost) self.txFailed(now);
+                return;
+            };
+            _ = &tx;
+            self.counters.packets_out += 1;
+            self.tx = null;
+            self.last_tx_end = now;
+            self.log("sent 0x{x:0>2} (stream {d})", .{ @intFromEnum(tx.kind.ty()), id });
+            switch (tx.kind) {
+                // A successful 0xC1/0xC3 resets the alive timer (@0x18e9a..0x18eab).
+                .connect => {
+                    self.alive_time = now;
+                    // `SendDpConnect` @0x16f2d: queue HID report 00 01 00.. (piggyback).
+                    self.hid_pending = true;
+                    self.next_poll = now;
+                },
+                .alive => self.alive_time = now,
+                // A successful 0xC2 sets disconnected (@0x18eb3).
+                .disconnect => {
+                    self.connected = false;
+                    if (self.stopping) self.stop_done = true;
+                },
+            }
+        }
+
+        // ---- polling and receive -------------------------------------------------------
+
+        /// One `ReceiveCmdProc` iteration (@0x183d5..0x18533).
+        fn poll(self: *Self, now: u64) void {
+            const t = self.t.?;
+            const with_hid = self.hid_pending;
+            const st = (if (with_hid) t.getStateHid() else t.getState()) catch |e| {
+                self.cmdError("GetState", e);
+                self.next_poll = now + self.timing.poll_after_failure;
+                return;
+            };
+            if (with_hid) self.hid_pending = false;
+            self.counters.get_state += 1;
+            self.last_state = st.raw;
+            if (st.leds() != self.leds) {
+                self.leds = st.leds();
+                self.push(.{ .leds = self.leds });
+            }
+            if (st.grantSend()) {
+                // SetRcvCmdInterval(10), SetGrantSend(1), signal the waiting transmit.
+                self.poll_interval = self.timing.poll_busy;
+                self.quiet_polls = 0;
+                self.counters.grants += 1;
+                self.grant = true;
+                if (self.tx != null) self.transmitGranted(now);
+            } else if (st.peerData()) {
+                self.poll_interval = self.timing.poll_busy;
+                self.quiet_polls = 0;
+                const got = self.receive(now);
+                if (self.lost) return;
+                // The waiting transmit was woken without a grant (@0x187c7..0x187e9):
+                // (!Connected && DataReceived) fails it, otherwise SendCmd is issued again.
+                if (self.tx) |tx| {
+                    if (!self.connected and got) {
+                        self.log("transmit request dropped: data from the peer while not linked", .{});
+                        self.txFailed(now);
+                    } else if (tx.send_cmds < self.timing.max_send_cmds) {
+                        self.issueSendCmd(now);
+                    } else {
+                        self.txFailed(now);
+                    }
+                }
+            } else if (self.poll_interval < self.timing.poll_idle) {
+                self.quiet_polls += 1;
+                if (self.quiet_polls > self.timing.busy_polls) self.poll_interval = self.timing.poll_idle;
+            }
+            if (self.lost) return;
+            self.next_poll = if (self.hid_pending) now else now + self.poll_interval;
+        }
+
+        /// `ReceiveData` @0x18f6c. Returns true when `SetDataReceived(1)` would be set.
+        fn receive(self: *Self, now: u64) bool {
+            const t = self.t.?;
+            var len: u32 = packet.min_len;
+            var rounds: usize = 0;
+            var data_received = false;
+            while (rounds < 64) : (rounds += 1) {
+                if (len > self.rx_buf.len) {
+                    self.log("peer stream packet of {d} bytes is larger than the receive buffer; dropped", .{len});
+                    self.counters.dropped += 1;
+                    return data_received;
+                }
+                const buf = self.rx_buf[0..len];
+                const n = t.receiveData(buf) catch |e| {
+                    self.cmdError("ReceiveData", e);
+                    return data_received;
+                };
+                if (n < packet.header_len) {
+                    self.counters.errors += 1;
+                    self.log("ReceiveData: short read ({d} bytes)", .{n});
+                    return data_received;
+                }
+                self.counters.packets_in += 1;
+                const h = packet.parseHeader(buf).?;
+                if (self.handlePacket(buf[0..n], h, now)) data_received = true;
+                if (self.lost) return data_received;
+                // Inside a stream, read exactly [0x04] next (@0x191ed..0x19210).
+                if (h.next_size == 0 or h.last() or !packet.validReadLength(h.next_size)) return data_received;
+                len = h.next_size;
+            }
+            return data_received;
+        }
+
+        fn handlePacket(self: *Self, buf: []const u8, h: packet.Header, now: u64) bool {
+            if (!self.connected) {
+                // @0x19081..0x190af: 0xC3 while disconnected -> answer 0xC2; drop all but 0xC1.
+                if (h.ty == .dp_alive) {
+                    self.log("received 0xC3 while not linked: answering 0xC2", .{});
+                    self.answer_disconnect = true;
+                }
+                if (h.ty != .dp_connect) {
+                    self.counters.dropped += 1;
+                    return false;
+                }
+            }
+            switch (h.ty) {
+                .dp_alive => {
+                    self.alive_time = now;
+                    return false;
+                },
+                .dp_connect => {
+                    self.alive_time = now;
+                    // @0x192db..0x193c4: MaxPacketSize, SetConnected(1).
+                    self.connected = true;
+                    self.onDpConnect(buf);
+                    return true;
+                },
+                .dp_disconnect => {
+                    self.log("peer sent 0xC2: disconnected", .{});
+                    self.connected = false;
+                    return true;
+                },
+                else => {
+                    self.counters.dropped += 1;
+                    self.log("dropped peer packet type 0x{x:0>2} ({d} bytes): not handled in phase 2", .{ @intFromEnum(h.ty), buf.len });
+                    return true;
+                },
+            }
+        }
+
+        /// `RecieveDpConnect` @0x17134.
+        fn onDpConnect(self: *Self, buf: []const u8) void {
+            const c = packet.parseDpConnect(buf) orelse return;
+            self.peer = .{ .clipboard = c.clipboard, .arrangement_byte = c.arrangement_byte, .connect_type = c.connect_type, .max_transfer = c.max_transfer };
+            const slave = self.role == .slave;
+            if (!c.versionsOk()) {
+                self.log("peer DpConnect version 0x{x:0>4}/0x{x:0>4}: MisMatch", .{ c.version_a, c.version_b });
+                self.connect_error |= 2;
+                if (slave) self.answer_connect = true;
+                self.connected = false;
+                return;
+            }
+            // The peer's clipboard setting wins.
+            self.clipboard = c.clipboard;
+            if (slave) {
+                if (c.mirroredArrangement()) |a| self.arrangement = a;
+                self.answer_connect = true;
+            }
+        }
+
+        // ---- status / hotkey -----------------------------------------------------------
+
+        /// `checkStatus` app:0x1000042d5: on every status change, `SetKmkey(key, status == 3)`.
+        fn checkStatus(self: *Self) void {
+            const code = self.statusCode();
+            if (code == self.status_seen) return;
+            self.status_seen = code;
+            self.push(.{ .link = .{ .status = self.status(), .code = code } });
+            self.log("link: {s} ({d})", .{ self.status().name(), code });
+            const key = self.settings.km_key orelse return; // index 8: nothing is sent
+            const enable = code == 3;
+            // `SetKmkey` app:0x100003c20: skip when neither the key nor the flag changed.
+            if (key.index() == self.km_last and enable == self.km_enable_last) return;
+            self.km_last = key.index();
+            self.km_enable_last = enable;
+            if (self.t == null or self.lost) return;
+            self.sendKmKey(key) catch {};
+        }
+
+        fn sendKmKey(self: *Self, key: protocol.KmKey) transport.Error!void {
+            const t = self.t orelse return error.DeviceLost;
+            t.setKmKey(key) catch |e| {
+                self.cmdError("SwitchKmKey", e);
+                return e;
+            };
+            self.counters.km_keys += 1;
+            self.push(.{ .km_key_sent = key });
+        }
+
+        fn policy(self: *const Self) protocol.Policy {
+            return .{ .extended_km_keys = self.settings.extended_km_keys or self.km_extended_override };
+        }
+
+        // ---- commands ------------------------------------------------------------------
+
+        fn cmdSwitchUfp(self: *Self, arg: protocol.SwitchUfpArg) transport.Error!void {
+            self.t.?.switchUfp(arg) catch |e| {
+                self.cmdError("SwitchUFP", e);
+                return e;
+            };
+        }
+
+        fn cmdFlush(self: *Self) transport.Error!void {
+            self.counters.flushes += 1;
+            self.t.?.flushCmdReq() catch |e| {
+                self.cmdError("FlushCmdReq", e);
+                return e;
+            };
+        }
+
+        fn cmdError(self: *Self, what: []const u8, e: anyerror) void {
+            switch (e) {
+                error.DeviceLost, error.Poisoned => {
+                    if (!self.lost) self.log("{s}: device gone ({s})", .{ what, @errorName(e) });
+                    self.lost = true;
+                },
+                else => {
+                    if (isRefusal(e)) {
+                        self.counters.refused += 1;
+                        self.log("{s}: REFUSED by the allowlist ({s})", .{ what, @errorName(e) });
+                    } else {
+                        self.counters.errors += 1;
+                        self.log("{s}: {s}", .{ what, @errorName(e) });
+                    }
+                },
+            }
+        }
+
+        fn push(self: *Self, e: Event) void {
+            if (self.ev_len == self.events.len) {
+                self.ev_head = (self.ev_head + 1) % self.events.len;
+                self.ev_len -= 1;
+            }
+            self.events[(self.ev_head + self.ev_len) % self.events.len] = e;
+            self.ev_len += 1;
+        }
+
+        fn log(self: *Self, comptime fmt: []const u8, args: anytype) void {
+            const l = self.logger orelse return;
+            var buf: [256]u8 = undefined;
+            const msg = std.fmt.bufPrint(&buf, fmt, args) catch buf[0..];
+            l.func(l.ctx, msg);
+        }
+    };
+}
+
+pub fn isRefusal(e: anyerror) bool {
+    inline for (@typeInfo(@import("gate.zig").Error).error_set.?) |x| {
+        if (e == @field(anyerror, x.name)) return true;
+    }
+    return false;
+}
