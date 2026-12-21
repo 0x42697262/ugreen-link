@@ -52,7 +52,7 @@ Without Nix, download Zig 0.15.2 from <https://ziglang.org/download/> and run th
 | `src/daemon.zig` | `ugreen-link daemon`: poll loop, device reopen after re-enumeration, JSON-lines requests, watch events, `--trace` |
 | `src/cli.zig` | client commands: status, switch, hotkey, config, arrangement, watch, stop, version |
 | `src/main.zig` | entry point, global options, `daemon` and `debug ...` commands, signals |
-| `packaging/hwtest/phase2-hwtest.sh` | the phase 2 hardware test (one command per laptop) |
+| `packaging/hwtest/phase2-hwtest.sh` | the phase 2 hardware test, one command per laptop ([hardware-test-phase2.md](hardware-test-phase2.md)) |
 | `tests/golden_test.zig` | golden-vector tests over `tests/fixtures/*.hex` |
 | `tests/fixtures/` | hex text extracted from the real-app capture, protocol.md and the device descriptors |
 
