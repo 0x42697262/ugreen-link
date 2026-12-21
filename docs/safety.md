@@ -13,10 +13,27 @@ capture in `tests/fixtures/`):
   GetState (type 4, 1 byte in), SendCmd 0x10 (type 3), FlushCmdReq (type 6),
   SwitchUFP 0x01 / 0x80 (type 7), SwitchKmKey (type 8, payload from the key table),
   IssueHidCmd (type 2) with the one evidenced report `00 01 00 00 00 00 00 00`.
-- Types 0, 1, 5 and 9 (packet transmit/receive, abort, file transfer) are disabled until a
-  phase needs them; the allowlist rejects them (`CommandNotEnabled`), and `Command` has no
-  variant for them.
-- No HID piggyback: CDB byte 3 and bytes 8..15 must be zero.
+- Phase 2: packet transmit (type 0) and receive (type 1), restricted as described in
+  "Phase 2 widenings" below.
+- Types 5 and 9 (abort, file transfer) are disabled until a phase needs them; the allowlist
+  rejects them (`CommandNotEnabled`), and `Command` has no variant for them.
+- HID piggyback: CDB byte 3 and bytes 8..15 must be zero, except for the one evidenced
+  piggyback on GetState (below).
+
+## Phase 2 widenings
+
+Each widening is checked by `protocol.checkAllowed` on the final CBW bytes and the data-out
+slice (`gate.checkCbw`), the same single choke point as in phase 1. Nothing else changed.
+
+| Widening | Exact rule | Evidence | Why phase 2 needs it |
+|---|---|---|---|
+| Type 0 transmit | CDB `F2 06 00 00 00 00 08 00 00…` only (length 0x800, data-out). The 0x800-byte payload must pass `packet.checkOutbound`: Length 0x800, NextPacketSize 0, StreamId ≠ 0, RespCode 0, flags exactly 0x01, TxSeq 0, type 0xC1, 0xC2 or 0xC3. 0xC1: [0x10] = 0x00080000, [0x14] = 0x0300, [0x16] = 0x0102, [0x18] ∈ {0, 1}, [0x19] ∈ 1..4, [0x1A] = 2. Every other byte zero (0xC2/0xC3: everything after the header). | `GlTransmitPacket` @0x1886d (CDB @0x18aa5..0x18ab4, [0x10]/[0x14] @0x18abf..0x18ac7, StreamId @0x189fd), `SendDpConnect` @0x16ea2, `SendDpDisconnect` @0x17230, `SendDpAlive` @0x17b17; golden DpConnect bytes from protocol.md 8.1 | link up (DpConnect), keep-alive, clean shutdown / answer to an alive while unlinked (DpDisconnect) |
+| Type 1 receive | data-in only, length a multiple of 0x800 from 0x800 to 0x80000 | `ReceiveData` @0x18f6c: first read 0x800 (@0x18fd0), then the stream's [0x04] (@0x19210), bounded by MaxPacketSize 0x80000 | read the peer's DpConnect / DpAlive / DpDisconnect, and drain any stream the peer sends (a read cannot change the device or the other PC) |
+| HID piggyback on GetState | only `F2 00 04 08 00 00 00 01 00 01 00 00 00 00 00 00`: type 4, byte 3 = 8, bytes 8..15 = `00 01 00 00 00 00 00 00`. Not on any other type, not with any other report. | `SendDpConnect` @0x16f2d queues that report through `IssueHidCmd` @0x8e07 after every successful DpConnect; `GlIssueScsiCommand` @0x8d09..0x8d74 moves a queued report into the next type 0/1/4 CDB; the poll loop is woken at once (`GetHidRequestEvent`, @0x1850d), so in practice it rides on the next GetState | sent once after every successful DpConnect, like the app (purpose UNKNOWN; report ID 0 is not a mouse or keyboard report) |
+
+Still refused in phase 2: every other packet type (0x41 clipboard, 0x50 mouse crossing,
+0x53, 0x85 response/ack, file packets, …), transmit lengths other than 0x800, any other HID
+report (type 2 or piggyback), types 5 and 9.
 
 The gate (`src/gate.zig`) runs on the exact 31 CBW bytes handed to the bulk-out endpoint:
 signature, flags vs. direction, LUN 0, CB length 6 or 16 with zero padding,

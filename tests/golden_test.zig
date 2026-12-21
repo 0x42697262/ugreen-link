@@ -57,6 +57,12 @@ fn commandFromName(name: []const u8) !?protocol.Command {
     if (std.mem.eql(u8, base, "hid_cmd")) return .hid_cmd;
     if (std.mem.eql(u8, base, "send_cmd")) return .send_cmd;
     if (std.mem.eql(u8, base, "get_state")) return .get_state;
+    if (std.mem.eql(u8, base, "get_state_hid")) return .get_state_hid;
+    if (std.mem.eql(u8, base, "transmit_packet")) {
+        if (try parseNum(arg) != 0x800) return error.BadFixture;
+        return .transmit_packet;
+    }
+    if (std.mem.eql(u8, base, "receive_data")) return .{ .receive_data = try parseNum(arg) };
     if (std.mem.eql(u8, base, "flush_cmd_req")) return .flush_cmd_req;
     if (std.mem.eql(u8, base, "switch_ufp")) {
         const a = protocol.SwitchUfpArg.fromByte(@intCast(try parseNum(arg))) orelse return error.BadFixture;
@@ -66,7 +72,7 @@ fn commandFromName(name: []const u8) !?protocol.Command {
     return error.BadFixture;
 }
 
-const Counts = struct { ui: usize = 0, km_ui: usize = 0, km_extended: usize = 0, off: usize = 0, cdb: usize = 0, cbw: usize = 0, csw: usize = 0, out: usize = 0, in: usize = 0 };
+const Counts = struct { pkt: usize = 0, ui: usize = 0, km_ui: usize = 0, km_extended: usize = 0, off: usize = 0, cdb: usize = 0, cbw: usize = 0, csw: usize = 0, out: usize = 0, in: usize = 0 };
 
 fn checkVectors(text: []const u8) !Counts {
     const alloc = testing.allocator;
@@ -83,6 +89,21 @@ fn checkVectors(text: []const u8) !Counts {
             try testing.expectEqual(@as(usize, 1), v.bytes.len);
             try testing.expectEqual(protocol.KmKey.ui_choices[n.ui], k);
             n.ui += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, v.kind, "pkt")) {
+            // protocol.md 8.1: the DpConnect bytes, name "dp_connect:<arrangement>:<clipboard>".
+            var it = std.mem.splitScalar(u8, v.name, ':');
+            if (!std.mem.eql(u8, it.next().?, "dp_connect")) return error.BadFixture;
+            const arrangement = try parseNum(it.next() orelse return error.BadFixture);
+            const clipboard = (try parseNum(it.next() orelse return error.BadFixture)) != 0;
+            const stream_id = std.mem.readInt(u32, v.bytes[8..12], .little);
+            const p = ugreen.packet.dpConnect(stream_id, .{ .clipboard = clipboard, .arrangement = arrangement });
+            try testing.expectEqualSlices(u8, v.bytes, p[0..v.bytes.len]);
+            for (p[v.bytes.len..]) |b| try testing.expectEqual(@as(u8, 0), b);
+            try ugreen.packet.checkOutbound(&p);
+            try protocol.checkAllowed(&(try protocol.encode(.transmit_packet)).cdb_buf, .out, 0x800, &p);
+            n.pkt += 1;
             continue;
         }
         if (std.mem.eql(u8, v.kind, "off")) {
@@ -173,8 +194,10 @@ test "golden vectors from the real-app capture" {
 
 test "golden vectors from protocol.md" {
     const n = try checkVectors(protocol_md);
-    try testing.expectEqual(@as(usize, 8), n.cdb);
-    try testing.expectEqual(@as(usize, 5), n.off);
+    // 8 phase-1 CDBs + transmit 0x800, receive 0x800, GetState with piggyback.
+    try testing.expectEqual(@as(usize, 11), n.cdb);
+    try testing.expectEqual(@as(usize, 3), n.off);
+    try testing.expectEqual(@as(usize, 1), n.pkt);
     // SendCmd + HID report + all 27 KmKey payloads.
     try testing.expectEqual(@as(usize, 2 + 27), n.out);
     try testing.expectEqual(@as(usize, 6), n.km_ui);

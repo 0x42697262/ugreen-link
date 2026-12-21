@@ -1,0 +1,328 @@
+//! Data Link packets between the two PCs (docs/protocol.md sections 7 and 8).
+//!
+//! Phase 2 builds exactly three packet types, all 0x800 bytes: 0xC1 DpConnect, 0xC2
+//! DpDisconnect, 0xC3 DpAlive. `checkOutbound` is the packet rule of the allowlist: the type-0
+//! transmit payload must be one of these, byte for byte in the shape the app's builders make
+//! (`SendDpConnect` @0x16ea2 + the fields `GlTransmitPacket` @0x1886d writes itself,
+//! `SendDpDisconnect` @0x17230, `SendDpAlive` @0x17b17). Everything inside a packet is
+//! little-endian.
+
+const std = @import("std");
+
+/// Minimum packet size and the size of every packet this phase sends (`GetMinPacketSize`).
+pub const min_len: u32 = 0x800;
+/// `GlGetMaxTransferLength` @0x8f58.
+pub const max_len: u32 = 0x80000;
+pub const header_len = 0x10;
+
+pub const Type = enum(u8) {
+    file_end = 0x07,
+    clipboard = 0x41,
+    paste_files = 0x42,
+    abort_files = 0x43,
+    send_files = 0x44,
+    mouse_cross = 0x50,
+    mouse_cross_rsp = 0x51,
+    ctrl_alt_del = 0x52,
+    chg_orien = 0x53,
+    stream_announce = 0x84,
+    response = 0x85,
+    file_info = 0x86,
+    folder_info = 0x87,
+    data = 0x88,
+    peer_pause = 0x89,
+    dp_connect = 0xC1,
+    dp_disconnect = 0xC2,
+    dp_alive = 0xC3,
+    _,
+};
+
+/// Flags byte [0x0E].
+pub const flag_last: u8 = 0x01;
+pub const flag_sequenced: u8 = 0x02;
+
+/// Version pair `GlGetHbVersion` @0x1696b reports for framework 1.03: u16 0x0300 at [0x14]
+/// (written by `GlTransmitPacket` @0x18ac7), u16 0x0102 at [0x16] (`SendDpConnect` @0x16ee7).
+pub const version_a: u16 = 0x0300;
+pub const version_b: u16 = 0x0102;
+/// [0x1A] ConnectType written by `SendDpConnect` @0x16efe.
+pub const connect_type: u8 = 2;
+
+pub const Header = struct {
+    length: u32,
+    next_size: u32,
+    stream_id: u32,
+    ty: Type,
+    resp: u8,
+    flags: u8,
+    tx_seq: u8,
+
+    pub fn last(self: Header) bool {
+        return self.flags & flag_last != 0;
+    }
+};
+
+pub fn parseHeader(buf: []const u8) ?Header {
+    if (buf.len < header_len) return null;
+    return .{
+        .length = std.mem.readInt(u32, buf[0..4], .little),
+        .next_size = std.mem.readInt(u32, buf[4..8], .little),
+        .stream_id = std.mem.readInt(u32, buf[8..12], .little),
+        .ty = @enumFromInt(buf[0x0C]),
+        .resp = buf[0x0D],
+        .flags = buf[0x0E],
+        .tx_seq = buf[0x0F],
+    };
+}
+
+/// `s_u32StreamIndex` in `GlTransmitPacket` (@0x189fd..0x18a1c): starts at 1, a builder's
+/// StreamId 0 means "assign the next one"; after 0xFFFFFFFF the counter restarts at 1.
+pub const StreamIds = struct {
+    next_id: u32 = 1,
+
+    pub fn next(self: *StreamIds) u32 {
+        const id = self.next_id;
+        self.next_id +%= 1;
+        if (self.next_id == 0) self.next_id = 1;
+        return id;
+    }
+};
+
+pub const Packet = [min_len]u8;
+
+fn header(ty: Type, stream_id: u32) Packet {
+    var p = [_]u8{0} ** min_len;
+    std.mem.writeInt(u32, p[0..4], min_len, .little); // Length
+    // [0x04] NextPacketSize = 0 (8-byte store of 0x800 at [0x00]).
+    std.mem.writeInt(u32, p[8..12], stream_id, .little);
+    p[0x0C] = @intFromEnum(ty);
+    p[0x0E] = flag_last;
+    return p;
+}
+
+/// Local settings the DpConnect carries.
+pub const ConnectParams = struct {
+    /// `s_cfg+4` (ini ClipboardMode).
+    clipboard: bool,
+    /// `s_cfg+0` (ini BoundaryMode): 0 Left, 1 Right, 2 Top, 3 Down.
+    arrangement: u32,
+};
+
+/// The DpConnect exactly as it goes on the wire: `SendDpConnect` @0x16ea2 plus the two
+/// fields `GlTransmitPacket` overwrites for type 0xC1 (@0x18abf..0x18ac7) and the StreamId it
+/// assigns (@0x189fd).
+pub fn dpConnect(stream_id: u32, p: ConnectParams) Packet {
+    var b = header(.dp_connect, stream_id);
+    std.mem.writeInt(u32, b[0x10..0x14], max_len, .little);
+    std.mem.writeInt(u16, b[0x14..0x16], version_a, .little);
+    std.mem.writeInt(u16, b[0x16..0x18], version_b, .little);
+    b[0x18] = @intFromBool(p.clipboard);
+    // arrangement + 1, or 1 when out of range (cmovb @0x16f17).
+    b[0x19] = if (p.arrangement < 4) @intCast(p.arrangement + 1) else 1;
+    b[0x1A] = connect_type;
+    return b;
+}
+
+/// `SendDpDisconnect` @0x17230: type 0xC2, flags 0x01, no payload.
+pub fn dpDisconnect(stream_id: u32) Packet {
+    return header(.dp_disconnect, stream_id);
+}
+
+/// `SendDpAlive` @0x17b17: type 0xC3, flags 0x01, no payload.
+pub fn dpAlive(stream_id: u32) Packet {
+    return header(.dp_alive, stream_id);
+}
+
+/// Fields of a received DpConnect (`RecieveDpConnect` @0x17134).
+pub const ConnectInfo = struct {
+    max_transfer: u32,
+    version_a: u16,
+    version_b: u16,
+    clipboard: bool,
+    /// [0x19]: the peer's arrangement + 1.
+    arrangement_byte: u8,
+    connect_type: u8,
+
+    /// @0x1716d..0x17183: both version fields must match, else ConnectError |= 2.
+    pub fn versionsOk(self: ConnectInfo) bool {
+        return self.version_a == version_a and self.version_b == version_b;
+    }
+
+    /// Slave side: arrangement = table @0x1ba80 {1, 0, 3, 2}[[0x19] - 1] (Left<->Right,
+    /// Top<->Down); null when [0x19] is out of 1..4 (the app keeps its own value).
+    pub fn mirroredArrangement(self: ConnectInfo) ?u32 {
+        const mirror = [_]u32{ 1, 0, 3, 2 };
+        if (self.arrangement_byte < 1 or self.arrangement_byte > 4) return null;
+        return mirror[self.arrangement_byte - 1];
+    }
+};
+
+pub fn parseDpConnect(buf: []const u8) ?ConnectInfo {
+    if (buf.len < 0x1B) return null;
+    return .{
+        .max_transfer = std.mem.readInt(u32, buf[0x10..0x14], .little),
+        .version_a = std.mem.readInt(u16, buf[0x14..0x16], .little),
+        .version_b = std.mem.readInt(u16, buf[0x16..0x18], .little),
+        .clipboard = buf[0x18] & 1 != 0,
+        .arrangement_byte = buf[0x19],
+        .connect_type = buf[0x1A],
+    };
+}
+
+pub const OutboundError = error{PacketNotAllowed};
+
+/// Allowlist rule for the type-0 transmit payload (phase 2): exactly one 0x800-byte packet of
+/// type 0xC1, 0xC2 or 0xC3 in the shape built above. Any other packet type, size, flag,
+/// header field or non-zero byte outside the evidenced fields is refused.
+pub fn checkOutbound(data: []const u8) OutboundError!void {
+    if (data.len != min_len) return error.PacketNotAllowed;
+    const h = parseHeader(data).?;
+    if (h.length != min_len or h.next_size != 0 or h.stream_id == 0) return error.PacketNotAllowed;
+    if (h.resp != 0 or h.flags != flag_last or h.tx_seq != 0) return error.PacketNotAllowed;
+    const payload_end: usize = switch (h.ty) {
+        .dp_connect => blk: {
+            const c = parseDpConnect(data).?;
+            if (c.max_transfer != max_len or !c.versionsOk()) return error.PacketNotAllowed;
+            if (data[0x18] > 1) return error.PacketNotAllowed;
+            if (c.arrangement_byte < 1 or c.arrangement_byte > 4) return error.PacketNotAllowed;
+            if (c.connect_type != connect_type) return error.PacketNotAllowed;
+            break :blk 0x1B;
+        },
+        .dp_disconnect, .dp_alive => header_len,
+        else => return error.PacketNotAllowed,
+    };
+    for (data[payload_end..]) |b| if (b != 0) return error.PacketNotAllowed;
+}
+
+/// Round a length up to a multiple of 0x800 (`GlTransmitPacket` @0x1892a..0x18956).
+pub fn roundUp(len: u32) u32 {
+    return (len + (min_len - 1)) & ~(min_len - 1);
+}
+
+/// A type-1 read length the app uses: 0x800 first, then the announced [0x04] of the stream,
+/// always a multiple of 0x800 and at most `max_len` (ReceiveData @0x18f6c, @0x19210).
+pub fn validReadLength(len: u32) bool {
+    return len >= min_len and len <= max_len and len % min_len == 0;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tests (the golden DpConnect vector from protocol.md 8.1 lives in tests/golden_test.zig)
+// ---------------------------------------------------------------------------------------------
+
+const testing = std.testing;
+
+test "DpConnect field offsets follow SendDpConnect @0x16ea2 and GlTransmitPacket @0x18ab9" {
+    const p = dpConnect(7, .{ .clipboard = true, .arrangement = 2 });
+    try testing.expectEqual(@as(u32, 0x800), std.mem.readInt(u32, p[0..4], .little)); // movq $0x800, (%rbx)
+    try testing.expectEqual(@as(u32, 0), std.mem.readInt(u32, p[4..8], .little));
+    try testing.expectEqual(@as(u32, 7), std.mem.readInt(u32, p[8..12], .little));
+    try testing.expectEqual(@as(u8, 0xC1), p[0x0C]); // movb $-0x3f, 0xc(%rbx)
+    try testing.expectEqual(@as(u8, 0x00), p[0x0D]);
+    try testing.expectEqual(@as(u8, 0x01), p[0x0E]); // orb $0x1, 0xe(%rbx)
+    try testing.expectEqual(@as(u8, 0x00), p[0x0F]);
+    try testing.expectEqual(@as(u32, 0x80000), std.mem.readInt(u32, p[0x10..0x14], .little)); // GlGetMaxTransferLength
+    try testing.expectEqual(@as(u16, 0x0300), std.mem.readInt(u16, p[0x14..0x16], .little)); // movw $0x300, 0x14(%rbx)
+    try testing.expectEqual(@as(u16, 0x0102), std.mem.readInt(u16, p[0x16..0x18], .little)); // movw $0x102, 0x16(%rbx)
+    try testing.expectEqual(@as(u8, 1), p[0x18]); // clipboard bit
+    try testing.expectEqual(@as(u8, 3), p[0x19]); // arrangement + 1
+    try testing.expectEqual(@as(u8, 2), p[0x1A]); // movb $0x2, 0x1a(%rbx)
+    for (p[0x1B..]) |b| try testing.expectEqual(@as(u8, 0), b);
+    // Out-of-range arrangement -> 1 (cmovb).
+    try testing.expectEqual(@as(u8, 1), dpConnect(1, .{ .clipboard = false, .arrangement = 9 })[0x19]);
+    try testing.expectEqual(@as(u8, 0), dpConnect(1, .{ .clipboard = false, .arrangement = 0 })[0x18]);
+}
+
+test "DpDisconnect and DpAlive are bare 0x800-byte headers" {
+    for ([_]Packet{ dpDisconnect(3), dpAlive(3) }, [_]u8{ 0xC2, 0xC3 }) |p, ty| {
+        try testing.expectEqual(@as(u32, 0x800), std.mem.readInt(u32, p[0..4], .little));
+        try testing.expectEqual(@as(u32, 3), std.mem.readInt(u32, p[8..12], .little));
+        try testing.expectEqual(ty, p[0x0C]);
+        try testing.expectEqual(@as(u8, 1), p[0x0E]);
+        for (p[0x10..]) |b| try testing.expectEqual(@as(u8, 0), b);
+        try checkOutbound(&p);
+    }
+}
+
+test "stream ids start at 1 and skip 0 on wrap" {
+    var s = StreamIds{};
+    try testing.expectEqual(@as(u32, 1), s.next());
+    try testing.expectEqual(@as(u32, 2), s.next());
+    s.next_id = 0xFFFFFFFF;
+    try testing.expectEqual(@as(u32, 0xFFFFFFFF), s.next());
+    try testing.expectEqual(@as(u32, 1), s.next());
+}
+
+test "checkOutbound accepts the builders' packets only" {
+    for (0..4) |a| for ([_]bool{ false, true }) |cb| try checkOutbound(&dpConnect(5, .{ .clipboard = cb, .arrangement = @intCast(a) }));
+    const good = dpConnect(5, .{ .clipboard = true, .arrangement = 0 });
+    const E = error.PacketNotAllowed;
+    // Wrong size.
+    try testing.expectError(E, checkOutbound(good[0..0x7FF]));
+    const big = [_]u8{0} ** 0x1000;
+    try testing.expectError(E, checkOutbound(&big));
+    // Each header field and each payload byte outside the evidenced shape.
+    const Mut = struct { off: usize, val: u8 };
+    const muts = [_]Mut{
+        .{ .off = 0x01, .val = 0x10 }, // Length 0x1000
+        .{ .off = 0x05, .val = 0x08 }, // NextPacketSize
+        .{ .off = 0x0D, .val = 0x01 }, // RespCode
+        .{ .off = 0x0E, .val = 0x03 }, // flags: sequenced
+        .{ .off = 0x0F, .val = 0x01 }, // TxSeq
+        .{ .off = 0x12, .val = 0x09 }, // MaxTransferLength
+        .{ .off = 0x14, .val = 0x01 }, // version A
+        .{ .off = 0x16, .val = 0x03 }, // version B
+        .{ .off = 0x18, .val = 0x02 }, // clipboard byte other than 0/1
+        .{ .off = 0x19, .val = 0x00 }, // arrangement 0
+        .{ .off = 0x19, .val = 0x05 }, // arrangement 5
+        .{ .off = 0x1A, .val = 0x04 }, // ConnectType 4
+        .{ .off = 0x1B, .val = 0x01 }, // first byte after the payload
+        .{ .off = 0x7FF, .val = 0x01 }, // last byte
+    };
+    for (muts) |m| {
+        var p = good;
+        p[m.off] = m.val;
+        checkOutbound(&p) catch continue;
+        std.debug.print("mutation at 0x{x} = 0x{x} accepted\n", .{ m.off, m.val });
+        return error.TestExpectedError;
+    }
+    // StreamId 0 (unassigned).
+    var z = good;
+    @memset(z[8..12], 0);
+    try testing.expectError(E, checkOutbound(&z));
+    // Other packet types, even well-formed: response, clipboard, mouse cross, change orientation.
+    for ([_]u8{ 0x85, 0x41, 0x50, 0x53, 0x52, 0x84, 0x88, 0x07, 0x00, 0xC0, 0xC4 }) |ty| {
+        var p = dpAlive(5);
+        p[0x0C] = ty;
+        try testing.expectError(E, checkOutbound(&p));
+    }
+    // C2/C3 with any payload byte.
+    var a = dpAlive(5);
+    a[0x10] = 1;
+    try testing.expectError(E, checkOutbound(&a));
+}
+
+test "received DpConnect: version check and the Slave's arrangement mirror" {
+    const p = dpConnect(1, .{ .clipboard = true, .arrangement = 0 });
+    const c = parseDpConnect(&p).?;
+    try testing.expect(c.versionsOk());
+    try testing.expect(c.clipboard);
+    try testing.expectEqual(@as(?u32, 1), c.mirroredArrangement()); // Left -> Right
+    var q = dpConnect(1, .{ .clipboard = false, .arrangement = 2 });
+    try testing.expectEqual(@as(?u32, 3), parseDpConnect(&q).?.mirroredArrangement()); // Top -> Down
+    q[0x16] = 0x03;
+    try testing.expect(!parseDpConnect(&q).?.versionsOk());
+    q[0x19] = 0;
+    try testing.expectEqual(@as(?u32, null), parseDpConnect(&q).?.mirroredArrangement());
+}
+
+test "read lengths: multiples of 0x800 from 0x800 to 0x80000" {
+    try testing.expect(validReadLength(0x800));
+    try testing.expect(validReadLength(0x80000));
+    try testing.expect(validReadLength(0x1000));
+    try testing.expect(!validReadLength(0));
+    try testing.expect(!validReadLength(0x400));
+    try testing.expect(!validReadLength(0x801));
+    try testing.expect(!validReadLength(0x80800));
+    try testing.expectEqual(@as(u32, 0x1000), roundUp(0x801));
+    try testing.expectEqual(@as(u32, 0x800), roundUp(0x800));
+}

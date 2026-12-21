@@ -49,7 +49,8 @@ fn exitCodeFor(e: anyerror) ExitCode {
         error.Timeout => .timeout,
         error.BadCdbLength, error.OpcodeNotAllowed, error.InquiryNotAllowed, error.BadChecksum,
         error.UnknownCommandType, error.CommandNotEnabled, error.ArgumentNotAllowed, error.TrailingBytesNotAllowed,
-        error.LengthNotAllowed, error.TransferMismatch, error.PayloadNotAllowed, error.CbwNotAllowed, error.KmKeyNotEnabled => .refused,
+        error.LengthNotAllowed, error.TransferMismatch, error.PayloadNotAllowed, error.CbwNotAllowed, error.KmKeyNotEnabled,
+        error.PacketNotAllowed => .refused,
         else => .failed,
     };
 }

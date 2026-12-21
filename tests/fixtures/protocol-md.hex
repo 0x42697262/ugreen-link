@@ -3,12 +3,12 @@
 #
 # Format: "<kind> <name> <hex bytes...>", '#' starts a comment.
 #   cdb <command>  16-byte CDB the encoder must produce
-#   off <command>  app CDB for a type that is disabled until a phase needs it (0, 1, 5, 9):
+#   off <command>  app CDB for a type that is disabled until a phase needs it (5, 9):
 #                  the checksum must be valid and the allowlist must refuse it
 #   out <command>  data-out payload the encoder must produce
 
-off transmit_packet:0x800 f2 06 00 00 00 00 08 00 00 00 00 00 00 00 00 00
-off receive_data:0x800    f2 05 01 00 00 00 08 00 00 00 00 00 00 00 00 00
+cdb transmit_packet:0x800 f2 06 00 00 00 00 08 00 00 00 00 00 00 00 00 00
+cdb receive_data:0x800    f2 05 01 00 00 00 08 00 00 00 00 00 00 00 00 00
 cdb hid_cmd               f2 04 02 00 00 00 00 08 00 00 00 00 00 00 00 00
 cdb send_cmd              f2 0a 03 00 00 00 00 01 00 00 00 00 00 00 00 00
 cdb get_state             f2 09 04 00 00 00 00 01 00 00 00 00 00 00 00 00
@@ -65,3 +65,11 @@ ui L_ALT   02
 ui R_CTRL  04
 ui R_SHIFT 05
 ui R_ALT   06
+
+# Phase 2. GetState with the HID report queued after a DpConnect piggybacked in the CDB
+# (protocol.md 3.4: "F2 cs 04 08 00 00 00 01 r0 r1 ... r7"; GlIssueScsiCommand @0x8d09..0x8d9a).
+cdb get_state_hid         f2 00 04 08 00 00 00 01 00 01 00 00 00 00 00 00
+
+# First 0x20 bytes of the macOS app's first DpConnect with the default config (arrangement
+# Left = 0, clipboard on), protocol.md 8.1; the remaining 0x7E0 bytes are zero.
+pkt dp_connect:0:1        00 08 00 00 00 00 00 00 01 00 00 00 c1 00 01 00 00 00 08 00 00 03 02 01 01 01 02 00 00 00 00 00

@@ -6,10 +6,11 @@
 //!
 //! Vendor CDB layout (16 bytes):
 //!   [0] 0xF2   [1] checksum   [2] command type   [3] argument
-//!   [4..8] data length, big-endian   [8..16] zero (HID piggyback, not supported here)
+//!   [4..8] data length, big-endian   [8..16] zero, or the HID piggyback report (GetState only)
 //! The checksum makes all 16 bytes sum to 0 mod 256. Callers never pass it in.
 
 const std = @import("std");
+const packet = @import("packet.zig");
 
 pub const vendor_opcode: u8 = 0xF2;
 pub const vendor_cdb_len = 16;
@@ -31,11 +32,11 @@ pub const hid_report_len: u32 = 8;
 pub const hid_report_dp_connect = [hid_report_len]u8{ 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
 
 /// Command types the app has but no phase uses yet. The allowlist rejects them
-/// (error.CommandNotEnabled) until a phase needs them: packet transmit (0) and receive (1),
-/// abort (5), file transfer (9).
+/// (error.CommandNotEnabled) until a phase needs them: abort (5), file transfer (9).
+/// Phase 2 enables packet transmit (0) and receive (1), each restricted further below.
 pub fn typeEnabled(ty: CommandType) bool {
     return switch (ty) {
-        .transmit_packet, .receive_data, .abort_transfer, .cmd_file_transfer => false,
+        .abort_transfer, .cmd_file_transfer => false,
         else => true,
     };
 }
@@ -179,6 +180,14 @@ pub const Command = union(enum) {
     send_cmd,
     /// Type 4: GetState, 1 byte in (the app always reads 1 byte).
     get_state,
+    /// Type 4 carrying the queued HID report `00 01 00 00 00 00 00 00` in the CDB (piggyback,
+    /// `GlIssueScsiCommand` @0x8d09..0x8d74): byte 3 = 8, bytes 8..15 = the report.
+    get_state_hid,
+    /// Type 0: transmit one Data Link packet of 0x800 bytes. The payload comes from the caller
+    /// (`Io.out`) and must pass `packet.checkOutbound` (0xC1/0xC2/0xC3 only).
+    transmit_packet,
+    /// Type 1: read `len` bytes of peer packet data (0x800, or a stream's announced size).
+    receive_data: u32,
     /// Type 6.
     flush_cmd_req,
     /// Type 7.
@@ -248,6 +257,15 @@ pub fn encode(cmd: Command) EncodeError!Request {
         .hid_cmd => return simple(.hid_cmd, 0, .out, hid_report_len, &hid_report_dp_connect),
         .send_cmd => return simple(.send_cmd, 0, .out, 1, &.{send_cmd_request_transmit}),
         .get_state => return simple(.get_state, 0, .in, 1, &.{}),
+        .get_state_hid => {
+            var r = simple(.get_state, 0, .in, 1, &.{});
+            r.cdb_buf[3] = hid_report_len;
+            @memcpy(r.cdb_buf[8..16], &hid_report_dp_connect);
+            r.cdb_buf[1] = checksum(&r.cdb_buf);
+            return r;
+        },
+        .transmit_packet => return simple(.transmit_packet, 0, .out, packet.min_len, &.{}),
+        .receive_data => |len| return simple(.receive_data, 0, .in, len, &.{}),
         .flush_cmd_req => return simple(.flush_cmd_req, 0, .none, 0, &.{}),
         .switch_ufp => |arg| return simple(.switch_ufp, @intFromEnum(arg), .none, 0, &.{}),
         .switch_km_key => |key| return simple(.switch_km_key, 0, .out, km_key_payload_len, &key.payload()),
@@ -293,7 +311,7 @@ pub const AllowError = error{
     CommandNotEnabled,
     /// Byte 3 (argument) not one the app uses for this type.
     ArgumentNotAllowed,
-    /// Bytes 8..15 not zero (HID piggyback or garbage).
+    /// Bytes 8..15 not zero, other than the one evidenced piggyback on GetState.
     TrailingBytesNotAllowed,
     /// Length field (bytes 4..7) not one the app uses for this type.
     LengthNotAllowed,
@@ -303,7 +321,15 @@ pub const AllowError = error{
     PayloadNotAllowed,
     /// A KM hotkey outside the 6 UI keys without the extended opt-in (`Policy`).
     KmKeyNotEnabled,
+    /// Type-0 payload that is not a phase-2 link packet (see `packet.checkOutbound`).
+    PacketNotAllowed,
 };
+
+/// HID piggyback as the app does it (protocol.md 3.4): only on GetState (type 4; the app also
+/// uses types 0/1, which ugreen-link never needs), only the one evidenced report.
+fn isAllowedPiggyback(ty: CommandType, cdb: []const u8) bool {
+    return ty == .get_state and cdb[3] == hid_report_len and std.mem.eql(u8, cdb[8..16], &hid_report_dp_connect);
+}
 
 /// Gate for raw bytes about to be sent. `data_out` must be the exact payload for data-out
 /// commands and null otherwise. Accepts only the app's command set (protocol.md section 2).
@@ -329,16 +355,20 @@ pub fn checkAllowedWith(policy: Policy, cdb: []const u8, direction: Direction, d
     if (byteSum(cdb) != 0) return error.BadChecksum;
     const ty = std.meta.intToEnum(CommandType, cdb[2]) catch return error.UnknownCommandType;
     if (!typeEnabled(ty)) return error.CommandNotEnabled;
-    for (cdb[8..]) |b| if (b != 0) return error.TrailingBytesNotAllowed;
+    const piggyback = isAllowedPiggyback(ty, cdb);
+    if (!piggyback) for (cdb[8..]) |b| if (b != 0) return error.TrailingBytesNotAllowed;
 
     const arg = cdb[3];
     const len = std.mem.readInt(u32, cdb[4..8], .big);
     if (ty == .switch_ufp) {
         if (SwitchUfpArg.fromByte(arg) == null) return error.ArgumentNotAllowed;
-    } else if (arg != 0) return error.ArgumentNotAllowed;
+    } else if (arg != 0 and !piggyback) return error.ArgumentNotAllowed;
 
     const want: struct { dir: Direction, len_ok: bool } = switch (ty) {
-        .transmit_packet, .receive_data, .abort_transfer, .cmd_file_transfer => unreachable, // typeEnabled
+        .abort_transfer, .cmd_file_transfer => unreachable, // typeEnabled
+        // Phase 2 sends only 0x800-byte link packets.
+        .transmit_packet => .{ .dir = .out, .len_ok = len == packet.min_len },
+        .receive_data => .{ .dir = .in, .len_ok = packet.validReadLength(len) },
         .hid_cmd => .{ .dir = .out, .len_ok = len == hid_report_len },
         .send_cmd => .{ .dir = .out, .len_ok = len == 1 },
         .get_state => .{ .dir = .in, .len_ok = len == 1 },
@@ -355,6 +385,7 @@ pub fn checkAllowedWith(policy: Policy, cdb: []const u8, direction: Direction, d
             if (!key.isUiChoice() and !policy.extended_km_keys) return error.KmKeyNotEnabled;
         },
         .hid_cmd => if (!std.mem.eql(u8, data_out.?, &hid_report_dp_connect)) return error.PayloadNotAllowed,
+        .transmit_packet => packet.checkOutbound(data_out.?) catch return error.PacketNotAllowed,
         else => {},
     }
 }
@@ -458,7 +489,8 @@ test "every encodable command passes the allowlist" {
     defer cmds.deinit(testing.allocator);
     try cmds.appendSlice(testing.allocator, &.{
         .vendor_inquiry, .hid_cmd,                 .send_cmd,                  .get_state,
-        .flush_cmd_req,  .{ .switch_ufp = .init }, .{ .switch_ufp = .invoke },
+        .flush_cmd_req,  .{ .switch_ufp = .init }, .{ .switch_ufp = .invoke }, .get_state_hid,
+        .{ .receive_data = 0x800 }, .{ .receive_data = 0x80000 },
     });
     inline for (@typeInfo(KmKey).@"enum".fields) |f| try cmds.append(testing.allocator, .{ .switch_km_key = @enumFromInt(f.value) });
 
@@ -471,11 +503,45 @@ test "every encodable command passes the allowlist" {
 }
 
 test "disabled command types are rejected even with app-valid arguments" {
-    // protocol.md section 2: transmit 0x800, receive 0x800, abort, file transfer(0).
-    try testing.expectError(error.CommandNotEnabled, checkAllowed(&cdbWith(0, 0, 0x800), .out, 0x800, &([_]u8{0} ** 0x800)));
-    try testing.expectError(error.CommandNotEnabled, checkAllowed(&cdbWith(1, 0, 0x800), .in, 0x800, null));
+    // protocol.md section 2: abort, file transfer(0). Types 0 and 1 are enabled in phase 2.
     try testing.expectError(error.CommandNotEnabled, checkAllowed(&cdbWith(5, 0, 0), .none, 0, null));
     try testing.expectError(error.CommandNotEnabled, checkAllowed(&cdbWith(9, 0, 1), .out, 1, &.{0x10}));
+}
+
+test "type 0 carries only phase-2 link packets of 0x800 bytes" {
+    const c = cdbWith(0, 0, 0x800);
+    try testing.expectEqualSlices(u8, &.{ 0xF2, 0x06, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00 }, c[0..8]);
+    // The app's CDB with an all-zero packet: not a link packet.
+    try testing.expectError(error.PacketNotAllowed, checkAllowed(&c, .out, 0x800, &([_]u8{0} ** 0x800)));
+    for ([_]packet.Packet{
+        packet.dpConnect(1, .{ .clipboard = true, .arrangement = 0 }),
+        packet.dpDisconnect(2),
+        packet.dpAlive(3),
+    }) |p| try checkAllowed(&c, .out, 0x800, &p);
+    // A well-formed 0x85 response (phase 3) is refused.
+    var r = packet.dpAlive(4);
+    r[0x0C] = 0x85;
+    try testing.expectError(error.PacketNotAllowed, checkAllowed(&c, .out, 0x800, &r));
+    // Lengths other than 0x800 (the app sends up to 0x80000 for data packets).
+    const big = [_]u8{0} ** 0x1000;
+    try testing.expectError(error.LengthNotAllowed, checkAllowed(&cdbWith(0, 0, 0x1000), .out, 0x1000, &big));
+    // Encoder: type 0, 0x800 out, payload supplied by the caller.
+    const req = try encode(.transmit_packet);
+    try testing.expectEqualSlices(u8, &c, req.cdb());
+    try testing.expect(req.fixedOut() == null);
+    try checkRequest(&req, &packet.dpAlive(9));
+    try testing.expectError(error.TransferMismatch, checkRequest(&req, null));
+}
+
+test "type 1 reads 0x800 .. 0x80000 in steps of 0x800" {
+    try checkAllowed(&cdbWith(1, 0, 0x800), .in, 0x800, null);
+    try checkAllowed(&cdbWith(1, 0, 0x80000), .in, 0x80000, null);
+    try testing.expectError(error.LengthNotAllowed, checkAllowed(&cdbWith(1, 0, 0x100), .in, 0x100, null));
+    try testing.expectError(error.LengthNotAllowed, checkAllowed(&cdbWith(1, 0, 0x80800), .in, 0x80800, null));
+    try testing.expectError(error.LengthNotAllowed, checkAllowed(&cdbWith(1, 0, 0), .in, 0, null));
+    try testing.expectError(error.TransferMismatch, checkAllowed(&cdbWith(1, 0, 0x800), .out, 0x800, &([_]u8{0} ** 0x800)));
+    const req = try encode(.{ .receive_data = 0x800 });
+    try testing.expectEqualSlices(u8, &.{ 0xF2, 0x05, 0x01, 0x00, 0x00, 0x00, 0x08, 0x00 }, req.cdb()[0..8]);
 }
 
 test "hid_cmd carries only the evidenced report 00 01 00 00 00 00 00 00" {
@@ -523,8 +589,10 @@ test "allowlist rejects disallowed CDBs" {
         .{ .cdb = &cdbWith(6, 0x01, 0), .dir = .none, .len = 0, .out = null, .err = error.ArgumentNotAllowed },
         // GetState with a length the app does not use (sg_raw test used 8).
         .{ .cdb = &cdbWith(4, 0, 8), .dir = .in, .len = 8, .out = null, .err = error.LengthNotAllowed },
-        // Disabled packet-layer types.
-        .{ .cdb = &cdbWith(1, 0, 0x100), .dir = .in, .len = 0x100, .out = null, .err = error.CommandNotEnabled },
+        // Packet-layer read with a length the app never uses.
+        .{ .cdb = &cdbWith(1, 0, 0x100), .dir = .in, .len = 0x100, .out = null, .err = error.LengthNotAllowed },
+        // Disabled types.
+        .{ .cdb = &cdbWith(5, 0, 0), .dir = .none, .len = 0, .out = null, .err = error.CommandNotEnabled },
         // Right direction, but the transfer length differs from the CDB length field.
         .{ .cdb = &cdbWith(4, 0, 1), .dir = .in, .len = 8, .out = null, .err = error.TransferMismatch },
         .{ .cdb = &cdbWith(8, 0, 11), .dir = .out, .len = 12, .out = &([_]u8{0x02} ++ [_]u8{0} ** 11), .err = error.TransferMismatch },
@@ -561,7 +629,7 @@ test "allowlist rejects disallowed CDBs" {
     }
 }
 
-test "allowlist rejects HID piggyback and stray trailing bytes" {
+test "allowlist rejects HID piggyback other than the evidenced one, and stray trailing bytes" {
     // Piggyback = byte 3 report length + report in bytes 8..15.
     var c = cdbWith(4, 8, 1);
     try testing.expectError(error.ArgumentNotAllowed, checkAllowed(&c, .in, 1, null));
@@ -573,6 +641,37 @@ test "allowlist rejects HID piggyback and stray trailing bytes" {
     d[1] = 0;
     d[1] = checksum(&d);
     try testing.expectError(error.TrailingBytesNotAllowed, checkAllowed(&d, .none, 0, null));
+}
+
+fn withPiggyback(ty: u8, len: u32, report: [8]u8) [16]u8 {
+    var c = cdbWith(ty, 0, len);
+    c[3] = 8;
+    @memcpy(c[8..16], &report);
+    c[1] = 0;
+    c[1] = checksum(&c);
+    return c;
+}
+
+test "GetState piggyback: exactly F2 00 04 08 00 00 00 01 00 01 00.. with the evidenced report" {
+    const req = try encode(.get_state_hid);
+    const want = [_]u8{ 0xF2, 0x00, 0x04, 0x08, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+    try testing.expectEqualSlices(u8, &want, req.cdb());
+    try checkRequest(&req, null);
+    try testing.expectEqual(Direction.in, req.direction);
+    try testing.expectEqual(@as(u32, 1), req.data_len);
+    // Any other report rides nowhere: that would be keyboard/mouse injection into the other PC.
+    try testing.expectError(error.TrailingBytesNotAllowed, checkAllowed(&withPiggyback(4, 1, .{ 2, 0, 4, 0, 0, 0, 0, 0 }), .in, 1, null));
+    try testing.expectError(error.TrailingBytesNotAllowed, checkAllowed(&withPiggyback(4, 1, .{ 1, 1, 0, 5, 5, 0, 0, 0 }), .in, 1, null));
+    // The evidenced report on other types: refused (the app uses 0/1 too; ugreen-link does not).
+    try testing.expectError(error.TrailingBytesNotAllowed, checkAllowed(&withPiggyback(1, 0x800, hid_report_dp_connect), .in, 0x800, null));
+    try testing.expectError(error.TrailingBytesNotAllowed, checkAllowed(&withPiggyback(6, 0, hid_report_dp_connect), .none, 0, null));
+    try testing.expectError(error.TrailingBytesNotAllowed, checkAllowed(&withPiggyback(3, 1, hid_report_dp_connect), .out, 1, &.{0x10}));
+    // Wrong report length byte with the right report.
+    var c = withPiggyback(4, 1, hid_report_dp_connect);
+    c[3] = 7;
+    c[1] = 0;
+    c[1] = checksum(&c);
+    try testing.expectError(error.TrailingBytesNotAllowed, checkAllowed(&c, .in, 1, null));
 }
 
 test "KmKey payload for every allowed key" {

@@ -7,6 +7,7 @@ pub const device = @import("device.zig");
 pub const transport = @import("transport.zig");
 pub const gate = @import("gate.zig");
 pub const config = @import("config.zig");
+pub const packet = @import("packet.zig");
 
 test {
     @import("std").testing.refAllDeclsRecursive(@This());

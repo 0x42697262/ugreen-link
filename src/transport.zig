@@ -40,9 +40,30 @@ pub const Completion = struct {
 };
 
 pub const Io = struct {
-    // No data-out field: every allowed data-out payload is fixed by the encoder.
     /// Data-in buffer; must hold the command's transfer length.
     in: ?[]u8 = null,
+    /// Data-out payload for commands whose payload the encoder does not fix (type 0 transmit).
+    /// It goes through the same gate as every other byte on the wire.
+    out: ?[]const u8 = null,
+};
+
+/// Optional observer of every transfer, for `daemon --trace`. Called only with bytes that passed
+/// the gate (CBW, data-out) or came from the device (data-in, CSW); it cannot change them.
+pub const Trace = struct {
+    ctx: *anyopaque,
+    func: *const fn (ctx: *anyopaque, ev: Event) void,
+
+    pub const Event = union(enum) {
+        cbw: *const [bot.cbw_len]u8,
+        data_out: []const u8,
+        data_in: []const u8,
+        csw: struct { status: u8, residue: u32 },
+        failed: anyerror,
+    };
+
+    fn emit(self: ?Trace, ev: Event) void {
+        if (self) |t| t.func(t.ctx, ev);
+    }
 };
 
 /// Bulk-Only state machine. `Bus` provides:
@@ -59,17 +80,26 @@ pub fn Transport(comptime Bus: type) type {
         tag: u32 = 0,
         /// Allowlist opt-ins (default: exactly the macOS app's command set).
         policy: protocol.Policy = .{},
+        trace: ?Trace = null,
 
         pub fn execute(self: *Self, cmd: protocol.Command, io: Io) Error!Completion {
             const req = try protocol.encode(cmd);
             return self.run(&req, io);
         }
 
+        pub fn run(self: *Self, req: *const protocol.Request, io: Io) Error!Completion {
+            const c = self.runInner(req, io) catch |e| {
+                Trace.emit(self.trace, .{ .failed = e });
+                return e;
+            };
+            return c;
+        }
+
         /// Send an encoded request. `gate.checkCbw` on the final CBW bytes and the data-out
         /// slice is the last check before the wire; the data phases use what it returns.
-        pub fn run(self: *Self, req: *const protocol.Request, io: Io) Error!Completion {
+        fn runInner(self: *Self, req: *const protocol.Request, io: Io) Error!Completion {
             const out: ?[]const u8 = if (req.direction == .out)
-                (req.fixedOut() orelse return error.BufferTooSmall)
+                (req.fixedOut() orelse io.out orelse return error.BufferTooSmall)
             else
                 null;
 
@@ -89,6 +119,7 @@ pub fn Transport(comptime Bus: type) type {
 
             // Final gate on the exact bytes that go out.
             const chk = try gate.checkCbwWith(self.policy, &cbw, out);
+            Trace.emit(self.trace, .{ .cbw = &cbw });
 
             var in_buf: []u8 = &.{};
             if (chk.direction == .in) {
@@ -111,9 +142,11 @@ pub fn Transport(comptime Bus: type) type {
                 .in => {
                     const d = self.bus.bulk(self.ep_in, in_buf, t) catch |e| return self.recoverAfter(e);
                     actual_in = d.actual;
+                    Trace.emit(self.trace, .{ .data_in = in_buf[0..@min(d.actual, in_buf.len)] });
                     if (d.stalled) try self.clearHaltOrRecover(self.ep_in);
                 },
                 .out => {
+                    Trace.emit(self.trace, .{ .data_out = out.? });
                     // usbfs only reads an OUT buffer; the cast does not lead to a write.
                     const d = self.bus.bulk(self.ep_out, @constCast(out.?), t) catch |e| return self.recoverAfter(e);
                     if (d.stalled) try self.clearHaltOrRecover(self.ep_out);
@@ -122,6 +155,7 @@ pub fn Transport(comptime Bus: type) type {
 
             // Status phase.
             const csw = try self.readCsw(t);
+            Trace.emit(self.trace, .{ .csw = .{ .status = @intFromEnum(csw.status), .residue = csw.residue } });
             // Valid: tag matches. Meaningful (BOT 6.3): phase error, or residue <= dCBWDataTransferLength.
             if (csw.tag != tag or (csw.status != .phase_error and csw.residue > chk.data_len)) {
                 try self.resetRecovery();
@@ -216,6 +250,31 @@ pub fn Transport(comptime Bus: type) type {
 
         pub fn setKmKey(self: *Self, key: protocol.KmKey) Error!void {
             _ = try self.execute(.{ .switch_km_key = key }, .{});
+        }
+
+        /// GetState with the HID report `00 01 00..` piggybacked in the CDB (protocol.md 3.4).
+        pub fn getStateHid(self: *Self) Error!protocol.State {
+            var b = [_]u8{0};
+            const c = try self.execute(.get_state_hid, .{ .in = &b });
+            if (c.actual_in != 1) return error.ShortData;
+            return .{ .raw = b[0] };
+        }
+
+        /// SendCmd(0x10): request to transmit (type 3).
+        pub fn sendCmd(self: *Self) Error!void {
+            _ = try self.execute(.send_cmd, .{});
+        }
+
+        /// Type 0: one 0x800-byte link packet (the gate checks it with `packet.checkOutbound`).
+        pub fn transmitPacket(self: *Self, pkt: *const [0x800]u8) Error!void {
+            _ = try self.execute(.transmit_packet, .{ .out = pkt });
+        }
+
+        /// Type 1: read `buf.len` bytes of peer data. Returns the bytes received.
+        pub fn receiveData(self: *Self, buf: []u8) Error!usize {
+            const len = std.math.cast(u32, buf.len) orelse return error.BufferTooSmall;
+            const c = try self.execute(.{ .receive_data = len }, .{ .in = buf });
+            return c.actual_in;
         }
     };
 }
@@ -410,8 +469,8 @@ pub const FakeBus = struct {
     last_tag: u32 = 0,
     cbws: [8][bot.cbw_len]u8 = undefined,
     n_cbw: usize = 0,
-    /// Every non-CBW OUT transfer, recorded in full (payloads here are at most 64 bytes).
-    out_payloads: [8][64]u8 = undefined,
+    /// Every non-CBW OUT transfer, recorded in full (payloads here are at most 0x800 bytes).
+    out_payloads: [8][0x800]u8 = undefined,
     out_lens: [8]usize = undefined,
     n_out: usize = 0,
     halts: [8]u8 = undefined,
@@ -443,7 +502,7 @@ pub const FakeBus = struct {
                     self.n_cbw += 1;
                     self.last_tag = std.mem.readInt(u32, buf[4..8], .little);
                 } else {
-                    if (buf.len > 64) @panic("fake bus: OUT payload larger than the recorder");
+                    if (buf.len > 0x800) @panic("fake bus: OUT payload larger than the recorder");
                     @memcpy(self.out_payloads[self.n_out][0..buf.len], buf);
                     self.out_lens[self.n_out] = buf.len;
                     self.n_out += 1;
@@ -911,4 +970,58 @@ test "panicReattach never uses the old fd number after the port was closed (pois
     const k = f.kinds(&buf);
     try testing.expectEqualSlices(Kind, &.{ .open, .connect, .close }, k[before..]);
     try testing.expectEqual(@as(posix.fd_t, 11), f.events[before + 1].fd);
+}
+
+const packet = @import("packet.zig");
+
+test "transmitPacket: the gated 0x800-byte packet is what goes on the wire; others never reach the bus" {
+    var t = fake(&.{ .{ .out = .{} }, .{ .out = .{} }, .{ .csw = .{} } });
+    const p = packet.dpConnect(1, .{ .clipboard = true, .arrangement = 0 });
+    try t.transmitPacket(&p);
+    try testing.expectEqualSlices(u8, &p, t.bus.outPayload(0));
+    try testing.expectEqualSlices(u8, &.{ 0xF2, 0x06, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00 }, t.bus.cbws[0][15..23]);
+    try testing.expectEqual(@as(u32, 0x800), std.mem.readInt(u32, t.bus.cbws[0][8..12], .little));
+    // A packet type phase 2 never sends: refused before the CBW.
+    var u = fake(&.{});
+    var bad = packet.dpAlive(2);
+    bad[0x0C] = 0x41;
+    try testing.expectError(error.PacketNotAllowed, u.transmitPacket(&bad));
+    try testing.expectEqual(@as(usize, 0), u.bus.pos);
+}
+
+test "receiveData and getStateHid round trips" {
+    const pk = packet.dpAlive(4);
+    var t = fake(&.{
+        .{ .out = .{} }, .{ .in = .{ .data = &pk } },  .{ .csw = .{} },
+        .{ .out = .{} }, .{ .in = .{ .data = &.{0x80} } }, .{ .csw = .{} },
+    });
+    var buf: [0x800]u8 = undefined;
+    try testing.expectEqual(@as(usize, 0x800), try t.receiveData(&buf));
+    try testing.expectEqualSlices(u8, &pk, &buf);
+    try testing.expect((try t.getStateHid()).grantSend());
+    try testing.expectEqualSlices(u8, &.{ 0xF2, 0x05, 0x01, 0x00, 0x00, 0x00, 0x08, 0x00 }, t.bus.cbws[0][15..23]);
+    try testing.expectEqualSlices(u8, &.{ 0xF2, 0x00, 0x04, 0x08, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0 }, t.bus.cbws[1][15..31]);
+}
+
+test "trace sees the CBW, the payload, the data-in and the CSW of every command, and failures" {
+    const Rec = struct {
+        kinds: [16]std.meta.Tag(Trace.Event) = undefined,
+        n: usize = 0,
+        fn f(ctx: *anyopaque, ev: Trace.Event) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.kinds[self.n] = ev;
+            self.n += 1;
+        }
+    };
+    var rec = Rec{};
+    var t = fake(&.{
+        .{ .out = .{} }, .{ .out = .{} },               .{ .csw = .{} }, // SendCmd
+        .{ .out = .{} }, .{ .in = .{ .data = &.{0} } }, .{ .csw = .{} }, // GetState
+        .{ .fail = error.DeviceLost },
+    });
+    t.trace = .{ .ctx = &rec, .func = Rec.f };
+    try t.sendCmd();
+    _ = try t.getState();
+    try testing.expectError(error.DeviceLost, t.flushCmdReq());
+    try testing.expectEqualSlices(std.meta.Tag(Trace.Event), &.{ .cbw, .data_out, .csw, .cbw, .data_in, .csw, .cbw, .failed }, rec.kinds[0..rec.n]);
 }
