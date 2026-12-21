@@ -450,3 +450,5 @@ What the phase-2 code does where this spec left room or differs:
   phase-2 allowlist); the peer learns the value at the next DpConnect.
 - The link state is reset when the device disappears; after a switch both sides handshake
   again (the macOS app keeps `s_bConnected` across a re-enumeration).
+- A bridge that fails the INQUIRY check is released at once and only re-checked after it
+  re-enumerates. `status` shows `link: MisMatch (code 16)` and `device.rejected: true` (safety.md).

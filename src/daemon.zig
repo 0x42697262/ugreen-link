@@ -73,10 +73,27 @@ pub const UsbProvider = struct {
     pub const Bus = transport.DeviceBus;
     dev: ?transport.Device = null,
     reattach: bool = true,
+    /// Bus address of a device instance that failed the INQUIRY check: not opened again until
+    /// it re-enumerates (new address) or disappears.
+    rejected: ?struct { busnum: u16, devnum: u16 } = null,
 
-    pub fn open(self: *UsbProvider) transport.OpenError!*transport.Transport(Bus) {
+    pub fn open(self: *UsbProvider) (transport.OpenError || error{DeviceRejected})!*transport.Transport(Bus) {
+        if (self.rejected) |r| {
+            const loc = device.find(device.vendor_id, device.product_id) catch |e| {
+                if (e == error.DeviceNotFound) self.rejected = null;
+                return e;
+            };
+            if (loc.busnum == r.busnum and loc.devnum == r.devnum) return error.DeviceRejected;
+            self.rejected = null;
+        }
         self.dev = try transport.Device.open();
         return &self.dev.?.transport;
+    }
+
+    /// The open device failed the INQUIRY check: remember it, then release it like `close`.
+    pub fn reject(self: *UsbProvider) void {
+        if (self.dev) |d| self.rejected = .{ .busnum = d.location.busnum, .devnum = d.location.devnum };
+        self.close();
     }
 
     pub fn close(self: *UsbProvider) void {
@@ -321,6 +338,7 @@ pub fn Daemon(comptime Provider: type) type {
                 error.DeviceNotFound => self.log("device: 05e3:0627 not present; waiting for it", .{}),
                 error.PermissionDenied => self.log("device: permission denied on the usbfs node (udev rule missing, or not applied yet); retrying", .{}),
                 error.InterfaceBusy => self.log("device: interface 0 is held by another process; retrying", .{}),
+                error.DeviceRejected => self.log("device: this bridge failed the INQUIRY check (status MisMatch 0x10); interface 0 released; it is checked again after it re-enumerates", .{}),
                 else => self.log("device: open failed ({s}); retrying", .{@errorName(e)}),
             }
         }
@@ -358,6 +376,13 @@ pub fn Daemon(comptime Provider: type) type {
                 self.sess.detach();
                 self.log("device: gone (re-enumeration or unplug); reopening", .{});
                 self.next_open = now + reopen_delay_ms;
+                wake = now;
+            } else if (self.sess.release) {
+                // Failed INQUIRY check: release interface 0 (usb-storage re-attached unless
+                // --no-reattach) and leave this device instance alone.
+                self.provider.reject();
+                self.sess.detach();
+                self.next_open = now + rescan_ms;
                 wake = now;
             }
             self.drainEvents();
@@ -871,6 +896,8 @@ pub fn Daemon(comptime Provider: type) type {
             try s.beginObject();
             try s.objectField("present");
             try s.write(ss.hasDevice());
+            try s.objectField("rejected");
+            try s.write(ss.rejected);
             if (@hasDecl(Provider, "location")) if (self.provider.location()) |loc| {
                 try s.objectField("port");
                 try s.write(loc.name());
@@ -1078,8 +1105,10 @@ pub const SimProvider = struct {
     t: transport.Transport(Bus) = undefined,
     open_now: bool = false,
     closes: usize = 0,
+    rejected_gen: ?u32 = null,
 
     pub fn open(self: *SimProvider) !*transport.Transport(Bus) {
+        if (self.rejected_gen) |g| if (g == self.bridge.sides[self.side].generation) return error.DeviceRejected;
         const b = try self.bridge.open(self.side);
         self.t = .{ .bus = b, .ep_in = 0x81, .ep_out = 0x02 };
         self.open_now = true;
@@ -1089,6 +1118,11 @@ pub const SimProvider = struct {
     pub fn close(self: *SimProvider) void {
         self.open_now = false;
         self.closes += 1;
+    }
+
+    pub fn reject(self: *SimProvider) void {
+        self.rejected_gen = self.bridge.sides[self.side].generation;
+        self.close();
     }
 };
 
@@ -1349,4 +1383,56 @@ test "trace lines: CBW, data and CSW with trailing zeros elided" {
 test "ISO timestamps" {
     var b: [32]u8 = undefined;
     try testing.expectEqualStrings("2026-12-21T10:35:39.021Z", isoFrom(&b, 1797849339, 21));
+}
+
+test "a bridge that fails the INQUIRY check: released, status MisMatch 0x10, nothing but the INQUIRY sent" {
+    const bridge = try testing.allocator.create(bridge_sim.Bridge);
+    defer testing.allocator.destroy(bridge);
+    bridge.* = .{ .inquiry_version = 3 };
+    var prov = SimProvider{ .bridge = bridge, .side = 0 };
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmp.dir.realpath(".", &pbuf);
+    var sbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const sock = try std.fmt.bufPrint(&sbuf, "{s}/control.sock", .{root});
+    const d = try Daemon(SimProvider).create(testing.allocator, &prov, .{ .socket_path = sock, .quiet = true }, .{});
+    defer d.destroy();
+    d.clock = .{ .ctx = bridge, .func = TestRig.clockFn };
+    try d.listen();
+    try d.openFirst();
+    while (bridge.now < 5_000) {
+        const w = d.iterate(bridge.now);
+        bridge.setTime(@max(w, bridge.now + 1));
+    }
+    try testing.expectEqual(@as(usize, 1), bridge.sides[0].n_log); // the INQUIRY only
+    try testing.expectEqual(@as(usize, 1), prov.closes);
+    try testing.expect(!prov.open_now);
+    try testing.expectEqual(@as(u8, 0x10), d.sess.statusCode());
+    const fd = try ipc.connect(sock);
+    defer posix.close(fd);
+    try ipc.writeAll(fd, "{\"id\":1,\"cmd\":\"status\"}\n");
+    var buf: [8192]u8 = undefined;
+    var n: usize = 0;
+    for (0..50) |_| {
+        _ = d.iterate(bridge.now);
+        var p = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.IN, .revents = 0 }};
+        if ((try posix.poll(&p, 0)) > 0) {
+            n = try posix.read(fd, &buf);
+            break;
+        }
+    }
+    try testing.expect(has(buf[0..n], "\"present\":false,\"rejected\":true"));
+    try testing.expect(has(buf[0..n], "\"status\":\"MisMatch\",\"code\":16"));
+    try testing.expect(has(buf[0..n], "\"vendor_check\":false"));
+    // After a re-enumeration with a good INQUIRY: opened and checked again.
+    bridge.inquiry_version = 2;
+    bridge.reenumerate();
+    const t0 = bridge.now;
+    while (bridge.now < t0 + 4_000) {
+        const w = d.iterate(bridge.now);
+        bridge.setTime(@max(w, bridge.now + 1));
+    }
+    try testing.expectEqual(@as(u8, 4), d.sess.statusCode());
+    try testing.expect(prov.open_now);
 }

@@ -169,6 +169,14 @@ pub fn Session(comptime Bus: type) type {
         started_once: bool = false,
         /// Set when a command reported the device gone; the owner closes and detaches.
         lost: bool = false,
+        /// The device failed the INQUIRY check (`checkFwContent` @0xa299). The app closes such a
+        /// device and never uses it (`createInterface` @0xa123..0xa151 returns 0); so do we: no
+        /// command after the INQUIRY. Status stays MisMatch (0x10) until another device
+        /// instance (a re-enumeration) is opened and passes.
+        rejected: bool = false,
+        /// Set with `rejected`: the owner must release interface 0 (re-attaching usb-storage),
+        /// call `detach`, and not reopen the same device instance.
+        release: bool = false,
         inquiry_buf: [protocol.vendor_inquiry_len]u8 = [_]u8{0} ** protocol.vendor_inquiry_len,
         inquiry_len: usize = 0,
         role: ?protocol.Role = null,
@@ -234,6 +242,8 @@ pub fn Session(comptime Bus: type) type {
             self.t = t;
             t.policy = self.policy();
             self.lost = false;
+            self.rejected = false;
+            self.release = false;
             self.phase = .inquiry;
             self.deadline = now;
             self.counters.device_opens += 1;
@@ -244,9 +254,11 @@ pub fn Session(comptime Bus: type) type {
         pub fn detach(self: *Self) void {
             self.t = null;
             self.lost = false;
+            self.release = false;
             self.phase = .idle;
             self.role = null;
-            self.inquiry_len = 0;
+            // A rejected device's INQUIRY stays visible in `status`.
+            if (!self.rejected) self.inquiry_len = 0;
             self.reinit_switch_at = null;
             self.resetLink();
             if (self.switch_req == .pending) self.finishSwitch(error.DeviceLost);
@@ -277,6 +289,7 @@ pub fn Session(comptime Bus: type) type {
 
         /// `GlGetHbConnectionStatus` @0x16664.
         pub fn statusCode(self: *const Self) u8 {
+            if (self.rejected) return 0x10;
             if (self.t == null or self.phase == .idle) return 0;
             if (self.connect_error & 1 != 0) return 0x10;
             if (self.connect_error != 0) return 0x20;
@@ -359,7 +372,7 @@ pub fn Session(comptime Bus: type) type {
         }
 
         fn stepInner(self: *Self, now: u64) void {
-            if (self.t == null or self.lost) return;
+            if (self.t == null or self.lost or self.release) return;
             switch (self.phase) {
                 .idle => return,
                 .inquiry => {
@@ -439,6 +452,13 @@ pub fn Session(comptime Bus: type) type {
             self.log("device: INQUIRY {d} bytes, role {c}, check {s}", .{
                 r.len, if (self.role) |ro| ro.letter() else '?', if (self.connect_error == 0) "ok" else "FAILED (MisMatch)",
             });
+            if (self.connect_error & 1 != 0) {
+                self.rejected = true;
+                self.release = true;
+                self.phase = .idle;
+                self.log("device: INQUIRY check failed (\"GENE\" at 0x28 and byte 0x2f == 2 required): no further commands; released until it re-enumerates", .{});
+                return;
+            }
             if (!self.started_once) {
                 self.started_once = true;
                 self.phase = .init_switch;
@@ -750,6 +770,8 @@ pub fn Session(comptime Bus: type) type {
             self.status_seen = code;
             self.push(.{ .link = .{ .status = self.status(), .code = code } });
             self.log("link: {s} ({d})", .{ self.status().name(), code });
+            // No SwitchKmKey to a device that failed the INQUIRY check (the app never uses it).
+            if (self.rejected) return;
             const key = self.settings.km_key orelse return; // index 8: nothing is sent
             const enable = code == 3;
             // `SetKmkey` app:0x100003c20: skip when neither the key nor the flag changed.

@@ -55,7 +55,9 @@ pub const Side = struct {
     data_len: u32 = 0,
     status: bot.Status = .passed,
     residue: u32 = 0,
-    in_data: [packet.max_len]u8 = undefined,
+    /// Data-in staging. Sized for the reads the tests make (the model keeps 0x800 packets),
+    /// not for 0x80000, so a `Bridge` stays small enough to live on a test stack.
+    in_data: [2 * packet.min_len]u8 = undefined,
     in_len: usize = 0,
     in_stall: bool = false,
     reenum_after_csw: bool = false,
@@ -212,6 +214,7 @@ pub const Bridge = struct {
             },
             1 => {
                 const len = std.mem.readInt(u32, cb[4..8], .big);
+                if (len > s.in_data.len) @panic("bridge sim: read larger than the model supports");
                 if (s.inbox_len == 0) {
                     s.status = .failed;
                     s.in_stall = true;
@@ -335,6 +338,10 @@ pub const Host = struct {
     running: bool = true,
     next_open: u64 = 0,
     log_lines: usize = 0,
+    /// Generation of a device instance the session rejected (not reopened until it changes).
+    rejected_gen: ?u32 = null,
+    /// Interface releases after a rejection.
+    releases: usize = 0,
 };
 
 pub const Harness = struct {
@@ -389,7 +396,8 @@ pub const Harness = struct {
             for (&self.hosts, 0..) |*h, i| {
                 if (!h.running) continue;
                 const sd: u1 = @intCast(i);
-                if (!h.sess.hasDevice() and now >= h.next_open) {
+                const same_rejected = if (h.rejected_gen) |g| g == self.bridge.sides[sd].generation else false;
+                if (!h.sess.hasDevice() and now >= h.next_open and !same_rejected) {
                     if (self.bridge.open(sd)) |b| {
                         h.t = .{ .bus = b, .ep_in = 0x81, .ep_out = 0x02 };
                         h.sess.attach(&h.t, now);
@@ -397,6 +405,12 @@ pub const Harness = struct {
                 }
                 var w = h.sess.step(now);
                 if (h.sess.lost) {
+                    h.sess.detach();
+                    h.next_open = now + self.reopen_ms;
+                    w = now;
+                } else if (h.sess.release) {
+                    h.rejected_gen = self.bridge.sides[sd].generation;
+                    h.releases += 1;
                     h.sess.detach();
                     h.next_open = now + self.reopen_ms;
                     w = now;
@@ -670,16 +684,31 @@ test "peer DpConnect with another version: MisMatch (0x20); the Slave still answ
     try testing.expectEqualSlices(u8, &.{0xC1}, s1.sent());
 }
 
-test "a wrong INQUIRY (byte 0x2f != 2) is MisMatch 0x10 and the Master never requests a transmit" {
+test "a wrong INQUIRY (byte 0x2f != 2): only the INQUIRY goes out, MisMatch 0x10, released until a re-enumeration" {
     const h = try Harness.create(testing.allocator, .{ .{}, .{} });
     defer h.destroy();
+    h.hosts[1].running = false;
     h.bridge.inquiry_version = 3;
     h.runUntil(6_000);
     try testing.expectEqual(@as(u8, 0x10), h.sess(0).statusCode());
     try testing.expectEqual(session.LinkStatus.mismatch, h.sess(0).status());
-    try testing.expectEqual(@as(usize, 0), h.side(0).count(3, null));
-    // Polling still runs (the app keeps polling; only AliveProc stops connecting).
-    try testing.expect(h.side(0).count(4, null) > 100);
+    // `createInterface` @0xa123: the app closes a device that fails `checkFwContent` and never
+    // uses it. Nothing after the INQUIRY: no KmKey, SwitchUFP, Flush, GetState, SendCmd.
+    const s = h.side(0);
+    try testing.expectEqual(@as(usize, 1), s.n_log);
+    try testing.expectEqual(@as(u8, 0x12), s.commands()[0].op);
+    for ([_]u8{ 3, 4, 6, 7, 8 }) |op| try testing.expectEqual(@as(usize, 0), s.count(op, null));
+    // Interface 0 released once (usb-storage back), and the same instance is not reopened.
+    try testing.expectEqual(@as(usize, 1), h.hosts[0].releases);
+    try testing.expect(!h.sess(0).hasDevice());
+    // A re-enumeration with a good INQUIRY: checked again, accepted, normal startup.
+    h.bridge.inquiry_version = 2;
+    h.bridge.reenumerate();
+    h.runUntil(9_000);
+    try testing.expectEqual(@as(usize, 2), s.count(0x12, null));
+    try testing.expectEqual(@as(u8, 4), h.sess(0).statusCode());
+    try testing.expect(s.count(4, null) > 10);
+    try testing.expectEqual(@as(usize, 1), s.count(8, null)); // KmKey on 0x10 -> 4, not before
 }
 
 test "the Slave sends nothing until it receives a DpConnect" {

@@ -159,3 +159,14 @@ Opt in, either way:
 - per command: `ugreen-link debug kmkey F1 --extended`.
 
 `ugreen-link debug keys` shows which keys are allowed right now.
+
+## A bridge that fails the INQUIRY check gets nothing else
+
+`checkFwContent` @0xa299 requires "GENE" at 0x28 and byte 0x2F = 2. When the check fails, the app
+closes the device and never uses it (`createInterface` @0xa123..0xa151 returns 0). The daemon does
+the same:
+- No SwitchUFP, FlushCmdReq, GetState, SwitchKmKey or SendCmd follows the INQUIRY.
+- Interface 0 is released and usb-storage is re-attached (unless `--no-reattach`).
+- `status` reports MisMatch (0x10) with `"rejected": true`.
+- That device instance (same bus address) is not opened again. The check runs again only after
+  the bridge re-enumerates or is plugged in again.
