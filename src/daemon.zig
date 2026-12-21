@@ -19,6 +19,8 @@ const ipc = @import("ipc.zig");
 const bot = @import("bot.zig");
 const capture = @import("capture.zig");
 const capture_backend = @import("capture_backend.zig");
+const clipboard = @import("clipboard.zig");
+const wayland_clip = @import("wayland_clip.zig");
 
 pub const version = "0.2.0";
 pub const app_version = "1.0.001 (\"1.0.005\")";
@@ -36,6 +38,8 @@ pub const Options = struct {
     quiet: bool = false,
     /// Input capture for mouse crossing (the portal backend); null = no crossing in this run.
     mouse_backend: ?capture_backend.CaptureBackend = null,
+    /// Connect to the Wayland compositor for clipboard sharing (ClipboardBackend auto / wayland).
+    clipboard_wayland: bool = false,
 };
 
 pub const Clock = struct {
@@ -267,6 +271,13 @@ pub fn Daemon(comptime Provider: type) type {
         /// Mouse crossing (docs/mouse-crossing.md); null without a capture backend.
         mouse: ?capture.Capture = null,
         mouse_started: bool = false,
+        /// Clipboard sharing (docs/clipboard.md).
+        clip: clipboard.Clipboard = undefined,
+        clip_tx: []u8 = &.{},
+        wl: ?wayland_clip.Client = null,
+        wl_retry_at: u64 = 0,
+        /// The newest local text that could not go out yet (the session was busy).
+        clip_waiting: ?[]u8 = null,
 
         pub fn create(alloc: std.mem.Allocator, provider: *Provider, opts: Options, cfg: config.Config) !*Self {
             const self = try alloc.create(Self);
@@ -281,6 +292,10 @@ pub fn Daemon(comptime Provider: type) type {
                 .sess = Sess.init(settingsFrom(cfg), rx),
             };
             self.sess.logger = .{ .ctx = self, .func = sessLog };
+            self.clip = clipboard.Clipboard.init(alloc);
+            self.clip_tx = try alloc.alloc(u8, packet.max_len);
+            self.sess.clip_buf = self.clip_tx;
+            self.sess.clip_sink = .{ .ctx = self, .begin = clipBegin, .data = clipData };
             if (opts.mouse_backend) |b| {
                 self.mouse = capture.Capture.init(b, .{ .ctx = self, .attach = mouseAttach, .detach = mouseDetach, .cross = mouseCross }, mouseConfig(cfg, edgeFor(cfg.boundary_mode)));
                 self.mouse.?.log_ctx = self;
@@ -291,6 +306,10 @@ pub fn Daemon(comptime Provider: type) type {
         }
 
         pub fn destroy(self: *Self) void {
+            if (self.wl) |*w| w.deinit();
+            self.clip.deinit();
+            if (self.clip_waiting) |t| self.alloc.free(t);
+            self.alloc.free(self.clip_tx);
             for (&self.clients) |*c| if (c.*) |cl| self.dropClient(c, cl);
             if (self.listen_fd >= 0) posix.close(self.listen_fd);
             if (self.uevent_fd) |f| posix.close(f);
@@ -402,6 +421,7 @@ pub fn Daemon(comptime Provider: type) type {
             }
             self.drainEvents();
             self.servicePending(now);
+            self.clipWork(now);
             if (self.mouse) |*m| {
                 if (!self.mouse_started) {
                     self.mouse_started = true;
@@ -460,8 +480,8 @@ pub fn Daemon(comptime Provider: type) type {
         }
 
         fn pollIo(self: *Self, timeout: i32) void {
-            var fds: [max_clients + 3 + max_mouse_fds]posix.pollfd = undefined;
-            var who: [max_clients + 3 + max_mouse_fds]isize = undefined; // -1 listen, -2 signal, -3 uevent, -4 capture backend, else client index
+            var fds: [max_clients + 3 + max_mouse_fds + max_clip_fds]posix.pollfd = undefined;
+            var who: [max_clients + 3 + max_mouse_fds + max_clip_fds]isize = undefined; // -1 listen, -2 signal, -3 uevent, -4 capture backend, else client index
             var n: usize = 0;
             if (self.listen_fd >= 0 and !self.stopping) {
                 fds[n] = .{ .fd = self.listen_fd, .events = posix.POLL.IN, .revents = 0 };
@@ -490,12 +510,19 @@ pub fn Daemon(comptime Provider: type) type {
                 for (who[n .. n + k]) |*x| x.* = -4;
                 n += k;
             }
+            if (self.wl) |*w| {
+                const k = w.pollFds(fds[n .. n + max_clip_fds]);
+                for (who[n .. n + k]) |*x| x.* = -5;
+                n += k;
+            }
             const ready = posix.poll(fds[0..n], timeout) catch 0;
             if (ready == 0) {
                 self.pumpMouse(false);
+                self.pumpClip(false);
                 return;
             }
             var mouse_ready = false;
+            var clip_ready = false;
             for (fds[0..n], who[0..n]) |p, w| {
                 if (p.revents == 0) continue;
                 switch (w) {
@@ -503,6 +530,7 @@ pub fn Daemon(comptime Provider: type) type {
                     -2 => self.readSignal(),
                     -3 => self.readUevents(),
                     -4 => mouse_ready = true,
+                    -5 => clip_ready = true,
                     else => {
                         const idx: usize = @intCast(w);
                         const cl = self.clients[idx] orelse continue;
@@ -512,6 +540,7 @@ pub fn Daemon(comptime Provider: type) type {
                 }
             }
             self.pumpMouse(mouse_ready);
+            self.pumpClip(clip_ready);
             for (&self.clients) |*c| if (c.*) |cl| {
                 if (cl.closing and cl.out.items.len == 0) self.dropClient(c, cl);
             };
@@ -1136,8 +1165,138 @@ pub fn Daemon(comptime Provider: type) type {
             try s.endObject();
             try s.objectField("mouse");
             try self.writeMouseFields(s);
+            try s.objectField("clipboard");
+            try self.writeClipFields(s);
             try s.objectField("trace");
             try s.write(self.opts.trace_path);
+            try s.endObject();
+        }
+
+        // ---- clipboard -------------------------------------------------------------------
+
+        fn clipSelf(ctx: *anyopaque) *Self {
+            return @ptrCast(@alignCast(ctx));
+        }
+
+        fn clipBegin(ctx: *anyopaque, stream: u32, format: u8, total: u64) void {
+            const self = clipSelf(ctx);
+            self.clip.peerBegin(stream, format, total);
+        }
+
+        fn clipData(ctx: *anyopaque, stream: u32, bytes: []const u8, last: bool) void {
+            const self = clipSelf(ctx);
+            const text = self.clip.peerData(stream, bytes, last, self.sess.clipboard) orelse return;
+            const w = if (self.wl) |*x| x else {
+                self.log("clipboard: received {d} bytes of text, but there is no clipboard connection", .{text.len});
+                return;
+            };
+            w.setText(text) catch |e| {
+                self.log("clipboard: cannot set the received text: {s}", .{@errorName(e)});
+                return;
+            };
+            self.log("clipboard: received text ({d} bytes) from the other PC", .{text.len});
+        }
+
+        /// This PC owns the cursor (it is not forwarding input to the other PC).
+        fn clipOwner(self: *Self) bool {
+            const m = if (self.mouse) |*x| x else return true;
+            return switch (m.state) {
+                .forwarding, .crossing => false,
+                else => true,
+            };
+        }
+
+        fn pumpClip(self: *Self, readable: bool) void {
+            const w = if (self.wl) |*x| x else return;
+            if (readable) w.dispatch();
+            while (w.nextEvent()) |ev| switch (ev) {
+                .ready => self.log("clipboard: connected to the compositor", .{}),
+                .selection => |s| {
+                    if (!s.has_text) continue;
+                    // A password manager marks its items; read the mark first (decision C2).
+                    if (s.secret_hint) {
+                        w.readHint(s.id) catch {};
+                    } else w.readText(s.id) catch {};
+                },
+                .hint => |h| {
+                    const secret = if (h.data) |d| std.mem.eql(u8, std.mem.trim(u8, d, " \t\r\n\x00"), "secret") else true;
+                    if (secret) {
+                        _ = self.clip.localText("x", true, self.sess.clipboard);
+                        self.log("clipboard: an item marked secret was not shared", .{});
+                    } else w.readText(h.id) catch {};
+                },
+                .text => |t| if (t.data) |d| self.localClip(d),
+                .selection_cleared, .source_cancelled => {},
+                .closed => |why| {
+                    self.log("clipboard: the compositor connection ended ({s}); retrying in 5 s", .{@tagName(why)});
+                    w.deinit();
+                    self.wl = null;
+                    self.wl_retry_at = self.clock.now() + 5000;
+                    return;
+                },
+            };
+        }
+
+        /// The local clipboard has new text: send it if sharing is on, the link is up and this PC
+        /// owns the cursor (`PollPasteboard` @0xeb3b).
+        fn localClip(self: *Self, text: []const u8) void {
+            if (!self.sess.clipboard or self.sess.status() != .connected or !self.clipOwner()) return;
+            if (self.sess.clip_req == .pending) {
+                // Keep only the newest; it goes out when the current send is over.
+                if (self.clip_waiting) |old| self.alloc.free(old);
+                self.clip_waiting = self.alloc.dupe(u8, text) catch null;
+                return;
+            }
+            const wire = self.clip.localText(text, false, true) orelse return;
+            self.sess.requestClipboard(wire) catch |e| {
+                self.log("clipboard: cannot send: {s}", .{@errorName(e)});
+                self.clip.sendDone();
+                return;
+            };
+            self.log("clipboard: sending text ({d} bytes) to the other PC", .{text.len});
+        }
+
+        fn clipWork(self: *Self, now: u64) void {
+            if (self.wl == null and self.opts.clipboard_wayland and now >= self.wl_retry_at and
+                (self.cfg.clipboard_backend == .auto or self.cfg.clipboard_backend == .wayland))
+            {
+                var c = wayland_clip.Client.init(self.alloc);
+                if (c.connect()) {
+                    self.wl = c;
+                } else |e| {
+                    c.deinit();
+                    self.wl_retry_at = now + 30_000;
+                    self.log("clipboard: no Wayland compositor ({s}); clipboard sharing is off for now", .{@errorName(e)});
+                }
+            }
+            switch (self.sess.clip_req) {
+                .sent, .failed => {
+                    if (self.sess.clip_req == .failed) self.log("clipboard: send failed: {s}", .{if (self.sess.clip_err) |e| @errorName(e) else "?"});
+                    self.sess.clip_req = .idle;
+                    self.clip.sendDone();
+                    if (self.clip_waiting) |t| {
+                        self.clip_waiting = null;
+                        self.localClip(t);
+                        self.alloc.free(t);
+                    }
+                },
+                else => {},
+            }
+        }
+
+        fn writeClipFields(self: *Self, s: *std.json.Stringify) std.Io.Writer.Error!void {
+            try s.beginObject();
+            try s.objectField("sharing");
+            try s.write(self.sess.clipboard);
+            try s.objectField("backend");
+            try s.write(if (self.wl != null) "wayland" else "none");
+            try s.objectField("counters");
+            try s.beginObject();
+            inline for (@typeInfo(clipboard.Counters).@"struct".fields) |f| {
+                try s.objectField(f.name);
+                try s.write(@field(self.clip.counters, f.name));
+            }
+            try s.endObject();
             try s.endObject();
         }
 
@@ -1287,6 +1446,9 @@ pub fn Daemon(comptime Provider: type) type {
         }
     };
 }
+
+/// Descriptors the clipboard client may poll (its socket and up to 4 pipes).
+pub const max_clip_fds = 6;
 
 /// Descriptors a capture backend may poll (D-Bus + EIS, with room to spare).
 pub const max_mouse_fds = 4;
@@ -2293,4 +2455,139 @@ test "mouse (M4): two linked daemons: A crosses with 0x50, B crosses back with 0
     try testing.expect(@abs(rel.cursor.?.y - 810) < 1);
     try testing.expect(r.d[0].sess.stream == null);
     try testing.expect(r.d[1].sess.stream != null);
+}
+
+// ---- clipboard (fake compositors) -----------------------------------------------------------
+
+const ClipRig = struct {
+    r: *TestRig,
+    fc: [2]wayland_clip.FakeCompositor = undefined,
+
+    fn init(self: *ClipRig) !void {
+        for (0..2) |i| {
+            const pair = try wayland_clip.FakeCompositor.socketPair();
+            self.fc[i] = wayland_clip.FakeCompositor.init(testing.allocator, pair[1], .{});
+            var c = wayland_clip.Client.init(testing.allocator);
+            try c.connectFd(pair[0]);
+            self.r.d[i].wl = c;
+        }
+    }
+
+    fn deinit(self: *ClipRig) void {
+        for (&self.fc) |*f| f.deinit();
+    }
+
+    fn run(self: *ClipRig, ms: u64) !void {
+        const end = self.r.bridge.now + ms;
+        while (self.r.bridge.now < end) {
+            for (&self.fc) |*f| try f.serve();
+            self.r.runUntil(self.r.bridge.now + 2);
+        }
+    }
+
+    /// Ask side `i`'s clipboard owner (our daemon) for its text, like a pasting app.
+    fn paste(self: *ClipRig, i: usize, out: []u8) ![]const u8 {
+        const fd = try self.fc[i].requestSend("text/plain;charset=utf-8");
+        defer posix.close(fd);
+        var n: usize = 0;
+        var rounds: usize = 0;
+        while (rounds < 200) : (rounds += 1) {
+            try self.run(2);
+            const k = posix.read(fd, out[n..]) catch |e| switch (e) {
+                error.WouldBlock => continue,
+                else => return e,
+            };
+            if (k == 0) return out[0..n];
+            n += k;
+        }
+        return error.Timeout;
+    }
+};
+
+test "clipboard: text copied on one PC arrives on the other through the link; secret items and sharing off stay" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    var cr = ClipRig{ .r = r };
+    try cr.init();
+    defer cr.deinit();
+    try cr.run(3_000);
+    try testing.expectEqual(session.LinkStatus.connected, r.d[0].sess.status());
+    try cr.fc[0].setSelection(&.{"text/plain;charset=utf-8"}, &.{"hello ✓"});
+    try cr.run(500);
+    try testing.expectEqual(@as(u64, 1), r.d[0].clip.counters.sent);
+    try testing.expectEqual(@as(u64, 1), r.d[1].clip.counters.received);
+    var buf: [256]u8 = undefined;
+    try testing.expectEqualStrings("hello ✓", try cr.paste(1, &buf));
+    // It does not come back (our own selection is not reported; the text is known).
+    try cr.run(300);
+    try testing.expectEqual(@as(u64, 0), r.d[1].clip.counters.sent);
+    // The other way round.
+    try cr.fc[1].setSelection(&.{"UTF8_STRING"}, &.{"from B"});
+    try cr.run(500);
+    try testing.expectEqualStrings("from B", try cr.paste(0, &buf));
+    // A password manager item is not sent.
+    try cr.fc[0].setSelection(&.{ "text/plain;charset=utf-8", "x-kde-passwordManagerHint" }, &.{ "hunter2", "secret" });
+    try cr.run(500);
+    try testing.expectEqual(@as(u64, 1), r.d[0].clip.counters.skipped_secret);
+    try testing.expectEqual(@as(u64, 1), r.d[1].clip.counters.received);
+    // With the hint but not "secret": sent.
+    try cr.fc[0].setSelection(&.{ "text/plain;charset=utf-8", "x-kde-passwordManagerHint" }, &.{ "public", "not-secret" });
+    try cr.run(500);
+    try testing.expectEqual(@as(u64, 2), r.d[1].clip.counters.received);
+    // Sharing off: nothing goes out.
+    r.d[0].sess.clipboard = false;
+    try cr.fc[0].setSelection(&.{"text/plain;charset=utf-8"}, &.{"private"});
+    try cr.run(500);
+    try testing.expectEqual(@as(u64, 2), r.d[1].clip.counters.received);
+    var sb: [4096]u8 = undefined;
+    const st = try r.request(0, "{\"id\":1,\"cmd\":\"status\"}", 100, &sb);
+    try testing.expect(has(st, "\"clipboard\":{\"sharing\":false,\"backend\":\"wayland\""));
+}
+
+test "clipboard: nothing is sent while this PC forwards input to the other one, or while not linked" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    r.running[1] = false;
+    var cr = ClipRig{ .r = r };
+    try cr.init();
+    defer cr.deinit();
+    try cr.run(2_000);
+    try cr.fc[0].setSelection(&.{"text/plain;charset=utf-8"}, &.{"unlinked"});
+    try cr.run(300);
+    try testing.expectEqual(@as(u64, 0), r.d[0].clip.counters.sent);
+    r.running[1] = true;
+    try cr.run(3_000);
+    try testing.expectEqual(session.LinkStatus.connected, r.d[0].sess.status());
+    var fb = capture.FakeBackend{};
+    const m = withMouse(r, 0, &fb, .{});
+    m.state = .forwarding; // the cursor is on the other PC
+    try cr.fc[0].setSelection(&.{"text/plain;charset=utf-8"}, &.{"while away"});
+    try cr.run(300);
+    try testing.expectEqual(@as(u64, 0), r.d[0].clip.counters.sent);
+    m.state = .armed;
+    try cr.fc[0].setSelection(&.{"text/plain;charset=utf-8"}, &.{"back home"});
+    try cr.run(500);
+    try testing.expectEqual(@as(u64, 1), r.d[0].clip.counters.sent);
+}
+
+test "clipboard: a second copy while the first is still being sent goes out after it" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    var cr = ClipRig{ .r = r };
+    try cr.init();
+    defer cr.deinit();
+    try cr.run(3_000);
+    try cr.fc[0].setSelection(&.{"text/plain;charset=utf-8"}, &.{"first"});
+    // Let the daemon read "first" and request the send, but not finish it.
+    var i: usize = 0;
+    while (r.d[0].sess.clip_req != .pending and i < 200) : (i += 1) {
+        for (&cr.fc) |*f| try f.serve();
+        r.runUntil(r.bridge.now + 1);
+    }
+    try testing.expectEqual(session.RequestState.pending, r.d[0].sess.clip_req);
+    try cr.fc[0].setSelection(&.{"text/plain;charset=utf-8"}, &.{"second"});
+    try cr.run(800);
+    try testing.expectEqual(@as(u64, 2), r.d[1].clip.counters.received);
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualStrings("second", try cr.paste(1, &buf));
 }

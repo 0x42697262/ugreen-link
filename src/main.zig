@@ -231,6 +231,8 @@ fn runDaemon(comptime P: type, provider: *P, g: cli.Global, args: []const []cons
     var pbk = portal.PortalBackend.init(std.heap.page_allocator, .{ .token_path = tokenPath(&tok_buf) });
     defer pbk.deinit();
     opts.mouse_backend = pbk.backend();
+    // Clipboard sharing through the Wayland compositor (ClipboardBackend auto / wayland).
+    opts.clipboard_wayland = true;
     if (@hasField(P, "reattach")) provider.reattach = opts.reattach;
     const D = daemon_mod.Daemon(P);
     const d = D.create(std.heap.page_allocator, provider, opts, parsed.config) catch {

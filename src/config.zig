@@ -25,6 +25,8 @@ pub const Config = struct {
     /// Default off: any process of this user could otherwise type on the other PC through a
     /// running daemon. Direct `debug hid` (no daemon) does not need it.
     allow_socket_hid: bool = false,
+    /// ClipboardBackend: auto | wayland | x11 | none (x11 is not built; treated as none).
+    clipboard_backend: enum { auto, wayland, x11, none } = .auto,
     /// Mouse crossing (docs/mouse-crossing.md). Default off (D3): `ugreen-link mouse enable`.
     mouse_crossing: bool = false,
     /// Cross into a peer that is not linked (no ugreen-link there). Default off (D4).
@@ -345,6 +347,7 @@ pub fn parse(text: []const u8) Parsed {
             .KmKey => out.config.km_key = if (std.mem.eql(u8, f, "8")) null else protocol.KmKey.parse(f),
             .AllowExtendedKmKeys => out.config.allow_extended_km_keys = f[0] == '1',
             .AllowSocketHid => out.config.allow_socket_hid = f[0] == '1',
+            .ClipboardBackend => out.config.clipboard_backend = std.meta.stringToEnum(@TypeOf(out.config.clipboard_backend), f) orelse .auto,
             .MouseCrossing => out.config.mouse_crossing = f[0] == '1',
             .MouseCrossingUnlinked => out.config.mouse_crossing_unlinked = f[0] == '1',
             .ReturnHotkey => out.config.return_hotkey = if (f.len == 0) null else capture.Chord.parse(f),
@@ -708,4 +711,10 @@ test "PeerScreen and PeerPointerGain: parsed, bounded, off by default" {
     try testing.expect(normalize(.PeerScreen, "1920") == null);
     try testing.expect(normalize(.PeerScreen, "70000x1080") == null);
     try testing.expectEqual(@as(u32, 0), parse("[ugreen-link]\nPeerScreen=off\n").config.peer_w);
+}
+
+test "ClipboardBackend is stored" {
+    try testing.expectEqual(.auto, parse("").config.clipboard_backend);
+    try testing.expectEqual(.none, parse("[ugreen-link]\nClipboardBackend=none\n").config.clipboard_backend);
+    try testing.expectEqual(.wayland, parse("[ugreen-link]\nClipboardBackend=Wayland\n").config.clipboard_backend);
 }
