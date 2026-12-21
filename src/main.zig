@@ -819,14 +819,49 @@ fn perform(dev: *transport.Device, action: Action, out: *std.Io.Writer) (transpo
         .hid => |req| {
             var rb: [32]protocol.HidReport = undefined;
             const reports = req.reports(&rb) catch unreachable; // checked before the open
+            var held = protocol.HidHeld{};
             for (reports, 0..) |r, i| {
                 if (i > 0) std.Thread.sleep(ugreen.session.hid_gap_ms * std.time.ns_per_ms);
-                try t.sendHidReport(r);
+                t.sendHidReport(r) catch |e| {
+                    // A press must always be followed by its release: count the failed report
+                    // as possibly delivered, release what may be held, then report the error.
+                    if (!ugreen.session.isRefusal(e)) {
+                        var maybe = held;
+                        maybe.noteSent(r);
+                        held.key = held.key or maybe.key;
+                        held.button = held.button or maybe.button;
+                    }
+                    try releaseHeld(t, held, out, e);
+                    return e;
+                };
+                held.noteSent(r);
                 try out.print("IssueHidCmd report {x}: ok (CSW passed)\n", .{&r});
                 try printCdb(out, .{ .hid_report = r });
             }
             try out.writeAll("  The report appears on the OTHER PC's bridge HID interface (if the firmware forwards it).\n");
         },
+    }
+}
+
+/// Best effort after a failed `debug hid` report: send the releases for what may be held,
+/// each tried twice (the transport has run BOT recovery after the error).
+fn releaseHeld(t: anytype, held: protocol.HidHeld, out: *std.Io.Writer, cause: anyerror) error{WriteFailed}!void {
+    var rb: [2]protocol.HidReport = undefined;
+    const gone = cause == error.DeviceLost or cause == error.Poisoned;
+    for (held.releases(&rb)) |r| {
+        var ok = false;
+        for (0..2) |_| {
+            if (gone) break;
+            std.Thread.sleep(ugreen.session.hid_gap_ms * std.time.ns_per_ms);
+            t.sendHidReport(r) catch |e| switch (e) {
+                error.DeviceLost, error.Poisoned => break,
+                else => continue,
+            };
+            ok = true;
+            break;
+        }
+        try out.print("IssueHidCmd release {x}: {s}\n", .{ &r, if (ok) "sent after the error" else "FAILED (a key or button may stay held on the other PC)" });
+        if (!ok) try out.print("  to release it: ugreen-link debug hid {s}\n", .{if (r[0] == protocol.hid_report_id_keyboard) "key 0" else "mouse 0 0"});
     }
 }
 
@@ -1630,4 +1665,51 @@ test "debug hid with a daemon running: the request goes through the socket, the 
     try std.testing.expect(std.mem.indexOf(u8, cli_state.out[0..cli_state.out_len], "\"reports\":[\"0100006400000000\"]") != null);
     try std.testing.expectEqual(@as(usize, 1), bridge.sides[0].n_hid);
     d.shutdown();
+}
+
+test "hid G1, direct mode: a report that fails mid-sequence is followed by the release before the device closes" {
+    var fe: FakeEnv = undefined;
+    fe.f = .{};
+    const B = ugreen.bot;
+    var c1 = B.encodeCsw(.{ .tag = 1, .residue = 0, .status = .passed });
+    var c2 = B.encodeCsw(.{ .tag = 2, .residue = 0, .status = .failed });
+    var c3 = B.encodeCsw(.{ .tag = 3, .residue = 0, .status = .passed });
+    var replies = [_]ugreen.usbfs.FakeSys.UrbReply{
+        .{}, .{}, .{ .data = &c1 }, // move 1 with button 1: ok
+        .{}, .{}, .{ .data = &c2 }, // move 2: CSW status 1
+        .{}, .{}, .{ .data = &c3 }, // release 01 00..
+    };
+    fe.f.replies = &replies;
+    var env = fe.env();
+    env.socket = "/nonexistent/ugreen-link.sock";
+    var ob: [4096]u8 = undefined;
+    var eb: [4096]u8 = undefined;
+    var o = std.Io.Writer.fixed(&ob);
+    var e = std.Io.Writer.fixed(&eb);
+    try std.testing.expectEqual(ExitCode.failed, try run(&.{ "debug", "hid", "mouse", "300", "0", "--buttons", "1" }, &o, &e, env));
+    try std.testing.expectEqualSlices(u8, &.{ 1, 1, 0, 127, 0, 0, 0, 0 }, nthSubmit(&fe.f, 1).data[0..8]);
+    try std.testing.expectEqualSlices(u8, &.{ 1, 0, 0, 0, 0, 0, 0, 0 }, nthSubmit(&fe.f, 7).data[0..8]);
+    try std.testing.expect(std.mem.indexOf(u8, o.buffered(), "release 0100000000000000: sent after the error") != null);
+    try expectReattached(&fe.f);
+}
+
+test "hid G1, direct mode: device lost after the press: no send on the dead device, the way to release is printed" {
+    var fe: FakeEnv = undefined;
+    fe.f = .{};
+    var c1 = ugreen.bot.encodeCsw(.{ .tag = 1, .residue = 0, .status = .passed });
+    var replies = [_]ugreen.usbfs.FakeSys.UrbReply{
+        .{}, .{}, .{ .data = &c1 }, // press: ok
+        .{ .status = -@as(i32, @intFromEnum(linux.E.NODEV)) }, // release CBW: device gone
+    };
+    fe.f.replies = &replies;
+    var env = fe.env();
+    env.socket = "/nonexistent/ugreen-link.sock";
+    var ob: [4096]u8 = undefined;
+    var eb: [4096]u8 = undefined;
+    var o = std.Io.Writer.fixed(&ob);
+    var e = std.Io.Writer.fixed(&eb);
+    try std.testing.expectEqual(ExitCode.no_device, try run(&.{ "debug", "hid", "key", "4" }, &o, &e, env));
+    try std.testing.expect(std.mem.indexOf(u8, o.buffered(), "release 0200000000000000: FAILED") != null);
+    try std.testing.expect(std.mem.indexOf(u8, o.buffered(), "to release it: ugreen-link debug hid key 0") != null);
+    try std.testing.expectEqual(@as(usize, 4), fe.f.count(.submit)); // nothing after the lost CBW
 }

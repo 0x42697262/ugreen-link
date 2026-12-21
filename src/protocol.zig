@@ -92,6 +92,45 @@ pub fn keyReport(modifiers: u8, usage: u8) HidReport {
 
 pub const MouseError = error{ ButtonsNotAllowed, TooManyReports };
 
+/// What this PC holds down on the other PC through the bridge, from the reports already sent.
+/// Any abort replaces the rest of a sequence with `releases()`, like the app's release-all path
+/// (`HidCmdProc` @0x17d76..0x17de8: `ReleaseSlaveMouseButton` @0xe590 sends `01 00..`,
+/// `ReleaseOtherSideKey` @0xe5e5 sends `02 00..`).
+pub const HidHeld = struct {
+    key: bool = false,
+    button: bool = false,
+
+    pub const key_release = keyReport(0, 0);
+    pub const button_release = mouseReport(0, 0, 0, 0);
+
+    /// Update after a report reached the device (CSW passed).
+    pub fn noteSent(self: *HidHeld, r: HidReport) void {
+        switch (r[0]) {
+            hid_report_id_keyboard => self.key = r[1] != 0 or r[2] != 0,
+            hid_report_id_mouse => self.button = r[1] != 0,
+            else => {},
+        }
+    }
+
+    pub fn any(self: HidHeld) bool {
+        return self.key or self.button;
+    }
+
+    /// The release reports for what is held (0, 1 or 2 reports).
+    pub fn releases(self: HidHeld, out: *[2]HidReport) []HidReport {
+        var n: usize = 0;
+        if (self.key) {
+            out[n] = key_release;
+            n += 1;
+        }
+        if (self.button) {
+            out[n] = button_release;
+            n += 1;
+        }
+        return out[0..n];
+    }
+};
+
 /// What `debug hid` asks for.
 pub const HidRequest = union(enum) {
     mouse: struct { dx: i32, dy: i32, buttons: u8 = 0, wheel: i8 = 0 },

@@ -199,3 +199,19 @@ commands, never piggybacked, 10 ms apart (the app offers each report for 10 ms, 
 - Without a daemon, the command opens the device like the other `debug` commands.
 - Moves larger than 127 are split into steps. A held button is released with a final
   `01 00 00…`. A key is pressed, then released with `02 00 00…`.
+
+### A press is always followed by its release
+
+The app has an explicit release-all path: `HidCmdProc` @0x17d76..0x17de8 flushes the queue, then
+`ReleaseSlaveMouseButton` @0xe590 sends `01 00..` and `ReleaseOtherSideKey` @0xe5e5 sends
+`02 00..`. ugreen-link tracks what the reports already sent hold down (`protocol.HidHeld`).
+Whenever a sequence is cut short, the rest is replaced by the matching release report(s):
+
+| Path | What happens |
+|---|---|
+| `stop`, SIGTERM/SIGINT/SIGHUP (daemon) | `beginStop` cuts the queue to the releases; the stop completes only after they are out (or after the daemon's 5 s stop limit). Nothing pressed yet: nothing is sent. |
+| Send error (daemon) | The failed report counts as possibly delivered (a press may have reached the other PC before the error), so its release is sent. A failed release is retried once after BOT recovery, then given up (`hid_held` stays set). A gate refusal never reached the wire and counts as nothing. |
+| Device lost (daemon) | `hid_held` survives the reopen. After the bridge re-enumerates and passes the INQUIRY check, the releases are the first type-2 commands sent. |
+| Client disconnects mid-request | The request keeps running; its releases go out. A request and EOF that arrive together are still executed. |
+| Send error (direct `debug hid`) | Before the device closes, the releases are sent best effort, each tried twice. Signals are blocked during the sequence, so Ctrl-C cannot interrupt it. |
+| Device lost (direct) | No send on the dead device. The command prints `ugreen-link debug hid key 0` / `mouse 0 0` as the way to release. |

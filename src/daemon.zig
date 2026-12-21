@@ -517,6 +517,7 @@ pub fn Daemon(comptime Provider: type) type {
         }
 
         fn readClient(self: *Self, slot: *?*Client, cl: *Client) void {
+            var eof = false;
             while (true) {
                 if (cl.in_len == cl.in.len) {
                     self.dropClient(slot, cl);
@@ -525,23 +526,25 @@ pub fn Daemon(comptime Provider: type) type {
                 const n = posix.read(cl.fd, cl.in[cl.in_len..]) catch |e| switch (e) {
                     error.WouldBlock => break,
                     else => {
-                        self.dropClient(slot, cl);
-                        return;
+                        eof = true;
+                        break;
                     },
                 };
                 if (n == 0) {
-                    // Client closed its side; keep it only while a request is pending? No: drop.
-                    self.dropClient(slot, cl);
-                    return;
+                    eof = true;
+                    break;
                 }
                 cl.in_len += n;
             }
+            // Requests that arrived with the EOF still run (a `hid` sequence then completes
+            // even though nobody waits for the reply).
             while (std.mem.indexOfScalar(u8, cl.in[0..cl.in_len], '\n')) |i| {
                 const line = cl.in[0..i];
                 self.handleLine(cl, line);
                 std.mem.copyForwards(u8, &cl.in, cl.in[i + 1 .. cl.in_len]);
                 cl.in_len -= i + 1;
             }
+            if (eof) self.dropClient(slot, cl);
         }
 
         fn flushClient(self: *Self, cl: *Client) void {
@@ -1628,4 +1631,47 @@ test "hid over the socket: mouse and key reports sent as type 2; bad shapes refu
     const w = try r.request(0, "{\"id\":5,\"cmd\":\"hid\",\"args\":{\"kind\":\"mouse\",\"wheel\":200}}", 100, &buf);
     try testing.expect(has(w, "\"code\":\"usage\""));
     try testing.expectEqual(@as(usize, 3), r.bridge.sides[0].n_hid);
+}
+
+test "hid G1: client A presses a key, client B stops the daemon: the release goes out before it exits" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    r.running[1] = false;
+    r.runUntil(1_000);
+    const a = try ipc.connect(r.path(0));
+    defer posix.close(a);
+    const b = try ipc.connect(r.path(0));
+    defer posix.close(b);
+    r.runUntil(r.bridge.now + 2);
+    try ipc.writeAll(a, "{\"id\":1,\"cmd\":\"hid\",\"args\":{\"kind\":\"key\",\"usage\":4}}\n");
+    const s = &r.bridge.sides[0];
+    while (s.n_hid == 0) r.runUntil(r.bridge.now + 1);
+    try ipc.writeAll(b, "{\"id\":2,\"cmd\":\"stop\"}\n");
+    r.runUntil(r.bridge.now + 200);
+    try testing.expect(r.d[0].done);
+    try testing.expectEqual(@as(usize, 2), s.n_hid);
+    try testing.expectEqualSlices(u8, &.{ 2, 0, 0, 0, 0, 0, 0, 0 }, &s.hid_reports[1]);
+    // A got its answer: canceled by the stop, release sent.
+    var buf: [1024]u8 = undefined;
+    var p = [_]posix.pollfd{.{ .fd = a, .events = posix.POLL.IN, .revents = 0 }};
+    try testing.expect((try posix.poll(&p, 0)) > 0);
+    const n = try posix.read(a, &buf);
+    try testing.expect(has(buf[0..n], "\"id\":1,\"ok\":false"));
+    try testing.expect(has(buf[0..n], "Canceled"));
+}
+
+test "hid G1: a client that disconnects mid-sequence does not cut it short" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    r.running[1] = false;
+    r.runUntil(1_000);
+    const a = try ipc.connect(r.path(0));
+    try ipc.writeAll(a, "{\"id\":1,\"cmd\":\"hid\",\"args\":{\"kind\":\"mouse\",\"dx\":300,\"dy\":0,\"buttons\":1}}\n");
+    r.runUntil(r.bridge.now + 2); // request read
+    posix.close(a);
+    r.runUntil(r.bridge.now + 200);
+    const s = &r.bridge.sides[0];
+    try testing.expectEqual(@as(usize, 4), s.n_hid);
+    try testing.expectEqualSlices(u8, &.{ 1, 0, 0, 0, 0, 0, 0, 0 }, &s.hid_reports[3]);
+    try testing.expect(!r.d[0].sess.hid_held.any());
 }

@@ -232,6 +232,14 @@ pub fn Session(comptime Bus: type) type {
         hid_next_at: u64 = 0,
         hid_req: RequestState = .idle,
         hid_err: ?anyerror = null,
+        /// Keys / buttons held on the other PC by reports already sent (survives a device loss:
+        /// the releases go out first after the reopen).
+        hid_held: protocol.HidHeld = .{},
+        /// The queue was replaced by releases (stop, send error, reopen); `hid_abort_err` is
+        /// the request's result once they are out.
+        hid_aborting: bool = false,
+        hid_abort_err: ?anyerror = null,
+        hid_retried: bool = false,
         stopping: bool = false,
         stop_done: bool = false,
 
@@ -350,20 +358,65 @@ pub fn Session(comptime Bus: type) type {
         fn finishHid(self: *Self, e: ?anyerror) void {
             self.hid_req = if (e == null) .sent else .failed;
             self.hid_err = e;
+            self.hid_aborting = false;
+            self.hid_abort_err = null;
+        }
+
+        /// Replace what is left of the HID sequence with the releases for what is held, so a
+        /// press is always followed by its release (stop, send error, device loss). The request
+        /// ends with `why` once they are out.
+        fn abortHid(self: *Self, why: anyerror) void {
+            var rb: [2]protocol.HidReport = undefined;
+            const rel = self.hid_held.releases(&rb);
+            if (rel.len == 0) {
+                if (self.hid_req == .pending) self.finishHid(why);
+                return;
+            }
+            @memcpy(self.hid_queue[0..rel.len], rel);
+            self.hid_len = rel.len;
+            self.hid_pos = 0;
+            self.hid_req = .pending;
+            self.hid_aborting = true;
+            self.hid_abort_err = why;
+            self.hid_retried = false;
+            self.log("hid: sequence cut short ({s}); sending the release report(s)", .{@errorName(why)});
         }
 
         /// IssueHidCmd does not wait for the transmit lock (@0x8e07): HID reports go out
         /// between polls even while a transmit request waits for its grant.
         fn sendHid(self: *Self, now: u64) void {
             if (self.hid_req != .pending or now < self.hid_next_at) return;
-            self.t.?.sendHidReport(self.hid_queue[self.hid_pos]) catch |e| {
+            const r = self.hid_queue[self.hid_pos];
+            self.t.?.sendHidReport(r) catch |e| {
                 self.cmdError("IssueHidCmd", e);
-                self.finishHid(e);
+                // The report may have reached the other PC before the error: count what it
+                // would hold as held (never clear on an error). A gate refusal never reached the wire.
+                if (!isRefusal(e)) {
+                    var maybe = self.hid_held;
+                    maybe.noteSent(r);
+                    self.hid_held.key = self.hid_held.key or maybe.key;
+                    self.hid_held.button = self.hid_held.button or maybe.button;
+                }
+                // Device gone: `hid_held` survives; the releases go out after the reopen.
+                if (self.lost) return;
+                self.hid_next_at = now + hid_gap_ms;
+                if (self.hid_aborting) {
+                    // One retry of a failed release (the transport already ran BOT recovery).
+                    if (!self.hid_retried) {
+                        self.hid_retried = true;
+                        return;
+                    }
+                    self.finishHid(self.hid_abort_err orelse e);
+                    return;
+                }
+                self.abortHid(e);
                 return;
             };
+            self.hid_held.noteSent(r);
             self.hid_pos += 1;
+            self.hid_retried = false;
             self.hid_next_at = now + hid_gap_ms;
-            if (self.hid_pos == self.hid_len) self.finishHid(null);
+            if (self.hid_pos == self.hid_len) self.finishHid(if (self.hid_aborting) self.hid_abort_err else null);
         }
 
         pub fn requestKmKey(self: *Self, key: protocol.KmKey, extended: bool) error{NoDevice}!void {
@@ -389,10 +442,12 @@ pub fn Session(comptime Bus: type) type {
         pub fn beginStop(self: *Self) void {
             if (self.stopping) return;
             self.stopping = true;
+            // A HID sequence in progress ends with its releases before the stop completes.
+            if (self.hid_req == .pending and !self.hid_aborting) self.abortHid(error.Canceled);
             if (self.t == null or !self.connected) {
                 // Nothing to tell the peer; a pending DpConnect attempt is abandoned.
                 self.tx = null;
-                self.stop_done = true;
+                if (self.t == null or self.hid_req != .pending) self.stop_done = true;
                 return;
             }
             self.answer_disconnect = true;
@@ -516,6 +571,8 @@ pub fn Session(comptime Bus: type) type {
                 self.next_poll = now;
                 self.alive_time = now;
                 self.reinit_switch_at = now + self.timing.reinit_switch_delay;
+                // A press that went out before the device was lost: release it first.
+                if (self.hid_held.any() and !(self.hid_req == .pending and self.hid_aborting)) self.abortHid(error.DeviceLost);
             }
         }
 
@@ -554,7 +611,7 @@ pub fn Session(comptime Bus: type) type {
                 return;
             }
             if (self.stopping) {
-                self.stop_done = true;
+                if (self.hid_req != .pending) self.stop_done = true;
                 return;
             }
             if (self.answer_connect) {

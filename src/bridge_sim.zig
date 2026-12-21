@@ -85,6 +85,10 @@ pub const Side = struct {
     n_hid: usize = 0,
     /// The next bulk transfer on this side fails with this error (fault injection).
     fail_next: ?usbfs.Error = null,
+    /// The next `fail_hid` type-2 (HID) commands on this side fail at their CBW with
+    /// `fail_hid_err`.
+    fail_hid: usize = 0,
+    fail_hid_err: usbfs.Error = error.Timeout,
 
     fn record(self: *Side, c: Cmd) void {
         if (self.n_log < self.log.len) {
@@ -286,6 +290,10 @@ pub const SimBus = struct {
             .cbw => {
                 if (in) @panic("bridge sim: IN while waiting for a CBW");
                 const d = bot.decodeCbw(buf) catch @panic("bridge sim: bad CBW");
+                if (d.cb[0] == 0xF2 and d.cb[2] == 2 and s.fail_hid > 0) {
+                    s.fail_hid -= 1;
+                    return s.fail_hid_err;
+                }
                 s.tag = d.tag;
                 s.cb = d.cb;
                 s.cb_len = d.cb_len;
@@ -962,4 +970,124 @@ test "debug hid: reports go out as type 2, in order, 10 ms apart, linked or not,
     try testing.expectEqual(session.RequestState.failed, h.sess(0).hid_req);
     try testing.expectEqual(@as(?anyerror, error.PayloadNotAllowed), h.sess(0).hid_err);
     try testing.expectEqual(@as(usize, 5), s.n_hid);
+}
+
+fn lastHid(s: *const Side) [8]u8 {
+    return s.hid_reports[s.n_hid - 1];
+}
+
+test "hid G1: a stop right after the press still sends the release before the stop completes" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    h.hosts[1].running = false; // ForceConnected
+    h.runUntil(1_000);
+    try h.sess(0).requestHid(&.{ protocol.keyReport(0, 0x04), protocol.keyReport(0, 0) });
+    const s = h.side(0);
+    while (s.n_hid == 0) h.runUntil(h.bridge.now + 1);
+    h.sess(0).beginStop();
+    // Not done before the release is out, step by step.
+    while (s.n_hid < 2) {
+        try testing.expect(!h.sess(0).stop_done);
+        _ = h.sess(0).step(h.bridge.now);
+        if (s.n_hid < 2) try testing.expect(!h.sess(0).stop_done);
+        h.bridge.setTime(h.bridge.now + 1);
+    }
+    h.runUntil(h.bridge.now + 50);
+    try testing.expect(h.sess(0).stop_done);
+    try testing.expectEqual(@as(usize, 2), s.n_hid);
+    try testing.expectEqualSlices(u8, &.{ 2, 0, 0, 0, 0, 0, 0, 0 }, &lastHid(s));
+    try testing.expectEqual(@as(?anyerror, error.Canceled), h.sess(0).hid_err);
+    // A stop before anything went out sends nothing at all.
+    const h2 = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h2.destroy();
+    h2.hosts[1].running = false;
+    h2.runUntil(1_000);
+    try h2.sess(0).requestHid(&.{ protocol.keyReport(0, 0x04), protocol.keyReport(0, 0) });
+    h2.sess(0).beginStop();
+    try testing.expect(h2.sess(0).stop_done);
+    h2.runUntil(1_100);
+    try testing.expectEqual(@as(usize, 0), h2.side(0).n_hid);
+}
+
+test "hid G1: a send error after a press with a button held sends the button release; a failed release is retried once" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    h.hosts[1].running = false;
+    h.runUntil(1_000);
+    var buf: [8]protocol.HidReport = undefined;
+    try h.sess(0).requestHid(try protocol.mouseMove(300, 0, 1, 0, &buf)); // 3 moves with button 1, then 01 00..
+    const s = h.side(0);
+    while (s.n_hid == 0) h.runUntil(h.bridge.now + 1);
+    s.fail_hid = 1; // the second move report fails
+    h.runUntil(h.bridge.now + 100);
+    try testing.expectEqual(session.RequestState.failed, h.sess(0).hid_req);
+    try testing.expectEqual(@as(?anyerror, error.Timeout), h.sess(0).hid_err);
+    try testing.expectEqual(@as(usize, 2), s.n_hid);
+    try testing.expectEqualSlices(u8, &.{ 1, 0, 0, 0, 0, 0, 0, 0 }, &lastHid(s));
+    try testing.expect(!h.sess(0).hid_held.any());
+    // Key press, then the release fails twice (in the sequence, then as the abort's release):
+    // the one retry sends it.
+    try h.sess(0).requestHid(&.{ protocol.keyReport(0x02, 0x04), protocol.keyReport(0, 0) });
+    while (s.n_hid == 2) h.runUntil(h.bridge.now + 1);
+    s.fail_hid = 2;
+    h.runUntil(h.bridge.now + 100);
+    try testing.expectEqual(@as(usize, 4), s.n_hid);
+    try testing.expectEqualSlices(u8, &.{ 2, 0, 0, 0, 0, 0, 0, 0 }, &lastHid(s));
+    try testing.expect(!h.sess(0).hid_held.any());
+}
+
+test "hid G1: device lost after the press: the release goes out first after the reopen" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    h.hosts[1].running = false;
+    h.runUntil(1_000);
+    try h.sess(0).requestHid(&.{ protocol.keyReport(0, 0x04), protocol.keyReport(0, 0) });
+    const s = h.side(0);
+    while (s.n_hid == 0) h.runUntil(h.bridge.now + 1);
+    h.bridge.reenumerate();
+    h.runUntil(h.bridge.now + 100);
+    try testing.expect(!h.sess(0).hasDevice());
+    try testing.expectEqual(@as(?anyerror, error.DeviceLost), h.sess(0).hid_err);
+    try testing.expect(h.sess(0).hid_held.key);
+    h.runUntil(h.bridge.now + 3_000);
+    try testing.expect(h.sess(0).hasDevice());
+    try testing.expectEqual(@as(usize, 2), s.n_hid);
+    try testing.expectEqualSlices(u8, &.{ 2, 0, 0, 0, 0, 0, 0, 0 }, &lastHid(s));
+    try testing.expect(!h.sess(0).hid_held.any());
+    // It was the first type-2 command on the new device.
+    var first_hid: ?Cmd = null;
+    for (s.commands()) |c| if (c.op == 2 and c.t > 1_100) {
+        first_hid = c;
+        break;
+    };
+    try testing.expectEqual(@as(u8, 2), first_hid.?.detail);
+}
+
+test "hid G1: the press itself fails: it may have reached the other PC, so the release still goes out" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    h.hosts[1].running = false;
+    h.runUntil(1_000);
+    const s = h.side(0);
+    s.fail_hid = 1;
+    try h.sess(0).requestHid(&.{ protocol.keyReport(0, 0x04), protocol.keyReport(0, 0) });
+    h.runUntil(h.bridge.now + 100);
+    try testing.expectEqual(@as(usize, 1), s.n_hid);
+    try testing.expectEqualSlices(u8, &.{ 2, 0, 0, 0, 0, 0, 0, 0 }, &lastHid(s));
+    try testing.expectEqual(session.RequestState.failed, h.sess(0).hid_req);
+}
+
+test "hid G1: a release that keeps failing is given up after one retry and stays marked as held" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    h.hosts[1].running = false;
+    h.runUntil(1_000);
+    const s = h.side(0);
+    try h.sess(0).requestHid(&.{ protocol.keyReport(0, 0x04), protocol.keyReport(0, 0) });
+    while (s.n_hid == 0) h.runUntil(h.bridge.now + 1);
+    s.fail_hid = 3;
+    h.runUntil(h.bridge.now + 100);
+    try testing.expectEqual(@as(usize, 1), s.n_hid);
+    try testing.expectEqual(session.RequestState.failed, h.sess(0).hid_req);
+    try testing.expect(h.sess(0).hid_held.key); // shown as held; a later reopen or request clears it
 }
