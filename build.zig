@@ -64,5 +64,10 @@ fn lintFiles(b: *std.Build) *std.Build.Step.Options {
     }.lt);
     const opts = b.addOptions();
     opts.addOption([]const []const u8, "src_files", names.items);
+    // The shipped udev rules, so a test can pin what they grant.
+    inline for (.{ .{ "udev_rule", "packaging/udev/70-ugreen-link.rules" }, .{ "udev_group_rule", "packaging/udev/71-ugreen-link-group.rules" } }) |r| {
+        const text = std.fs.cwd().readFileAlloc(b.allocator, b.pathFromRoot(r[1]), 64 * 1024) catch @panic("cannot read " ++ r[1]);
+        opts.addOption([]const u8, r[0], text);
+    }
     return opts;
 }

@@ -40,6 +40,8 @@
           postInstall = ''
             install -Dm444 packaging/udev/70-ugreen-link.rules \
               $out/lib/udev/rules.d/70-ugreen-link.rules
+            install -Dm444 packaging/udev/71-ugreen-link-group.rules \
+              $out/share/ugreen-link/udev/71-ugreen-link-group.rules
             install -Dm755 packaging/hwtest/phase2-hwtest.sh $out/share/ugreen-link/phase2-hwtest.sh
           '';
           meta = {

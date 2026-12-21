@@ -2,7 +2,8 @@
 # Phase 2 hardware test, one command per laptop:
 #
 #   ./phase2-hwtest.sh                  # run on each laptop (NixOS and CachyOS)
-#   ./phase2-hwtest.sh --install-udev   # CachyOS, first time: installs the udev rule (sudo)
+#   ./phase2-hwtest.sh --install-udev   # CachyOS, first time: installs the uaccess udev rule (sudo);
+#                                       # it replaces an older copy that named GROUP="ugreen-link"
 #
 # What it does:
 #   1. checks that this user can open 05e3:0627 (debug find, no device I/O)

@@ -3,11 +3,13 @@
 #
 # TAG+="uaccess" gives the user of the active local session an ACL on the device node
 # (systemd-logind; applied by 73-seat-late.rules, so this file must sort before 73).
-# MODE/GROUP is the fallback for sessions without logind: members of group "ugreen-link"
-# get read/write. If that group does not exist udev ignores GROUP and uaccess still applies.
+#
+# Deliberately no GROUP=/MODE= here: when the named group does not exist, systemd-udevd logs
+# "Failed to resolve group ..." and drops the whole line, uaccess included (seen on CachyOS).
+# For SSH-only or headless use there is an optional second rule, 71-ugreen-link-group.rules,
+# to install after creating the group (docs/udev.md).
 #
 # The bridge re-enumerates with a new address after every hardware switch; the rule matches
 # by vendor/product ID, so it applies to every new node.
-# See docs/udev.md for install steps (NixOS and CachyOS/Arch).
 
-SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="05e3", ATTR{idProduct}=="0627", TAG+="uaccess", MODE="0660", GROUP="ugreen-link"
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="05e3", ATTR{idProduct}=="0627", TAG+="uaccess"

@@ -245,3 +245,27 @@ test "descriptor parsing: no bulk pair in alt 0 is an error even if alt 1 has on
     blob[18 + 9 + 9 + 7 + 7 + 3] = 0x03;
     try testing.expectError(error.MissingBulkEndpoints, parseStorageEndpoints(&blob, vendor_id, product_id, 1, storage_interface));
 }
+
+/// The one non-comment line of a rules file.
+fn ruleLine(text: []const u8) []const u8 {
+    var found: []const u8 = "";
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |l| {
+        const t = std.mem.trim(u8, l, " \t\r");
+        if (t.len == 0 or t[0] == '#') continue;
+        found = t;
+    }
+    return found;
+}
+
+test "udev: the default rule grants uaccess only; the group rule is a separate optional file" {
+    const o = @import("lint_files");
+    const match = "SUBSYSTEM==\"usb\", ENV{DEVTYPE}==\"usb_device\", ATTR{idVendor}==\"05e3\", ATTR{idProduct}==\"0627\", ";
+    const def = ruleLine(o.udev_rule);
+    try testing.expectEqualStrings(match ++ "TAG+=\"uaccess\"", def);
+    // A GROUP= naming a missing group makes systemd-udevd drop the whole line, uaccess with it.
+    try testing.expect(std.mem.indexOf(u8, def, "GROUP=") == null);
+    try testing.expect(std.mem.indexOf(u8, def, "MODE=") == null);
+    const grp = ruleLine(o.udev_group_rule);
+    try testing.expectEqualStrings(match ++ "MODE=\"0660\", GROUP=\"ugreen-link\"", grp);
+}

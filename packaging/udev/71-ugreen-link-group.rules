@@ -1,0 +1,9 @@
+# ugreen-link, OPTIONAL: group access to the UGREEN CM691 host bridge (05e3:0627) for sessions
+# without logind/uaccess (SSH, a system service). Install it only after the group exists:
+#
+#   sudo groupadd -r ugreen-link && sudo usermod -aG ugreen-link "$USER"   # then log in again
+#
+# Without the group, systemd-udevd drops this line ("Failed to resolve group"); it is kept in its
+# own file so that never affects the uaccess rule in 70-ugreen-link.rules.
+
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="05e3", ATTR{idProduct}=="0627", MODE="0660", GROUP="ugreen-link"
