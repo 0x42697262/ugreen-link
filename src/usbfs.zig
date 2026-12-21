@@ -746,3 +746,12 @@ test "mass storage reset setup packet is 21 FF 0000 0000 0000" {
     try testing.expectEqual(FakeSys.Kind.control, f.events[0].kind);
     try testing.expectEqualSlices(u8, &.{ 0x21, 0xFF, 0, 0, 0, 0, 0, 0 }, &f.events[0].setup);
 }
+
+test "bulk timeout: a URB that stalled right before the discard is a stall, not a timeout" {
+    var f = FakeSys{ .replies = &.{.{ .when = .never, .discard_status = neg(.PIPE) }} };
+    var s: Sys = undefined;
+    var p = fakePort(&f, &s);
+    var buf: [13]u8 = undefined;
+    const r = try p.bulk(0x81, &buf, 3);
+    try testing.expect(r.stalled);
+}

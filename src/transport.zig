@@ -376,6 +376,12 @@ const testing = std.testing;
 
 /// Scripted bus for tests (also used by tests/golden_test.zig).
 pub const FakeBus = struct {
+    pub const reset_mark: u16 = 0xFFFF;
+
+    pub fn recoveryLog(self: *const FakeBus) []const u16 {
+        return self.recovery[0..self.n_recovery];
+    }
+
     pub fn outPayload(self: *const FakeBus, i: usize) []const u8 {
         return self.out_payloads[i][0..self.out_lens[i]];
     }
@@ -413,6 +419,12 @@ pub const FakeBus = struct {
     n_out: usize = 0,
     halts: [8]u8 = undefined,
     n_halt: usize = 0,
+    /// Resets and clear-halts in the order they happened: `reset_mark` or the endpoint.
+    recovery: [16]u16 = undefined,
+    n_recovery: usize = 0,
+    /// Buffer length of every data-in transfer (not the CSW reads).
+    in_lens: [8]usize = undefined,
+    n_in: usize = 0,
     resets: usize = 0,
     /// The next clearHalt fails with this error.
     clear_halt_err: ?usbfs.Error = null,
@@ -443,6 +455,8 @@ pub const FakeBus = struct {
             },
             .in => |i| {
                 if (ep & 0x80 == 0) @panic("fake bus: expected IN");
+                self.in_lens[self.n_in] = buf.len;
+                self.n_in += 1;
                 const n = @min(buf.len, i.data.len);
                 @memcpy(buf[0..n], i.data[0..n]);
                 return .{ .actual = n, .stalled = i.stall };
@@ -465,9 +479,13 @@ pub const FakeBus = struct {
         }
         self.halts[self.n_halt] = ep;
         self.n_halt += 1;
+        self.recovery[self.n_recovery] = ep;
+        self.n_recovery += 1;
     }
     pub fn massStorageReset(self: *FakeBus) usbfs.Error!void {
         self.resets += 1;
+        self.recovery[self.n_recovery] = reset_mark;
+        self.n_recovery += 1;
     }
 };
 
@@ -817,4 +835,31 @@ test "extended KM keys are refused by the transport unless the policy opts in" {
     u.policy = .{ .extended_km_keys = true };
     try u.setKmKey(.F1);
     try testing.expectEqualSlices(u8, &.{ 0, 0, 0x3A }, u.bus.out_payloads[0][0..3]);
+}
+
+const R = FakeBus.reset_mark;
+
+test "Reset Recovery order: Mass Storage Reset, then clear-halt bulk-in, then bulk-out (BOT 5.3.4)" {
+    var t = fake(&.{ .{ .out = .{} }, .{ .csw = .{ .status = .phase_error } } });
+    try testing.expectError(error.PhaseError, t.switchUfp(.init));
+    try testing.expectEqualSlices(u16, &.{ R, 0x81, 0x02 }, t.bus.recoveryLog());
+    // CSW stalled twice: two clear-halts on bulk-in first, then the recovery sequence.
+    var u = fake(&.{ .{ .out = .{} }, .{ .csw = .{ .stall = true } }, .{ .csw = .{ .stall = true } } });
+    try testing.expectError(error.InvalidCsw, u.flushCmdReq());
+    try testing.expectEqualSlices(u16, &.{ 0x81, 0x81, R, 0x81, 0x02 }, u.bus.recoveryLog());
+}
+
+test "short CBW write (no stall): Reset Recovery, no data or status phase" {
+    var t = fake(&.{.{ .out = .{ .short = true } }});
+    try testing.expectError(error.CbwFailed, t.flushCmdReq());
+    try testing.expectEqualSlices(u16, &.{ R, 0x81, 0x02 }, t.bus.recoveryLog());
+    try testing.expectEqual(@as(usize, 1), t.bus.pos);
+}
+
+test "data-in transfer is cut to dCBWDataTransferLength even with a bigger buffer" {
+    var t = fake(&.{ .{ .out = .{} }, .{ .in = .{ .data = &([_]u8{0x10} ** 72) } }, .{ .csw = .{} } });
+    var big: [72]u8 = undefined;
+    const c = try t.execute(.get_state, .{ .in = &big });
+    try testing.expectEqual(@as(usize, 1), t.bus.in_lens[0]);
+    try testing.expectEqual(@as(usize, 1), c.actual_in);
 }
