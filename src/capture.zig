@@ -52,8 +52,10 @@ pub const Reason = enum {
     io_error,
     no_barrier,
     escaped,
+    /// The return hotkey (`ReturnHotkey`, default RSHIFT+RALT).
     hotkey,
-    extra_hotkey,
+    /// The app's LSHIFT+LALT (`AppReturnHotkey=1`).
+    app_hotkey,
     compositor,
     link_lost,
     no_device,
@@ -118,7 +120,12 @@ pub const Chord = struct {
 
 /// The app's fixed return hotkey: Left Shift + Left Option, here Left Shift + Left Alt
 /// (hotkey index 0 of the table @0x10d0c).
+/// Opt-in only (`AppReturnHotkey=1`): Left Shift is the switch firmware's default KM hotkey
+/// (KmKey L_SHIFT), so it takes no part by default.
 pub const app_hotkey = Chord{ .codes = .{ 42, 56, 0, 0 }, .len = 2 };
+
+/// The default return hotkey: Right Shift + Right Alt (user decision; no left-hand modifier).
+pub const default_hotkey = Chord{ .codes = .{ 54, 100, 0, 0 }, .len = 2 };
 
 pub const Config = struct {
     /// Where the cursor leaves this PC (from BoundaryMode).
@@ -127,7 +134,11 @@ pub const Config = struct {
     edge_resistance: f64 = 40,
     /// Cross into a peer that is not linked (ForceConnected), `MouseCrossingUnlinked`.
     unlinked: bool = false,
-    extra_hotkey: ?Chord = null,
+    /// The return chord (`ReturnHotkey`); null = none (then only the compositor's escape, the
+    /// app hotkey if enabled, or `mouse disable` bring input back).
+    hotkey: ?Chord = default_hotkey,
+    /// Also accept the app's LSHIFT+LALT (`AppReturnHotkey`).
+    app_hotkey: bool = false,
     /// Return after this long without input while forwarding (0 = never).
     idle_release_ms: u64 = 0,
     /// No new crossing for this long after a crossing attempt (@0xff17: 1 s).
@@ -488,8 +499,8 @@ pub const Capture = struct {
                     .key => |k| {
                         if (k.pressed) {
                             self.noteDown(k.code);
-                            if (self.chordDone(app_hotkey, k.code)) return self.returnHome(.hotkey);
-                            if (self.cfg.extra_hotkey) |c| if (self.chordDone(c, k.code)) return self.returnHome(.extra_hotkey);
+                            if (self.cfg.hotkey) |c| if (self.chordDone(c, k.code)) return self.returnHome(.hotkey);
+                            if (self.cfg.app_hotkey and self.chordDone(app_hotkey, k.code)) return self.returnHome(.app_hotkey);
                         } else self.noteUp(k.code);
                         self.out.keyEvent(k.code, k.pressed);
                     },
@@ -714,7 +725,7 @@ pub const Capture = struct {
 
 fn reasonError(r: Reason) anyerror {
     return switch (r) {
-        .hotkey, .extra_hotkey => error.ReturnHotkey,
+        .hotkey, .app_hotkey => error.ReturnHotkey,
         .compositor, .escaped => error.CompositorReleased,
         .link_lost => error.LinkLost,
         .no_device, .device_lost => error.DeviceLost,
@@ -979,8 +990,8 @@ test "capture: an activation inside the cooldown or the quiet time is released a
     try r.arm(.{});
     try r.crossRight(10, 1);
     // Return with the hotkey, then hit the edge again 100 ms later.
-    r.cap.onEvent(20, .{ .key = .{ .code = 42, .pressed = true } });
-    r.cap.onEvent(21, .{ .key = .{ .code = 56, .pressed = true } });
+    r.cap.onEvent(20, .{ .key = .{ .code = 54, .pressed = true } });
+    r.cap.onEvent(21, .{ .key = .{ .code = 100, .pressed = true } });
     try testing.expectEqual(State.armed, r.cap.state);
     r.cap.onEvent(120, .{ .activated = .{ .activation_id = 2, .cursor = null, .barrier_id = 1 } });
     try testing.expectEqual(State.armed, r.cap.state);
@@ -990,7 +1001,7 @@ test "capture: an activation inside the cooldown or the quiet time is released a
     try r.crossRight(1100, 3);
 }
 
-test "capture: the app's hotkey LShift+LAlt returns; nothing of it reaches the peer" {
+test "capture: the default hotkey RShift+RAlt returns; nothing of it reaches the peer" {
     var r = Rig{};
     try r.arm(.{});
     try r.crossRight(1, 1);
@@ -998,8 +1009,8 @@ test "capture: the app's hotkey LShift+LAlt returns; nothing of it reaches the p
     r.cap.onEvent(3, .{ .key = .{ .code = 30, .pressed = false } });
     r.fs.drain();
     try testing.expectEqual(@as(usize, 3), r.fs.n_sent); // the push motion, A down, A up
-    r.cap.onEvent(4, .{ .key = .{ .code = 42, .pressed = true } });
-    r.cap.onEvent(5, .{ .key = .{ .code = 56, .pressed = true } });
+    r.cap.onEvent(4, .{ .key = .{ .code = 54, .pressed = true } });
+    r.cap.onEvent(5, .{ .key = .{ .code = 100, .pressed = true } });
     try testing.expectEqual(State.armed, r.cap.state);
     try testing.expectEqual(Reason.hotkey, r.cap.last_return);
     try testing.expectEqual(@as(usize, 1), r.fs.detaches);
@@ -1010,34 +1021,63 @@ test "capture: the app's hotkey LShift+LAlt returns; nothing of it reaches the p
     try testing.expectEqual(@as(f64, 500), rel.cursor.?.y);
     // Either order of the chord.
     try r.crossRight(2000, 2);
-    r.cap.onEvent(2001, .{ .key = .{ .code = 56, .pressed = true } });
-    r.cap.onEvent(2002, .{ .key = .{ .code = 42, .pressed = true } });
+    r.cap.onEvent(2001, .{ .key = .{ .code = 100, .pressed = true } });
+    r.cap.onEvent(2002, .{ .key = .{ .code = 54, .pressed = true } });
     try testing.expectEqual(State.armed, r.cap.state);
+}
+
+test "capture: LShift+LAlt is the app's hotkey only with AppReturnHotkey; by default it is forwarded" {
+    var r = Rig{};
+    try r.arm(.{});
+    try r.crossRight(1, 1);
+    r.fs.drain();
+    const before = r.fs.n_sent;
+    r.cap.onEvent(2, .{ .key = .{ .code = 42, .pressed = true } });
+    r.cap.onEvent(3, .{ .key = .{ .code = 56, .pressed = true } });
+    r.cap.onEvent(4, .{ .key = .{ .code = 30, .pressed = true } });
+    try testing.expectEqual(State.forwarding, r.cap.state);
+    r.fs.drain();
+    // Shift+Alt+A reached the peer.
+    try testing.expectEqualSlices(protocol.HidReport, &.{protocol.keyReport(0x06, 0x04)}, r.fs.sent[before..r.fs.n_sent]);
+    var a = Rig{};
+    try a.arm(.{ .app_hotkey = true });
+    try a.crossRight(1, 1);
+    a.cap.onEvent(2, .{ .key = .{ .code = 42, .pressed = true } });
+    a.cap.onEvent(3, .{ .key = .{ .code = 56, .pressed = true } });
+    try testing.expectEqual(State.armed, a.cap.state);
+    try testing.expectEqual(Reason.app_hotkey, a.cap.last_return);
+    // No return hotkey at all: RShift+RAlt is forwarded too.
+    var n = Rig{};
+    try n.arm(.{ .hotkey = null });
+    try n.crossRight(1, 1);
+    n.cap.onEvent(2, .{ .key = .{ .code = 54, .pressed = true } });
+    n.cap.onEvent(3, .{ .key = .{ .code = 100, .pressed = true } });
+    try testing.expectEqual(State.forwarding, n.cap.state);
 }
 
 test "capture: a chord key pressed before the crossing does not count" {
     var r = Rig{};
     try r.arm(.{});
     try r.crossRight(1, 1);
-    // LShift was held before the activation: its press was never seen; LAlt alone returns not.
-    r.cap.onEvent(2, .{ .key = .{ .code = 56, .pressed = true } });
+    // RShift was held before the activation: its press was never seen; RAlt alone returns not.
+    r.cap.onEvent(2, .{ .key = .{ .code = 100, .pressed = true } });
     try testing.expectEqual(State.forwarding, r.cap.state);
     // Released and pressed again: counts only once both are down in this activation.
-    r.cap.onEvent(3, .{ .key = .{ .code = 56, .pressed = false } });
-    r.cap.onEvent(4, .{ .key = .{ .code = 42, .pressed = true } });
+    r.cap.onEvent(3, .{ .key = .{ .code = 100, .pressed = false } });
+    r.cap.onEvent(4, .{ .key = .{ .code = 54, .pressed = true } });
     try testing.expectEqual(State.forwarding, r.cap.state);
-    r.cap.onEvent(5, .{ .key = .{ .code = 56, .pressed = true } });
+    r.cap.onEvent(5, .{ .key = .{ .code = 100, .pressed = true } });
     try testing.expectEqual(State.armed, r.cap.state);
 }
 
-test "capture: an extra hotkey from the config" {
+test "capture: another return hotkey from the config replaces the default" {
     var r = Rig{};
-    try r.arm(.{ .extra_hotkey = Chord.parse("RCtrl+RShift").? });
+    try r.arm(.{ .hotkey = Chord.parse("RCtrl+RShift").? });
     try r.crossRight(1, 1);
     r.cap.onEvent(2, .{ .key = .{ .code = 97, .pressed = true } });
     r.cap.onEvent(3, .{ .key = .{ .code = 54, .pressed = true } });
     try testing.expectEqual(State.armed, r.cap.state);
-    try testing.expectEqual(Reason.extra_hotkey, r.cap.last_return);
+    try testing.expectEqual(Reason.hotkey, r.cap.last_return);
 }
 
 test "capture: Chord.parse" {

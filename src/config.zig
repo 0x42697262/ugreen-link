@@ -29,8 +29,10 @@ pub const Config = struct {
     mouse_crossing: bool = false,
     /// Cross into a peer that is not linked (no ugreen-link there). Default off (D4).
     mouse_crossing_unlinked: bool = false,
-    /// An extra return chord besides the app's LSHIFT+LALT.
-    return_hotkey: ?capture.Chord = null,
+    /// The return chord (default RSHIFT+RALT); null = "none".
+    return_hotkey: ?capture.Chord = capture.default_hotkey,
+    /// Also accept the app's LSHIFT+LALT. Default off: Left Shift is the switch's KM hotkey.
+    app_return_hotkey: bool = false,
     /// Pixels pushed past the edge before crossing.
     edge_resistance: u32 = 40,
     /// Multiplier on captured pointer motion, in hundredths (100 = 1.0).
@@ -67,6 +69,7 @@ pub const Key = enum {
     MouseCrossing,
     MouseCrossingUnlinked,
     ReturnHotkey,
+    AppReturnHotkey,
     EdgeResistance,
     PointerScale,
     ScrollStep,
@@ -100,7 +103,8 @@ pub const Key = enum {
             .AutoPasteDir => "",
             .MouseCrossing => "0",
             .MouseCrossingUnlinked => "0",
-            .ReturnHotkey => "",
+            .ReturnHotkey => "RSHIFT+RALT",
+            .AppReturnHotkey => "0",
             .EdgeResistance => "40",
             .PointerScale => "1.0",
             .ScrollStep => "15",
@@ -176,7 +180,7 @@ pub fn normalize(key: Key, v: []const u8) ?Value {
             out.len = s.len;
             out.static_name = @tagName(k);
         },
-        .AllowExtendedKmKeys, .AllowSocketHid, .MouseCrossing, .MouseCrossingUnlinked => {
+        .AllowExtendedKmKeys, .AllowSocketHid, .MouseCrossing, .MouseCrossingUnlinked, .AppReturnHotkey => {
             const b = parseBool(t) orelse return null;
             out.set(if (b) "1" else "0", if (b) "on" else "off");
         },
@@ -316,6 +320,7 @@ pub fn parse(text: []const u8) Parsed {
             .MouseCrossing => out.config.mouse_crossing = f[0] == '1',
             .MouseCrossingUnlinked => out.config.mouse_crossing_unlinked = f[0] == '1',
             .ReturnHotkey => out.config.return_hotkey = if (f.len == 0) null else capture.Chord.parse(f),
+            .AppReturnHotkey => out.config.app_return_hotkey = f[0] == '1',
             .EdgeResistance => out.config.edge_resistance = std.fmt.parseInt(u32, f, 10) catch 40,
             .ScrollStep => out.config.scroll_step = std.fmt.parseInt(u32, f, 10) catch 15,
             .IdleReleaseS => out.config.idle_release_s = std.fmt.parseInt(u32, f, 10) catch 0,
@@ -569,7 +574,11 @@ test "mouse keys: defaults off, values parsed and bounded, bad values keep the d
     const d = parse("").config;
     try testing.expect(!d.mouse_crossing);
     try testing.expect(!d.mouse_crossing_unlinked);
-    try testing.expect(d.return_hotkey == null);
+    try testing.expectEqualSlices(u32, &.{ 54, 100 }, d.return_hotkey.?.slice());
+    try testing.expect(!d.app_return_hotkey);
+    try testing.expect(parse("[ugreen-link]\nReturnHotkey=none\n").config.return_hotkey == null);
+    try testing.expect(parse("[ugreen-link]\nReturnHotkey=\n").config.return_hotkey == null);
+    try testing.expect(parse("[ugreen-link]\nAppReturnHotkey=1\n").config.app_return_hotkey);
     try testing.expectEqual(@as(u32, 40), d.edge_resistance);
     try testing.expectEqual(@as(u32, 100), d.pointer_scale_pct);
     try testing.expectEqual(@as(u32, 15), d.scroll_step);
@@ -589,7 +598,7 @@ test "mouse keys: defaults off, values parsed and bounded, bad values keep the d
     try testing.expectEqual(@as(u32, 40), bad.config.edge_resistance);
     try testing.expectEqual(@as(u32, 100), bad.config.pointer_scale_pct);
     try testing.expectEqual(@as(u32, 15), bad.config.scroll_step);
-    try testing.expect(bad.config.return_hotkey == null);
+    try testing.expectEqualSlices(u32, &.{ 54, 100 }, bad.config.return_hotkey.?.slice()); // a bad value keeps the default
     try testing.expectEqual(@as(u32, 0), bad.config.idle_release_s);
 }
 
@@ -628,6 +637,7 @@ test "Value: the display name survives the copy for every key (no slice into a d
         .{ .AutoPasteDir, "/tmp/in", "/tmp/in" },
         .{ .MouseCrossing, "on", "on" },
         .{ .MouseCrossingUnlinked, "0", "off" },
+        .{ .AppReturnHotkey, "1", "on" },
         .{ .ReturnHotkey, "RSHIFT+RALT", "RSHIFT+RALT" },
         .{ .ReturnHotkey, "none", "none" },
         .{ .EdgeResistance, "25", "25" },

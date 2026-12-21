@@ -347,12 +347,13 @@ receiving side). Sends Ctrl+Alt+Delete to the peer PC. Exit codes: 0, 6.
 ugreen-link mouse [status]               # state, edge, backend, last return
 ugreen-link mouse enable | on            # MouseCrossing=1 in the config, applied by a running daemon
 ugreen-link mouse disable | off          # MouseCrossing=0, ends any crossing (releases first)
-ugreen-link mouse hotkey [CHORD|none]    # show / set ReturnHotkey (LSHIFT+LALT always works)
+ugreen-link mouse hotkey [CHORD|none]    # show / set ReturnHotkey (default RSHIFT+RALT)
 ```
 
 Maps to: the event-tap crossing (`MyCGEventCallback` @0xf7ef), `GlCursorJumpToOtherPC` @0x16d47
 (ForceConnected), the fixed return hotkey (table @0x10d0c, index 0), Monitor Arrangement
-(`BoundaryMode`) which picks the exit edge. Design: `docs/mouse-crossing.md`. On Linux the input
+(`BoundaryMode`) which picks the exit edge. Return chord: `ReturnHotkey` (default RSHIFT+RALT); the
+app's LSHIFT+LALT is opt-in (`AppReturnHotkey=1`). Design: `docs/mouse-crossing.md`. On Linux the input
 comes from the xdg-desktop-portal InputCapture portal (KDE asks for permission the first time; on
 Hyprland bind `release_input_capture` as an escape). `mouse jump` is not offered: InputCapture can
 only start at a screen-edge barrier (decision D7).
@@ -419,8 +420,10 @@ AutoPasteDir=
 MouseCrossing=0
 # 0 | 1: also cross into a peer that does not run ugreen-link (ForceConnected)
 MouseCrossingUnlinked=0
-# an extra return chord besides LSHIFT+LALT, e.g. RCTRL+RSHIFT (names: L/R CTRL SHIFT ALT META, ESC, F1..F12, SCROLLLOCK, PAUSE)
-ReturnHotkey=
+# the chord that brings input back while on the other PC; none = no chord (names: L/R CTRL SHIFT ALT META, ESC, F1..F12, SCROLLLOCK, PAUSE)
+ReturnHotkey=RSHIFT+RALT
+# 0 | 1: also accept the app's LSHIFT+LALT (off: Left Shift is the switch's KM hotkey)
+AppReturnHotkey=0
 # pixels pushed past the screen edge before the cursor crosses (0..2000)
 EdgeResistance=40
 # multiplier on captured pointer motion (0.10..10.00)

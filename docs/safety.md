@@ -270,7 +270,7 @@ mapped key against the allowlist.
 **Local input is never lost permanently.** Input is captured by the compositor through the
 xdg-desktop-portal InputCapture portal, never with EVIOCGRAB or uinput, and the daemon needs no
 access to `/dev/input`. The capture ends:
-- when the daemon releases it (return hotkey LSHIFT+LALT or `ReturnHotkey`, `mouse disable`,
+- when the daemon releases it (return hotkey `ReturnHotkey`, default RSHIFT+RALT; LSHIFT+LALT with `AppReturnHotkey=1`; `mouse disable`,
   `IdleReleaseS`, a send error, a device loss or re-enumeration, the link policy, a full report
   queue, the 1 s watchdog, `stop` and every stop signal);
 - when the daemon dies (crash, `kill -9`): KDE through the EIS socket closing and the portal

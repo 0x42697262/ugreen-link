@@ -1265,7 +1265,8 @@ pub fn mouseConfig(cfg: config.Config, edge: capture.Edge) capture.Config {
         .edge = edge,
         .edge_resistance = @floatFromInt(cfg.edge_resistance),
         .unlinked = cfg.mouse_crossing_unlinked,
-        .extra_hotkey = cfg.return_hotkey,
+        .hotkey = cfg.return_hotkey,
+        .app_hotkey = cfg.app_return_hotkey,
         .idle_release_ms = @as(u64, cfg.idle_release_s) * 1000,
     };
 }
@@ -1991,7 +1992,7 @@ fn crossMouse(r: *TestRig, fb: *capture.FakeBackend, m: *capture.Capture, id: u3
     try testing.expectEqual(capture.State.forwarding, m.state);
 }
 
-test "mouse: crossing forwards motion and keys as type-2 reports; LShift+LAlt brings input back" {
+test "mouse: crossing forwards motion and keys as type-2 reports; RShift+RAlt brings input back" {
     const r = try TestRig.create();
     defer r.destroy();
     var fb = capture.FakeBackend{};
@@ -2007,8 +2008,8 @@ test "mouse: crossing forwards motion and keys as type-2 reports; LShift+LAlt br
     try testing.expectEqualSlices(u8, &.{ 1, 0, 0, 10, 0, 0, 0, 0 }, &s.hid_reports[before]);
     try testing.expectEqualSlices(u8, &.{ 2, 0, 4, 0, 0, 0, 0, 0 }, &s.hid_reports[before + 1]);
     try testing.expectEqualSlices(u8, &.{ 2, 0, 0, 0, 0, 0, 0, 0 }, &s.hid_reports[before + 2]);
-    fb.push(.{ .key = .{ .code = 42, .pressed = true } });
-    fb.push(.{ .key = .{ .code = 56, .pressed = true } });
+    fb.push(.{ .key = .{ .code = 54, .pressed = true } });
+    fb.push(.{ .key = .{ .code = 100, .pressed = true } });
     r.runUntil(r.bridge.now + 60);
     try testing.expectEqual(capture.State.armed, m.state);
     try testing.expectEqual(capture.Reason.hotkey, m.last_return);
@@ -2133,6 +2134,11 @@ test "mouse: a config reload switches crossing off and on, and applies the setti
     try testing.expectEqual(capture.Edge.bottom, edgeFor(2));
     try testing.expectEqual(capture.Edge.top, edgeFor(3));
     try testing.expectEqual(capture.Edge.right, edgeFor(0));
+    // Hotkeys: RSHIFT+RALT by default, the app's LSHIFT+LALT only on request.
+    try testing.expect(!mouseConfig(.{}, .right).app_hotkey);
+    try testing.expect(mouseConfig(.{ .app_return_hotkey = true }, .right).app_hotkey);
+    try testing.expectEqualSlices(u32, &.{ 54, 100 }, mouseConfig(.{}, .right).hotkey.?.slice());
+    try testing.expect(mouseConfig(.{ .return_hotkey = null }, .right).hotkey == null);
 }
 
 test "mouse: capturing is enabled only once the device runs (not during its startup)" {

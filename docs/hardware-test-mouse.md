@@ -7,7 +7,8 @@ always come back?
 M3 limits (docs/mouse-crossing.md section 15):
 - **Enable crossing on one laptop at a time.** The other laptop may run the daemon, but with
   `MouseCrossing=0` (the default). Crossing back by moving the cursor to the other edge comes in M4.
-- The way back is **Left Shift + Left Alt** (the app's hotkey), the compositor's escape, or
+- The way back is **Right Shift + Right Alt** (`ReturnHotkey`; the app's Left Shift + Left Alt only
+  with `AppReturnHotkey=1`), the compositor's escape, or
   `ugreen-link mouse disable` from another terminal or ssh.
 
 Setup in the examples: the external KM is on NixOS (KDE), and CachyOS sits **to the right** of
@@ -58,7 +59,7 @@ double characters, cursor jumps).
 | T1 | Move the cursor to the right edge of the NixOS screen and keep pushing a little (about 40 px). | The NixOS cursor disappears; KDE shows "Input Capture Started ... Press Meta+Shift+Esc to stop this"; the CachyOS cursor moves with your mouse. The daemon logs `mouse: activated N at (x, y)` and `mouse: forwarding to the other PC`. |
 | T2 | On CachyOS (still crossed): open a text editor. Type letters, digits, Shift+letters, Enter, Backspace, arrows; Ctrl+A / Ctrl+C / Ctrl+V; hold a letter for 2 s. | Everything arrives once, in order. The held letter repeats on CachyOS (its own repeat rate). Right Ctrl and Right Alt work as modifiers. |
 | T3 | Still crossed: left click, right click, drag-select text, middle click, wheel up/down, the NixOS **built-in touchpad** (move, tap, two-finger scroll). | All work on CachyOS. Back/forward side buttons do nothing (dropped on purpose). Touchpad scroll may feel coarse (15 px per wheel step; `PointerScale` / `ScrollStep` are configurable). |
-| T4 | Press **Left Shift + Left Alt**. | The NixOS cursor reappears a pixel inside the right edge; the KDE notification closes; nothing is stuck on CachyOS (type on CachyOS's built-in keyboard to check: no Shift or Alt held). Log: `mouse: back on this PC (hotkey)`. **Also watch whether the switch moves the KM** (its firmware hotkey is Left Shift by default): record it. |
+| T4 | Press **Right Shift + Right Alt**. | The NixOS cursor reappears a pixel inside the right edge; the KDE notification closes; nothing is stuck on CachyOS (type on CachyOS's built-in keyboard to check: no Shift or Alt held). Log: `mouse: back on this PC (hotkey)`. Left Shift is not involved, so the switch's KM hotkey (Left Shift) cannot trigger. |
 | T5 | Cross again, then press **Meta+Shift+Esc**. | Local input back at once. `ugreen-link mouse` → `off (... reason: escaped)`. Then `ugreen-link mouse enable` re-arms (no dialog if "remember" was ticked). |
 | T6 | Speed: cross and move the mouse fast in circles for 5 s, then return. | Movement smooth enough to use? Note any lag. Afterwards: `grep -c 'cdb=f204020000000008' /tmp/m3.trace` and the time span of those lines (first and last timestamp) to get reports per second. |
 | T7 | Device loss: cross, then press the switch's **hardware button** (the KM moves to CachyOS, the NixOS bridge re-enumerates). | NixOS input (built-in touchpad and keyboard) comes back at once. Log: `the session ended forwarding: DeviceLost`. After the reopen, `ugreen-link mouse` → `armed` again (or `idle` until the link is back). Press the button again to bring the KM back. |
@@ -79,8 +80,8 @@ Run this only with crossing **off** on NixOS (`ugreen-link mouse disable` there)
    `./ugreen-link mouse enable`. Hyprland shows **no** dialog (unless `ecosystem:enforce_permissions`
    is on: then a Hyprland permission popup for the portal).
 4. Push the CachyOS cursor (built-in touchpad, or the external KM if it is on CachyOS) past the
-   **left** edge: the NixOS cursor should move. Type and click as in T2/T3, return with Left Shift +
-   Left Alt, then test SUPER+SHIFT+Escape (expect `off (reason: escaped)`).
+   **left** edge: the NixOS cursor should move. Type and click as in T2/T3, return with Right Shift +
+   Right Alt, then test SUPER+SHIFT+Escape (expect `off (reason: escaped)`).
 5. Record the log line `mouse: activated N at (x, y)`: if x and y are about 256 times the screen
    size, xdph reports positions in a raw fixed-point format (docs/mouse-crossing.md 3a.3); the
    daemon falls back to the middle of the edge, but we want to know.

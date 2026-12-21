@@ -286,7 +286,7 @@ connection closes; X servers have no built-in escape key.
   and E0..E7 in a slot are out of the descriptor's range anyway.
 - **Lazy modifiers**: a modifier press is not sent on its own. It goes out with the next non-modifier key,
   button or wheel report. If it is released with nothing in between, the press and release go out then,
-  so a Meta tap still opens the peer's launcher. As a result, the return hotkey (LShift + LAlt) and
+  so a Meta tap still opens the peer's launcher. As a result, the return hotkey (RShift + RAlt by default) and
   KWin's escape (Meta+Shift+Esc) never reach the peer half-pressed. (The app forwards the first hotkey
   key and clears it afterwards, 4.)
 - One key slot (the app's shape): a key press sends `02 m u`. If another key was in the slot, the
@@ -451,7 +451,8 @@ from a single `debug hid` batch to the crossing stream.
 |---|---|---|
 | `MouseCrossing` | 0 (D3) | enable crossing (portal session at daemon start) |
 | `MouseCrossingUnlinked` | 0 (D4) | allow crossing into a peer without ugreen-link |
-| `ReturnHotkey` | empty | an extra chord, e.g. `RCTRL+RSHIFT`. LSHIFT+LALT is always active (the app's index 0) |
+| `ReturnHotkey` | `RSHIFT+RALT` | the return chord (user decision: no left-hand modifier; Left Shift is the switch's KM hotkey); `none` = no chord |
+| `AppReturnHotkey` | 0 | 1 = also accept the app's LSHIFT+LALT (index 0 of the table @0x10d0c) |
 | `EdgeResistance` | 40 | px pushed past the edge before crossing (0 = immediate) |
 | `HidIntervalMs` | 10 | report slot (2..50) |
 | `PointerScale` | 1.0 | multiplier on captured motion |
@@ -593,3 +594,12 @@ Deviations from the sections above, decided while building:
   whether it was honored.
 - Two EIS devices emulate per activation on KWin (pointer, keyboard); input is delivered while at
   least one emulates.
+
+### 15.1 Fix round 1 (after the M3 hardware test)
+
+- **Return hotkey:** the default is **Right Shift + Right Alt** (`ReturnHotkey=RSHIFT+RALT`). The
+  app's Left Shift + Left Option equivalent (LSHIFT+LALT) is opt-in (`AppReturnHotkey=1`), because
+  Left Shift is the switch firmware's default KM hotkey (KmKey L_SHIFT) and should take no part by
+  default. With `ReturnHotkey=none` and `AppReturnHotkey=0` only the compositor's escape and
+  `ugreen-link mouse disable` bring input back.
+

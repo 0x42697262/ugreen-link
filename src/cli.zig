@@ -428,7 +428,7 @@ fn cmdMouse(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out: 
     if (std.mem.eql(u8, sub, "hotkey")) {
         if (args.len == 1) return cmdConfig(alloc, g, &.{ "get", "ReturnHotkey" }, out, err);
         if (args.len == 2) return cmdConfig(alloc, g, &.{ "set", "ReturnHotkey", args[1] }, out, err);
-        try err.writeAll("usage: ugreen-link mouse hotkey [CHORD|none]   (e.g. RCTRL+RSHIFT; LSHIFT+LALT always works)\n");
+        try err.writeAll("usage: ugreen-link mouse hotkey [CHORD|none]   (default RSHIFT+RALT; e.g. RCTRL+RSHIFT; the app's LSHIFT+LALT: config set AppReturnHotkey 1)\n");
         return Exit.usage;
     }
     const action: []const u8 = if (std.mem.eql(u8, sub, "status")) "status" else if (std.mem.eql(u8, sub, "enable") or std.mem.eql(u8, sub, "on")) "enable" else if (std.mem.eql(u8, sub, "disable") or std.mem.eql(u8, sub, "off")) "disable" else {
