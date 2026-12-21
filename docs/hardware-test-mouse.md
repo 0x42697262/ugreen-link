@@ -31,6 +31,20 @@ permission can be remembered). Without it, crossing still works; the dialog name
 Before you start, have a way back that does not need the external keyboard: a second terminal on
 the built-in keyboard, or `ssh` from the other laptop. You will not need it, but keep it ready.
 
+## 0b. Flat acceleration for the bridge mouse (once, on each receiving PC)
+
+The compositors send accelerated motion, and the receiving PC accelerates the bridge mouse again
+(docs/mouse-crossing.md 15.3). Set a flat profile for the device **590A01 USB Storage Mouse**:
+- CachyOS (Hyprland 0.57, Lua config), then reload:
+  ```lua
+  hl.device({ name = "590a01-usb-storage-mouse", accel_profile = "flat", sensitivity = 0 })
+  ```
+- NixOS (KDE): System Settings → Mouse & Touchpad → Mouse → "590A01 USB Storage Mouse" →
+  acceleration profile Flat, speed 0.
+
+Then set `PointerScale` back to 1.0 (`ugreen-link config set PointerScale 1`) and judge the speed
+again; fine-tune with `PointerScale` only if needed.
+
 ## 1. Start (NixOS, KDE)
 
 Terminal 1 (built-in keyboard is fine):

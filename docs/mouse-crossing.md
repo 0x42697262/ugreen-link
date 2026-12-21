@@ -603,6 +603,8 @@ Deviations from the sections above, decided while building:
   default. With `ReturnHotkey=none` and `AppReturnHotkey=0` only the compositor's escape and
   `ugreen-link mouse disable` bring input back.
 - **Local cursor moving while captured (KDE):** KWin behavior, not ours; section 15.2.
+- **Remote cursor too fast:** double acceleration; set a flat profile for the bridge mouse on the
+  receiving PC (section 15.3). `PointerScale` stays 1.0 by default.
 
 ### 15.2 The local cursor moves while captured on KDE (KWin 6.8.2)
 
@@ -629,3 +631,26 @@ Shake Cursor, or `kwriteconfig6 --file kwinrc --group Plugins --key shakecursorE
 then `qdbus6 org.kde.KWin /KWin reconfigure`). Worth an upstream KWin report: the InputCapture
 filter could freeze the position (or the shake effect could ignore motion while a capture is
 active).
+
+### 15.3 Double acceleration and the bridge mouse
+
+Both compositors send **accelerated** deltas over EIS: KWin `EisInputCaptureFilter::pointerMotion`
+sends `event->delta` (the unaccelerated `deltaUnaccelerated` exists in the event but is not used);
+Hyprland sends the `deltaLogical` from `CPointerManager::move` (after its acceleration). There is
+no portal or EIS option for raw deltas. The receiving PC then accelerates the bridge mouse again
+(the app has the same double acceleration).
+
+Fix (recommended): give the bridge's mouse a **flat** acceleration profile with neutral speed on
+each receiving PC. The motion then matches the sending PC's own feel, and `PointerScale` stays 1.0.
+- The device: `590A01 USB Storage Mouse` (USB 05e3:0627, interface 1; read from
+  `/proc/bus/input/devices`).
+- KDE: System Settings → Mouse & Touchpad → Mouse → device "590A01 USB Storage Mouse" →
+  Acceleration profile: Flat, pointer speed 0. In a file: `~/.config/kcminputrc`, group
+  `[Libinput][1507][1575][590A01 USB Storage Mouse]`, `PointerAccelerationProfile=1`,
+  `PointerAcceleration=0`.
+- Hyprland 0.57 (Lua config), device names are lower case with `-` for spaces:
+  ```lua
+  hl.device({ name = "590a01-usb-storage-mouse", accel_profile = "flat", sensitivity = 0 })
+  ```
+- `PointerScale` (default 1.0) is for fine tuning, or for a PC where the profile cannot be set (the
+  user's 0.5 works around the double acceleration).
