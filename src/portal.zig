@@ -83,6 +83,8 @@ pub const PortalBackend = struct {
     /// portal does not say whether it did).
     restored: bool = false,
     sent_token: bool = false,
+    /// Start returned a restore token (saved for the next start).
+    remembered: bool = false,
     token_buf: [512]u8 = undefined,
     token_len: usize = 0,
 
@@ -519,7 +521,7 @@ pub const PortalBackend = struct {
                 self.receiver = eis.Receiver.init(fd, "ugreen-link");
                 try self.receiver.?.start();
                 self.phase = .running;
-                self.push(.{ .ready = .{ .restored = self.restored } });
+                self.push(.{ .ready = .{ .restored = self.restored, .remembered = self.remembered } });
                 try self.getZones();
             },
             .enable, .disable, .release, .close => {},
@@ -591,7 +593,15 @@ pub const PortalBackend = struct {
                 self.start_req_len = 0;
                 if (code != 0) return self.fail(if (code == 1) .denied else .io_error);
                 var vd = try r.enterVardict();
-                if (try vd.get("restore_token", []const u8)) |t| self.saveToken(t);
+                self.remembered = false;
+                if (try vd.get("restore_token", []const u8)) |t| {
+                    self.saveToken(t);
+                    self.remembered = true;
+                } else {
+                    // No token: the user did not allow "without asking next time" (KDE), or the
+                    // portal does not persist (xdph). The stored one was single-use: forget it.
+                    self.clearToken();
+                }
                 self.restored = self.sent_token;
                 self.phase = .connecting_eis;
                 var b = dbus.Builder.init(self.gpa);
@@ -709,6 +719,13 @@ pub const PortalBackend = struct {
         self.token_len = t.len;
     }
 
+    /// Remove a used token that was not renewed (it would only fail next time).
+    fn clearToken(self: *PortalBackend) void {
+        self.token_len = 0;
+        const p = self.opts.token_path orelse return;
+        std.fs.cwd().deleteFile(p) catch {};
+    }
+
     /// Save the new single-use token (0600, in a directory we create 0700; a symlink is not
     /// followed).
     fn saveToken(self: *PortalBackend, t: []const u8) void {
@@ -757,6 +774,8 @@ const FakePortal = struct {
     gone: bool = false,
     last_capabilities: ?u32 = null,
     fail_release: bool = false,
+    /// Answer Start without a restore token (the user did not tick "remember").
+    no_token: bool = false,
     /// Extra zones (beyond the 1920x1080 one) for GetZones.
     extra_zone: ?[4]i64 = null,
 
@@ -863,7 +882,7 @@ const FakePortal = struct {
                 try res.beginVardict();
                 if (!self.deny) {
                     try res.entry("capabilities", @as(u32, 3));
-                    try res.entry("restore_token", "tok-2");
+                    if (!self.no_token) try res.entry("restore_token", "tok-2");
                 }
                 try res.endVardict();
                 try self.response(rp, if (self.deny) 1 else 0, &res);
@@ -1368,4 +1387,31 @@ test "portal (gate K1): a burst of input larger than the queue loses no key or b
     try testing.expectEqual(@as(usize, 2), buttons);
     try testing.expectEqual(@as(usize, 400), motions);
     try testing.expectEqual(@as(u64, 0), r.pb.dropped);
+}
+
+test "portal: a Start answer without a restore token removes the used one and reports not remembered" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmp.dir.realpath(".", &pbuf);
+    var tb: [std.fs.max_path_bytes]u8 = undefined;
+    const tpath = try std.fmt.bufPrint(&tb, "{s}/inputcapture.token", .{root});
+    try std.fs.cwd().writeFile(.{ .sub_path = tpath, .data = "old-token" });
+    var r = Rig{};
+    try r.init(.{ .token_path = tpath });
+    defer r.deinit();
+    r.fp.no_token = true;
+    try r.pb.start();
+    try r.pump();
+    const ready = r.lastOf(.ready).?.ready;
+    try testing.expect(ready.restored); // a token was presented
+    try testing.expect(!ready.remembered); // but none came back
+    try testing.expectError(error.FileNotFound, std.fs.cwd().statFile(tpath));
+    // With a token back: remembered.
+    var k = Rig{};
+    try k.init(.{ .token_path = tpath });
+    defer k.deinit();
+    try k.pb.start();
+    try k.pump();
+    try testing.expect(k.lastOf(.ready).?.ready.remembered);
 }

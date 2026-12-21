@@ -474,6 +474,13 @@ fn printMouse(out: *std.Io.Writer, m: std.json.Value) !void {
     const lr = str(m, &.{"last_return"});
     if (!std.mem.eql(u8, lr, "none") and lr.len > 0) try out.print(", last return: {s}", .{lr});
     try out.print(", crossings: {d})\n", .{int(m, &.{ "counters", "crossings" }) orelse 0});
+    const reason = str(m, &.{"reason"});
+    if (std.mem.eql(u8, state, "off") and std.mem.eql(u8, reason, "denied"))
+        try out.writeAll("  the permission was denied: Deny was pressed or the dialog was closed (Escape, or it lost focus).\n  Run `ugreen-link mouse enable` to ask again, and tick \"Allow ... without asking next time\".\n");
+    if (std.mem.eql(u8, state, "armed") or std.mem.eql(u8, state, "forwarding") or std.mem.eql(u8, state, "pending")) {
+        if (get(m, &.{ "permission", "remembered" })) |v| if (v == .bool and !v.bool)
+            try out.writeAll("  permission: this run only (the desktop asks again at the next daemon start)\n");
+    }
 }
 
 fn cmdWatch(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
@@ -747,4 +754,29 @@ test "config set and mouse hotkey print the value cleanly (no garbage after it)"
     var oj = std.Io.Writer.fixed(&ob);
     try testing.expectEqual(Exit.ok, try run(testing.allocator, jg, "config", &.{ "set", "PointerScale", "2" }, &oj, &e));
     try testing.expectEqualStrings("{\"PointerScale\":{\"value\":\"2.00\",\"name\":\"2.00\"}}\n", oj.buffered());
+}
+
+test "mouse status explains a denial and a permission that is not remembered" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const denied = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(),
+        \\{"state":"off","reason":"denied","last_return":"none","backend":"portal","edge":"right","counters":{"crossings":0}}
+    , .{});
+    var buf: [2048]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try printMouse(&w, denied);
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "Deny was pressed or the dialog was closed") != null);
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "ugreen-link mouse enable") != null);
+    const once = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(),
+        \\{"state":"armed","reason":"none","last_return":"none","backend":"portal","edge":"right","permission":{"restored":false,"remembered":false},"counters":{"crossings":0}}
+    , .{});
+    var w2 = std.Io.Writer.fixed(&buf);
+    try printMouse(&w2, once);
+    try testing.expect(std.mem.indexOf(u8, w2.buffered(), "this run only") != null);
+    const kept = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(),
+        \\{"state":"armed","reason":"none","last_return":"none","backend":"portal","edge":"right","permission":{"restored":true,"remembered":true},"counters":{"crossings":0}}
+    , .{});
+    var w3 = std.Io.Writer.fixed(&buf);
+    try printMouse(&w3, kept);
+    try testing.expect(std.mem.indexOf(u8, w3.buffered(), "this run only") == null);
 }

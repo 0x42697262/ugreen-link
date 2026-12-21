@@ -273,6 +273,9 @@ pub const Capture = struct {
     release_override: ?Point = null,
     /// After a too-early activation capturing rests (disabled) until this time.
     rest_until: ?u64 = null,
+    /// The last session's permission: presented from a stored token, and remembered for next time.
+    permission_restored: bool = false,
+    permission_remembered: bool = false,
     /// Capturing was disabled: barriers must be set again before enabling.
     needs_barriers: bool = false,
     /// Waiting for an answer that has a deadline (zones after ready, a barriers answer).
@@ -422,6 +425,9 @@ pub const Capture = struct {
         switch (ev) {
             .ready => |r| {
                 self.log("capture session ready ({s}{s})", .{ self.backend.name(), if (r.restored) ", restored" else "" });
+                self.permission_restored = r.restored;
+                self.permission_remembered = r.remembered;
+                if (!r.remembered) self.log("the permission is not remembered: the desktop may ask again at the next start (KDE: tick \"Allow the application to do this without asking next time\")", .{});
                 // The zones must follow within `answer_ms`.
                 self.waiting_since = now;
             },
@@ -480,6 +486,7 @@ pub const Capture = struct {
                 // A session that broke is reopened after a pause; a refusal is final.
                 if (self.wanted and (r == .session_closed or r == .io_error)) self.retry_at = now + 5000;
                 if (r == .denied or r == .unavailable) self.wanted = false;
+                if (r == .denied) self.log("the permission was denied: Deny was pressed or the dialog was closed (KDE closes it on Escape or when it loses the request). Run `ugreen-link mouse enable` to ask again", .{});
             },
             .motion => |m| self.onMotion(now, m.dx, m.dy),
             .button => |b| self.onInput(now, .{ .button = .{ .code = b.code, .pressed = b.pressed } }),

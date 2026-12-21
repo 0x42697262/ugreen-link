@@ -1218,6 +1218,13 @@ pub fn Daemon(comptime Provider: type) type {
             try s.write(m.backend.name());
             try s.objectField("edge");
             try s.write(@tagName(m.cfg.edge));
+            try s.objectField("permission");
+            try s.beginObject();
+            try s.objectField("restored");
+            try s.write(m.permission_restored);
+            try s.objectField("remembered");
+            try s.write(m.permission_remembered);
+            try s.endObject();
             try s.objectField("unlinked_allowed");
             try s.write(m.cfg.unlinked);
             try s.objectField("barriers");
