@@ -714,7 +714,7 @@ Status: `ugreen-link mouse --json` counters `peer_crosses`; `status --json` sess
   254 px of motion in 127 steps (the peer clamps it at its edge whatever its acceleration), then
   tracks the cursor along the crossing axis (`PointerScale` × `PeerPointerGain` peer pixels per
   forwarded pixel, clamped to the peer screen). Pushing it back past the entry edge by
-  `EdgeResistance` returns (`edge_return`). Exact only with a flat profile for the bridge mouse on
+  `EdgeResistance` returns (`edge_return`). An estimate: close with a flat profile for the bridge mouse on
   the peer; errors are corrected at both edges by the clamping. Linked crossing does not track
   (the peer's own barrier is exact).
 - **Several screens:** barriers go on every screen that has the exit edge; release and entry

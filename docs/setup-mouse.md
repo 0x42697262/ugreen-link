@@ -27,7 +27,8 @@ toward the other PC and your mouse, keyboard and touchpad drive that PC. Design 
    - Then keep `PointerScale=1.0`; change it only to fine-tune.
 4. **An escape key that does not depend on ugreen-link.**
    - KDE: **Meta+Shift+Esc** is built in.
-   - Hyprland has none by default. Add, then check with `hyprctl binds`:
+   - Hyprland has none by default. Add it, then check that `hyprctl binds | grep -B8
+     release_input_capture` shows a `flags:` line with `allow_input_capture`:
      ```lua
      hl.bind("SUPER + SHIFT + Escape", hl.dsp.release_input_capture(), { allow_input_capture = true })
      ```

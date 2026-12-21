@@ -31,10 +31,10 @@ slice (`gate.checkCbw`), the same single choke point as in phase 1. Nothing else
 | Type 1 receive | data-in only, length a multiple of 0x800 from 0x800 to 0x80000 | `ReceiveData` @0x18f6c: first read 0x800 (@0x18fd0), then the stream's [0x04] (@0x19210), bounded by MaxPacketSize 0x80000 | read the peer's DpConnect / DpAlive / DpDisconnect, and drain any stream the peer sends (a read cannot change the device or the other PC) |
 | HID piggyback on GetState | only `F2 00 04 08 00 00 00 01 00 01 00 00 00 00 00 00`: type 4, byte 3 = 8, bytes 8..15 = `00 01 00 00 00 00 00 00`. Not on any other type, not with any other report. | `SendDpConnect` @0x16f2d queues that report through `IssueHidCmd` @0x8e07 after every successful DpConnect; `GlIssueScsiCommand` @0x8d09..0x8d74 moves a queued report into the next type 0/1/4 CDB; the poll loop is woken at once (`GetHidRequestEvent`, @0x1850d), so in practice it rides on the next GetState | sent once after every successful DpConnect, like the app (purpose UNKNOWN; report ID 0 is not a mouse or keyboard report) |
 
-Still refused in phase 2: every other packet type (0x41 clipboard, 0x50 mouse crossing (allowed
-in phase 3b, below),
-0x53, 0x85 response/ack, file packets, …), transmit lengths other than 0x800, any other HID
-report (type 2 or piggyback), types 5 and 9.
+Still refused in phase 2: every other packet type, transmit lengths other than 0x800, any other HID
+report (type 2 or piggyback), types 5 and 9. Later phases add, each below with its evidence: 0x50
+MouseCross (3b), 0x53 ChgOrien and the 0x85 code-4 ack (3a), the clipboard text stream 0x41 + 0x88
+(3b). File packets, other 0x85 codes and types 5 and 9 stay refused.
 
 The gate (`src/gate.zig`) runs on the exact 31 CBW bytes handed to the bulk-out endpoint:
 signature, flags vs. direction, LUN 0, CB length 6 or 16 with zero padding,
@@ -308,7 +308,8 @@ user could also run ugreen-link itself, so the boundary is unchanged.
 | Type 0 transmit of a 0x50 packet | The same CDB as the phase-2 packets (`F2 06 00 00 00 00 08 00 …`, 0x800 bytes). Payload (`packet.checkOutbound`): Length 0x800, NextPacketSize 0, StreamId ≠ 0, RespCode 0, flags exactly 0x01, TxSeq 0, type 0x50; [0x10] u16 X ≤ 0x0FFF; [0x12] u16 Y ≤ 0x0FFF; [0x14] drag = 0; every other byte zero. | `SendDpMouseCross` @0x173c9 (`movb $0x50, 0xc`), @0x173cd (StreamId 0 → new), @0x173d4 (`movq $0x800`), @0x173db (`orb $0x1, 0xe`), @0x173df / @0x173e4 (X / Y words), @0x173e9 (drag byte, forced 0 at @0x17406 unless file drag is on); the range 0..4095 from `SetPositonForOutOfMonitorForDefault` @0xe778 (value · 4096 / size, 3 or 0xFFC on the crossing axis) | linked mouse crossing (M4): tell the peer that the cursor enters it, so the peer gives up its own forwarding and places its cursor |
 
 A file drag (drag = 1) is refused: file transfer is not built. Receiving 0x50 needs no widening
-(type-1 reads were already allowed); it is accepted only while linked, as in `ReceiveData` @0x190c8.
+(type-1 reads were already allowed); it is accepted only while linked: `ReceiveData` @0x19059..0x190af drops everything but 0xC1 while
+disconnected, and dispatches 0x50 at @0x190c8.
 
 ### Phase 3a widenings: 0x53 ChgOrien and the 0x85 end-of-stream ack
 
