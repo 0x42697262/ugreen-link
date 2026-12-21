@@ -166,3 +166,31 @@ test "capture covers every F2 command type the app sent" {
     for ([_]usize{ 3, 4, 6, 7, 8 }) |t| try testing.expect(seen.isSet(t));
     try testing.expectEqual(@as(usize, 5), seen.count());
 }
+
+const descriptors = @embedFile("fixtures/descriptors-05e3-0627.hex");
+
+test "storage endpoints from the real descriptors" {
+    const alloc = testing.allocator;
+    const vectors = try parseVectors(alloc, descriptors);
+    defer freeVectors(alloc, vectors);
+    try testing.expectEqual(@as(usize, 1), vectors.len);
+    const blob = vectors[0].bytes;
+    const dev = ugreen.device;
+
+    const ep = try dev.parseStorageEndpoints(blob, dev.vendor_id, dev.product_id, 1, dev.storage_interface);
+    try testing.expectEqual(@as(u8, 0x81), ep.bulk_in);
+    try testing.expectEqual(@as(u8, 0x02), ep.bulk_out);
+    try testing.expectEqual(@as(u16, 1024), ep.max_packet_in);
+    try testing.expectEqual(@as(u16, 1024), ep.max_packet_out);
+    // "First configuration" selection gives the same answer.
+    try testing.expectEqual(ep, try dev.parseStorageEndpoints(blob, dev.vendor_id, dev.product_id, 0, 0));
+
+    // Interface 1 is HID: refused as a storage interface.
+    try testing.expectError(error.NoStorageInterface, dev.parseStorageEndpoints(blob, dev.vendor_id, dev.product_id, 1, 1));
+    // Another device behind the same bus address (re-enumeration race) is refused.
+    try testing.expectError(error.WrongDevice, dev.parseStorageEndpoints(blob, dev.vendor_id, 0x0610, 1, 0));
+    // Missing configuration / truncated blobs.
+    try testing.expectError(error.MalformedDescriptors, dev.parseStorageEndpoints(blob, dev.vendor_id, dev.product_id, 2, 0));
+    try testing.expectError(error.MalformedDescriptors, dev.parseStorageEndpoints(blob[0..40], dev.vendor_id, dev.product_id, 1, 0));
+    try testing.expectError(error.MalformedDescriptors, dev.parseStorageEndpoints(blob[0..10], dev.vendor_id, dev.product_id, 1, 0));
+}

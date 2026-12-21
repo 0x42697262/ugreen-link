@@ -1,0 +1,209 @@
+//! Finding the host bridge: sysfs lookup by vendor/product ID (the bus address changes after
+//! every hardware switch) and USB descriptor parsing (endpoints are never hard-coded).
+
+const std = @import("std");
+
+pub const vendor_id: u16 = 0x05e3;
+pub const product_id: u16 = 0x0627;
+
+/// Interface that carries the vendor SCSI commands (Mass Storage, Bulk-Only).
+/// Interface 1 (HID) must never be touched: the other PC's input arrives through it.
+pub const storage_interface: u8 = 0;
+
+pub const sysfs_usb_devices = "/sys/bus/usb/devices";
+
+pub const Location = struct {
+    /// sysfs device name, e.g. "4-2".
+    name_buf: [32]u8 = undefined,
+    name_len: u8 = 0,
+    busnum: u16,
+    devnum: u16,
+    /// bConfigurationValue from sysfs (0 = unconfigured / unknown).
+    configuration: u8 = 0,
+
+    pub fn name(self: *const Location) []const u8 {
+        return self.name_buf[0..self.name_len];
+    }
+
+    /// "/dev/bus/usb/BBB/DDD"
+    pub fn devPath(self: *const Location, buf: []u8) ![:0]u8 {
+        return std.fmt.bufPrintZ(buf, "/dev/bus/usb/{d:0>3}/{d:0>3}", .{ self.busnum, self.devnum });
+    }
+};
+
+pub const FindError = error{ DeviceNotFound, MultipleDevices, SysfsUnreadable };
+
+fn readSysfsAttr(dir: std.fs.Dir, path: []const u8, buf: []u8) ?[]const u8 {
+    const data = dir.readFile(path, buf) catch return null;
+    return std.mem.trim(u8, data, " \t\r\n");
+}
+
+/// Walk /sys/bus/usb/devices for vid:pid. Exactly one match is required.
+pub fn find(vid: u16, pid: u16) FindError!Location {
+    return findIn(sysfs_usb_devices, vid, pid);
+}
+
+pub fn findIn(root: []const u8, vid: u16, pid: u16) FindError!Location {
+    var dir = std.fs.openDirAbsolute(root, .{ .iterate = true }) catch return error.SysfsUnreadable;
+    defer dir.close();
+    var it = dir.iterate();
+    var found: ?Location = null;
+    var count: usize = 0;
+    while (it.next() catch return error.SysfsUnreadable) |entry| {
+        // Interfaces ("4-2:1.0") have a colon; devices and root hubs ("usb4") do not.
+        if (std.mem.indexOfScalar(u8, entry.name, ':') != null) continue;
+        if (entry.name.len > 31) continue;
+        var sub = dir.openDir(entry.name, .{}) catch continue;
+        defer sub.close();
+        var b1: [16]u8 = undefined;
+        var b2: [16]u8 = undefined;
+        const v = readSysfsAttr(sub, "idVendor", &b1) orelse continue;
+        const p = readSysfsAttr(sub, "idProduct", &b2) orelse continue;
+        if ((std.fmt.parseInt(u16, v, 16) catch continue) != vid) continue;
+        if ((std.fmt.parseInt(u16, p, 16) catch continue) != pid) continue;
+        const bus = std.fmt.parseInt(u16, readSysfsAttr(sub, "busnum", &b1) orelse continue, 10) catch continue;
+        const dev = std.fmt.parseInt(u16, readSysfsAttr(sub, "devnum", &b1) orelse continue, 10) catch continue;
+        const cfg = std.fmt.parseInt(u8, readSysfsAttr(sub, "bConfigurationValue", &b1) orelse "0", 10) catch 0;
+        var loc = Location{ .busnum = bus, .devnum = dev, .configuration = cfg };
+        @memcpy(loc.name_buf[0..entry.name.len], entry.name);
+        loc.name_len = @intCast(entry.name.len);
+        count += 1;
+        found = loc;
+    }
+    if (count == 0) return error.DeviceNotFound;
+    if (count > 1) return error.MultipleDevices;
+    return found.?;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Descriptors
+// ---------------------------------------------------------------------------------------------
+
+const desc_device = 1;
+const desc_config = 2;
+const desc_interface = 4;
+const desc_endpoint = 5;
+
+pub const class_mass_storage = 0x08;
+pub const protocol_bulk_only = 0x50;
+
+pub const StorageEndpoints = struct {
+    interface: u8,
+    bulk_in: u8,
+    bulk_out: u8,
+    max_packet_in: u16,
+    max_packet_out: u16,
+};
+
+pub const DescriptorError = error{
+    MalformedDescriptors,
+    WrongDevice,
+    NoStorageInterface,
+    NotBulkOnly,
+    MissingBulkEndpoints,
+};
+
+/// Parse the descriptor blob that usbfs read() (or sysfs `descriptors`) returns:
+/// device descriptor followed by the full configuration descriptor(s).
+/// `configuration` selects the active configuration (0 = the first one).
+pub fn parseStorageEndpoints(blob: []const u8, vid: u16, pid: u16, configuration: u8, iface: u8) DescriptorError!StorageEndpoints {
+    if (blob.len < 18 or blob[0] != 18 or blob[1] != desc_device) return error.MalformedDescriptors;
+    if (std.mem.readInt(u16, blob[8..10], .little) != vid or std.mem.readInt(u16, blob[10..12], .little) != pid)
+        return error.WrongDevice;
+
+    var pos: usize = 18;
+    // Find the configuration.
+    var cfg_end: usize = 0;
+    while (pos + 9 <= blob.len) {
+        const len = blob[pos];
+        if (len < 2 or blob[pos + 1] != desc_config) return error.MalformedDescriptors;
+        const total = std.mem.readInt(u16, blob[pos + 2 ..][0..2], .little);
+        if (total < 9 or pos + total > blob.len) return error.MalformedDescriptors;
+        const value = blob[pos + 5];
+        if (configuration == 0 or value == configuration) {
+            cfg_end = pos + total;
+            pos += len;
+            break;
+        }
+        pos += total;
+    } else return error.MalformedDescriptors;
+
+    var in_iface = false;
+    var seen_iface = false;
+    var ep = StorageEndpoints{ .interface = iface, .bulk_in = 0, .bulk_out = 0, .max_packet_in = 0, .max_packet_out = 0 };
+    while (pos + 2 <= cfg_end) {
+        const len = blob[pos];
+        const ty = blob[pos + 1];
+        if (len < 2 or pos + len > cfg_end) return error.MalformedDescriptors;
+        const d = blob[pos .. pos + len];
+        switch (ty) {
+            desc_interface => {
+                if (len < 9) return error.MalformedDescriptors;
+                // Alternate setting 0 only.
+                in_iface = d[2] == iface and d[3] == 0;
+                if (in_iface) {
+                    seen_iface = true;
+                    if (d[5] != class_mass_storage) return error.NoStorageInterface;
+                    if (d[7] != protocol_bulk_only) return error.NotBulkOnly;
+                }
+            },
+            desc_endpoint => if (in_iface) {
+                if (len < 7) return error.MalformedDescriptors;
+                const addr = d[2];
+                const xfer = d[3] & 0x03;
+                const mps = std.mem.readInt(u16, d[4..6], .little) & 0x7ff;
+                if (xfer == 2) {
+                    if (addr & 0x80 != 0) {
+                        if (ep.bulk_in == 0) {
+                            ep.bulk_in = addr;
+                            ep.max_packet_in = mps;
+                        }
+                    } else if (ep.bulk_out == 0) {
+                        ep.bulk_out = addr;
+                        ep.max_packet_out = mps;
+                    }
+                }
+            },
+            else => {},
+        }
+        pos += len;
+    }
+    if (!seen_iface) return error.NoStorageInterface;
+    if (ep.bulk_in == 0 or ep.bulk_out == 0) return error.MissingBulkEndpoints;
+    return ep;
+}
+
+const testing = std.testing;
+
+test "findIn on a fake sysfs tree" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const mk = struct {
+        fn dev(d: std.fs.Dir, name: []const u8, vid: []const u8, pid: []const u8, bus: []const u8, devn: []const u8) !void {
+            var sub = try d.makeOpenPath(name, .{});
+            defer sub.close();
+            try sub.writeFile(.{ .sub_path = "idVendor", .data = vid });
+            try sub.writeFile(.{ .sub_path = "idProduct", .data = pid });
+            try sub.writeFile(.{ .sub_path = "busnum", .data = bus });
+            try sub.writeFile(.{ .sub_path = "devnum", .data = devn });
+            try sub.writeFile(.{ .sub_path = "bConfigurationValue", .data = "1\n" });
+        }
+    };
+    try mk.dev(tmp.dir, "usb4", "1d6b\n", "0003\n", "4\n", "1\n");
+    try mk.dev(tmp.dir, "4-2", "05e3\n", "0627\n", "4\n", "41\n");
+    try mk.dev(tmp.dir, "1-10", "05e3\n", "0610\n", "1\n", "7\n");
+    try tmp.dir.makePath("4-2:1.0");
+
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmp.dir.realpath(".", &pbuf);
+    const loc = try findIn(root, vendor_id, product_id);
+    try testing.expectEqualStrings("4-2", loc.name());
+    try testing.expectEqual(@as(u16, 4), loc.busnum);
+    try testing.expectEqual(@as(u16, 41), loc.devnum);
+    var b: [32]u8 = undefined;
+    try testing.expectEqualStrings("/dev/bus/usb/004/041", try loc.devPath(&b));
+
+    try testing.expectError(error.DeviceNotFound, findIn(root, 0x1234, 0x5678));
+    try mk.dev(tmp.dir, "3-1", "05e3\n", "0627\n", "3\n", "2\n");
+    try testing.expectError(error.MultipleDevices, findIn(root, vendor_id, product_id));
+}

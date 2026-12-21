@@ -1,0 +1,5 @@
+# USB descriptors of the CM691 host bridge 05e3:0627 (bcdDevice 78.02, SuperSpeed),
+# copied from /sys/bus/usb/devices/4-2/descriptors on the NixOS laptop (same bytes usbfs read() returns).
+# Interface 0: Mass Storage 08/05/50, bulk 0x81 IN / 0x02 OUT, 1024 bytes. Interface 1: HID, interrupt 0x83.
+# Format: "<kind> <name> <hex bytes...>".
+desc cm691 12 01 00 03 00 00 00 09 e3 05 27 06 02 78 03 04 05 01 09 02 4b 00 02 01 00 e0 01 09 04 00 00 02 08 05 50 00 07 05 81 02 00 04 00 06 30 0f 00 00 00 07 05 02 02 00 04 00 06 30 0f 00 00 00 09 04 01 00 01 03 00 00 00 09 21 11 01 00 01 22 7b 00 07 05 83 03 09 00 02 06 30 00 00 00 00
