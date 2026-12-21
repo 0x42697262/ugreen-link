@@ -33,11 +33,15 @@ const keymap = @import("keymap.zig");
 const HidReport = protocol.HidReport;
 
 pub const queue_len = 64;
+/// A release and a press of the same key closer than this are one synthetic repeat.
+pub const repeat_fold_ms: u64 = 2;
 
 pub const Item = struct {
     report: HidReport,
     /// For a key-up report: the evdev code released (repeat folding).
     released_code: ?u32 = null,
+    /// When it was queued (ms; repeat folding).
+    at: u64 = 0,
 };
 
 pub const Counters = struct {
@@ -52,6 +56,8 @@ pub const HidOut = struct {
     pointer_scale: f64 = 1.0,
     /// Smooth-scroll pixels per wheel click (`ScrollStep`).
     scroll_step: f64 = 15.0,
+    /// The current time in ms, set by the owner before feeding events (repeat folding).
+    now: u64 = 0,
 
     acc_x: f64 = 0,
     acc_y: f64 = 0,
@@ -85,7 +91,7 @@ pub const HidOut = struct {
     /// Forget everything (after a release: the session sends the releases for what the wire
     /// holds). Settings and counters stay.
     pub fn reset(self: *HidOut) void {
-        const keep = HidOut{ .pointer_scale = self.pointer_scale, .scroll_step = self.scroll_step, .counters = self.counters };
+        const keep = HidOut{ .pointer_scale = self.pointer_scale, .scroll_step = self.scroll_step, .counters = self.counters, .now = self.now };
         self.* = keep;
     }
 
@@ -171,10 +177,12 @@ pub const HidOut = struct {
             },
             .usage => |u| {
                 if (pressed) {
-                    // Repeat folding: "release K" still queued, then "press K": drop both.
+                    // Repeat folding: "release K" still queued and less than `repeat_fold_ms` old,
+                    // then "press K": drop both. Hyprland's synthetic repeats come as such a pair from
+                    // one timer callback; a human double tap ("ll") is tens of ms apart.
                     if (self.q_len > 0) {
                         const last = &self.q[(self.q_head + self.q_len - 1) % queue_len];
-                        if (last.released_code == code) {
+                        if (last.released_code == code and self.now -| last.at <= repeat_fold_ms) {
                             self.q_len -= 1;
                             self.slot = u;
                             self.slot_code = code;
@@ -253,7 +261,7 @@ pub const HidOut = struct {
         // Motion and wheel queued so far go out first (Ctrl+wheel: the wheel before Ctrl-up).
         self.flushMotion();
         self.mods_sent = mods;
-        self.push(.{ .report = protocol.keyReport(mods, usage), .released_code = released_code });
+        self.push(.{ .report = protocol.keyReport(mods, usage), .released_code = released_code, .at = self.now });
     }
 
     fn push(self: *HidOut, it: Item) void {
@@ -474,4 +482,16 @@ test "hidout: bogus input cannot overflow" {
         try testing.expect(protocol.isAllowedHidReport(&r));
         if (n > 20000) break;
     }
+}
+
+test "hidout: a real double tap is not folded, even with its release still queued" {
+    var h = HidOut{};
+    h.now = 1000;
+    h.keyEvent(38, true); // L
+    h.keyEvent(38, false);
+    h.now = 1040; // 40 ms later, the release has not gone out yet (queued behind motion)
+    h.keyEvent(38, true);
+    h.keyEvent(38, false);
+    try expectReports(&h, &.{ kr(0, 0x0F), kr(0, 0), kr(0, 0x0F), kr(0, 0) });
+    try testing.expectEqual(@as(u64, 0), h.counters.repeats_folded);
 }

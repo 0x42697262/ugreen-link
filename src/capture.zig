@@ -497,6 +497,7 @@ pub const Capture = struct {
                 self.last_input = now;
                 switch (in) {
                     .key => |k| {
+                        self.out.now = now;
                         if (k.pressed) {
                             self.noteDown(k.code);
                             if (self.cfg.hotkey) |c| if (self.chordDone(c, k.code)) return self.returnHome(.hotkey);
@@ -1291,4 +1292,18 @@ test "capture: input outside forwarding is ignored; reports only while forwardin
     try r.crossRight(5, 1);
     const src = r.fs.src.?;
     try testing.expect(src.pending());
+}
+
+test "capture: a fast double letter while forwarding stays two letters (repeat folding uses the time)" {
+    var r = Rig{};
+    try r.arm(.{});
+    try r.crossRight(1, 1);
+    r.fs.drain();
+    const before = r.fs.n_sent;
+    r.cap.onEvent(1000, .{ .key = .{ .code = 38, .pressed = true } });
+    r.cap.onEvent(1030, .{ .key = .{ .code = 38, .pressed = false } });
+    r.cap.onEvent(1060, .{ .key = .{ .code = 38, .pressed = true } });
+    r.cap.onEvent(1090, .{ .key = .{ .code = 38, .pressed = false } });
+    r.fs.drain();
+    try testing.expectEqual(before + 4, r.fs.n_sent);
 }
