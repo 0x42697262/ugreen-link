@@ -28,8 +28,24 @@ scp result/bin/ugreen-link result/share/applications/io.github.ugreen_link.Ugree
 The desktop file gives the portal our app id (the KDE dialog then says "ugreen-link", and the
 permission can be remembered). Without it, crossing still works; the dialog names the terminal.
 
-Before you start, have a way back that does not need the external keyboard: a second terminal on
-the built-in keyboard, or `ssh` from the other laptop. You will not need it, but keep it ready.
+## Ways back (read before T1)
+
+While crossed, the compositor captures **every** input device of the PC you crossed from,
+including its built-in keyboard and touchpad. A terminal on that PC is therefore not a way back.
+In this order:
+1. **Right Shift + Right Alt** (the return hotkey; needs a working daemon).
+2. The compositor's escape: **Meta+Shift+Esc** on KDE (built in). On Hyprland only the bind from
+   section 3 (check that it loaded).
+3. From the **other** laptop's own keyboard (it is not captured):
+   `ssh nixos pkill -TERM -f 'ugreen-link daemon'`, and if that does not help within 5 s,
+   `ssh nixos pkill -KILL -f 'ugreen-link daemon'`. The capture ends when the daemon ends.
+4. A key or button stuck on the other PC: press it again there, or restart the daemon you crossed
+   from (it sends all keys and buttons up when it opens the bridge).
+
+Before T1, check from CachyOS that `ssh nixos true` works without a password prompt.
+
+If `ugreen-link mouse` stays `starting` for more than 30 s (no dialog, no answer from the portal),
+run `ugreen-link mouse disable` and send the daemon log.
 
 ## 0b. Flat acceleration for the bridge mouse (once, on each receiving PC)
 
@@ -50,7 +66,7 @@ again; fine-tune with `PointerScale` only if needed.
 Terminal 1 (built-in keyboard is fine):
 ```sh
 ./result/bin/ugreen-link arrangement left       # NixOS is left of CachyOS: exit edge = right
-./result/bin/ugreen-link daemon --trace /tmp/m3.trace 2>&1 | tee /tmp/m3-daemon.log
+./result/bin/ugreen-link daemon --trace ~/m3.trace 2>&1 | tee ~/m3-daemon.log| tee /tmp/m3-daemon.log
 ```
 CachyOS: run its daemon as in phase 2 (`./ugreen-link daemon`), crossing off (default). Wait for
 `link: Connected` in `ugreen-link status` on NixOS.
@@ -76,10 +92,10 @@ double characters, cursor jumps).
 | T3 | Still crossed: left click, right click, drag-select text, middle click, wheel up/down, the NixOS **built-in touchpad** (move, tap, two-finger scroll). | All work on CachyOS. Back/forward side buttons do nothing (dropped on purpose). Touchpad scroll may feel coarse (15 px per wheel step; `PointerScale` / `ScrollStep` are configurable). |
 | T4 | Press **Right Shift + Right Alt**. | The NixOS cursor reappears a pixel inside the right edge; the KDE notification closes; nothing is stuck on CachyOS (type on CachyOS's built-in keyboard to check: no Shift or Alt held). Log: `mouse: back on this PC (hotkey)`. Left Shift is not involved, so the switch's KM hotkey (Left Shift) cannot trigger. |
 | T5 | Cross again, then press **Meta+Shift+Esc**. | Local input back at once. `ugreen-link mouse` → `off (... reason: escaped)`. Then `ugreen-link mouse enable` re-arms (no dialog if "remember" was ticked). |
-| T6 | Speed: cross and move the mouse fast in circles for 5 s, then return. | Movement smooth enough to use? Note any lag. Afterwards: `grep -c 'cdb=f204020000000008' /tmp/m3.trace` and the time span of those lines (first and last timestamp) to get reports per second. |
+| T6 | Speed: cross and move the mouse fast in circles for 5 s, then return. | Movement smooth enough to use? Note any lag. Afterwards: `grep -c 'cdb=f204020000000008' ~/m3.trace` and the time span of those lines (first and last timestamp) to get reports per second. |
 | T7 | Device loss: cross, then press the switch's **hardware button** (the KM moves to CachyOS, the NixOS bridge re-enumerates). | NixOS input (built-in touchpad and keyboard) comes back at once. Log: `the session ended forwarding: DeviceLost`. After the reopen, `ugreen-link mouse` → `armed` again (or `idle` until the link is back). Press the button again to bring the KM back. |
 | T8 | Crash: in terminal 2 type `sleep 20; pkill -9 -f 'ugreen-link daemon'` and press Enter. Cross within 20 s and **hold the letter `a`** in a CachyOS text field until the kill happens. | The moment the daemon dies, NixOS input comes back (KDE ends the capture). CachyOS may keep repeating `a` (nothing releases it). Restart the daemon (step 1): the first thing it sends is all keys up, so the repeat stops within about a second of the restart. Record how long it repeated. |
-| T9 | Stop: cross, hold a mouse button down (drag), and from the other laptop run `ssh nixos 'ugreen-link stop'` (or `kill` the daemon PID with SIGTERM). | Local input back; the button is released on CachyOS before the daemon exits (the drag ends). |
+| T9 | Stop: cross, hold a mouse button down (drag), and from the other laptop run `ssh nixos '~/Projects/ugreen-link-mouse/result/bin/ugreen-link stop'` (or `ssh nixos pkill -TERM -f 'ugreen-link daemon'`). | Local input back; the button is released on CachyOS before the daemon exits (the drag ends). |
 
 ## 3. Hyprland side (CachyOS), optional in M3
 
@@ -89,9 +105,13 @@ Run this only with crossing **off** on NixOS (`ugreen-link mouse disable` there)
    ```lua
    hl.bind("SUPER + SHIFT + Escape", hl.dsp.release_input_capture(), { allow_input_capture = true })
    ```
+   **Check that it loaded:** `hyprctl binds | grep -B2 -A8 release_input_capture` must list it
+   (with `allow_input_capture` true) and Hyprland must show no config error. If it is not listed,
+   **do not cross**: without it Hyprland has no local escape. The way back from NixOS is then
+   `ssh cachyos pkill -TERM -f 'ugreen-link daemon'` (then `-KILL`).
 2. Copy the desktop file: `mkdir -p ~/.local/share/applications && cp ugreen-link-m3/io.github.ugreen_link.UgreenLink.desktop ~/.local/share/applications/`.
 3. NixOS is left of CachyOS: `./ugreen-link arrangement right` (exit edge = left), then
-   `./ugreen-link daemon 2>&1 | tee /tmp/m3-cachy.log` and, in another terminal,
+   `./ugreen-link daemon 2>&1 | tee ~/m3-cachy.log` and, in another terminal,
    `./ugreen-link mouse enable`. Hyprland shows **no** dialog (unless `ecosystem:enforce_permissions`
    is on: then a Hyprland permission popup for the portal).
 4. Push the CachyOS cursor (built-in touchpad, or the external KM if it is on CachyOS) past the
@@ -103,6 +123,6 @@ Run this only with crossing **off** on NixOS (`ugreen-link mouse disable` there)
 
 ## 4. What to send back
 
-- `/tmp/m3-daemon.log` (and `/tmp/m3-cachy.log`), `/tmp/m3.trace` (it contains your keystrokes as
+- `~/m3-daemon.log` (and `~/m3-cachy.log` from CachyOS), `~/m3.trace` (mode 0600; it contains your keystrokes as
   HID reports: delete it after review if you typed anything private), the table above filled in.
 - `ugreen-link status --json` from NixOS after the tests.
