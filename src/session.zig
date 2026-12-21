@@ -101,6 +101,11 @@ pub const Counters = struct {
     /// 0x50 MouseCross sent / received.
     cross_out: u64 = 0,
     cross_in: u64 = 0,
+    /// 0x53 sent / received, 0x85 acks sent / received.
+    orien_out: u64 = 0,
+    orien_in: u64 = 0,
+    acks_out: u64 = 0,
+    acks_in: u64 = 0,
 };
 
 pub const Peer = struct {
@@ -119,6 +124,8 @@ pub const Event = union(enum) {
     km_key_sent: protocol.KmKey,
     /// The peer's 0x50 MouseCross: the cursor comes to this PC (only while linked).
     mouse_cross: packet.CrossInfo,
+    /// The peer's 0x53 ChgOrien: its arrangement (mirrored here) and clipboard setting.
+    chg_orien: struct { arrangement: u32, clipboard: bool },
 };
 
 pub const Logger = struct {
@@ -131,6 +138,8 @@ pub const TxKind = enum {
     alive,
     disconnect,
     mouse_cross,
+    chg_orien,
+    ack,
 
     pub fn ty(self: TxKind) packet.Type {
         return switch (self) {
@@ -138,6 +147,8 @@ pub const TxKind = enum {
             .alive => .dp_alive,
             .disconnect => .dp_disconnect,
             .mouse_cross => .mouse_cross,
+            .chg_orien => .chg_orien,
+            .ack => .response,
         };
     }
 };
@@ -276,6 +287,11 @@ pub fn Session(comptime Bus: type) type {
         cross_x: u16 = 0,
         cross_y: u16 = 0,
         cross_err: ?anyerror = null,
+        /// A 0x53 ChgOrien to send (local arrangement / clipboard change while linked).
+        orien_pending: bool = false,
+        /// End-of-stream acks (0x85 code 4) to send, by the StreamId they answer.
+        acks: [8]u32 = undefined,
+        n_acks: usize = 0,
         stopping: bool = false,
         stop_done: bool = false,
 
@@ -332,6 +348,8 @@ pub fn Session(comptime Bus: type) type {
             self.hid_pending = false;
             self.answer_connect = false;
             self.answer_disconnect = false;
+            self.orien_pending = false;
+            self.n_acks = 0;
             self.peer = null;
             self.last_state = null;
             self.quiet_polls = 0;
@@ -551,14 +569,17 @@ pub fn Session(comptime Bus: type) type {
             self.km_err = null;
         }
 
-        /// Live config change (`GlSetHbConfig`). Arrangement / clipboard changes would send
-        /// 0x53 ChgOrien when linked; phase 2 does not send it (not in the allowlist).
+        /// Live config change (`GlSetHbConfig`): a new arrangement or clipboard setting applies at
+        /// once and, while linked, goes to the peer as 0x53 ChgOrien
+        /// (`SetHbConfigOnDefaultValue` @0x1670e..0x1678b).
         pub fn applySettings(self: *Self, s: Settings) void {
+            const changed = s.arrangement != self.settings.arrangement or s.clipboard != self.settings.clipboard;
             self.settings = s;
-            if (!self.connected) {
+            if (!self.connected or changed) {
                 self.arrangement = s.arrangement;
                 self.clipboard = s.clipboard;
             }
+            if (self.connected and changed) self.orien_pending = true;
             if (self.t) |t| t.policy = self.policy();
         }
 
@@ -752,6 +773,15 @@ pub fn Session(comptime Bus: type) type {
                     return;
                 }
             }
+            if (self.connected and self.n_acks > 0) {
+                self.startTx(.ack, now);
+                return;
+            }
+            if (self.connected and self.orien_pending) {
+                self.orien_pending = false;
+                self.startTx(.chg_orien, now);
+                return;
+            }
             if (self.answer_connect) {
                 self.answer_connect = false;
                 self.startTx(.connect, now);
@@ -797,7 +827,7 @@ pub fn Session(comptime Bus: type) type {
         /// `GlTransmitPacket` step 2: SendCmd(0x10), then wait up to 4 s for GetState bit 7.
         fn startTx(self: *Self, kind: TxKind, now: u64) void {
             // While disconnected only 0xC1 and 0xC2 may be sent (@0x188c1).
-            if (!self.connected and (kind == .alive or kind == .mouse_cross)) return;
+            if (!self.connected and (kind == .alive or kind == .mouse_cross or kind == .chg_orien or kind == .ack)) return;
             self.tx = .{ .kind = kind, .deadline = now + self.timing.grant_timeout, .send_cmds = 0 };
             self.issueSendCmd(now);
         }
@@ -838,6 +868,8 @@ pub fn Session(comptime Bus: type) type {
                 .alive => packet.dpAlive(id),
                 .disconnect => packet.dpDisconnect(id),
                 .mouse_cross => packet.mouseCross(id, self.cross_x, self.cross_y),
+                .chg_orien => packet.chgOrien(id, self.arrangement, self.clipboard),
+                .ack => packet.ackEndOfStream(id, self.acks[0]),
             };
             t.transmitPacket(&pkt) catch |e| {
                 self.cmdError("transmit", e);
@@ -867,6 +899,12 @@ pub fn Session(comptime Bus: type) type {
                 .mouse_cross => {
                     self.counters.cross_out += 1;
                     self.finishCross(null);
+                },
+                .chg_orien => self.counters.orien_out += 1,
+                .ack => {
+                    self.counters.acks_out += 1;
+                    std.mem.copyForwards(u32, self.acks[0 .. self.n_acks - 1], self.acks[1..self.n_acks]);
+                    self.n_acks -= 1;
                 },
             }
         }
@@ -970,6 +1008,13 @@ pub fn Session(comptime Bus: type) type {
                     return false;
                 }
             }
+            // End of a sequenced stream: acknowledge it with 0x85 code 4 (@0x19154..0x191d3).
+            if (h.flags & (packet.flag_last | packet.flag_sequenced) == (packet.flag_last | packet.flag_sequenced) and h.stream_id != 0) {
+                if (self.n_acks < self.acks.len) {
+                    self.acks[self.n_acks] = h.stream_id;
+                    self.n_acks += 1;
+                } else self.log("end-of-stream acks: queue full, stream {d} not acknowledged", .{h.stream_id});
+            }
             switch (h.ty) {
                 .dp_alive => {
                     self.alive_time = now;
@@ -986,6 +1031,25 @@ pub fn Session(comptime Bus: type) type {
                     self.log("peer sent 0xC2: disconnected", .{});
                     self.connected = false;
                     return true;
+                },
+                // `ReceiveDpChgOrien` @0x1709a: arrangement = mirror([0x10] - 1), clipboard = [0x11] bit 0.
+                .chg_orien => {
+                    self.alive_time = now;
+                    const o = packet.parseChgOrien(buf) orelse return false;
+                    self.counters.orien_in += 1;
+                    const mirror = [_]u32{ 1, 0, 3, 2 };
+                    if (o.arrangement_byte >= 1 and o.arrangement_byte <= 4) self.arrangement = mirror[o.arrangement_byte - 1];
+                    self.clipboard = o.clipboard;
+                    self.log("peer changed the arrangement / clipboard (0x53): arrangement {d}, clipboard {s}", .{ self.arrangement, if (self.clipboard) "on" else "off" });
+                    self.push(.{ .chg_orien = .{ .arrangement = self.arrangement, .clipboard = self.clipboard } });
+                    return false;
+                },
+                .response => {
+                    self.alive_time = now;
+                    self.counters.acks_in += 1;
+                    if (packet.parseResponse(buf)) |r| if (r.code != packet.resp_end_of_stream)
+                        self.log("peer response code {d} for stream {d}", .{ r.code, r.target });
+                    return false;
                 },
                 // `ReceiveData` @0x190c8: 0x50 goes to `RcvMouseCrossThread` (no sequence check).
                 .mouse_cross => {

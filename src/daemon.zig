@@ -879,6 +879,7 @@ pub fn Daemon(comptime Provider: type) type {
                 .switch_sent => .@"switch",
                 .km_key_sent => .hotkey,
                 .mouse_cross => .mouse,
+                .chg_orien => .config,
             };
         }
 
@@ -915,6 +916,14 @@ pub fn Daemon(comptime Provider: type) type {
                 .switch_sent => {
                     try s.objectField("sent");
                     try s.write(true);
+                },
+                .chg_orien => |o| {
+                    try s.objectField("source");
+                    try s.write("peer");
+                    try s.objectField("arrangement");
+                    try s.write(o.arrangement);
+                    try s.objectField("clipboard");
+                    try s.write(o.clipboard);
                 },
                 .mouse_cross => |c| {
                     try s.objectField("cross_in");

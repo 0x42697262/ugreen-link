@@ -413,8 +413,6 @@ fn cmdConfig(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out:
             const show = nm.len > 0 and !std.mem.eql(u8, nm, v.file());
             try out.print("{s}={s}{s}{s}{s}\n", .{ @tagName(k), v.file(), if (show) " (" else "", if (show) nm else "", if (show) ")" else "" });
         }
-        if (k == .BoundaryMode or k == .ClipboardMode)
-            if (!g.quiet and !g.json) try err.writeAll("note: phase 2 stores this setting; the peer learns it at the next DpConnect (0x53 ChgOrien is not sent yet)\n");
         return Exit.ok;
     }
     try err.writeAll("usage: ugreen-link config [get KEY | set KEY VALUE | path]\n");

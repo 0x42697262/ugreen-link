@@ -80,6 +80,8 @@ pub const Side = struct {
     sent_types: [256]u8 = undefined,
     n_sent: usize = 0,
     last_connect: packet.Packet = undefined,
+    /// The last packet sent with a grant (any type).
+    last_sent: packet.Packet = undefined,
     resets: usize = 0,
     /// Type-2 reports this side sent, in order.
     hid_reports: [64][8]u8 = undefined,
@@ -221,6 +223,7 @@ pub const Bridge = struct {
                     s.sent_types[s.n_sent] = out[0x0C];
                     s.n_sent += 1;
                     if (out[0x0C] == 0xC1) @memcpy(&s.last_connect, out[0..packet.min_len]);
+                    @memcpy(&s.last_sent, out[0..packet.min_len]);
                     const p = &self.sides[side ^ 1];
                     if (p.present and p.inbox_len < p.inbox.len) {
                         @memcpy(&p.inbox[(p.inbox_head + p.inbox_len) % p.inbox.len], out[0..packet.min_len]);
@@ -1407,4 +1410,75 @@ test "MouseCross 0x50: no grant fails the request (and the link, as in GlTransmi
     h.runUntil(h.bridge.now + 100);
     try testing.expectEqual(session.RequestState.failed, h.sess(0).cross_req);
     try testing.expectEqual(@as(?anyerror, error.DeviceLost), h.sess(0).cross_err);
+}
+
+fn nextOrien(h: *Harness, i: u1) ?u32 {
+    while (h.sess(i).nextEvent()) |e| switch (e) {
+        .chg_orien => |o| return o.arrangement,
+        else => {},
+    };
+    return null;
+}
+
+test "ChgOrien 0x53: a local change while linked goes to the peer, which mirrors it; unlinked nothing is sent" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    try testing.expect(h.runFor(5_000, bothConnected));
+    while (h.sess(1).nextEvent()) |_| {}
+    try testing.expectEqual(@as(u32, 1), h.sess(1).arrangement); // Left mirrored at link-up
+    h.sess(0).applySettings(.{ .arrangement = 2, .clipboard = false });
+    try testing.expectEqual(@as(u32, 2), h.sess(0).arrangement); // applies here at once
+    h.runUntil(h.bridge.now + 300);
+    try testing.expectEqual(@as(u8, 0x53), h.side(0).sent()[h.side(0).n_sent - 1]);
+    try testing.expectEqual(@as(?u32, 3), nextOrien(h, 1)); // Top -> Down
+    try testing.expectEqual(@as(u32, 3), h.sess(1).arrangement);
+    try testing.expect(!h.sess(1).clipboard);
+    try testing.expectEqual(@as(u64, 1), h.sess(0).counters.orien_out);
+    // The same settings again: nothing sent.
+    const before = h.side(0).n_sent;
+    h.sess(0).applySettings(.{ .arrangement = 2, .clipboard = false });
+    h.runUntil(h.bridge.now + 300);
+    for (h.side(0).sent()[before..]) |t| try testing.expect(t != 0x53);
+    // The Slave changes it too.
+    h.sess(1).applySettings(.{ .arrangement = 1, .clipboard = true });
+    h.runUntil(h.bridge.now + 300);
+    try testing.expectEqual(@as(?u32, 0), nextOrien(h, 0)); // Right -> Left
+    try testing.expect(h.sess(0).clipboard);
+    // Unlinked: stored, nothing sent.
+    const h2 = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h2.destroy();
+    h2.hosts[1].running = false;
+    h2.runUntil(1_000);
+    h2.sess(0).applySettings(.{ .arrangement = 3 });
+    h2.runUntil(2_000);
+    try testing.expectEqual(@as(u32, 3), h2.sess(0).arrangement);
+    for (h2.side(0).sent()) |t| try testing.expect(t != 0x53);
+}
+
+test "0x85 end-of-stream ack: a received packet with flags 3 is acknowledged with code 4 and its StreamId" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    try testing.expect(h.runFor(5_000, bothConnected));
+    // The peer's (the app's) last packet of a sequenced clipboard stream, put on the wire.
+    var p = packet.dpAlive(77);
+    p[0x0C] = 0x88; // data
+    p[0x0E] = packet.flag_last | packet.flag_sequenced;
+    p[0x0F] = 1;
+    const s1 = h.side(1);
+    s1.inbox[(s1.inbox_head + s1.inbox_len) % s1.inbox.len] = p;
+    s1.inbox_len += 1;
+    h.runUntil(h.bridge.now + 300);
+    try testing.expectEqual(@as(u64, 1), h.sess(1).counters.acks_out);
+    const a = h.side(1).last_sent;
+    try testing.expectEqual(@as(u8, 0x85), a[0x0C]);
+    try testing.expectEqual(@as(u8, 4), a[0x0D]);
+    try testing.expectEqual(@as(u32, 77), std.mem.readInt(u32, a[0x10..0x14], .little));
+    try testing.expectEqual(@as(u64, 1), h.sess(0).counters.acks_in);
+    // A packet with only the last-bit (not sequenced) gets no ack.
+    var q = packet.dpAlive(78);
+    q[0x0C] = 0x41;
+    s1.inbox[(s1.inbox_head + s1.inbox_len) % s1.inbox.len] = q;
+    s1.inbox_len += 1;
+    h.runUntil(h.bridge.now + 300);
+    try testing.expectEqual(@as(u64, 1), h.sess(1).counters.acks_out);
 }
