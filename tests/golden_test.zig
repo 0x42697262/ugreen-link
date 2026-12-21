@@ -54,23 +54,19 @@ fn commandFromName(name: []const u8) !?protocol.Command {
     const arg = if (colon) |i| name[i + 1 ..] else "";
     if (std.mem.eql(u8, base, "test_unit_ready")) return null;
     if (std.mem.eql(u8, base, "vendor_inquiry")) return .vendor_inquiry;
-    if (std.mem.eql(u8, base, "transmit_packet")) return .{ .transmit_packet = try parseNum(arg) };
-    if (std.mem.eql(u8, base, "receive_data")) return .{ .receive_data = try parseNum(arg) };
     if (std.mem.eql(u8, base, "hid_cmd")) return .hid_cmd;
     if (std.mem.eql(u8, base, "send_cmd")) return .send_cmd;
     if (std.mem.eql(u8, base, "get_state")) return .get_state;
-    if (std.mem.eql(u8, base, "abort_transfer")) return .abort_transfer;
     if (std.mem.eql(u8, base, "flush_cmd_req")) return .flush_cmd_req;
     if (std.mem.eql(u8, base, "switch_ufp")) {
         const a = protocol.SwitchUfpArg.fromByte(@intCast(try parseNum(arg))) orelse return error.BadFixture;
         return .{ .switch_ufp = a };
     }
     if (std.mem.eql(u8, base, "switch_km_key")) return .{ .switch_km_key = protocol.KmKey.parse(arg) orelse return error.BadFixture };
-    if (std.mem.eql(u8, base, "cmd_file_transfer")) return .{ .cmd_file_transfer = (try parseNum(arg)) != 0 };
     return error.BadFixture;
 }
 
-const Counts = struct { cdb: usize = 0, cbw: usize = 0, csw: usize = 0, out: usize = 0, in: usize = 0 };
+const Counts = struct { off: usize = 0, cdb: usize = 0, cbw: usize = 0, csw: usize = 0, out: usize = 0, in: usize = 0 };
 
 fn checkVectors(text: []const u8) !Counts {
     const alloc = testing.allocator;
@@ -79,6 +75,13 @@ fn checkVectors(text: []const u8) !Counts {
     var n = Counts{};
 
     for (vectors) |v| {
+        if (std.mem.eql(u8, v.kind, "off")) {
+            // App command that is disabled until a phase needs it: valid checksum, but refused.
+            try testing.expectEqual(@as(u8, 0), protocol.byteSum(v.bytes));
+            try testing.expectError(error.CommandNotEnabled, protocol.checkAllowed(v.bytes, .none, 0, null));
+            n.off += 1;
+            continue;
+        }
         const cmd = try commandFromName(v.name);
         errdefer std.debug.print("vector failed: {s} {s} {x}\n", .{ v.kind, v.name, v.bytes });
 
@@ -149,9 +152,10 @@ test "golden vectors from the real-app capture" {
 
 test "golden vectors from protocol.md" {
     const n = try checkVectors(protocol_md);
-    try testing.expectEqual(@as(usize, 13), n.cdb);
-    // 3 fixed payloads + all 27 KmKey payloads.
-    try testing.expectEqual(@as(usize, 3 + 27), n.out);
+    try testing.expectEqual(@as(usize, 8), n.cdb);
+    try testing.expectEqual(@as(usize, 5), n.off);
+    // SendCmd + HID report + all 27 KmKey payloads.
+    try testing.expectEqual(@as(usize, 2 + 27), n.out);
 }
 
 test "capture covers every F2 command type the app sent" {

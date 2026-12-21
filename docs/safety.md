@@ -11,8 +11,12 @@ capture in `tests/fixtures/`):
 - vendor INQUIRY `12 00 00 55 48 00`, 72 bytes in;
 - F2 commands, checksum computed by the encoder, never passed in:
   GetState (type 4, 1 byte in), SendCmd 0x10 (type 3), FlushCmdReq (type 6),
-  SwitchUFP 0x01 / 0x80 (type 7), SwitchKmKey (type 8, payload from the key table), and the
-  packet-layer types with their protocol.md arguments.
+  SwitchUFP 0x01 / 0x80 (type 7), SwitchKmKey (type 8, payload from the key table),
+  IssueHidCmd (type 2) with the one evidenced report `00 01 00 00 00 00 00 00`.
+- Types 0, 1, 5 and 9 (packet transmit/receive, abort, file transfer) are disabled until a
+  phase needs them; the allowlist rejects them (`CommandNotEnabled`), and `Command` has no
+  variant for them.
+- No HID piggyback: CDB byte 3 and bytes 8..15 must be zero.
 
 The gate (`src/gate.zig`) runs on the exact 31 CBW bytes handed to the bulk-out endpoint:
 signature, flags vs. direction, LUN 0, CB length 6 or 16 with zero padding,

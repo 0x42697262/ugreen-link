@@ -22,12 +22,23 @@ pub const vendor_inquiry_len: u32 = 0x48;
 pub const vendor_timeout_ms: u32 = 6000;
 pub const inquiry_timeout_ms: u32 = 1000;
 
-/// Data Link packet sizes: transfers are whole 0x800-byte blocks, at most MaxPacketSize.
-pub const packet_block: u32 = 0x800;
-pub const max_packet_size: u32 = 0x80000;
-
 /// Length of a HID report sent with IssueHidCmd (type 2).
 pub const hid_report_len: u32 = 8;
+
+/// The only HID report with evidence: queued after a DpConnect transmit (protocol.md section 5).
+/// Arbitrary reports would be keyboard/mouse injection into the other PC; Phase 2/3 widens this
+/// deliberately, with evidence.
+pub const hid_report_dp_connect = [hid_report_len]u8{ 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+
+/// Command types the app has but no phase uses yet. The allowlist rejects them
+/// (error.CommandNotEnabled) until a phase needs them: packet transmit (0) and receive (1),
+/// abort (5), file transfer (9).
+pub fn typeEnabled(ty: CommandType) bool {
+    return switch (ty) {
+        .transmit_packet, .receive_data, .abort_transfer, .cmd_file_transfer => false,
+        else => true,
+    };
+}
 
 /// Length of the SwitchKmKey (type 8) data-out payload.
 pub const km_key_payload_len = 11;
@@ -162,26 +173,18 @@ pub const KmKey = enum(u8) {
 pub const Command = union(enum) {
     /// INQUIRY `12 00 00 55 48 00`, 72 bytes in.
     vendor_inquiry,
-    /// Type 0: data-out Data Link packet of `len` bytes (multiple of 0x800, <= 0x80000).
-    transmit_packet: u32,
-    /// Type 1: data-in Data Link packet of `len` bytes (multiple of 0x800, <= 0x80000).
-    receive_data: u32,
-    /// Type 2: data-out 8-byte HID report.
+    /// Type 2: data-out HID report `00 01 00 00 00 00 00 00` (the only evidenced one).
     hid_cmd,
     /// Type 3: SendCmd(0x10), 1 byte out.
     send_cmd,
     /// Type 4: GetState, 1 byte in (the app always reads 1 byte).
     get_state,
-    /// Type 5.
-    abort_transfer,
     /// Type 6.
     flush_cmd_req,
     /// Type 7.
     switch_ufp: SwitchUfpArg,
     /// Type 8: 11 bytes out.
     switch_km_key: KmKey,
-    /// Type 9: GlCmdFileTransfer(x), 1 byte out = (x ^ 1) << 4.
-    cmd_file_transfer: bool,
 };
 
 /// Fully encoded request: CDB, transfer direction/length and, for commands whose payload is
@@ -192,7 +195,7 @@ pub const Request = struct {
     direction: Direction,
     data_len: u32,
     timeout_ms: u32,
-    /// Payload built by the encoder (send_cmd, switch_km_key, cmd_file_transfer).
+    /// Payload built by the encoder (every data-out command has a fixed payload).
     fixed_out_buf: [km_key_payload_len]u8 = [_]u8{0} ** km_key_payload_len,
     fixed_out_len: u8 = 0,
 
@@ -207,7 +210,7 @@ pub const Request = struct {
     }
 };
 
-pub const EncodeError = error{InvalidPacketLength};
+pub const EncodeError = error{};
 
 /// Sum of all bytes mod 256.
 pub fn byteSum(bytes: []const u8) u8 {
@@ -235,10 +238,6 @@ fn vendorCdb(ty: CommandType, arg: u8, len: u32) [vendor_cdb_len]u8 {
     return c;
 }
 
-fn validPacketLength(len: u32) bool {
-    return len != 0 and len % packet_block == 0 and len <= max_packet_size;
-}
-
 pub fn encode(cmd: Command) EncodeError!Request {
     switch (cmd) {
         .vendor_inquiry => {
@@ -246,25 +245,12 @@ pub fn encode(cmd: Command) EncodeError!Request {
             @memcpy(r.cdb_buf[0..vendor_inquiry_cdb.len], &vendor_inquiry_cdb);
             return r;
         },
-        .transmit_packet, .receive_data => |len| {
-            if (!validPacketLength(len)) return error.InvalidPacketLength;
-            const out = cmd == .transmit_packet;
-            return .{
-                .cdb_buf = vendorCdb(if (out) .transmit_packet else .receive_data, 0, len),
-                .cdb_len = vendor_cdb_len,
-                .direction = if (out) .out else .in,
-                .data_len = len,
-                .timeout_ms = vendor_timeout_ms,
-            };
-        },
-        .hid_cmd => return simple(.hid_cmd, 0, .out, hid_report_len, &.{}),
+        .hid_cmd => return simple(.hid_cmd, 0, .out, hid_report_len, &hid_report_dp_connect),
         .send_cmd => return simple(.send_cmd, 0, .out, 1, &.{send_cmd_request_transmit}),
         .get_state => return simple(.get_state, 0, .in, 1, &.{}),
-        .abort_transfer => return simple(.abort_transfer, 0, .none, 0, &.{}),
         .flush_cmd_req => return simple(.flush_cmd_req, 0, .none, 0, &.{}),
         .switch_ufp => |arg| return simple(.switch_ufp, @intFromEnum(arg), .none, 0, &.{}),
         .switch_km_key => |key| return simple(.switch_km_key, 0, .out, km_key_payload_len, &key.payload()),
-        .cmd_file_transfer => |x| return simple(.cmd_file_transfer, 0, .out, 1, &.{fileTransferByte(x)}),
     }
 }
 
@@ -279,10 +265,6 @@ fn simple(ty: CommandType, arg: u8, dir: Direction, len: u32, fixed: []const u8)
     };
     @memcpy(r.fixed_out_buf[0..fixed.len], fixed);
     return r;
-}
-
-pub fn fileTransferByte(x: bool) u8 {
-    return (@as(u8, @intFromBool(x)) ^ 1) << 4;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -300,6 +282,8 @@ pub const AllowError = error{
     BadChecksum,
     /// Command type byte outside 0..9.
     UnknownCommandType,
+    /// A type the app has but no phase uses yet (0, 1, 5, 9); see `typeEnabled`.
+    CommandNotEnabled,
     /// Byte 3 (argument) not one the app uses for this type.
     ArgumentNotAllowed,
     /// Bytes 8..15 not zero (HID piggyback or garbage).
@@ -330,6 +314,7 @@ pub fn checkAllowed(cdb: []const u8, direction: Direction, data_len: u32, data_o
     if (cdb[0] != vendor_opcode) return error.OpcodeNotAllowed;
     if (byteSum(cdb) != 0) return error.BadChecksum;
     const ty = std.meta.intToEnum(CommandType, cdb[2]) catch return error.UnknownCommandType;
+    if (!typeEnabled(ty)) return error.CommandNotEnabled;
     for (cdb[8..]) |b| if (b != 0) return error.TrailingBytesNotAllowed;
 
     const arg = cdb[3];
@@ -339,12 +324,11 @@ pub fn checkAllowed(cdb: []const u8, direction: Direction, data_len: u32, data_o
     } else if (arg != 0) return error.ArgumentNotAllowed;
 
     const want: struct { dir: Direction, len_ok: bool } = switch (ty) {
-        .transmit_packet => .{ .dir = .out, .len_ok = validPacketLength(len) },
-        .receive_data => .{ .dir = .in, .len_ok = validPacketLength(len) },
+        .transmit_packet, .receive_data, .abort_transfer, .cmd_file_transfer => unreachable, // typeEnabled
         .hid_cmd => .{ .dir = .out, .len_ok = len == hid_report_len },
-        .send_cmd, .cmd_file_transfer => .{ .dir = .out, .len_ok = len == 1 },
+        .send_cmd => .{ .dir = .out, .len_ok = len == 1 },
         .get_state => .{ .dir = .in, .len_ok = len == 1 },
-        .abort_transfer, .flush_cmd_req, .switch_ufp => .{ .dir = .none, .len_ok = len == 0 },
+        .flush_cmd_req, .switch_ufp => .{ .dir = .none, .len_ok = len == 0 },
         .switch_km_key => .{ .dir = .out, .len_ok = len == km_key_payload_len },
     };
     if (!want.len_ok) return error.LengthNotAllowed;
@@ -352,10 +336,8 @@ pub fn checkAllowed(cdb: []const u8, direction: Direction, data_len: u32, data_o
 
     switch (ty) {
         .send_cmd => if (data_out.?[0] != send_cmd_request_transmit) return error.PayloadNotAllowed,
-        .cmd_file_transfer => if (data_out.?[0] != fileTransferByte(false) and
-            data_out.?[0] != fileTransferByte(true)) return error.PayloadNotAllowed,
         .switch_km_key => if (KmKey.fromPayload(data_out.?) == null) return error.PayloadNotAllowed,
-        // Packet and HID report contents are data, not commands.
+        .hid_cmd => if (!std.mem.eql(u8, data_out.?, &hid_report_dp_connect)) return error.PayloadNotAllowed,
         else => {},
     }
 }
@@ -454,26 +436,35 @@ test "every encodable command passes the allowlist" {
     var cmds: std.ArrayList(Command) = .empty;
     defer cmds.deinit(testing.allocator);
     try cmds.appendSlice(testing.allocator, &.{
-        .vendor_inquiry,        .{ .transmit_packet = 0x800 }, .{ .transmit_packet = max_packet_size },
-        .{ .receive_data = 0x800 }, .{ .receive_data = 0x1000 },  .hid_cmd,
-        .send_cmd,              .get_state,                    .abort_transfer,
-        .flush_cmd_req,         .{ .switch_ufp = .init },      .{ .switch_ufp = .invoke },
-        .{ .cmd_file_transfer = false }, .{ .cmd_file_transfer = true },
+        .vendor_inquiry, .hid_cmd,                 .send_cmd,                  .get_state,
+        .flush_cmd_req,  .{ .switch_ufp = .init }, .{ .switch_ufp = .invoke },
     });
     inline for (@typeInfo(KmKey).@"enum".fields) |f| try cmds.append(testing.allocator, .{ .switch_km_key = @enumFromInt(f.value) });
 
-    const caller_out = [_]u8{0} ** max_packet_size;
     for (cmds.items) |cmd| {
         const req = try encode(cmd);
-        const out: ?[]const u8 = if (req.direction == .out and req.fixedOut() == null) caller_out[0..req.data_len] else null;
-        try checkRequest(&req, out);
+        // Every data-out command has its payload fixed by the encoder.
+        if (req.direction == .out) try testing.expect(req.fixedOut() != null);
+        try checkRequest(&req, null);
     }
 }
 
-test "packet length must be whole blocks within MaxPacketSize" {
-    try testing.expectError(error.InvalidPacketLength, encode(.{ .transmit_packet = 0 }));
-    try testing.expectError(error.InvalidPacketLength, encode(.{ .transmit_packet = 0x801 }));
-    try testing.expectError(error.InvalidPacketLength, encode(.{ .receive_data = max_packet_size + packet_block }));
+test "disabled command types are rejected even with app-valid arguments" {
+    // protocol.md section 2: transmit 0x800, receive 0x800, abort, file transfer(0).
+    try testing.expectError(error.CommandNotEnabled, checkAllowed(&cdbWith(0, 0, 0x800), .out, 0x800, &([_]u8{0} ** 0x800)));
+    try testing.expectError(error.CommandNotEnabled, checkAllowed(&cdbWith(1, 0, 0x800), .in, 0x800, null));
+    try testing.expectError(error.CommandNotEnabled, checkAllowed(&cdbWith(5, 0, 0), .none, 0, null));
+    try testing.expectError(error.CommandNotEnabled, checkAllowed(&cdbWith(9, 0, 1), .out, 1, &.{0x10}));
+}
+
+test "hid_cmd carries only the evidenced report 00 01 00 00 00 00 00 00" {
+    const req = try encode(.hid_cmd);
+    try testing.expectEqualSlices(u8, &.{ 0, 1, 0, 0, 0, 0, 0, 0 }, req.fixedOut().?);
+    const c = cdbWith(2, 0, 8);
+    try checkAllowed(&c, .out, 8, &hid_report_dp_connect);
+    // Any other report would be keyboard/mouse injection into the other PC.
+    try testing.expectError(error.PayloadNotAllowed, checkAllowed(&c, .out, 8, &.{ 0x02, 0, 0x04, 0, 0, 0, 0, 0 }));
+    try testing.expectError(error.PayloadNotAllowed, checkAllowed(&c, .out, 8, &.{ 0, 0, 0, 0, 0, 0, 0, 0 }));
 }
 
 fn cdbWith(ty: u8, arg: u8, len: u32) [16]u8 {
@@ -511,15 +502,14 @@ test "allowlist rejects disallowed CDBs" {
         .{ .cdb = &cdbWith(6, 0x01, 0), .dir = .none, .len = 0, .out = null, .err = error.ArgumentNotAllowed },
         // GetState with a length the app does not use (sg_raw test used 8).
         .{ .cdb = &cdbWith(4, 0, 8), .dir = .in, .len = 8, .out = null, .err = error.LengthNotAllowed },
-        // Packets: not whole blocks / too large.
-        .{ .cdb = &cdbWith(1, 0, 0x100), .dir = .in, .len = 0x100, .out = null, .err = error.LengthNotAllowed },
-        .{ .cdb = &cdbWith(1, 0, 0x100000), .dir = .in, .len = 0x100000, .out = null, .err = error.LengthNotAllowed },
+        // Disabled packet-layer types.
+        .{ .cdb = &cdbWith(1, 0, 0x100), .dir = .in, .len = 0x100, .out = null, .err = error.CommandNotEnabled },
         // Direction mismatch.
         .{ .cdb = &cdbWith(4, 0, 1), .dir = .out, .len = 1, .out = &[_]u8{0}, .err = error.TransferMismatch },
         .{ .cdb = &cdbWith(7, 0x80, 0), .dir = .in, .len = 0, .out = null, .err = error.TransferMismatch },
         // Data-out payloads the app never sends.
         .{ .cdb = &cdbWith(3, 0, 1), .dir = .out, .len = 1, .out = &[_]u8{0x11}, .err = error.PayloadNotAllowed },
-        .{ .cdb = &cdbWith(9, 0, 1), .dir = .out, .len = 1, .out = &[_]u8{0x01}, .err = error.PayloadNotAllowed },
+        .{ .cdb = &cdbWith(9, 0, 1), .dir = .out, .len = 1, .out = &[_]u8{0x01}, .err = error.CommandNotEnabled },
         .{ .cdb = &cdbWith(8, 0, 11), .dir = .out, .len = 11, .out = &[_]u8{ 0x03, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, .err = error.PayloadNotAllowed },
         .{ .cdb = &cdbWith(8, 0, 11), .dir = .out, .len = 11, .out = &[_]u8{ 0x02, 0, 0x39, 0, 0, 0, 0, 0, 0, 0, 0 }, .err = error.PayloadNotAllowed },
         .{ .cdb = &cdbWith(8, 0, 11), .dir = .out, .len = 11, .out = &[_]u8{ 0, 0, 0x04, 0, 0, 0, 0, 0, 0, 0, 0 }, .err = error.PayloadNotAllowed },

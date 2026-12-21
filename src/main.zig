@@ -44,7 +44,7 @@ fn exitCodeFor(e: anyerror) ExitCode {
         error.InterfaceBusy, error.Busy => .busy,
         error.Timeout => .timeout,
         error.BadCdbLength, error.OpcodeNotAllowed, error.InquiryNotAllowed, error.BadChecksum,
-        error.UnknownCommandType, error.ArgumentNotAllowed, error.TrailingBytesNotAllowed,
+        error.UnknownCommandType, error.CommandNotEnabled, error.ArgumentNotAllowed, error.TrailingBytesNotAllowed,
         error.LengthNotAllowed, error.TransferMismatch, error.PayloadNotAllowed => .refused,
         else => .failed,
     };

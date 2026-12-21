@@ -38,9 +38,7 @@ pub const Completion = struct {
 };
 
 pub const Io = struct {
-    /// Data-out payload for commands whose payload is not fixed by the protocol
-    /// (transmit_packet, hid_cmd).
-    out: ?[]const u8 = null,
+    // No data-out field: every allowed data-out payload is fixed by the encoder.
     /// Data-in buffer; must hold the command's transfer length.
     in: ?[]u8 = null,
 };
@@ -67,7 +65,7 @@ pub fn Transport(comptime Bus: type) type {
         /// slice is the last check before the wire; the data phases use what it returns.
         pub fn run(self: *Self, req: *const protocol.Request, io: Io) Error!Completion {
             const out: ?[]const u8 = if (req.direction == .out)
-                (req.fixedOut() orelse io.out orelse return error.BufferTooSmall)
+                (req.fixedOut() orelse return error.BufferTooSmall)
             else
                 null;
 
@@ -561,8 +559,7 @@ test "buffers are checked before sending" {
     var t = fake(&.{});
     var small: [8]u8 = undefined;
     try testing.expectError(error.BufferTooSmall, t.execute(.vendor_inquiry, .{ .in = &small }));
-    try testing.expectError(error.BufferTooSmall, t.execute(.hid_cmd, .{}));
-    try testing.expectError(error.TransferMismatch, t.execute(.hid_cmd, .{ .out = small[0..7] }));
+    try testing.expectError(error.BufferTooSmall, t.execute(.get_state, .{}));
     try testing.expectEqual(@as(usize, 0), t.bus.pos);
 }
 

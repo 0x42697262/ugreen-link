@@ -3,27 +3,28 @@
 #
 # Format: "<kind> <name> <hex bytes...>", '#' starts a comment.
 #   cdb <command>  16-byte CDB the encoder must produce
+#   off <command>  app CDB for a type that is disabled until a phase needs it (0, 1, 5, 9):
+#                  the checksum must be valid and the allowlist must refuse it
 #   out <command>  data-out payload the encoder must produce
-# <command>: encoder input. transmit_packet:N / receive_data:N take a byte length.
 
-cdb transmit_packet:0x800 f2 06 00 00 00 00 08 00 00 00 00 00 00 00 00 00
-cdb receive_data:0x800    f2 05 01 00 00 00 08 00 00 00 00 00 00 00 00 00
+off transmit_packet:0x800 f2 06 00 00 00 00 08 00 00 00 00 00 00 00 00 00
+off receive_data:0x800    f2 05 01 00 00 00 08 00 00 00 00 00 00 00 00 00
 cdb hid_cmd               f2 04 02 00 00 00 00 08 00 00 00 00 00 00 00 00
 cdb send_cmd              f2 0a 03 00 00 00 00 01 00 00 00 00 00 00 00 00
 cdb get_state             f2 09 04 00 00 00 00 01 00 00 00 00 00 00 00 00
-cdb abort_transfer        f2 09 05 00 00 00 00 00 00 00 00 00 00 00 00 00
+off abort_transfer        f2 09 05 00 00 00 00 00 00 00 00 00 00 00 00 00
 cdb flush_cmd_req         f2 08 06 00 00 00 00 00 00 00 00 00 00 00 00 00
 cdb switch_ufp:0x01       f2 06 07 01 00 00 00 00 00 00 00 00 00 00 00 00
 cdb switch_ufp:0x80       f2 87 07 80 00 00 00 00 00 00 00 00 00 00 00 00
 cdb switch_km_key:L_SHIFT f2 fb 08 00 00 00 00 0b 00 00 00 00 00 00 00 00
-cdb cmd_file_transfer:0   f2 04 09 00 00 00 00 01 00 00 00 00 00 00 00 00
-cdb cmd_file_transfer:1   f2 04 09 00 00 00 00 01 00 00 00 00 00 00 00 00
+off cmd_file_transfer:0   f2 04 09 00 00 00 00 01 00 00 00 00 00 00 00 00
+off cmd_file_transfer:1   f2 04 09 00 00 00 00 01 00 00 00 00 00 00 00 00
 cdb vendor_inquiry        12 00 00 55 48 00
 
-# SendCmd: the only caller passes 0x10. CmdFileTransfer(x): 1 byte = (x ^ 1) << 4.
+# SendCmd: the only caller passes 0x10.
 out send_cmd              10
-out cmd_file_transfer:0   10
-out cmd_file_transfer:1   00
+# HID report queued after DpConnect (protocol.md section 5); the only evidenced report.
+out hid_cmd               00 01 00 00 00 00 00 00
 
 # KmKey payloads: [modifier, 0, keycode, 0 x 8]. GlSetKmKey jump table @0x16cb0.
 # The macOS UI offers L_CTRL, L_SHIFT, L_ALT, R_CTRL, R_SHIFT, R_ALT. Index 8 sends nothing.
