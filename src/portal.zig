@@ -696,6 +696,9 @@ pub const PortalBackend = struct {
                     const caps = (try vd.get("capabilities", u32)) orelse 0;
                     if (caps & capabilities != capabilities) return self.failWith(.unavailable, "InputCapture.CreateSession (version 1) granted capabilities {d}, need keyboard and pointer (3)", .{caps});
                     self.setDetail("InputCapture version 1 (legacy CreateSession; no restore token)", .{});
+                    // No dialog exists on this path, so nothing has to be remembered: no "may ask
+                    // again" hint.
+                    self.remembered = true;
                 } else if (try vd.get("restore_token", []const u8)) |t| {
                     self.saveToken(t);
                     self.remembered = true;
@@ -1634,6 +1637,7 @@ test "portal (Hyprland, impl version 1): CreateSession2 is unknown, the legacy C
     try testing.expectEqual(@as(usize, 1), r.count(.ready));
     try testing.expect(!r.lastOf(.ready).?.ready.restored);
     try testing.expectEqual(@as(usize, 0), r.count(.closed));
+    try testing.expect(r.lastOf(.ready).?.ready.remembered); // no "may ask again" hint: there is no dialog
     try testing.expectEqual(Phase.running, r.pb.phase);
     try testing.expectEqualStrings(r.fp.session(), r.pb.session());
     try testing.expectEqualStrings("portal (InputCapture version 1)", r.pb.backend().name());
