@@ -147,6 +147,9 @@ pub const Config = struct {
     cooldown_ms: u64 = 1000,
     /// No edge logic for this long after becoming the owner again (@0xfe31: 0.3 s).
     quiet_ms: u64 = 300,
+    /// The portal answers zones and barriers within this time (the permission dialog before
+    /// `ready` has no limit); else the session is closed and opened again.
+    answer_ms: u64 = 10_000,
     /// Pending without motion for this long: give the cursor back.
     pending_timeout_ms: u64 = 1000,
     /// Forwarding but nothing drained for this long while input waits: give up.
@@ -235,6 +238,8 @@ pub const Capture = struct {
     /// Stray input (arriving while not pending or forwarding): start of the current run, and the
     /// last one. Gaps over `stray_gap_ms` start a new run.
     stray_since: ?u64 = null,
+    /// Waiting for an answer that has a deadline (zones after ready, a barriers answer).
+    waiting_since: ?u64 = null,
     last_stray: u64 = 0,
     now: u64 = 0,
 
@@ -310,6 +315,7 @@ pub const Capture = struct {
     }
 
     fn startBackend(self: *Capture) void {
+        self.waiting_since = null;
         self.counters.starts += 1;
         self.state = .starting;
         self.reason = .none;
@@ -348,6 +354,7 @@ pub const Capture = struct {
             return;
         };
         self.barriers_pending = true;
+        self.waiting_since = self.now;
         self.state = .idle;
     }
 
@@ -371,8 +378,13 @@ pub const Capture = struct {
     pub fn onEvent(self: *Capture, now: u64, ev: backend_mod.Event) void {
         self.now = now;
         switch (ev) {
-            .ready => |r| self.log("capture session ready ({s}{s})", .{ self.backend.name(), if (r.restored) ", restored" else "" }),
+            .ready => |r| {
+                self.log("capture session ready ({s}{s})", .{ self.backend.name(), if (r.restored) ", restored" else "" });
+                // The zones must follow within `answer_ms`.
+                self.waiting_since = now;
+            },
             .zones => |zs| {
+                self.waiting_since = null;
                 const n = @min(zs.len, self.zones.len);
                 @memcpy(self.zones[0..n], zs[0..n]);
                 self.n_zones = n;
@@ -386,6 +398,7 @@ pub const Capture = struct {
             .barriers_set => |b| {
                 if (!self.barriers_pending) return;
                 self.barriers_pending = false;
+                self.waiting_since = null;
                 if (b.failed >= self.n_barriers) {
                     self.log("the compositor refused all {d} barriers", .{self.n_barriers});
                     self.backend.stop();
@@ -669,6 +682,17 @@ pub const Capture = struct {
     pub fn tick(self: *Capture, now: u64) u64 {
         self.now = now;
         var wake: u64 = now + 1000;
+        if (self.waiting_since) |w| if (self.state == .starting or self.state == .idle) {
+            if (now -| w >= self.cfg.answer_ms) {
+                self.log("the capture backend did not answer within {d} ms: closing the session", .{self.cfg.answer_ms});
+                self.waiting_since = null;
+                self.backend.stop();
+                self.goOff(.io_error);
+                if (self.wanted) self.retry_at = now + 5000;
+                return now + 1000;
+            }
+            wake = @min(wake, w + self.cfg.answer_ms);
+        };
         switch (self.state) {
             .pending => {
                 const due = self.last_motion + self.cfg.pending_timeout_ms;
@@ -1411,4 +1435,33 @@ test "capture: input that keeps arriving after a release closes the session; sho
     // Reopened later.
     _ = r.cap.tick(t + 5000);
     try testing.expectEqual(State.starting, r.cap.state);
+}
+
+test "capture: no zones or no barriers answer within 10 s: the session is closed and opened again" {
+    var r = Rig{};
+    r.init(.{});
+    r.cap.setLink(0, true, true);
+    r.cap.enable(0);
+    r.cap.onEvent(1, .{ .ready = .{ .restored = false } });
+    _ = r.cap.tick(9000);
+    try testing.expectEqual(State.starting, r.cap.state);
+    _ = r.cap.tick(10_001);
+    try testing.expectEqual(State.off, r.cap.state);
+    try testing.expectEqual(FakeBackend.Call.stop, r.fb.last());
+    _ = r.cap.tick(15_002);
+    try testing.expectEqual(State.starting, r.cap.state);
+    // Zones, then no barriers answer.
+    r.cap.onEvent(15_003, .{ .ready = .{ .restored = false } });
+    r.cap.onEvent(15_004, .{ .zones = &screen });
+    try testing.expectEqual(State.idle, r.cap.state);
+    _ = r.cap.tick(25_003);
+    try testing.expectEqual(State.idle, r.cap.state);
+    _ = r.cap.tick(25_005);
+    try testing.expectEqual(State.off, r.cap.state);
+    // Without ready (the permission dialog is open) there is no limit.
+    var d = Rig{};
+    d.init(.{});
+    d.cap.enable(0);
+    _ = d.cap.tick(600_000);
+    try testing.expectEqual(State.starting, d.cap.state);
 }
