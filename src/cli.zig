@@ -27,7 +27,7 @@ pub const Exit = struct {
     pub const timeout: u8 = 8;
 };
 
-pub const client_commands = [_][]const u8{ "status", "switch", "hotkey", "config", "arrangement", "watch", "stop", "version" };
+pub const client_commands = [_][]const u8{ "status", "switch", "hotkey", "config", "arrangement", "mouse", "watch", "stop", "version" };
 
 pub fn isClientCommand(name: []const u8) bool {
     for (client_commands) |c| if (std.mem.eql(u8, c, name)) return true;
@@ -212,6 +212,10 @@ pub fn printStatus(out: *std.Io.Writer, s: std.json.Value) !void {
             if (boolean(s, &.{ "session", "hid_held", "button" })) " ugreen-link debug hid mouse 0 0" else "",
         });
     }
+    if (get(s, &.{"mouse"})) |mo| if (mo == .object) {
+        try out.writeAll("mouse       : ");
+        try printMouse(out, mo);
+    };
     try out.print("counters    : GetState {d}, SendCmd {d}, grants {d}, timeouts {d}, packets out {d} / in {d}, dropped {d}, errors {d}, device opens {d}\n", .{
         int(s, &.{ "counters", "get_state" }) orelse 0,   int(s, &.{ "counters", "send_cmds" }) orelse 0,
         int(s, &.{ "counters", "grants" }) orelse 0,      int(s, &.{ "counters", "timeouts" }) orelse 0,
@@ -234,6 +238,7 @@ pub fn run(alloc: std.mem.Allocator, g: Global, cmd: []const u8, args: []const [
         }
         return cmdConfig(alloc, g, &.{ "set", "BoundaryMode", args[0] }, out, err);
     }
+    if (std.mem.eql(u8, cmd, "mouse")) return cmdMouse(alloc, g, args, out, err);
     if (std.mem.eql(u8, cmd, "watch")) return cmdWatch(alloc, g, args, out, err);
     if (std.mem.eql(u8, cmd, "stop")) return cmdStop(alloc, g, out, err);
     if (std.mem.eql(u8, cmd, "version")) return cmdVersion(alloc, g, out, err);
@@ -406,6 +411,63 @@ fn cmdConfig(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out:
     }
     try err.writeAll("usage: ugreen-link config [get KEY | set KEY VALUE | path]\n");
     return Exit.usage;
+}
+
+/// `mouse [status] | enable | disable | hotkey [CHORD|none]` (cli-spec 3.12). enable / disable
+/// write MouseCrossing (like `config set`) and apply it in a running daemon.
+fn cmdMouse(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
+    const sub: []const u8 = if (args.len == 0) "status" else args[0];
+    if (std.mem.eql(u8, sub, "hotkey")) {
+        if (args.len == 1) return cmdConfig(alloc, g, &.{ "get", "ReturnHotkey" }, out, err);
+        if (args.len == 2) return cmdConfig(alloc, g, &.{ "set", "ReturnHotkey", args[1] }, out, err);
+        try err.writeAll("usage: ugreen-link mouse hotkey [CHORD|none]   (e.g. RCTRL+RSHIFT; LSHIFT+LALT always works)\n");
+        return Exit.usage;
+    }
+    const action: []const u8 = if (std.mem.eql(u8, sub, "status")) "status" else if (std.mem.eql(u8, sub, "enable") or std.mem.eql(u8, sub, "on")) "enable" else if (std.mem.eql(u8, sub, "disable") or std.mem.eql(u8, sub, "off")) "disable" else {
+        try err.writeAll("usage: ugreen-link mouse [status | enable | disable | hotkey [CHORD|none]]\n");
+        return Exit.usage;
+    };
+    if (args.len > 1) {
+        try err.writeAll("usage: ugreen-link mouse [status | enable | disable | hotkey [CHORD|none]]\n");
+        return Exit.usage;
+    }
+    if (!std.mem.eql(u8, action, "status")) {
+        // Persist first (quietly): the daemon reloads and applies it.
+        var dummy: [512]u8 = undefined;
+        var w = std.Io.Writer.fixed(&dummy);
+        var q = g;
+        q.quiet = true;
+        q.json = false;
+        const rc = try cmdConfig(alloc, q, &.{ "set", "MouseCrossing", if (std.mem.eql(u8, action, "enable")) "1" else "0" }, &w, err);
+        if (rc != Exit.ok) return rc;
+    }
+    var req: [96]u8 = undefined;
+    const line = std.fmt.bufPrint(&req, "{{\"id\":1,\"cmd\":\"mouse\",\"args\":{{\"action\":\"{s}\"}}}}", .{action}) catch unreachable;
+    var r = call(alloc, g, line, err) catch |e| {
+        if (e == error.NoDaemon and !std.mem.eql(u8, action, "status") and !g.json)
+            try err.print("MouseCrossing={s} saved; it applies when the daemon starts\n", .{if (std.mem.eql(u8, action, "enable")) "1" else "0"});
+        return callExitJson(g, out, e);
+    };
+    defer r.deinit();
+    if (!r.ok) return failReply(&r, g, out, err);
+    if (g.json) {
+        try out.print("{s}\n", .{r.raw_body});
+        return Exit.ok;
+    }
+    if (g.quiet) return Exit.ok;
+    try printMouse(out, r.body);
+    if (std.mem.eql(u8, action, "enable") and std.mem.eql(u8, str(r.body, &.{"state"}), "starting"))
+        try out.writeAll("(KDE asks for permission the first time; on Hyprland bind release_input_capture as an escape, see docs/hardware-test-mouse.md)\n");
+    return Exit.ok;
+}
+
+fn printMouse(out: *std.Io.Writer, m: std.json.Value) !void {
+    const state = str(m, &.{"state"});
+    try out.print("mouse crossing: {s} (edge: {s}, backend: {s}", .{ state, str(m, &.{"edge"}), str(m, &.{"backend"}) });
+    if (std.mem.eql(u8, state, "off")) try out.print(", reason: {s}", .{str(m, &.{"reason"})});
+    const lr = str(m, &.{"last_return"});
+    if (!std.mem.eql(u8, lr, "none") and lr.len > 0) try out.print(", last return: {s}", .{lr});
+    try out.print(", crossings: {d})\n", .{int(m, &.{ "counters", "crossings" }) orelse 0});
 }
 
 fn cmdWatch(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {

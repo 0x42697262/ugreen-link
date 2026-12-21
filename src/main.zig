@@ -11,6 +11,7 @@ const linux = std.os.linux;
 const cli = @import("cli.zig");
 const ipc = ugreen.ipc;
 const daemon_mod = ugreen.daemon;
+const portal = ugreen.portal;
 
 const top_usage =
     \\usage: ugreen-link [--json] [--socket PATH] [--config PATH] [-q] <command> [ARGS]
@@ -224,6 +225,12 @@ fn runDaemon(comptime P: type, provider: *P, g: cli.Global, args: []const []cons
     };
     defer std.posix.close(sfd);
 
+    // Mouse crossing: the InputCapture portal backend. It connects only when crossing is
+    // enabled (MouseCrossing=1 or `ugreen-link mouse enable`).
+    var tok_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var pbk = portal.PortalBackend.init(std.heap.page_allocator, .{ .token_path = tokenPath(&tok_buf) });
+    defer pbk.deinit();
+    opts.mouse_backend = pbk.backend();
     if (@hasField(P, "reattach")) provider.reattach = opts.reattach;
     const D = daemon_mod.Daemon(P);
     const d = D.create(std.heap.page_allocator, provider, opts, parsed.config) catch {
@@ -1764,4 +1771,14 @@ test "G3: direct debug hid sends nothing but the INQUIRY to a bridge that fails 
         try std.testing.expect(std.mem.indexOf(u8, e.buffered(), "failed the INQUIRY check") != null);
         try expectReattached(&fe.f);
     }
+}
+
+/// $XDG_STATE_HOME/ugreen-link/inputcapture.token, or ~/.local/state/ugreen-link/... (the
+/// portal's single-use restore token; KDE then skips the permission dialog).
+fn tokenPath(buf: []u8) ?[]const u8 {
+    if (std.posix.getenv("XDG_STATE_HOME")) |s| if (s.len > 0 and s[0] == '/')
+        return std.fmt.bufPrint(buf, "{s}/ugreen-link/inputcapture.token", .{s}) catch null;
+    const home = std.posix.getenv("HOME") orelse return null;
+    if (home.len == 0) return null;
+    return std.fmt.bufPrint(buf, "{s}/.local/state/ugreen-link/inputcapture.token", .{home}) catch null;
 }
