@@ -144,6 +144,40 @@ pub fn mouseCross(stream_id: u32, x: u16, y: u16) Packet {
     return p;
 }
 
+/// `SendDpChgOrien` @0x16f63: type 0x53, flags 0x01 (@0x16f91..0x16fa3), [0x10] = arrangement + 1
+/// (1..4; 1 if out of range, @0x16fae..0x16fbf), [0x11] bit0 = clipboard sharing (@0x16fc7..0x16fd0).
+pub fn chgOrien(stream_id: u32, arrangement: u32, clipboard: bool) Packet {
+    var p = header(.chg_orien, stream_id);
+    p[0x10] = if (arrangement < 4) @intCast(arrangement + 1) else 1;
+    p[0x11] = @intFromBool(clipboard);
+    return p;
+}
+
+pub const OrienInfo = struct { arrangement_byte: u8, clipboard: bool };
+
+/// A received 0x53 (`ReceiveDpChgOrien` @0x1709a reads [0x10] and [0x11] bit0).
+pub fn parseChgOrien(buf: []const u8) ?OrienInfo {
+    if (buf.len < 0x12) return null;
+    return .{ .arrangement_byte = buf[0x10], .clipboard = buf[0x11] & 1 != 0 };
+}
+
+/// The 0x85 end-of-stream acknowledgement (`ReceiveData` @0x1918a..0x191bb): type 0x85,
+/// RespCode 4, flags 0x01, [0x10] = the StreamId being acknowledged.
+pub const resp_end_of_stream: u8 = 4;
+
+pub fn ackEndOfStream(stream_id: u32, target: u32) Packet {
+    var p = header(.response, stream_id);
+    p[0x0D] = resp_end_of_stream;
+    std.mem.writeInt(u32, p[0x10..0x14], target, .little);
+    return p;
+}
+
+/// A received 0x85: its code and the StreamId it answers.
+pub fn parseResponse(buf: []const u8) ?struct { code: u8, target: u32 } {
+    if (buf.len < 0x14) return null;
+    return .{ .code = buf[0x0D], .target = std.mem.readInt(u32, buf[0x10..0x14], .little) };
+}
+
 /// Entry coordinates are 0..4095 (value * 4096 / size, @0xe778).
 pub const max_cross_coord: u16 = 0xFFF;
 
@@ -204,7 +238,8 @@ pub fn checkOutbound(data: []const u8) OutboundError!void {
     if (data.len != min_len) return error.PacketNotAllowed;
     const h = parseHeader(data).?;
     if (h.length != min_len or h.next_size != 0 or h.stream_id == 0) return error.PacketNotAllowed;
-    if (h.resp != 0 or h.flags != flag_last or h.tx_seq != 0) return error.PacketNotAllowed;
+    // RespCode only in a 0x85 (checked below).
+    if ((h.resp != 0 and h.ty != .response) or h.flags != flag_last or h.tx_seq != 0) return error.PacketNotAllowed;
     const payload_end: usize = switch (h.ty) {
         .dp_connect => blk: {
             const c = parseDpConnect(data).?;
@@ -215,6 +250,17 @@ pub fn checkOutbound(data: []const u8) OutboundError!void {
             break :blk 0x1B;
         },
         .dp_disconnect, .dp_alive => header_len,
+        // Phase 3 (docs/safety.md "Phase 3a"): `chgOrien` and the end-of-stream ack only.
+        .chg_orien => blk: {
+            if (data[0x10] < 1 or data[0x10] > 4) return error.PacketNotAllowed;
+            if (data[0x11] > 1) return error.PacketNotAllowed;
+            break :blk 0x12;
+        },
+        .response => blk: {
+            if (h.resp != resp_end_of_stream) return error.PacketNotAllowed;
+            if (std.mem.readInt(u32, data[0x10..0x14], .little) == 0) return error.PacketNotAllowed;
+            break :blk 0x14;
+        },
         // Phase 3b (docs/safety.md "Mouse crossing"): the shape of `mouseCross`, no drag.
         .mouse_cross => blk: {
             if (std.mem.readInt(u16, data[0x10..0x12], .little) > max_cross_coord) return error.PacketNotAllowed;
@@ -323,7 +369,7 @@ test "checkOutbound accepts the builders' packets only" {
     @memset(z[8..12], 0);
     try testing.expectError(E, checkOutbound(&z));
     // Other packet types, even well-formed: response, clipboard, change orientation.
-    for ([_]u8{ 0x85, 0x41, 0x51, 0x53, 0x52, 0x84, 0x88, 0x07, 0x00, 0xC0, 0xC4 }) |ty| {
+    for ([_]u8{ 0x41, 0x51, 0x52, 0x84, 0x88, 0x07, 0x00, 0xC0, 0xC4 }) |ty| {
         var p = dpAlive(5);
         p[0x0C] = ty;
         try testing.expectError(E, checkOutbound(&p));
@@ -405,4 +451,55 @@ test "MouseCross 0x50: SendDpMouseCross @0x17372 layout; the allowlist takes exa
     try testing.expectEqual(@as(u16, 0xFFF), cb.x);
     try testing.expect(cb.drag);
     try testing.expect(parseMouseCross(p[0..0x14]) == null);
+}
+
+test "ChgOrien 0x53: SendDpChgOrien @0x16f63 layout; the allowlist takes exactly that shape" {
+    const p = chgOrien(4, 2, true);
+    try testing.expectEqual(@as(u8, 0x53), p[0x0C]); // movb $0x53, 0xc(%rbx)
+    try testing.expectEqual(@as(u8, 0x01), p[0x0E]); // orb $0x1, 0xe(%rbx)
+    try testing.expectEqual(@as(u8, 3), p[0x10]); // arrangement + 1
+    try testing.expectEqual(@as(u8, 1), p[0x11]); // clipboard bit
+    for (p[0x12..]) |b| try testing.expectEqual(@as(u8, 0), b);
+    try checkOutbound(&p);
+    try testing.expectEqual(@as(u8, 1), chgOrien(1, 7, false)[0x10]); // out of range -> 1 (cmovb)
+    try checkOutbound(&chgOrien(1, 3, false));
+    const E = error.PacketNotAllowed;
+    for ([_][2]usize{ .{ 0x10, 0 }, .{ 0x10, 5 }, .{ 0x11, 2 }, .{ 0x12, 1 }, .{ 0x0D, 4 } }) |m| {
+        var q = p;
+        q[m[0]] = @intCast(m[1]);
+        try testing.expectError(E, checkOutbound(&q));
+    }
+    const o = parseChgOrien(&p).?;
+    try testing.expectEqual(@as(u8, 3), o.arrangement_byte);
+    try testing.expect(o.clipboard);
+}
+
+test "0x85 end-of-stream ack: ReceiveData @0x1918a layout; only code 4 with a target goes out" {
+    const p = ackEndOfStream(8, 0x1234);
+    try testing.expectEqual(@as(u32, 0x800), std.mem.readInt(u32, p[0..4], .little)); // movq $0x800
+    try testing.expectEqual(@as(u8, 0x85), p[0x0C]); // movb $-0x7b
+    try testing.expectEqual(@as(u8, 4), p[0x0D]); // movb $0x4
+    try testing.expectEqual(@as(u8, 0x01), p[0x0E]); // orb $0x1
+    try testing.expectEqual(@as(u32, 0x1234), std.mem.readInt(u32, p[0x10..0x14], .little)); // target
+    for (p[0x14..]) |b| try testing.expectEqual(@as(u8, 0), b);
+    try checkOutbound(&p);
+    const E = error.PacketNotAllowed;
+    for ([_]u8{ 0, 1, 2, 3, 5 }) |code| {
+        var q = p;
+        q[0x0D] = code; // resume / skip / cancel are not enabled
+        try testing.expectError(E, checkOutbound(&q));
+    }
+    var z = p;
+    @memset(z[0x10..0x14], 0);
+    try testing.expectError(E, checkOutbound(&z));
+    var t = p;
+    t[0x14] = 1;
+    try testing.expectError(E, checkOutbound(&t));
+    // RespCode stays refused on other types.
+    var a = dpAlive(3);
+    a[0x0D] = 4;
+    try testing.expectError(E, checkOutbound(&a));
+    const r = parseResponse(&p).?;
+    try testing.expectEqual(@as(u8, 4), r.code);
+    try testing.expectEqual(@as(u32, 0x1234), r.target);
 }

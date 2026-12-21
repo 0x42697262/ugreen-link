@@ -309,3 +309,12 @@ user could also run ugreen-link itself, so the boundary is unchanged.
 
 A file drag (drag = 1) is refused: file transfer is not built. Receiving 0x50 needs no widening
 (type-1 reads were already allowed); it is accepted only while linked, as in `ReceiveData` @0x190c8.
+
+### Phase 3a widenings: 0x53 ChgOrien and the 0x85 end-of-stream ack
+
+| Widening | Exact rule | Evidence | Why |
+|---|---|---|---|
+| Type 0 transmit of a 0x53 packet | header as the other 0x800-byte packets (flags 0x01, StreamId ≠ 0, RespCode 0, TxSeq 0); [0x10] ∈ 1..4 (arrangement + 1); [0x11] ∈ {0, 1} (clipboard); every other byte zero | `SendDpChgOrien` @0x16f91 (`movb $0x53, 0xc`), @0x16f95 (StreamId 0 → new), @0x16f9c (`movq $0x800`), @0x16fa3 (`orb $0x1, 0xe`), @0x16fae..0x16fbf (arrangement + 1, 1 if ≥ 4), @0x16fc7..0x16fd0 (clipboard bit from `s_cfg+4`) | tell the linked peer that the arrangement or the clipboard setting changed (`SetHbConfigOnDefaultValue` @0x1670e..0x1678b) |
+| Type 0 transmit of a 0x85 with RespCode 4 | header as above but RespCode = 4; [0x10] u32 = the acknowledged StreamId (≠ 0); every other byte zero. RespCodes 0..3 (resume, skip, cancel) stay refused | `ReceiveData` @0x19176..0x191bb (`movb $-0x7b` type, `movl $0x0` StreamId, `movl %eax` target, `movq $0x800`, `orb $0x1`, `movb $0x4` code), sent for every received packet with flags bits 0 and 1 set (@0x19154..0x19167) | the app's sender of a sequenced stream (clipboard, files) expects this ack |
+
+Receiving 0x53 and 0x85 needs no widening (type-1 reads). Both are accepted only while linked.
