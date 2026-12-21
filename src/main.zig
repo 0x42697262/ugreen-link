@@ -25,7 +25,30 @@ const usage =
     \\
 ;
 
-const ExitCode = enum(u8) { ok = 0, failed = 1, usage = 2 };
+/// Exit codes from docs/cli-spec.md.
+const ExitCode = enum(u8) {
+    ok = 0,
+    failed = 1,
+    usage = 2,
+    no_device = 4,
+    permission = 5,
+    busy = 7,
+    timeout = 8,
+    refused = 9,
+};
+
+fn exitCodeFor(e: anyerror) ExitCode {
+    return switch (e) {
+        error.DeviceNotFound, error.DeviceLost => .no_device,
+        error.PermissionDenied => .permission,
+        error.InterfaceBusy, error.Busy => .busy,
+        error.Timeout => .timeout,
+        error.BadCdbLength, error.OpcodeNotAllowed, error.InquiryNotAllowed, error.BadChecksum,
+        error.UnknownCommandType, error.ArgumentNotAllowed, error.TrailingBytesNotAllowed,
+        error.LengthNotAllowed, error.TransferMismatch, error.PayloadNotAllowed => .refused,
+        else => .failed,
+    };
+}
 
 pub fn main() !u8 {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -133,7 +156,7 @@ fn cmdKeys(out: *std.Io.Writer) error{WriteFailed}!ExitCode {
 fn cmdFind(out: *std.Io.Writer, err: *std.Io.Writer) error{WriteFailed}!ExitCode {
     const loc = device.find(device.vendor_id, device.product_id) catch |e| {
         try reportError(err, e, null);
-        return .failed;
+        return exitCodeFor(e);
     };
     var pbuf: [32]u8 = undefined;
     const path = loc.devPath(&pbuf) catch unreachable;
@@ -161,7 +184,7 @@ fn withDevice(action: Action, out: *std.Io.Writer, err: *std.Io.Writer) error{Wr
 
     var dev = transport.Device.open() catch |e| {
         try reportError(err, e, null);
-        return .failed;
+        return exitCodeFor(e);
     };
     var pbuf: [32]u8 = undefined;
     const path = dev.location.devPath(&pbuf) catch unreachable;
@@ -178,7 +201,7 @@ fn withDevice(action: Action, out: *std.Io.Writer, err: *std.Io.Writer) error{Wr
         error.WriteFailed => return error.WriteFailed,
         else => |te| {
             try reportError(err, te, path);
-            return .failed;
+            return exitCodeFor(te);
         },
     };
     return .ok;
@@ -196,7 +219,8 @@ fn perform(dev: *transport.Device, action: Action, out: *std.Io.Writer) (transpo
     switch (action) {
         .probe => {
             const inq = try t.inquiry();
-            try out.print("inquiry: {d} bytes, residue {d}\n", .{ inq.len, inq.residue });
+            try out.print("inquiry: {d} bytes, CSW passed, residue {d}\n", .{ inq.len, inq.residue });
+            try printCdb(out, .vendor_inquiry);
             try hexdump(out, inq.data());
             const info = inq.info();
             if (info.gene_offset) |o| {
@@ -212,11 +236,15 @@ fn perform(dev: *transport.Device, action: Action, out: *std.Io.Writer) (transpo
             } else try out.writeAll("  role: not present (short INQUIRY data)\n");
             if (info.version) |v| try out.print("  byte 0x2f: 0x{x:0>2}{s}\n", .{ v, if (v == 2) " (ok)" else " (app expects 0x02: MisMatch)" });
             try printState(out, try t.getState());
+            try printCdb(out, .get_state);
         },
-        .state => try printState(out, try t.getState()),
+        .state => {
+            try printState(out, try t.getState());
+            try printCdb(out, .get_state);
+        },
         .flush => {
             try t.flushCmdReq();
-            try out.writeAll("FlushCmdReq: ok\n");
+            try out.writeAll("FlushCmdReq: ok (CSW passed)\n");
             try printCdb(out, .flush_cmd_req);
         },
         .switch_ufp => |arg| {
@@ -234,7 +262,7 @@ fn perform(dev: *transport.Device, action: Action, out: *std.Io.Writer) (transpo
 }
 
 fn printState(out: *std.Io.Writer, s: protocol.State) error{WriteFailed}!void {
-    try out.print("state: 0x{x:0>2} (grant-send {d}, peer-data {d}, keyboard LEDs 0b{b:0>3})\n", .{
+    try out.print("state: 0x{x:0>2} (CSW passed; grant-send {d}, peer-data {d}, keyboard LEDs 0b{b:0>3})\n", .{
         s.raw, @intFromBool(s.grantSend()), @intFromBool(s.peerData()), s.leds(),
     });
 }
@@ -294,4 +322,15 @@ test "argument parsing never touches the device for bad input" {
     for (cases) |c| try std.testing.expectEqual(ExitCode.usage, try run(c, &w, &ew));
     try std.testing.expectEqual(ExitCode.ok, try run(&.{ "debug", "keys" }, &w, &ew));
     try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "L_SHIFT") != null);
+}
+
+test "exit codes follow docs/cli-spec.md" {
+    const t = std.testing;
+    try t.expectEqual(ExitCode.no_device, exitCodeFor(error.DeviceNotFound));
+    try t.expectEqual(ExitCode.no_device, exitCodeFor(error.DeviceLost));
+    try t.expectEqual(ExitCode.permission, exitCodeFor(error.PermissionDenied));
+    try t.expectEqual(ExitCode.busy, exitCodeFor(error.InterfaceBusy));
+    try t.expectEqual(ExitCode.timeout, exitCodeFor(error.Timeout));
+    try t.expectEqual(ExitCode.refused, exitCodeFor(error.ArgumentNotAllowed));
+    try t.expectEqual(ExitCode.failed, exitCodeFor(error.CommandFailed));
 }
