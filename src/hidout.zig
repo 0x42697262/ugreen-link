@@ -109,6 +109,13 @@ pub const HidOut = struct {
         self.acc_y = std.math.clamp(self.acc_y + dy * self.pointer_scale, -1e6, 1e6);
     }
 
+    /// Motion in report units, without `pointer_scale` (the unlinked "slam" to the peer's edge).
+    pub fn motionRaw(self: *HidOut, dx: f64, dy: f64) void {
+        if (!std.math.isFinite(dx) or !std.math.isFinite(dy)) return;
+        self.acc_x = std.math.clamp(self.acc_x + dx, -1e6, 1e6);
+        self.acc_y = std.math.clamp(self.acc_y + dy, -1e6, 1e6);
+    }
+
     pub fn scrollDiscrete(self: *HidOut, v120: i32) void {
         self.wheel_v120 +|= v120;
         const clicks = @divTrunc(self.wheel_v120, 120);

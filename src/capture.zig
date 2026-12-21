@@ -75,6 +75,8 @@ pub const Reason = enum {
     capture_stuck,
     /// The peer sent 0x50: the cursor went to it (or came back from it).
     peer_took,
+    /// Unlinked: the tracked peer cursor was pushed back past its entry edge.
+    edge_return,
     /// Our 0x50 could not be sent.
     cross_failed,
 
@@ -153,6 +155,12 @@ pub const Config = struct {
     cooldown_ms: u64 = 1000,
     /// No edge logic for this long after becoming the owner again (@0xfe31: 0.3 s).
     quiet_ms: u64 = 300,
+    /// Unlinked edge return: the peer's screen in pixels (0 = off). Needs a flat acceleration
+    /// profile for the bridge mouse on the peer to be exact.
+    peer_w: u32 = 0,
+    peer_h: u32 = 0,
+    /// Peer pixels per forwarded unit (the peer's pointer speed; 1.0 with a flat profile).
+    peer_gain: f64 = 1.0,
     /// Linked: drop captured input for this long after our 0x50 went out (the peer's last
     /// reports still arrive on this PC's bridge mouse until it reads the 0x50).
     cross_grace_ms: u64 = 50,
@@ -254,6 +262,10 @@ pub const Capture = struct {
     /// Stray input (arriving while not pending or forwarding): start of the current run, and the
     /// last one. Gaps over `stray_gap_ms` start a new run.
     stray_since: ?u64 = null,
+    /// Unlinked edge return: the peer cursor's distance from its entry edge (null = not tracked)
+    /// and how far it was pushed back past that edge.
+    virt: ?f64 = null,
+    back_push: f64 = 0,
     /// Linked crossing: when the 0x50 was requested, and input is dropped until `grace_until`.
     crossing_since: u64 = 0,
     grace_until: u64 = 0,
@@ -527,7 +539,7 @@ pub const Capture = struct {
             .forwarding => {
                 self.last_input = now;
                 if (now < self.grace_until) return;
-                self.out.motion(dx, dy);
+                self.forwardMotion(dx, dy);
             },
             .crossing => {},
             else => self.strayInput(now),
@@ -724,15 +736,65 @@ pub const Capture = struct {
         self.watch_mark = self.drained;
         self.watch_since = now;
         self.out.reset();
+        self.virt = null;
+        self.back_push = 0;
+        // Unlinked with the peer's size known: put the peer cursor exactly on its entry edge (moves
+        // beyond the edge are clamped by the peer, whatever its acceleration), then track it.
+        const size: u32 = switch (self.cfg.edge) {
+            .right, .left => self.cfg.peer_w,
+            .bottom, .top => self.cfg.peer_h,
+        };
+        if (!self.linked and size > 0) {
+            const slam: f64 = -(@as(f64, @floatFromInt(size)) + 254);
+            switch (self.cfg.edge) {
+                .right => self.out.motionRaw(slam, 0),
+                .left => self.out.motionRaw(-slam, 0),
+                .bottom => self.out.motionRaw(0, slam),
+                .top => self.out.motionRaw(0, -slam),
+            }
+            self.virt = 0;
+        }
         // The push beyond the resistance is the first motion on the peer.
         const extra = self.pushed - self.cfg.edge_resistance;
         if (extra > 0) switch (self.cfg.edge) {
-            .right => self.out.motion(extra, 0),
-            .left => self.out.motion(-extra, 0),
-            .bottom => self.out.motion(0, extra),
-            .top => self.out.motion(0, -extra),
+            .right => self.forwardMotion(extra, 0),
+            .left => self.forwardMotion(-extra, 0),
+            .bottom => self.forwardMotion(0, extra),
+            .top => self.forwardMotion(0, -extra),
         };
         self.log("forwarding to the other PC (activation {d})", .{self.activation_id});
+    }
+
+    /// Forward motion; unlinked with a known peer size, track the peer cursor along the crossing
+    /// axis and come back when it is pushed past its entry edge by the edge resistance.
+    fn forwardMotion(self: *Capture, dx: f64, dy: f64) void {
+        self.out.motion(dx, dy);
+        const v = self.virt orelse return;
+        const size: f64 = @floatFromInt(switch (self.cfg.edge) {
+            .right, .left => self.cfg.peer_w,
+            .bottom, .top => self.cfg.peer_h,
+        });
+        // Positive = into the peer, away from its entry edge.
+        const axis: f64 = switch (self.cfg.edge) {
+            .right => dx,
+            .left => -dx,
+            .bottom => dy,
+            .top => -dy,
+        };
+        const d = axis * self.out.pointer_scale * self.cfg.peer_gain;
+        if (!std.math.isFinite(d)) return;
+        var nv = v + d;
+        if (nv < 0) {
+            self.back_push += -nv;
+            nv = 0;
+            if (self.back_push >= @max(self.cfg.edge_resistance, 1)) {
+                self.virt = 0;
+                self.log("the cursor came back over the other PC's edge", .{});
+                self.returnHome(.edge_return);
+                return;
+            }
+        } else if (d > 0) self.back_push = 0;
+        self.virt = @min(nv, size);
     }
 
     /// The user comes back (hotkey, overflow, watchdog, idle): releases, then local input.
@@ -1750,4 +1812,88 @@ test "capture (M4): both crossed at once (0x50 while ours is on its way): both b
     r.cap.onEvent(5100, .{ .activated = .{ .activation_id = 2, .cursor = null, .barrier_id = 1 } });
     try testing.expectEqual(State.armed, r.cap.state);
     try testing.expectEqual(Reason.too_soon, r.cap.last_return);
+}
+
+// ---- M5: unlinked edge return ---------------------------------------------------------------
+
+fn unlinkedRig(r: *Rig, cfg: Config) !void {
+    var c = cfg;
+    c.unlinked = true;
+    r.init(c);
+    r.cap.setLink(0, true, false);
+    r.cap.enable(0);
+    r.cap.onEvent(0, .{ .zones = &screen });
+    r.cap.onEvent(0, .{ .barriers_set = .{ .failed = 0 } });
+    try testing.expectEqual(State.armed, r.cap.state);
+}
+
+fn sumDx(fs: *const FakeSink, from: usize) i64 {
+    var s: i64 = 0;
+    for (fs.sent[from..fs.n_sent]) |rep| if (rep[0] == 1) {
+        s += @as(i8, @bitCast(rep[3]));
+    };
+    return s;
+}
+
+test "capture (M5): unlinked with PeerScreen: the peer cursor is put on its entry edge, then tracked" {
+    var r = Rig{};
+    try unlinkedRig(&r, .{ .peer_w = 1920, .peer_h = 1080 });
+    r.cap.onEvent(1, .{ .activated = .{ .activation_id = 1, .cursor = null, .barrier_id = 1 } });
+    r.cap.onEvent(2, .{ .motion = .{ .dx = 50, .dy = 0 } }); // 10 beyond the resistance
+    try testing.expectEqual(State.forwarding, r.cap.state);
+    r.fs.drain();
+    // Slam left by the peer width + 254, then the 10 px push.
+    try testing.expectEqual(@as(i64, -(1920 + 254) + 10), sumDx(&r.fs, 0));
+    try testing.expectEqual(@as(f64, 10), r.cap.virt.?);
+    // Into the peer and back to its edge: still there.
+    r.cap.onEvent(3, .{ .motion = .{ .dx = 500, .dy = 0 } });
+    r.cap.onEvent(4, .{ .motion = .{ .dx = -510, .dy = 0 } });
+    r.cap.onEvent(5, .{ .motion = .{ .dx = -39, .dy = 0 } });
+    try testing.expectEqual(State.forwarding, r.cap.state);
+    // An inward move resets the push back.
+    r.cap.onEvent(6, .{ .motion = .{ .dx = 1, .dy = 0 } });
+    r.cap.onEvent(7, .{ .motion = .{ .dx = -39, .dy = 0 } });
+    try testing.expectEqual(State.forwarding, r.cap.state);
+    r.cap.onEvent(8, .{ .motion = .{ .dx = -3, .dy = 0 } });
+    try testing.expectEqual(State.armed, r.cap.state);
+    try testing.expectEqual(Reason.edge_return, r.cap.last_return);
+    try testing.expectEqual(@as(usize, 1), r.fs.detaches);
+    // Clamped at the far side: moving 5000 right then 1920 left reaches the edge again.
+    try r.crossRight(5000, 2);
+    r.cap.onEvent(5001, .{ .motion = .{ .dx = 5000, .dy = 0 } });
+    try testing.expectEqual(@as(f64, 1920), r.cap.virt.?);
+    r.cap.onEvent(5002, .{ .motion = .{ .dx = -1920 - 41, .dy = 0 } });
+    try testing.expectEqual(Reason.edge_return, r.cap.last_return);
+}
+
+test "capture (M5): tracking uses PointerScale and the peer gain; vertical edges use the height" {
+    var r = Rig{};
+    try unlinkedRig(&r, .{ .peer_w = 1920, .peer_h = 1080, .peer_gain = 3.0 });
+    r.cap.out.pointer_scale = 0.5;
+    try r.crossRight(1, 1);
+    r.cap.onEvent(2, .{ .motion = .{ .dx = 100, .dy = 0 } });
+    try testing.expectEqual(@as(f64, (10 + 100) * 0.5 * 3.0), r.cap.virt.?);
+    var t = Rig{};
+    try unlinkedRig(&t, .{ .edge = .top, .peer_w = 1920, .peer_h = 1080 });
+    t.cap.onEvent(1, .{ .activated = .{ .activation_id = 1, .cursor = null, .barrier_id = 1 } });
+    t.cap.onEvent(2, .{ .motion = .{ .dx = 0, .dy = -50 } });
+    t.fs.drain();
+    var dy: i64 = 0;
+    for (t.fs.sent[0..t.fs.n_sent]) |rep| dy += @as(i8, @bitCast(rep[4]));
+    try testing.expectEqual(@as(i64, 1080 + 254 - 10), dy); // slam down to the peer's bottom edge, then 10 up
+    t.cap.onEvent(3, .{ .motion = .{ .dx = 0, .dy = 1080 } }); // back down: past the bottom edge
+    try testing.expectEqual(Reason.edge_return, t.cap.last_return);
+}
+
+test "capture (M5): no tracking when linked or without PeerScreen" {
+    var r = Rig{};
+    try r.arm(.{ .peer_w = 1920, .peer_h = 1080 });
+    try r.crossRight(1, 1);
+    try testing.expect(r.cap.virt == null);
+    r.fs.drain();
+    try testing.expectEqual(@as(i64, 10), sumDx(&r.fs, 0));
+    var u = Rig{};
+    try unlinkedRig(&u, .{});
+    try u.crossRight(1, 1);
+    try testing.expect(u.cap.virt == null);
 }
