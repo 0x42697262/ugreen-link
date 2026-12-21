@@ -2,6 +2,7 @@
 
 pub const protocol = @import("protocol.zig");
 pub const bot = @import("bot.zig");
+pub const usbfs = @import("usbfs.zig");
 
 test {
     @import("std").testing.refAllDecls(@This());
