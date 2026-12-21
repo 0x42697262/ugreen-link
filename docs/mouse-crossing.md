@@ -722,3 +722,35 @@ Status: `ugreen-link mouse --json` counters `peer_crosses`; `status --json` sess
   beside a smaller screen.
 - **Setup guide:** `docs/setup-mouse.md` (app id, flat profile per desktop and device, escape key,
   arrangement, settings, troubleshooting).
+
+### 15.5 "off (denied)" after a daemon restart (fix round, item 5)
+
+Observed: after a restart with `MouseCrossing=1`, `mouse: off (denied)` about 3 s after the start;
+the user saw no dialog and had allowed it in the previous run.
+
+Findings on the user's NixOS machine (read only):
+- `~/.local/state/ugreen-link/inputcapture.token` does not exist, and the portal permission store
+  has no `input-capture` entries (`PermissionStore.List("input-capture")` is empty). So the previous
+  run got **no restore token**: xdg-desktop-portal-kde returns restore data only when the dialog's
+  checkbox "Allow the application to do this without asking next time" is ticked
+  (`inputcapture.cpp` :258, `dialog->allowRestore()`). Without it, KDE must ask again at every
+  start; that is KDE's design, not something we can skip.
+- The journal shows `xdg-desktop-portal-kde: rejecting` at the second the daemon logged
+  `off (denied)`. That message comes from `PortalDialog.qml` when the dialog **becomes invisible
+  without being accepted** (closed with Escape, the window closed, or dismissed some other way), and
+  it answers the request as cancelled (Response 1, which we report as `denied`). So the dialog was
+  shown and closed about 3 s later; KDE does not auto-deny.
+- The same journal has a burst of "Created too many similar notifications in quick succession" from
+  xdp-kde 35 s earlier: one "Input Capture Started" notification per activation. The daemon released
+  every too-early activation at once (`too_soon`), and KWin activates again on the next motion at the
+  edge, so pushing at the edge right after a return produced dozens of activations per second.
+
+Changes:
+- A too-early activation now makes capturing **rest** (Disable) until the quiet time is over; then
+  the barriers are set again and capturing is re-enabled. A capture that was disabled for any reason
+  (link policy, device loss, rest) always gets its barriers set again before Enable: KWin clears the
+  barriers on Disable, so a plain Enable would never activate again.
+- `ready` reports whether the permission was presented from a stored token and whether a new one
+  came back; a used token that was not renewed is deleted. `ugreen-link mouse` shows
+  `permission: this run only` and the daemon logs how to make KDE remember it; a denial prints what
+  it means and how to ask again (`ugreen-link mouse enable`).

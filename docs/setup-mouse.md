@@ -51,7 +51,10 @@ While linked, the PC holding the KM imposes its arrangement (mirrored) on the ot
 ugreen-link mouse enable          # on each PC that should be able to send its input
 ugreen-link mouse                 # armed (edge: right, backend: portal, ...)
 ```
-KDE asks once ("Input Capture Requested"); allow it. Hyprland asks nothing (unless
+KDE asks with "Input Capture Requested": press **Allow** and tick **"Allow the application to do
+this without asking next time"**. Without the tick KDE asks again at every daemon start (and if
+nobody answers, or the dialog is closed with Escape, crossing ends up `off (denied)`).
+`ugreen-link mouse` shows `permission: this run only` in that case. Hyprland asks nothing (unless
 `ecosystem:enforce_permissions` is on).
 
 - **Linked** (both daemons Connected): enable on both PCs. The cursor goes over in both directions
@@ -92,7 +95,8 @@ In this order:
 | `ugreen-link mouse` says | Meaning | Do |
 |---|---|---|
 | `off (reason: unavailable)` | no InputCapture portal on this desktop | see the support table |
-| `off (reason: denied)` | the permission was refused | `ugreen-link mouse enable` again |
+| `off (reason: denied)` | Deny was pressed, or the dialog was closed (Escape, or it went unnoticed at a daemon start) | `ugreen-link mouse enable`, then Allow with "without asking next time" ticked |
+| `permission: this run only` | allowed without "without asking next time" | allow once more with the box ticked (`ugreen-link mouse disable`, then `enable`) |
 | `off (reason: escaped)` | the compositor's escape was used | `ugreen-link mouse enable` |
 | `off (reason: no_barrier)` | no screen edge on the configured side | check `arrangement` |
 | `off (reason: capture_stuck)` | input kept arriving after a release | reopens by itself after 5 s; send the log |
