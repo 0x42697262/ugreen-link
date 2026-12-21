@@ -27,7 +27,7 @@ pub const Exit = struct {
     pub const timeout: u8 = 8;
 };
 
-pub const client_commands = [_][]const u8{ "status", "switch", "hotkey", "config", "arrangement", "mouse", "watch", "stop", "version" };
+pub const client_commands = [_][]const u8{ "status", "switch", "hotkey", "config", "arrangement", "mouse", "clipboard", "watch", "stop", "version" };
 
 pub fn isClientCommand(name: []const u8) bool {
     for (client_commands) |c| if (std.mem.eql(u8, c, name)) return true;
@@ -239,6 +239,7 @@ pub fn run(alloc: std.mem.Allocator, g: Global, cmd: []const u8, args: []const [
         return cmdConfig(alloc, g, &.{ "set", "BoundaryMode", args[0] }, out, err);
     }
     if (std.mem.eql(u8, cmd, "mouse")) return cmdMouse(alloc, g, args, out, err);
+    if (std.mem.eql(u8, cmd, "clipboard")) return cmdClipboard(alloc, g, args, out, err);
     if (std.mem.eql(u8, cmd, "watch")) return cmdWatch(alloc, g, args, out, err);
     if (std.mem.eql(u8, cmd, "stop")) return cmdStop(alloc, g, out, err);
     if (std.mem.eql(u8, cmd, "version")) return cmdVersion(alloc, g, out, err);
@@ -417,6 +418,84 @@ fn cmdConfig(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out:
     }
     try err.writeAll("usage: ugreen-link config [get KEY | set KEY VALUE | path]\n");
     return Exit.usage;
+}
+
+/// `clipboard [status] | share on|off | send --text TEXT | send --stdin | recv` (cli-spec 3.9).
+fn cmdClipboard(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
+    const usage = "usage: ugreen-link clipboard [status | share on|off | send --text TEXT [--force] | send --stdin [--force] | recv]\n";
+    const sub: []const u8 = if (args.len == 0) "status" else args[0];
+    if (std.mem.eql(u8, sub, "share")) {
+        if (args.len != 2) {
+            try err.writeAll(usage);
+            return Exit.usage;
+        }
+        return cmdConfig(alloc, g, &.{ "set", "ClipboardMode", args[1] }, out, err);
+    }
+    var req: std.Io.Writer.Allocating = .init(alloc);
+    defer req.deinit();
+    var s: std.json.Stringify = .{ .writer = &req.writer };
+    try s.beginObject();
+    try s.objectField("id");
+    try s.write(1);
+    try s.objectField("cmd");
+    try s.write("clipboard");
+    try s.objectField("args");
+    try s.beginObject();
+    try s.objectField("action");
+    var stdin_buf: std.ArrayList(u8) = .empty;
+    defer stdin_buf.deinit(alloc);
+    if (std.mem.eql(u8, sub, "status") or std.mem.eql(u8, sub, "recv")) {
+        if (args.len > 1) {
+            try err.writeAll(usage);
+            return Exit.usage;
+        }
+        try s.write(sub);
+    } else if (std.mem.eql(u8, sub, "send")) {
+        try s.write("send");
+        try s.objectField("text");
+        if (flagValue(args, "--text")) |t| {
+            try s.write(t);
+        } else if (hasFlag(args, "--stdin")) {
+            var rb: [4096]u8 = undefined;
+            var fr = std.fs.File.stdin().reader(&rb);
+            fr.interface.appendRemaining(alloc, &stdin_buf, .limited(4 * 1024 * 1024)) catch {
+                try err.writeAll("clipboard send: cannot read stdin (at most 4 MiB)\n");
+                return Exit.usage;
+            };
+            try s.write(stdin_buf.items);
+        } else {
+            try err.writeAll(usage);
+            return Exit.usage;
+        }
+        try s.objectField("force");
+        try s.write(hasFlag(args, "--force"));
+    } else {
+        try err.writeAll(usage);
+        return Exit.usage;
+    }
+    try s.endObject();
+    try s.endObject();
+    var r = call(alloc, g, req.written(), err) catch |e| return callExitJson(g, out, e);
+    defer r.deinit();
+    if (!r.ok) return failReply(&r, g, out, err);
+    if (g.json) {
+        try out.print("{s}\n", .{r.raw_body});
+        return Exit.ok;
+    }
+    if (g.quiet) return Exit.ok;
+    if (std.mem.eql(u8, sub, "recv")) {
+        const t = get(r.body, &.{"text"}) orelse return Exit.ok;
+        if (t == .string) try out.print("{s}\n", .{t.string});
+    } else if (std.mem.eql(u8, sub, "send")) {
+        try out.print("sent {d} bytes (text)\n", .{int(r.body, &.{"bytes"}) orelse 0});
+    } else {
+        try out.print("clipboard: sharing {s}, backend {s}, sent {d}, received {d}, secret items skipped {d}\n", .{
+            if (boolean(r.body, &.{"sharing"})) "on" else "off",  str(r.body, &.{"backend"}),
+            int(r.body, &.{ "counters", "sent" }) orelse 0,         int(r.body, &.{ "counters", "received" }) orelse 0,
+            int(r.body, &.{ "counters", "skipped_secret" }) orelse 0,
+        });
+    }
+    return Exit.ok;
 }
 
 /// `mouse [status] | enable | disable | hotkey [CHORD|none]` (cli-spec 3.12). enable / disable
@@ -779,4 +858,26 @@ test "mouse status explains a denial and a permission that is not remembered" {
     var w3 = std.Io.Writer.fixed(&buf);
     try printMouse(&w3, kept);
     try testing.expect(std.mem.indexOf(u8, w3.buffered(), "this run only") == null);
+}
+
+test "clipboard command: share writes ClipboardMode offline; usage errors; no daemon" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmp.dir.realpath(".", &pb);
+    var sb: [std.fs.max_path_bytes]u8 = undefined;
+    var cb: [std.fs.max_path_bytes]u8 = undefined;
+    const g = Global{ .socket = try std.fmt.bufPrint(&sb, "{s}/none.sock", .{root}), .config_path = try std.fmt.bufPrint(&cb, "{s}/config.ini", .{root}) };
+    var ob: [1024]u8 = undefined;
+    var eb: [1024]u8 = undefined;
+    var o = std.Io.Writer.fixed(&ob);
+    var e = std.Io.Writer.fixed(&eb);
+    try testing.expectEqual(Exit.ok, try run(testing.allocator, g, "clipboard", &.{ "share", "off" }, &o, &e));
+    var fb: [256]u8 = undefined;
+    try testing.expect(std.mem.indexOf(u8, try std.fs.cwd().readFile(g.config_path.?, &fb), "ClipboardMode=0") != null);
+    try testing.expectEqual(Exit.no_daemon, try run(testing.allocator, g, "clipboard", &.{}, &o, &e));
+    try testing.expectEqual(Exit.no_daemon, try run(testing.allocator, g, "clipboard", &.{ "send", "--text", "hi" }, &o, &e));
+    try testing.expectEqual(Exit.usage, try run(testing.allocator, g, "clipboard", &.{"send"}, &o, &e));
+    try testing.expectEqual(Exit.usage, try run(testing.allocator, g, "clipboard", &.{"paste"}, &o, &e));
+    try testing.expectEqual(Exit.usage, try run(testing.allocator, g, "clipboard", &.{ "share" }, &o, &e));
 }

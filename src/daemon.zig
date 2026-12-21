@@ -705,6 +705,7 @@ pub fn Daemon(comptime Provider: type) type {
             if (std.mem.eql(u8, cmd, "hotkey_set")) return self.cmdHotkeySet(cl, id, args);
             if (std.mem.eql(u8, cmd, "hid")) return self.cmdHid(cl, id, args);
             if (std.mem.eql(u8, cmd, "mouse")) return self.cmdMouse(cl, id, args);
+            if (std.mem.eql(u8, cmd, "clipboard")) return self.cmdClipboard(cl, id, args);
             if (std.mem.eql(u8, cmd, "config_reload")) return self.cmdReload(cl, id);
             if (std.mem.eql(u8, cmd, "watch")) return self.cmdWatch(cl, id, args);
             if (std.mem.eql(u8, cmd, "stop")) {
@@ -1282,6 +1283,46 @@ pub fn Daemon(comptime Provider: type) type {
                 },
                 else => {},
             }
+        }
+
+        /// {"action":"status"|"send"|"recv", "text":..., "force":bool} (cli-spec 3.9).
+        fn cmdClipboard(self: *Self, cl: *Client, id: i64, args: ?std.json.ObjectMap) void {
+            const action: []const u8 = blk: {
+                const a = args orelse break :blk "status";
+                const v = a.get("action") orelse break :blk "status";
+                break :blk if (v == .string) v.string else "";
+            };
+            if (std.mem.eql(u8, action, "status")) return self.replyJson(cl, id, writeClipFields);
+            if (std.mem.eql(u8, action, "recv")) {
+                var b: std.Io.Writer.Allocating = .init(self.alloc);
+                defer b.deinit();
+                var s: std.json.Stringify = .{ .writer = &b.writer };
+                s.beginObject() catch return;
+                s.objectField("kind") catch return;
+                s.write(if (self.clip.applied.len > 0) "text" else null) catch return;
+                s.objectField("text") catch return;
+                s.write(if (self.clip.applied.len > 0) self.clip.applied else null) catch return;
+                s.endObject() catch return;
+                return self.replyOk(cl, id, b.written());
+            }
+            if (!std.mem.eql(u8, action, "send")) return self.replyErr(cl, id, .usage, "clipboard: action status, send or recv");
+            const text: []const u8 = blk: {
+                const a = args orelse break :blk "";
+                const v = a.get("text") orelse break :blk "";
+                break :blk if (v == .string) v.string else "";
+            };
+            if (text.len == 0) return self.replyErr(cl, id, .usage, "clipboard send: no text");
+            if (self.sess.status() != .connected) return self.replyErr(cl, id, .not_linked, "the link is not Connected");
+            if (!self.sess.clipboard and !argBool(args, "force")) return self.replyErr(cl, id, .refused, "clipboard sharing is off (ClipboardMode=0, or the peer turned it off); use --force to send anyway");
+            if (self.sess.clip_req == .pending) return self.replyErr(cl, id, .busy, "a clipboard send is in progress");
+            self.clip.last_hash = null; // an explicit send is never an echo
+            const wire = self.clip.localText(text, false, true) orelse return self.replyErr(cl, id, .usage, "not valid UTF-8 text, or larger than 4 MiB of UTF-16");
+            self.sess.requestClipboard(wire) catch |e| {
+                self.clip.sendDone();
+                return self.replyErr(cl, id, errorCodeFor(e), @errorName(e));
+            };
+            var b: [96]u8 = undefined;
+            self.replyOk(cl, id, std.fmt.bufPrint(&b, "{{\"kind\":\"text\",\"bytes\":{d},\"queued\":true}}", .{text.len}) catch "{}");
         }
 
         fn writeClipFields(self: *Self, s: *std.json.Stringify) std.Io.Writer.Error!void {
@@ -2590,4 +2631,30 @@ test "clipboard: a second copy while the first is still being sent goes out afte
     try testing.expectEqual(@as(u64, 2), r.d[1].clip.counters.received);
     var buf: [64]u8 = undefined;
     try testing.expectEqualStrings("second", try cr.paste(1, &buf));
+}
+
+test "clipboard over the socket: send, recv on the other side, status; refused when off, not linked" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    var cr = ClipRig{ .r = r };
+    try cr.init();
+    defer cr.deinit();
+    var buf: [4096]u8 = undefined;
+    var a = try r.request(0, "{\"id\":1,\"cmd\":\"clipboard\",\"args\":{\"action\":\"send\",\"text\":\"x\"}}", 100, &buf);
+    try testing.expect(has(a, "\"code\":\"not_linked\""));
+    try cr.run(3_000);
+    a = try r.request(0, "{\"id\":2,\"cmd\":\"clipboard\",\"args\":{\"action\":\"send\",\"text\":\"over the socket\"}}", 100, &buf);
+    try testing.expect(has(a, "\"bytes\":15"));
+    try cr.run(500);
+    a = try r.request(1, "{\"id\":3,\"cmd\":\"clipboard\",\"args\":{\"action\":\"recv\"}}", 100, &buf);
+    try testing.expect(has(a, "\"text\":\"over the socket\""));
+    a = try r.request(1, "{\"id\":4,\"cmd\":\"clipboard\"}", 100, &buf);
+    try testing.expect(has(a, "\"received\":1"));
+    r.d[0].sess.clipboard = false;
+    a = try r.request(0, "{\"id\":5,\"cmd\":\"clipboard\",\"args\":{\"action\":\"send\",\"text\":\"no\"}}", 100, &buf);
+    try testing.expect(has(a, "\"code\":\"refused\""));
+    a = try r.request(0, "{\"id\":6,\"cmd\":\"clipboard\",\"args\":{\"action\":\"send\",\"text\":\"yes\",\"force\":true}}", 100, &buf);
+    try testing.expect(has(a, "\"queued\":true"));
+    a = try r.request(0, "{\"id\":7,\"cmd\":\"clipboard\",\"args\":{\"action\":\"bogus\"}}", 100, &buf);
+    try testing.expect(has(a, "\"code\":\"usage\""));
 }
