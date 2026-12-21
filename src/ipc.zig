@@ -1,0 +1,180 @@
+//! Local control socket (docs/cli-spec.md section 1): path, listen, connect, error codes.
+//! Wire format: one JSON object per line, request `{"id":1,"cmd":"…","args":{…}}`, reply
+//! `{"id":1,"ok":true,"result":{…}}` or `{"id":1,"ok":false,"error":{"code":"…","message":"…"}}`.
+
+const std = @import("std");
+const posix = std.posix;
+const linux = std.os.linux;
+
+pub const max_line = 16 * 1024;
+
+/// Error codes in replies, with the CLI exit code each maps to (cli-spec.md "Exit codes").
+pub const ErrorCode = enum(u8) {
+    @"error" = 1,
+    usage = 2,
+    no_daemon = 3,
+    no_device = 4,
+    permission = 5,
+    not_linked = 6,
+    busy = 7,
+    timeout = 8,
+    refused = 9,
+    canceled = 10,
+    mismatch = 11,
+
+    pub fn exitCode(self: ErrorCode) u8 {
+        return @intFromEnum(self);
+    }
+
+    pub fn parse(s: []const u8) ErrorCode {
+        inline for (@typeInfo(ErrorCode).@"enum".fields) |f| {
+            if (std.mem.eql(u8, s, f.name)) return @enumFromInt(f.value);
+        }
+        return .@"error";
+    }
+};
+
+/// Socket path: `--socket` > $UGREEN_LINK_SOCKET > $XDG_RUNTIME_DIR/ugreen-link/control.sock >
+/// /tmp/ugreen-link-$UID/control.sock.
+pub fn socketPath(buf: []u8, override: ?[]const u8) ![]const u8 {
+    if (override) |o| return std.fmt.bufPrint(buf, "{s}", .{o});
+    if (posix.getenv("UGREEN_LINK_SOCKET")) |e| if (e.len > 0) return std.fmt.bufPrint(buf, "{s}", .{e});
+    if (posix.getenv("XDG_RUNTIME_DIR")) |x| if (x.len > 0) return std.fmt.bufPrint(buf, "{s}/ugreen-link/control.sock", .{x});
+    return std.fmt.bufPrint(buf, "/tmp/ugreen-link-{d}/control.sock", .{linux.getuid()});
+}
+
+fn sockaddr(path: []const u8) error{NameTooLong}!posix.sockaddr.un {
+    var a = posix.sockaddr.un{ .family = posix.AF.UNIX, .path = [_]u8{0} ** 108 };
+    if (path.len >= a.path.len) return error.NameTooLong;
+    @memcpy(a.path[0..path.len], path);
+    return a;
+}
+
+pub const ConnectError = error{ NoDaemon, NameTooLong, Unexpected };
+
+/// Blocking connection to the daemon. `NoDaemon` when the socket is missing or refuses.
+pub fn connect(path: []const u8) ConnectError!posix.fd_t {
+    const addr = try sockaddr(path);
+    const fd = posix.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, 0) catch return error.Unexpected;
+    errdefer posix.close(fd);
+    posix.connect(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.un)) catch |e| return switch (e) {
+        error.FileNotFound, error.ConnectionRefused, error.AccessDenied, error.PermissionDenied => error.NoDaemon,
+        else => error.Unexpected,
+    };
+    return fd;
+}
+
+pub const ListenError = error{ AlreadyRunning, NameTooLong, DirectoryInsecure, Unexpected };
+
+/// Create the directory (0700), refuse if another daemon answers on the socket, remove a stale
+/// socket, bind (0600) and listen. Non-blocking, close-on-exec.
+pub fn listen(path: []const u8) ListenError!posix.fd_t {
+    const addr = try sockaddr(path);
+    if (std.fs.path.dirname(path)) |dir| {
+        std.fs.cwd().makePath(dir) catch return error.Unexpected;
+        var st: linux.Stat = undefined;
+        var zbuf: [std.fs.max_path_bytes]u8 = undefined;
+        const z = std.fmt.bufPrintZ(&zbuf, "{s}", .{dir}) catch return error.NameTooLong;
+        if (linux.E.init(linux.stat(z, &st)) != .SUCCESS) return error.Unexpected;
+        if (st.uid != linux.getuid()) return error.DirectoryInsecure;
+        if (st.mode & 0o077 != 0) {
+            if (linux.E.init(linux.chmod(z, 0o700)) != .SUCCESS) return error.DirectoryInsecure;
+        }
+    }
+    // Single instance: a live daemon answers connect().
+    if (connect(path)) |fd| {
+        posix.close(fd);
+        return error.AlreadyRunning;
+    } else |e| switch (e) {
+        error.NoDaemon => {},
+        else => return error.Unexpected,
+    }
+    std.fs.cwd().deleteFile(path) catch {};
+    const fd = posix.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK, 0) catch return error.Unexpected;
+    errdefer posix.close(fd);
+    posix.bind(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.un)) catch return error.Unexpected;
+    var zbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const z = std.fmt.bufPrintZ(&zbuf, "{s}", .{path}) catch return error.NameTooLong;
+    _ = linux.chmod(z, 0o600);
+    posix.listen(fd, 8) catch return error.Unexpected;
+    return fd;
+}
+
+/// Write all of `data` to a blocking fd.
+pub fn writeAll(fd: posix.fd_t, data: []const u8) !void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const n = try posix.write(fd, data[off..]);
+        if (n == 0) return error.BrokenPipe;
+        off += n;
+    }
+}
+
+/// Line reader over a blocking fd (client side).
+pub const LineReader = struct {
+    fd: posix.fd_t,
+    buf: [max_line]u8 = undefined,
+    start: usize = 0,
+    end: usize = 0,
+
+    /// Next line without the newline; null at EOF.
+    pub fn next(self: *LineReader) !?[]const u8 {
+        while (true) {
+            if (std.mem.indexOfScalar(u8, self.buf[self.start..self.end], '\n')) |i| {
+                const line = self.buf[self.start .. self.start + i];
+                self.start += i + 1;
+                return line;
+            }
+            if (self.start > 0) {
+                std.mem.copyForwards(u8, &self.buf, self.buf[self.start..self.end]);
+                self.end -= self.start;
+                self.start = 0;
+            }
+            if (self.end == self.buf.len) return error.LineTooLong;
+            const n = try posix.read(self.fd, self.buf[self.end..]);
+            if (n == 0) return null;
+            self.end += n;
+        }
+    }
+};
+
+const testing = std.testing;
+
+test "socket path precedence" {
+    var b: [256]u8 = undefined;
+    try testing.expectEqualStrings("/x/y.sock", try socketPath(&b, "/x/y.sock"));
+    const p = try socketPath(&b, null);
+    try testing.expect(std.mem.endsWith(u8, p, "control.sock"));
+}
+
+test "listen refuses a second daemon, replaces a stale socket, and connect reports no daemon" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmp.dir.realpath(".", &pbuf);
+    var sbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const sock = try std.fmt.bufPrint(&sbuf, "{s}/d/control.sock", .{root});
+    try testing.expectError(error.NoDaemon, connect(sock));
+    const fd = try listen(sock);
+    try testing.expectError(error.AlreadyRunning, listen(sock));
+    const c = try connect(sock);
+    posix.close(c);
+    posix.close(fd);
+    // The socket file is still there but nobody listens: stale, replaced.
+    const fd2 = try listen(sock);
+    posix.close(fd2);
+    // Directory and socket modes.
+    var st: linux.Stat = undefined;
+    var zb: [std.fs.max_path_bytes]u8 = undefined;
+    _ = linux.stat(try std.fmt.bufPrintZ(&zb, "{s}/d", .{root}), &st);
+    try testing.expectEqual(@as(u32, 0o700), st.mode & 0o777);
+    _ = linux.stat(try std.fmt.bufPrintZ(&zb, "{s}", .{sock}), &st);
+    try testing.expectEqual(@as(u32, 0o600), st.mode & 0o777);
+}
+
+test "error codes map to the CLI exit codes" {
+    try testing.expectEqual(@as(u8, 6), ErrorCode.parse("not_linked").exitCode());
+    try testing.expectEqual(@as(u8, 4), ErrorCode.parse("no_device").exitCode());
+    try testing.expectEqual(@as(u8, 9), ErrorCode.parse("refused").exitCode());
+    try testing.expectEqual(@as(u8, 1), ErrorCode.parse("whatever").exitCode());
+}

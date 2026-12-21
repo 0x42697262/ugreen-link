@@ -385,6 +385,15 @@ pub const Device = struct {
         pt.release() catch {};
         try reattach(pt);
     }
+
+    /// `daemon --no-reattach`: release interface 0 and close the fd, leaving usb-storage
+    /// unbound (cli-spec.md 3.1). The crash handler no longer re-attaches either.
+    pub fn closeKeepDetached(self: *Device) void {
+        const pt = self.port();
+        defer pt.close();
+        defer usbfs.crash_port = null;
+        pt.release() catch {};
+    }
 };
 
 /// Best-effort re-attach of usb-storage from a panic handler: release interface 0 and CONNECT,
@@ -1024,4 +1033,14 @@ test "trace sees the CBW, the payload, the data-in and the CSW of every command,
     _ = try t.getState();
     try testing.expectError(error.DeviceLost, t.flushCmdReq());
     try testing.expectEqualSlices(std.meta.Tag(Trace.Event), &.{ .cbw, .data_out, .csw, .cbw, .data_in, .csw, .cbw, .failed }, rec.kinds[0..rec.n]);
+}
+
+test "Device: --no-reattach releases interface 0 and closes, without CONNECT" {
+    var f = usbfs.FakeSys{};
+    var s: usbfs.Sys = undefined;
+    var dev = try attachTestDevice(&f, &s);
+    dev.closeKeepDetached();
+    try expectKinds(&f, &.{ .getdriver, .disconnect, .claim, .release, .close });
+    try testing.expect(f.driver == null);
+    try testing.expect(usbfs.crash_port == null);
 }

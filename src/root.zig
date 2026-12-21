@@ -10,6 +10,7 @@ pub const config = @import("config.zig");
 pub const packet = @import("packet.zig");
 pub const session = @import("session.zig");
 pub const bridge_sim = @import("bridge_sim.zig");
+pub const ipc = @import("ipc.zig");
 
 test {
     @import("std").testing.refAllDeclsRecursive(@This());
