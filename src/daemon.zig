@@ -2134,3 +2134,21 @@ test "mouse: a config reload switches crossing off and on, and applies the setti
     try testing.expectEqual(capture.Edge.top, edgeFor(3));
     try testing.expectEqual(capture.Edge.right, edgeFor(0));
 }
+
+test "mouse: capturing is enabled only once the device runs (not during its startup)" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    r.running[1] = false;
+    var fb = capture.FakeBackend{};
+    const m = withMouse(r, 0, &fb, .{ .unlinked = true });
+    r.runUntil(r.bridge.now + 50);
+    try testing.expect(r.d[0].sess.phase != .running);
+    fb.push(.{ .zones = &mouse_screen });
+    r.runUntil(r.bridge.now + 5);
+    fb.push(.{ .barriers_set = .{ .failed = 0 } });
+    r.runUntil(r.bridge.now + 5);
+    try testing.expectEqual(capture.State.idle, m.state);
+    r.runUntil(r.bridge.now + 1_000);
+    try testing.expectEqual(session.Phase.running, r.d[0].sess.phase);
+    try testing.expectEqual(capture.State.armed, m.state);
+}
