@@ -30,6 +30,10 @@ pub const default_app_id = "io.github.ugreen_link.UgreenLink";
 /// Capabilities we ask for: keyboard (1) | pointer (2).
 const capabilities: u32 = 3;
 
+/// Bounds for a zone from the portal: larger values are dropped.
+const max_zone_size: u32 = 1 << 16;
+const max_zone_offset: u32 = 1 << 20;
+
 pub const Options = struct {
     app_id: []const u8 = default_app_id,
     /// Where the restore token lives (KDE: no dialog after the first time). null = none.
@@ -38,7 +42,7 @@ pub const Options = struct {
     test_fd: ?posix.fd_t = null,
 };
 
-const Op = enum { register, create_session, start, connect_eis, get_zones, set_barriers, enable, disable, release, close };
+const Op = enum { name_owner, register, create_session, start, connect_eis, get_zones, set_barriers, enable, disable, release, close };
 
 const Pending = struct { serial: u32, op: Op };
 
@@ -65,6 +69,11 @@ pub const PortalBackend = struct {
     barriers_req: [256]u8 = undefined,
     barriers_req_len: usize = 0,
 
+    /// The portal's unique bus name: only its signals are trusted.
+    owner_buf: [64]u8 = undefined,
+    owner_len: usize = 0,
+    /// Signals dropped: another sender, a wrong path, or malformed.
+    bad_signals: u64 = 0,
     zone_set: u32 = 0,
     zones: [cb.max_zones]cb.Zone = undefined,
     n_zones: usize = 0,
@@ -164,12 +173,24 @@ pub const PortalBackend = struct {
     /// The bus accepted us (SASL done, Hello sent): match rules, then the first portal call.
     fn begin(self: *PortalBackend) !void {
         const c = &self.conn.?;
-        // Match rules before any call (the Request documentation requires it for Response).
-        _ = try c.addMatch("type='signal',interface='" ++ request_iface ++ "',member='Response'");
-        _ = try c.addMatch("type='signal',interface='" ++ ic_iface ++ "'");
-        _ = try c.addMatch("type='signal',interface='" ++ session_iface ++ "',member='Closed'");
+        // Match rules before any call (the Request documentation requires it for Response). The
+        // bus resolves the well-known sender to the portal's unique name; we also check it.
+        _ = try c.addMatch("type='signal',sender='" ++ portal_dest ++ "',interface='" ++ request_iface ++ "',member='Response'");
+        _ = try c.addMatch("type='signal',sender='" ++ portal_dest ++ "',interface='" ++ ic_iface ++ "',path='" ++ portal_path ++ "'");
+        _ = try c.addMatch("type='signal',sender='" ++ portal_dest ++ "',interface='" ++ session_iface ++ "',member='Closed'");
+        _ = try c.addMatch("type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='" ++ portal_dest ++ "'");
+        // Who is the portal? Signals from anyone else are dropped.
+        var nb = dbus.Builder.init(self.gpa);
+        defer nb.deinit();
+        try nb.string(portal_dest);
+        const serial = try c.call(dbus.bus_name, "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetNameOwner", &nb);
+        try self.track(serial, .name_owner);
         self.phase = .registering;
-        // Registry.Register must be the first portal call; it may fail (no .desktop file).
+        self.flushAll();
+    }
+
+    /// Registry.Register must be the first portal call; it may fail (no .desktop file).
+    fn register(self: *PortalBackend) !void {
         var b = dbus.Builder.init(self.gpa);
         defer b.deinit();
         try b.string(self.opts.app_id);
@@ -196,6 +217,7 @@ pub const PortalBackend = struct {
         self.conn = null;
         self.phase = .idle;
         self.n_pending = 0;
+        self.owner_len = 0;
         self.session_len = 0;
         self.start_req_len = 0;
         self.zones_req_len = 0;
@@ -308,18 +330,21 @@ pub const PortalBackend = struct {
                 if (c.state == .ready) self.begin() catch return self.fail(.io_error);
             }
         }
-        if (self.receiver) |*r| {
-            r.onReadable();
-            while (r.nextEvent()) |ev| {
-                self.handleEis(ev);
-                if (self.receiver == null) return;
-            }
-        }
+        // EIS events stay in the receiver's queue (it stops reading when that is full, so nothing
+        // is lost) and are handed out one by one in `nextEvent`.
+        if (self.receiver) |*r| r.onReadable();
         self.flushAll();
     }
 
     pub fn nextEvent(self: *PortalBackend) ?cb.Event {
-        if (self.ev_len == 0) return null;
+        while (self.ev_len == 0) {
+            const r = if (self.receiver) |*x| x else return null;
+            const ev = r.nextEvent() orelse {
+                r.flush(); // pongs
+                return null;
+            };
+            self.handleEis(ev);
+        }
         const e = self.events[self.ev_head];
         self.ev_head = (self.ev_head + 1) % self.events.len;
         self.ev_len -= 1;
@@ -362,6 +387,10 @@ pub const PortalBackend = struct {
     fn call(self: *PortalBackend, op: Op, path: []const u8, iface: []const u8, member: []const u8, b: ?*const dbus.Builder) !void {
         const c = &(self.conn orelse return error.NotConnected);
         const serial = try c.call(portal_dest, path, iface, member, b);
+        try self.track(serial, op);
+    }
+
+    fn track(self: *PortalBackend, serial: u32, op: Op) !void {
         if (self.n_pending == self.pending.len) return error.TooManyCalls;
         self.pending[self.n_pending] = .{ .serial = serial, .op = op };
         self.n_pending += 1;
@@ -412,7 +441,11 @@ pub const PortalBackend = struct {
                 if (m.type == .@"error") return self.onError(op, m);
                 self.onReturn(op, m) catch self.fail(.io_error);
             },
-            .signal => self.onSignal(m) catch self.fail(.io_error),
+            .signal => self.onSignal(m) catch {
+                // Malformed (or a call we could not queue): ignore it; a broken connection is
+                // noticed by the next read or flush.
+                self.bad_signals += 1;
+            },
             else => {},
         }
     }
@@ -424,7 +457,11 @@ pub const PortalBackend = struct {
             .register => self.createSession() catch self.fail(.io_error),
             .create_session => self.fail(if (isMissing(name)) .unavailable else .io_error),
             // A Release or Disable for a capture that is gone is harmless.
-            .release, .disable, .close => {},
+            // A Release the portal refused leaves the capture on: close the session, which
+            // always releases.
+            .release => self.fail(.io_error),
+            .name_owner => self.fail(.unavailable),
+            .disable, .close => {},
             else => self.fail(if (isMissing(name)) .unavailable else .io_error),
         }
     }
@@ -438,6 +475,14 @@ pub const PortalBackend = struct {
 
     fn onReturn(self: *PortalBackend, op: Op, m: *dbus.Message) !void {
         switch (op) {
+            .name_owner => {
+                var r = m.body();
+                const o = try r.readString();
+                if (o.len == 0 or o.len > self.owner_buf.len) return error.BadOwner;
+                @memcpy(self.owner_buf[0..o.len], o);
+                self.owner_len = o.len;
+                try self.register();
+            },
             .register => try self.createSession(),
             .create_session => {
                 var r = m.body();
@@ -526,6 +571,19 @@ pub const PortalBackend = struct {
 
     fn onSignal(self: *PortalBackend, m: *dbus.Message) !void {
         const path = m.path orelse return;
+        const sender = m.sender orelse "";
+        if (m.is("org.freedesktop.DBus", "NameOwnerChanged") and std.mem.eql(u8, sender, dbus.bus_name)) {
+            var r = m.body();
+            const name = try r.readString();
+            if (!std.mem.eql(u8, name, portal_dest)) return;
+            // The portal went away or was replaced: our session is gone with it.
+            if (self.owner_len > 0) self.fail(.closed);
+            return;
+        }
+        if (self.owner_len == 0 or !std.mem.eql(u8, sender, self.owner_buf[0..self.owner_len])) {
+            self.bad_signals += 1;
+            return;
+        }
         if (m.is(request_iface, "Response")) {
             var r = m.body();
             const code = try r.readU32();
@@ -553,7 +611,9 @@ pub const PortalBackend = struct {
                     var arr = try zr.enterArray();
                     while (!arr.atEnd()) {
                         const z = try arr.read(struct { w: u32, h: u32, x: i32, y: i32 });
-                        if (self.n_zones < self.zones.len) {
+                        // Ignore zones no real screen has (and that would overflow later math).
+                        const sane = z.w > 0 and z.h > 0 and z.w <= max_zone_size and z.h <= max_zone_size and @abs(z.x) <= max_zone_offset and @abs(z.y) <= max_zone_offset;
+                        if (sane and self.n_zones < self.zones.len) {
                             self.zones[self.n_zones] = .{ .width = z.w, .height = z.h, .x = z.x, .y = z.y };
                             self.n_zones += 1;
                         }
@@ -583,6 +643,10 @@ pub const PortalBackend = struct {
             return;
         }
         if (m.interface == null or !std.mem.eql(u8, m.interface.?, ic_iface)) return;
+        if (!std.mem.eql(u8, path, portal_path)) {
+            self.bad_signals += 1;
+            return;
+        }
         var r = m.body();
         const sh = try r.readObjectPath();
         if (self.session_len == 0 or !std.mem.eql(u8, sh, self.session())) return;
@@ -692,6 +756,9 @@ const FakePortal = struct {
     /// The client closed its connection.
     gone: bool = false,
     last_capabilities: ?u32 = null,
+    fail_release: bool = false,
+    /// Extra zones (beyond the 1920x1080 one) for GetZones.
+    extra_zone: ?[4]i64 = null,
 
     fn session(self: *const FakePortal) []const u8 {
         return self.session_path[0..self.session_len];
@@ -824,6 +891,14 @@ const FakePortal = struct {
                 try res.int32(0);
                 try res.int32(0);
                 try res.endStruct();
+                if (self.extra_zone) |z| {
+                    try res.beginStruct();
+                    try res.uint32(@intCast(z[0]));
+                    try res.uint32(@intCast(z[1]));
+                    try res.int32(@intCast(z[2]));
+                    try res.int32(@intCast(z[3]));
+                    try res.endStruct();
+                }
                 try res.endArray();
                 try res.endEntry();
                 try res.entry("zone_set", @as(u32, 7));
@@ -857,6 +932,10 @@ const FakePortal = struct {
                 try res.endVardict();
                 try self.response(rp, 0, &res);
             } else if (std.mem.eql(u8, member, "Release")) {
+                if (self.fail_release) {
+                    try self.srv.replyError(&m, "org.freedesktop.portal.Error.Failed", "no");
+                    continue;
+                }
                 _ = try r.readObjectPath();
                 var vd = try r.enterVardict();
                 self.last_release_id = try vd.get("activation_id", u32);
@@ -955,7 +1034,7 @@ test "portal: register (refused is fine), session, start, EIS, zones: ready then
     try testing.expectEqual(@as(u32, 1920), z[0].width);
     try testing.expectEqual(Phase.running, r.pb.phase);
     // Match rules were added before the first call.
-    try testing.expectEqual(@as(usize, 3), r.fp.srv.match_rules.items.len);
+    try testing.expectEqual(@as(usize, 4), r.fp.srv.match_rules.items.len);
     // The EIS receiver bound the seat.
     try testing.expect(r.fp.eis_server.?.bound_caps != null);
 }
@@ -1171,4 +1250,122 @@ test "portal: EIS input is delivered only while a device emulates" {
     pb.handleEis(.stop_emulating); // never below zero
     pb.handleEis(.{ .motion = .{ .dx = 1, .dy = 1 } });
     try testing.expect(pb.nextEvent() == null);
+}
+
+test "portal (gate L3): signals from another sender or path are dropped; malformed ones do not end the session" {
+    var r = Rig{};
+    try r.init(.{});
+    defer r.deinit();
+    try r.pb.start();
+    try r.pump();
+    try testing.expectEqualStrings(":1.7", r.pb.owner_buf[0..r.pb.owner_len]);
+    // Every match rule names the portal as sender (or the bus for NameOwnerChanged).
+    for (r.fp.srv.match_rules.items) |rule| try testing.expect(std.mem.indexOf(u8, rule, "sender='") != null);
+    var b = dbus.Builder.init(testing.allocator);
+    defer b.deinit();
+    try b.objectPath(r.fp.session());
+    try b.beginVardict();
+    try b.endVardict();
+    // Disabled from a stranger: dropped.
+    try r.fp.srv.signalFrom(":1.99", portal_path, ic_iface, "Disabled", &b);
+    // Disabled from the portal on another path: dropped.
+    try r.fp.srv.signal("/evil", ic_iface, "Disabled", &b);
+    // Session.Closed from a stranger: dropped.
+    try r.fp.srv.signalFrom(":1.99", r.fp.session(), session_iface, "Closed", null);
+    // A malformed Activated from the portal: ignored.
+    var bad = dbus.Builder.init(testing.allocator);
+    defer bad.deinit();
+    try bad.uint32(5);
+    try r.fp.srv.signal(portal_path, ic_iface, "Activated", &bad);
+    try r.pump();
+    try testing.expectEqual(@as(usize, 0), r.count(.disabled));
+    try testing.expectEqual(@as(usize, 0), r.count(.closed));
+    try testing.expectEqual(@as(usize, 0), r.count(.activated));
+    try testing.expect(r.pb.bad_signals >= 3);
+    try testing.expectEqual(Phase.running, r.pb.phase);
+    // The real one still works.
+    try r.fp.srv.signal(portal_path, ic_iface, "Disabled", &b);
+    try r.pump();
+    try testing.expectEqual(@as(usize, 1), r.count(.disabled));
+}
+
+test "portal (gate L3): the portal leaving the bus ends the session" {
+    var r = Rig{};
+    try r.init(.{});
+    defer r.deinit();
+    try r.pb.start();
+    try r.pump();
+    var b = dbus.Builder.init(testing.allocator);
+    defer b.deinit();
+    try b.string(portal_dest);
+    try b.string(":1.7");
+    try b.string("");
+    // From a stranger: ignored.
+    try r.fp.srv.signalFrom(":1.99", "/org/freedesktop/DBus", "org.freedesktop.DBus", "NameOwnerChanged", &b);
+    try r.pump();
+    try testing.expectEqual(@as(usize, 0), r.count(.closed));
+    try r.fp.srv.signalFrom(dbus.bus_name, "/org/freedesktop/DBus", "org.freedesktop.DBus", "NameOwnerChanged", &b);
+    try r.pump();
+    try testing.expectEqual(cb.CloseReason.closed, r.lastOf(.closed).?.closed);
+}
+
+test "portal (gate L3): zones no screen has are dropped" {
+    var r = Rig{};
+    try r.init(.{});
+    defer r.deinit();
+    r.fp.extra_zone = .{ 0x7fff_0000, 1080, 0x7fff_0000, 0 };
+    try r.pb.start();
+    try r.pump();
+    try testing.expectEqual(@as(usize, 1), r.lastOf(.zones).?.zones.len);
+}
+
+test "portal (gate L1): a refused Release closes the session (which releases)" {
+    var r = Rig{};
+    try r.init(.{});
+    defer r.deinit();
+    r.fp.fail_release = true;
+    try r.pb.start();
+    try r.pump();
+    r.pb.release(3, null);
+    try r.pump();
+    try testing.expectEqual(cb.CloseReason.io_error, r.lastOf(.closed).?.closed);
+    try testing.expect(r.pb.conn == null);
+}
+
+test "portal (gate K1): a burst of input larger than the queue loses no key or button event" {
+    var r = Rig{};
+    try r.init(.{});
+    defer r.deinit();
+    try r.pb.start();
+    try r.pump();
+    const e = &r.fp.eis_server.?;
+    try e.startEmulating(1);
+    try e.key(30, true);
+    try e.button(0x110, true);
+    // 400 motions in steps, each followed by a dispatch that does not drain (a stalled daemon
+    // reads but the state machine has not run yet). The old 256-event queue dropped the tail.
+    for (0..4) |_| {
+        for (0..100) |_| try e.motion(1, 0);
+        r.pb.dispatch();
+    }
+    try e.button(0x110, false);
+    try e.key(30, false);
+    // Drain like the daemon: dispatch, then every event.
+    var keys: usize = 0;
+    var buttons: usize = 0;
+    var motions: usize = 0;
+    for (0..64) |_| {
+        r.pb.dispatch();
+        while (r.pb.nextEvent()) |ev| switch (ev) {
+            .key => keys += 1,
+            .button => buttons += 1,
+            .motion => motions += 1,
+            else => {},
+        };
+        try e.serve();
+    }
+    try testing.expectEqual(@as(usize, 2), keys);
+    try testing.expectEqual(@as(usize, 2), buttons);
+    try testing.expectEqual(@as(usize, 400), motions);
+    try testing.expectEqual(@as(u64, 0), r.pb.dropped);
 }
