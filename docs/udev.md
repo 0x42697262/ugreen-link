@@ -23,7 +23,27 @@ other PC's input) is never touched.
 
 ## NixOS
 
-Option A: use the flake package (it installs the rule to `lib/udev/rules.d`).
+**Use `services.udev.packages`, not `services.udev.extraRules`.** NixOS writes `extraRules` to
+`99-local.rules`, which runs *after* `73-seat-late.rules`, where logind turns the `uaccess` tag
+into an ACL. With `extraRules` the tag has no effect: the node ends up `root:ugreen-link 0660`
+with no ACL, and `ugreen-link debug find` reports `no write access` unless you are in the group
+(seen on the NixOS laptop). A rule file named `70-…` from a package sorts before 73 and works.
+
+Option A (recommended, no flake input needed): the rule as a tiny package.
+
+```nix
+{ pkgs, ... }:
+{
+  services.udev.packages = [
+    (pkgs.writeTextDir "lib/udev/rules.d/70-ugreen-link.rules" ''
+      SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="05e3", ATTR{idProduct}=="0627", TAG+="uaccess", MODE="0660", GROUP="ugreen-link"
+    '')
+  ];
+  users.groups.ugreen-link = { };
+}
+```
+
+Option B: the flake package, which ships the same file in `lib/udev/rules.d`.
 
 ```nix
 # flake.nix of your system
@@ -35,27 +55,29 @@ let ugreen-link = inputs.ugreen-link.packages.${pkgs.stdenv.hostPlatform.system}
 {
   services.udev.packages = [ ugreen-link ];
   environment.systemPackages = [ ugreen-link ];
-  # Optional fallback group for non-logind sessions:
   users.groups.ugreen-link = { };
-  # users.users.<you>.extraGroups = [ "ugreen-link" ];
 }
 ```
 
-Option B: only the rule, no package.
+Option C (group instead of uaccess; also works with `extraRules` and for SSH sessions):
 
 ```nix
-services.udev.extraRules = ''
-  SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="05e3", ATTR{idProduct}=="0627", TAG+="uaccess", MODE="0660", GROUP="ugreen-link"
-'';
 users.groups.ugreen-link = { };
+users.users.<name>.extraGroups = [ "ugreen-link" ];
 ```
+
+Group membership takes effect after logging out and in again (check with `id`).
 
 Then:
 
 ```sh
 sudo nixos-rebuild switch
 sudo udevadm trigger --subsystem-match=usb --attr-match=idVendor=05e3 --attr-match=idProduct=0627
+ugreen-link debug find        # access: read/write (ok)
 ```
+
+If you used `extraRules` before, remove it: two rules for the same device are harmless, but
+the 99-local copy is the one that does not grant access.
 
 NixOS checks rules at build time with `udevadm verify --resolve-names=late`; the rule passes.
 
@@ -81,7 +103,10 @@ ugreen-link debug find
 getfacl /dev/bus/usb/004/041    # with uaccess: a "user:<you>:rw-" entry
 ```
 
-If `access` still says `no write access`:
+If `access` still says `no write access`, `debug find` prints a hint. Common causes:
 
+- NixOS with `services.udev.extraRules`: the rule runs after uaccess (see above). The node is
+  `root:ugreen-link 0660` without an ACL; use `services.udev.packages` or join the group;
+- you are in the group but have not logged in again since joining;
 - you are not in an active local session (SSH): use the `ugreen-link` group;
 - the rule file is not loaded: `udevadm test $(udevadm info -q path -n /dev/bus/usb/004/041) 2>&1 | grep ugreen`.

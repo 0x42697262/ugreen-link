@@ -197,9 +197,110 @@ fn cmdFind(out: *std.Io.Writer, err: *std.Io.Writer) error{WriteFailed}!ExitCode
     var pbuf: [32]u8 = undefined;
     const path = loc.devPath(&pbuf) catch unreachable;
     try out.print("device: {s} bus {d:0>3} dev {d:0>3} -> {s}\n", .{ loc.name(), loc.busnum, loc.devnum, path });
-    const writable = std.posix.accessZ(path, std.posix.W_OK) catch null;
-    try out.print("access: {s}\n", .{if (writable != null) "read/write (ok)" else "no write access (install the udev rule, see docs/udev.md)"});
+    try printAccess(out, nodeAccess(path));
     return .ok;
+}
+
+fn printAccess(out: *std.Io.Writer, a: NodeAccess) error{WriteFailed}!void {
+    try out.print("access: {s}\n", .{if (a.writable) "read/write (ok)" else "no write access (install the udev rule, see docs/udev.md)"});
+    if (accessHint(a)) |h| try out.print("hint: {s}\n", .{h});
+}
+
+/// What `debug find` knows about the usbfs node's permissions.
+const NodeAccess = struct {
+    writable: bool,
+    mode: u32 = 0,
+    gid: u32 = 0,
+    /// Name of the owning group, if found in /etc/group.
+    group_name: ?[]const u8 = null,
+    /// The process has the owning group (primary or supplementary).
+    in_group: bool = false,
+    /// The node has a POSIX ACL (uaccess grants one).
+    has_acl: bool = false,
+    name_buf: [64]u8 = undefined,
+};
+
+fn nodeAccess(path: [:0]const u8) NodeAccess {
+    var a = NodeAccess{ .writable = linux.E.init(linux.access(path, std.posix.W_OK)) == .SUCCESS };
+    var st: linux.Stat = undefined;
+    if (linux.E.init(linux.stat(path, &st)) != .SUCCESS) return a;
+    a.mode = st.mode;
+    a.gid = st.gid;
+    var groups: [256]linux.gid_t = undefined;
+    const rc = linux.getgroups(groups.len, &groups[0]);
+    if (linux.E.init(rc) == .SUCCESS) {
+        for (groups[0..rc]) |g| if (g == st.gid) {
+            a.in_group = true;
+        };
+    }
+    if (linux.getegid() == st.gid) a.in_group = true;
+    var xbuf: [1]u8 = undefined;
+    a.has_acl = linux.E.init(linux.getxattr(path, "system.posix_acl_access", &xbuf, 0)) == .SUCCESS;
+    var gbuf: [64 * 1024]u8 = undefined;
+    if (std.fs.cwd().readFile("/etc/group", &gbuf)) |text| {
+        if (groupName(text, st.gid)) |n| {
+            const len = @min(n.len, a.name_buf.len);
+            @memcpy(a.name_buf[0..len], n[0..len]);
+            a.group_name = a.name_buf[0..len];
+        }
+    } else |_| {}
+    return a;
+}
+
+/// Group name for `gid` from /etc/group text ("name:x:gid:members").
+fn groupName(etc_group: []const u8, gid: u32) ?[]const u8 {
+    var lines = std.mem.splitScalar(u8, etc_group, '\n');
+    while (lines.next()) |line| {
+        var it = std.mem.splitScalar(u8, line, ':');
+        const name = it.next() orelse continue;
+        _ = it.next() orelse continue;
+        const g = std.fmt.parseInt(u32, it.next() orelse continue, 10) catch continue;
+        if (g == gid) return name;
+    }
+    return null;
+}
+
+fn accessHint(a: NodeAccess) ?[]const u8 {
+    if (a.writable) return null;
+    const ours = if (a.group_name) |n| std.mem.eql(u8, n, "ugreen-link") else false;
+    if (ours and !a.in_group and !a.has_acl)
+        return "the node is group ugreen-link but you are not in that group and have no ACL, so the " ++
+            "uaccess tag did not apply. On NixOS, services.udev.extraRules runs after uaccess " ++
+            "(99-local.rules): install the rule with services.udev.packages instead, or add yourself " ++
+            "to the ugreen-link group and log in again (docs/udev.md)";
+    if (ours and a.in_group)
+        return "you are in group ugreen-link but the node is not group-writable; check the rule's MODE";
+    if (!ours)
+        return "the ugreen-link udev rule has not been applied to this node (install it, then replug " ++
+            "or run udevadm trigger; docs/udev.md)";
+    return null;
+}
+
+test "debug find hint: NixOS extraRules case (group-owned, not a member, no ACL)" {
+    var a = NodeAccess{ .writable = false, .mode = 0o20660, .gid = 977, .in_group = false, .has_acl = false };
+    a.group_name = "ugreen-link";
+    const h = accessHint(a).?;
+    try std.testing.expect(std.mem.indexOf(u8, h, "services.udev.packages") != null);
+    try std.testing.expect(std.mem.indexOf(u8, h, "not in that group") != null);
+    // With an ACL or group membership that hint does not apply.
+    a.has_acl = true;
+    try std.testing.expect(accessHint(a) == null);
+    a.has_acl = false;
+    a.in_group = true;
+    try std.testing.expect(std.mem.indexOf(u8, accessHint(a).?, "not in that group") == null);
+    // Writable: no hint at all.
+    try std.testing.expect(accessHint(.{ .writable = true }) == null);
+    // root-owned node: rule not applied.
+    var r = NodeAccess{ .writable = false, .mode = 0o20664, .gid = 0 };
+    r.group_name = "root";
+    try std.testing.expect(std.mem.indexOf(u8, accessHint(r).?, "has not been applied") != null);
+}
+
+test "groupName parses /etc/group" {
+    const text = "root:x:0:\nwheel:x:1:chicken\nugreen-link:x:977:\n";
+    try std.testing.expectEqualStrings("ugreen-link", groupName(text, 977).?);
+    try std.testing.expectEqualStrings("root", groupName(text, 0).?);
+    try std.testing.expect(groupName(text, 5) == null);
 }
 
 /// Block every signal that can be blocked while interface 0 is detached from usb-storage, so
@@ -600,4 +701,17 @@ test "debug keys shows the opt-in state" {
     var w2 = std.Io.Writer.fixed(&obuf);
     _ = try run(&.{ "debug", "keys" }, &w2, &ew, .{ .config = .{ .allow_extended_km_keys = true } });
     try std.testing.expect(std.mem.indexOf(u8, w2.buffered(), "F1         index 11  modifier 0x00 keycode 0x3a  allowed   extended") != null);
+}
+
+test "debug find prints the hint line" {
+    var a = NodeAccess{ .writable = false, .mode = 0o20660, .gid = 977 };
+    a.group_name = "ugreen-link";
+    var obuf: [1024]u8 = undefined;
+    var w = std.Io.Writer.fixed(&obuf);
+    try printAccess(&w, a);
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "access: no write access") != null);
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "hint: the node is group ugreen-link") != null);
+    var w2 = std.Io.Writer.fixed(&obuf);
+    try printAccess(&w2, .{ .writable = true });
+    try std.testing.expectEqualStrings("access: read/write (ok)\n", w2.buffered());
 }
