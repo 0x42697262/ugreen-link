@@ -282,17 +282,21 @@ pub const Device = struct {
         };
         const pt = dev.port();
         errdefer pt.close();
+        errdefer active_port = null;
         // Any failure after this point re-attaches the kernel driver (EBUSY if still bound).
         errdefer reattach(pt) catch {};
 
         var gd: usbfs.GetDriver = undefined;
         if (try pt.getDriver(&gd)) |name| {
             if (std.mem.eql(u8, name, "usbfs")) return error.InterfaceBusy;
+            // From here on a panic re-attaches the driver (see panicReattach).
+            active_port = pt.*;
             if (try pt.disconnectDriver()) {
                 @memcpy(dev.detached_driver_buf[0..name.len], name);
                 dev.detached_driver_len = name.len;
             }
         }
+        active_port = pt.*;
 
         pt.claim() catch |e| return switch (e) {
             error.Busy => error.InterfaceBusy,
@@ -309,10 +313,31 @@ pub const Device = struct {
     pub fn close(self: *Device) usbfs.Error!void {
         const pt = self.port();
         defer pt.close();
+        defer active_port = null;
         pt.release() catch {};
         try reattach(pt);
     }
 };
+
+/// Port of the device whose interface 0 is detached right now (one device per process).
+/// Read only by `panicReattach`.
+var active_port: ?usbfs.Port = null;
+
+/// Best-effort re-attach of usb-storage from a panic handler: release interface 0 and CONNECT,
+/// reopening the node if the fd is no longer usable. Never fails, never panics.
+pub fn panicReattach() void {
+    var p = active_port orelse return;
+    active_port = null;
+    p.release() catch {};
+    p.connectDriver() catch |e| switch (e) {
+        error.Busy, error.DeviceLost => {},
+        else => {
+            // fd closed (poisoned) or otherwise unusable: reopen just to re-attach.
+            p.poisoned = true;
+            reattach(&p) catch {};
+        },
+    };
+}
 
 /// CONNECT on interface 0. Uses a fresh fd when the port was poisoned.
 fn reattach(pt: *usbfs.Port) usbfs.Error!void {
@@ -656,4 +681,49 @@ test "only transport.zig drives the bus (bulk, clear halt, reset, raw ioctls)" {
             return error.TestUnexpectedResult;
         }
     };
+}
+
+test "panicReattach: release + CONNECT on interface 0 while a device is attached, then nothing" {
+    active_port = null; // independent of earlier tests
+    var f = usbfs.FakeSys{};
+    var s: usbfs.Sys = undefined;
+    var dev = try Device.attach(fakeDevicePort(&f, &s), test_loc, test_eps);
+    _ = &dev;
+    panicReattach();
+    try expectKinds(&f, &.{ .getdriver, .disconnect, .claim, .release, .connect });
+    try testing.expectEqualStrings("usb-storage", f.driver.?);
+    panicReattach(); // second call: nothing left to do
+    try testing.expectEqual(@as(usize, 5), f.n);
+}
+
+test "panicReattach: reopens the node when the fd is gone" {
+    active_port = null; // independent of earlier tests
+    var f = usbfs.FakeSys{ .open_result = 11 };
+    var s: usbfs.Sys = undefined;
+    var dev = try Device.attach(fakeDevicePort(&f, &s), test_loc, test_eps);
+    dev.transport.bus.close(); // fd closed behind the global's back
+    panicReattach();
+    var buf: [64]Kind = undefined;
+    const k = f.kinds(&buf);
+    try testing.expectEqualSlices(Kind, &.{ .open, .connect, .close }, k[k.len - 3 ..]);
+    try testing.expectEqualStrings("usb-storage", f.driver.?);
+}
+
+test "panicReattach: no-op after a clean close" {
+    active_port = null; // independent of earlier tests
+    var f = usbfs.FakeSys{};
+    var s: usbfs.Sys = undefined;
+    var dev = try Device.attach(fakeDevicePort(&f, &s), test_loc, test_eps);
+    try dev.close();
+    const n = f.n;
+    panicReattach();
+    try testing.expectEqual(n, f.n);
+}
+
+/// Test support: a Device on a scripted kernel (`usbfs.FakeSys`), as if found at 4-2.
+pub fn attachFake(f: *usbfs.FakeSys, s: *usbfs.Sys) OpenError!Device {
+    var loc = test_loc;
+    @memcpy(loc.name_buf[0..3], "4-2");
+    loc.name_len = 3;
+    return Device.attach(fakeDevicePort(f, s), loc, test_eps);
 }

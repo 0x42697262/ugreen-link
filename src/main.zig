@@ -64,13 +64,13 @@ pub fn main() !u8 {
     defer out.flush() catch {};
     defer err.flush() catch {};
 
-    const code = run(args[1..], out, err) catch |e| switch (e) {
+    const code = run(args[1..], out, err, .{}) catch |e| switch (e) {
         error.WriteFailed => return @intFromEnum(ExitCode.failed),
     };
     return @intFromEnum(code);
 }
 
-fn run(args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer) error{WriteFailed}!ExitCode {
+fn run(args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer, env: Env) error{WriteFailed}!ExitCode {
     if (args.len == 0 or isHelp(args[0])) {
         try (if (args.len == 0) err else out).writeAll(usage);
         return if (args.len == 0) .usage else .ok;
@@ -125,7 +125,7 @@ fn run(args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer) error
         try err.writeAll(usage);
         return .usage;
     }
-    return withDevice(action, out, err);
+    return withDevice(action, out, err, env);
 }
 
 fn isHelp(a: []const u8) bool {
@@ -166,26 +166,57 @@ fn cmdFind(out: *std.Io.Writer, err: *std.Io.Writer) error{WriteFailed}!ExitCode
     return .ok;
 }
 
-/// Block termination signals while interface 0 is detached from usb-storage, so Ctrl-C cannot
-/// leave the kernel driver unbound. A pending signal is delivered after cleanup.
-fn blockSignals() linux.sigset_t {
-    var set = linux.sigemptyset();
-    linux.sigaddset(&set, linux.SIG.INT);
-    linux.sigaddset(&set, linux.SIG.TERM);
-    linux.sigaddset(&set, linux.SIG.HUP);
+/// Block every signal that can be blocked while interface 0 is detached from usb-storage, so
+/// no signal (Ctrl-C, Ctrl-\, Ctrl-Z, SIGTERM, SIGHUP...) can end or stop the process with the
+/// driver unbound. Pending signals are delivered after cleanup. The synchronous fault signals
+/// stay unblocked: the kernel would kill the process for a blocked SEGV/BUS/ILL/FPE/TRAP/SYS
+/// without running a handler, whereas unblocked they reach Zig's handler, which panics into
+/// `panic` below and re-attaches the driver. ABRT stays unblocked so abort() works.
+pub fn blockSignals() linux.sigset_t {
+    var set = linux.sigfillset();
+    for ([_]u6{ linux.SIG.SEGV, linux.SIG.BUS, linux.SIG.ILL, linux.SIG.FPE, linux.SIG.TRAP, linux.SIG.SYS, linux.SIG.ABRT }) |s|
+        linux.sigdelset(&set, s);
     var old: linux.sigset_t = undefined;
     _ = linux.sigprocmask(linux.SIG.BLOCK, &set, &old);
     return old;
 }
 
-fn withDevice(action: Action, out: *std.Io.Writer, err: *std.Io.Writer) error{WriteFailed}!ExitCode {
+/// Re-attach usb-storage before the default panic output and abort.
+pub const panic = std.debug.FullPanic(panicHandler);
+
+fn panicHandler(msg: []const u8, first_trace_addr: ?usize) noreturn {
+    transport.panicReattach();
+    std.debug.defaultPanic(msg, first_trace_addr);
+}
+
+/// How `debug` commands get a device (tests inject a scripted one).
+pub const Env = struct {
+    ctx: ?*anyopaque = null,
+    open: *const fn (ctx: ?*anyopaque) transport.OpenError!transport.Device = openReal,
+
+    fn openReal(_: ?*anyopaque) transport.OpenError!transport.Device {
+        return transport.Device.open();
+    }
+};
+
+fn closeDevice(dev: *transport.Device, err: *std.Io.Writer) void {
+    dev.close() catch |e| {
+        err.print("warning: could not re-attach {s} to interface 0: {s}\n", .{ dev.detachedDriver() orelse "usb-storage", @errorName(e) }) catch {};
+        err.flush() catch {};
+    };
+}
+
+fn withDevice(action: Action, out: *std.Io.Writer, err: *std.Io.Writer, env: Env) error{WriteFailed}!ExitCode {
     const old_mask = blockSignals();
     defer _ = linux.sigprocmask(linux.SIG.SETMASK, &old_mask, null);
 
-    var dev = transport.Device.open() catch |e| {
+    var dev = env.open(env.ctx) catch |e| {
         try reportError(err, e, null);
         return exitCodeFor(e);
     };
+    // Close on every path out of this scope, including output errors (closed stdout, full disk).
+    defer closeDevice(&dev, err);
+
     var pbuf: [32]u8 = undefined;
     const path = dev.location.devPath(&pbuf) catch unreachable;
     try out.print("device: {s} ({s}), interface 0 bulk-in 0x{x:0>2} bulk-out 0x{x:0>2}, detached driver: {s}\n", .{
@@ -193,11 +224,7 @@ fn withDevice(action: Action, out: *std.Io.Writer, err: *std.Io.Writer) error{Wr
     });
     try out.flush();
 
-    const result = perform(&dev, action, out);
-    dev.close() catch |e| {
-        try err.print("warning: could not re-attach {s} to interface 0: {s}\n", .{ dev.detachedDriver() orelse "driver", @errorName(e) });
-    };
-    result catch |e| switch (e) {
+    perform(&dev, action, out) catch |e| switch (e) {
         error.WriteFailed => return error.WriteFailed,
         else => |te| {
             try reportError(err, te, path);
@@ -319,8 +346,8 @@ test "argument parsing never touches the device for bad input" {
         &.{ "debug", "kmkey" },
         &.{ "debug", "reset" },
     };
-    for (cases) |c| try std.testing.expectEqual(ExitCode.usage, try run(c, &w, &ew));
-    try std.testing.expectEqual(ExitCode.ok, try run(&.{ "debug", "keys" }, &w, &ew));
+    for (cases) |c| try std.testing.expectEqual(ExitCode.usage, try run(c, &w, &ew, .{}));
+    try std.testing.expectEqual(ExitCode.ok, try run(&.{ "debug", "keys" }, &w, &ew, .{}));
     try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "L_SHIFT") != null);
 }
 
@@ -333,4 +360,98 @@ test "exit codes follow docs/cli-spec.md" {
     try t.expectEqual(ExitCode.timeout, exitCodeFor(error.Timeout));
     try t.expectEqual(ExitCode.refused, exitCodeFor(error.ArgumentNotAllowed));
     try t.expectEqual(ExitCode.failed, exitCodeFor(error.CommandFailed));
+}
+
+const FakeEnv = struct {
+    f: ugreen.usbfs.FakeSys,
+    s: ugreen.usbfs.Sys = undefined,
+    csw: [13]u8 = undefined,
+    replies: [2]ugreen.usbfs.FakeSys.UrbReply = undefined,
+
+    /// Kernel side for one FlushCmdReq: CBW accepted, CSW passed with tag 1.
+    fn initFlush(self: *FakeEnv) void {
+        self.f = .{};
+        self.csw = ugreen.bot.encodeCsw(.{ .tag = 1, .residue = 0, .status = .passed });
+        self.replies = .{ .{}, .{ .data = &self.csw } };
+        self.f.replies = &self.replies;
+    }
+
+    fn open(ctx: ?*anyopaque) transport.OpenError!transport.Device {
+        const self: *FakeEnv = @ptrCast(@alignCast(ctx.?));
+        return transport.attachFake(&self.f, &self.s);
+    }
+
+    fn env(self: *FakeEnv) Env {
+        return .{ .ctx = self, .open = open };
+    }
+};
+
+fn expectReattached(f: *const ugreen.usbfs.FakeSys) !void {
+    const K = ugreen.usbfs.FakeSys.Kind;
+    var buf: [64]K = undefined;
+    const k = f.kinds(&buf);
+    try std.testing.expect(k.len >= 3);
+    try std.testing.expectEqualSlices(K, &.{ .release, .connect, .close }, k[k.len - 3 ..]);
+    try std.testing.expectEqualStrings("usb-storage", f.driver.?);
+}
+
+test "debug flush on a scripted device: detach, command, re-attach" {
+    var fe: FakeEnv = undefined;
+    fe.initFlush();
+    var obuf: [1024]u8 = undefined;
+    var w = std.Io.Writer.fixed(&obuf);
+    var ebuf: [1024]u8 = undefined;
+    var ew = std.Io.Writer.fixed(&ebuf);
+    try std.testing.expectEqual(ExitCode.ok, try run(&.{ "debug", "flush" }, &w, &ew, fe.env()));
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "FlushCmdReq: ok") != null);
+    try std.testing.expectEqualSlices(u8, &.{ 0xF2, 0x08, 0x06 }, fe.f.events[3].data[15..18]);
+    try expectReattached(&fe.f);
+}
+
+test "stdout failure still re-attaches usb-storage" {
+    var fe: FakeEnv = undefined;
+    fe.initFlush();
+    var w = std.Io.Writer.failing;
+    var ebuf: [1024]u8 = undefined;
+    var ew = std.Io.Writer.fixed(&ebuf);
+    try std.testing.expectError(error.WriteFailed, run(&.{ "debug", "flush" }, &w, &ew, fe.env()));
+    try expectReattached(&fe.f);
+}
+
+test "every blockable signal is blocked while interface 0 is detached, and restored after" {
+    var fe: FakeEnv = undefined;
+    fe.initFlush();
+    var obuf: [1024]u8 = undefined;
+    var w = std.Io.Writer.fixed(&obuf);
+    var ebuf: [1024]u8 = undefined;
+    var ew = std.Io.Writer.fixed(&ebuf);
+    _ = try run(&.{ "debug", "flush" }, &w, &ew, fe.env());
+    const K = ugreen.usbfs.FakeSys.Kind;
+    var saw_disconnect = false;
+    for (fe.f.events[0..fe.f.n]) |e| if (e.kind == K.disconnect) {
+        saw_disconnect = true;
+        for ([_]u6{ linux.SIG.INT, linux.SIG.QUIT, linux.SIG.TSTP, linux.SIG.TERM, linux.SIG.HUP, linux.SIG.USR1, linux.SIG.PIPE, linux.SIG.TTIN, linux.SIG.ALRM }) |s|
+            try std.testing.expect(linux.sigismember(&e.blocked, s));
+        // Fault signals stay deliverable so a crash still reaches the panic handler.
+        try std.testing.expect(!linux.sigismember(&e.blocked, linux.SIG.SEGV));
+    };
+    try std.testing.expect(saw_disconnect);
+    var now: linux.sigset_t = undefined;
+    _ = linux.sigprocmask(linux.SIG.BLOCK, null, &now);
+    try std.testing.expect(!linux.sigismember(&now, linux.SIG.INT));
+    try std.testing.expect(!linux.sigismember(&now, linux.SIG.QUIT));
+}
+
+test "a panic handler that re-attaches usb-storage is installed" {
+    try std.testing.expect(@hasDecl(@This(), "panic"));
+    try std.testing.expect(@This().panic.call == panicHandler);
+}
+
+test "panic handler calls panicReattach before the default panic (static check: a panic cannot run in-process)" {
+    const src = @embedFile("main.zig");
+    const start = std.mem.indexOf(u8, src, "fn panicHandler(").?;
+    const body = src[start..][0..std.mem.indexOf(u8, src[start..], "\n}\n").?];
+    const reattach_at = std.mem.indexOf(u8, body, "transport.panicReattach();") orelse return error.TestUnexpectedResult;
+    const default_at = std.mem.indexOf(u8, body, "std.debug.defaultPanic(") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(reattach_at < default_at);
 }

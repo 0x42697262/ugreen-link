@@ -55,3 +55,15 @@ Tests assert the interface number of every recorded ioctl.
 - Every error path after the detach re-attaches.
 - A URB that cannot be reaped poisons the port: the fd is closed (killing the URB), and close
   reopens the node only to re-attach usb-storage.
+
+## Signals and panics
+
+- While interface 0 is detached, every blockable signal is blocked (`sigfillset`), so Ctrl-C,
+  Ctrl-\, Ctrl-Z, SIGTERM or SIGHUP cannot end or stop the process with usb-storage unbound.
+  Pending signals are delivered after the re-attach. The synchronous fault signals (SEGV, BUS,
+  ILL, FPE, TRAP, SYS) and ABRT stay unblocked: blocked, the kernel would kill the process
+  without running any handler.
+- The panic handler (`src/main.zig`) first calls `transport.panicReattach()`: release interface 0
+  and CONNECT, reopening the node if the fd is gone. Zig turns fault signals into panics, so a
+  crash takes the same path.
+- `debug` commands close the device on every path out, including a failed write to stdout.
