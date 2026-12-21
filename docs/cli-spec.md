@@ -33,6 +33,8 @@ delivers it:
   existing one must already be owned by the user and private (it is never chmod-ed, so
   `--socket ~/x.sock` is refused when $HOME is not 0700). Binding goes through the directory fd
   under umask 077; an existing non-socket at the path is never removed.
+  Clients check the peer with `SO_PEERCRED` and refuse a socket served by another user (with
+  `XDG_RUNTIME_DIR` unset the path is in /tmp, where someone else could listen first).
 - Wire format: one JSON object per line (UTF-8, `\n`-terminated), request then reply:
   `{"id":1,"cmd":"switch","args":{}}` → `{"id":1,"ok":true,"result":{…}}` or
   `{"id":1,"ok":false,"error":{"code":"not_linked","message":"…"}}`.

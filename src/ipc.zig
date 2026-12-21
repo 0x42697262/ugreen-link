@@ -50,10 +50,28 @@ fn sockaddr(path: []const u8) error{NameTooLong}!posix.sockaddr.un {
     return a;
 }
 
-pub const ConnectError = error{ NoDaemon, NameTooLong, Unexpected };
+pub const ConnectError = error{ NoDaemon, NameTooLong, NotOurDaemon, Unexpected };
 
 /// Blocking connection to the daemon. `NoDaemon` when the socket is missing or refuses.
+/// `NotOurDaemon` when the process on the other end runs as another user (SO_PEERCRED): with
+/// XDG_RUNTIME_DIR unset the path is in /tmp, where another user could listen first and fake
+/// replies.
 pub fn connect(path: []const u8) ConnectError!posix.fd_t {
+    return connectAs(path, linux.getuid());
+}
+
+/// Credentials of the process at the other end of a unix socket.
+const Ucred = extern struct { pid: i32, uid: u32, gid: u32 };
+
+pub fn peerUid(fd: posix.fd_t) ?u32 {
+    var cred: Ucred = undefined;
+    var len: posix.socklen_t = @sizeOf(Ucred);
+    const rc = linux.getsockopt(fd, posix.SOL.SOCKET, posix.SO.PEERCRED, @ptrCast(&cred), &len);
+    if (linux.E.init(rc) != .SUCCESS or len != @sizeOf(Ucred)) return null;
+    return cred.uid;
+}
+
+fn connectAs(path: []const u8, uid: u32) ConnectError!posix.fd_t {
     const addr = try sockaddr(path);
     const fd = posix.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, 0) catch return error.Unexpected;
     errdefer posix.close(fd);
@@ -61,6 +79,8 @@ pub fn connect(path: []const u8) ConnectError!posix.fd_t {
         error.FileNotFound, error.ConnectionRefused, error.AccessDenied, error.PermissionDenied => error.NoDaemon,
         else => error.Unexpected,
     };
+    const peer = peerUid(fd) orelse return error.Unexpected;
+    if (peer != uid) return error.NotOurDaemon;
     return fd;
 }
 
@@ -268,4 +288,20 @@ test "socket directory: never follows a symlink, never chmods a directory it did
     try testing.expectError(error.NotASocket, listen(try std.fmt.bufPrint(&sb, "{s}/priv/f.sock", .{root})));
     var rb: [8]u8 = undefined;
     try testing.expectEqualStrings("keep", try tmp.dir.readFile("priv/f.sock", &rb));
+}
+
+test "G4: connect only talks to a daemon of the same user (SO_PEERCRED)" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmp.dir.realpath(".", &pbuf);
+    var sb: [std.fs.max_path_bytes]u8 = undefined;
+    const sock = try std.fmt.bufPrint(&sb, "{s}/run/x.sock", .{root});
+    const lfd = try listen(sock);
+    defer posix.close(lfd);
+    const c = try connect(sock);
+    try testing.expectEqual(@as(?u32, linux.getuid()), peerUid(c));
+    posix.close(c);
+    // A listener running as another uid (simulated by expecting a different one) is refused.
+    try testing.expectError(error.NotOurDaemon, connectAs(sock, linux.getuid() +% 1));
 }

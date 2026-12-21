@@ -84,7 +84,9 @@ fn call(alloc: std.mem.Allocator, g: Global, req: []const u8, err: *std.Io.Write
             try err.writeAll("error: the ugreen-link daemon is not running (start it with `ugreen-link daemon`)\n");
             return error.NoDaemon;
         }
-        try err.print("error: cannot connect to the daemon ({s})\n", .{@errorName(e)});
+        if (e == error.NotOurDaemon) {
+            try err.print("error: the process on {s} runs as another user; not talking to it (remove it, or set XDG_RUNTIME_DIR)\n", .{sockPath(&pb, g)});
+        } else try err.print("error: cannot connect to the daemon ({s})\n", .{@errorName(e)});
         return error.ConnectFailed;
     };
     defer posix.close(fd);

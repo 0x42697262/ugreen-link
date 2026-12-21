@@ -423,7 +423,14 @@ fn parseHid(args: []const []const u8, err: *std.Io.Writer) error{ WriteFailed, U
 fn hidViaDaemon(req: protocol.HidRequest, out: *std.Io.Writer, err: *std.Io.Writer, env: Env) error{WriteFailed}!?ExitCode {
     var pb: [std.fs.max_path_bytes]u8 = undefined;
     const path = ipc.socketPath(&pb, env.socket) catch return null;
-    const fd = ipc.connect(path) catch return null;
+    const fd = ipc.connect(path) catch |e| switch (e) {
+        error.NoDaemon => return null,
+        else => {
+            // Never fall back to the device when something else answers on our socket path.
+            try err.print("error: cannot use the daemon socket {s} ({s})\n", .{ path, @errorName(e) });
+            return .failed;
+        },
+    };
     defer std.posix.close(fd);
     var rb: [256]u8 = undefined;
     const line = switch (req) {
