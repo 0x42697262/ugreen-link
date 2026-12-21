@@ -637,6 +637,8 @@ pub fn Daemon(comptime Provider: type) type {
             return switch (v) {
                 .integer => |i| @floatFromInt(i),
                 .float => |f| f,
+                // Numbers std.json cannot hold (1e999) arrive as text: parse, inf is refused later.
+                .number_string => |s| std.fmt.parseFloat(f64, s) catch std.math.nan(f64),
                 else => 0,
             };
         }
@@ -655,6 +657,8 @@ pub fn Daemon(comptime Provider: type) type {
         }
 
         fn cmdSwitch(self: *Self, cl: *Client, id: i64, args: ?std.json.ObjectMap) void {
+            const wait_ms = switchWaitMs(argNum(args, "wait")) orelse
+                return self.replyErr(cl, id, .usage, "\"wait\" must be a finite number of seconds");
             if (self.stopping) return self.replyErr(cl, id, .busy, "the daemon is stopping");
             if (!self.sess.hasDevice()) return self.replyErr(cl, id, .no_device, "05e3:0627 is not open (not present, or between re-enumerations)");
             const st = self.sess.status();
@@ -662,8 +666,7 @@ pub fn Daemon(comptime Provider: type) type {
                 return self.replyErr(cl, id, .not_linked, "no Data Link session with the peer (link is not Connected)");
             if (self.anyPending(.switch_ufp)) return self.replyErr(cl, id, .busy, "a switch is already pending");
             self.sess.requestSwitch() catch return self.replyErr(cl, id, .no_device, "no device");
-            const wait_s = @max(argNum(args, "wait"), 0);
-            cl.pending = .{ .id = id, .kind = .switch_ufp, .wait_ms = @intFromFloat(wait_s * 1000), .link_at_request = st };
+            cl.pending = .{ .id = id, .kind = .switch_ufp, .wait_ms = wait_ms, .link_at_request = st };
             self.log("switch requested (link: {s})", .{st.name()});
         }
 
@@ -728,7 +731,7 @@ pub fn Daemon(comptime Provider: type) type {
                         .sent, .idle => {
                             if (p.sent_at == null) p.sent_at = now;
                             const moved = !self.sess.hasDevice();
-                            if (p.wait_ms == 0 or moved or now >= p.sent_at.? + p.wait_ms) {
+                            if (p.wait_ms == 0 or moved or now >= p.sent_at.? +| p.wait_ms) {
                                 var b: [160]u8 = undefined;
                                 const moved_s = if (p.wait_ms == 0) "null" else if (moved) "true" else "false";
                                 const r = std.fmt.bufPrint(&b, "{{\"sent\":true,\"link\":\"{s}\",\"moved\":{s}}}", .{ p.link_at_request.name(), moved_s }) catch continue;
@@ -1043,6 +1046,16 @@ pub fn Daemon(comptime Provider: type) type {
             if (self.log_out) |o| o.flush() catch {};
         }
     };
+}
+
+/// The longest `switch --wait` the CLI accepts, in seconds.
+pub const max_switch_wait_s: f64 = 3600;
+
+/// `switch` `wait` in milliseconds: clamped to 0..3600 s; null for NaN or infinity.
+pub fn switchWaitMs(seconds: f64) ?u64 {
+    if (!std.math.isFinite(seconds)) return null;
+    const s = std.math.clamp(seconds, 0, max_switch_wait_s);
+    return @intFromFloat(s * 1000);
 }
 
 pub fn roleName(r: ?protocol.Role) ?[]const u8 {
@@ -1435,4 +1448,31 @@ test "a bridge that fails the INQUIRY check: released, status MisMatch 0x10, not
     }
     try testing.expectEqual(@as(u8, 4), d.sess.statusCode());
     try testing.expect(prov.open_now);
+}
+
+test "switch wait from a raw client: huge values are clamped to 3600 s, inf and NaN are refused, no panic" {
+    try testing.expectEqual(@as(?u64, 3_600_000), switchWaitMs(1e300));
+    try testing.expectEqual(@as(?u64, 0), switchWaitMs(-5));
+    try testing.expectEqual(@as(?u64, 1500), switchWaitMs(1.5));
+    try testing.expectEqual(@as(?u64, null), switchWaitMs(std.math.inf(f64)));
+    try testing.expectEqual(@as(?u64, null), switchWaitMs(std.math.nan(f64)));
+    const r = try TestRig.create();
+    defer r.destroy();
+    r.running[1] = false;
+    r.runUntil(600);
+    var buf: [4096]u8 = undefined;
+    // 1e999 parses as infinity.
+    const e = try r.request(0, "{\"id\":1,\"cmd\":\"switch\",\"args\":{\"wait\":1e999}}", 100, &buf);
+    try testing.expect(has(e, "\"code\":\"usage\""));
+    try testing.expectEqual(session.RequestState.idle, r.d[0].sess.switch_req); // nothing queued
+    // 1e300: accepted, waits at most an hour.
+    const fd = try ipc.connect(r.path(0));
+    defer posix.close(fd);
+    try ipc.writeAll(fd, "{\"id\":2,\"cmd\":\"switch\",\"args\":{\"wait\":1e300}}\n");
+    r.runUntil(r.bridge.now + 50);
+    var wait_ms: ?u64 = null;
+    for (r.d[0].clients) |c| if (c) |cl| if (cl.pending) |p| {
+        wait_ms = p.wait_ms;
+    };
+    try testing.expectEqual(@as(?u64, 3_600_000), wait_ms);
 }
