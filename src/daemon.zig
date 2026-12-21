@@ -297,7 +297,7 @@ pub fn Daemon(comptime Provider: type) type {
             self.sess.clip_buf = self.clip_tx;
             self.sess.clip_sink = .{ .ctx = self, .begin = clipBegin, .data = clipData };
             if (opts.mouse_backend) |b| {
-                self.mouse = capture.Capture.init(b, .{ .ctx = self, .attach = mouseAttach, .detach = mouseDetach, .cross = mouseCross }, mouseConfig(cfg, edgeFor(cfg.boundary_mode)));
+                self.mouse = capture.Capture.init(b, .{ .ctx = self, .attach = mouseAttach, .detach = mouseDetach, .cross = mouseCross, .cancel_cross = mouseCancelCross }, mouseConfig(cfg, edgeFor(cfg.boundary_mode)));
                 self.mouse.?.log_ctx = self;
                 self.mouse.?.log_fn = sessLog;
                 applyMouseOut(&self.mouse.?, cfg);
@@ -1353,6 +1353,11 @@ pub fn Daemon(comptime Provider: type) type {
             self.sess.detachStream(why);
         }
 
+        fn mouseCancelCross(ctx: *anyopaque) void {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            self.sess.cancelMouseCross();
+        }
+
         fn mouseCross(ctx: *anyopaque, x: u16, y: u16) anyerror!void {
             const self: *Self = @ptrCast(@alignCast(ctx));
             try self.sess.requestMouseCross(x, y);
@@ -2215,7 +2220,7 @@ fn withMouse(r: *TestRig, i: usize, fb: *capture.FakeBackend, cfg: capture.Confi
     const d = r.d[i];
     var c = cfg;
     c.cross_grace_ms = 0; // the tests send input right after the crossing
-    d.mouse = capture.Capture.init(fb.backend(), .{ .ctx = d, .attach = D.mouseAttach, .detach = D.mouseDetach, .cross = D.mouseCross }, c);
+    d.mouse = capture.Capture.init(fb.backend(), .{ .ctx = d, .attach = D.mouseAttach, .detach = D.mouseDetach, .cross = D.mouseCross, .cancel_cross = D.mouseCancelCross }, c);
     d.cfg.mouse_crossing = true;
     d.mouse_started = false;
     return &d.mouse.?;

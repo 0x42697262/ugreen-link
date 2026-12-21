@@ -1614,3 +1614,44 @@ test "clipboard text: packets never exceed the build buffer, whatever the peer a
     try testing.expectEqual(session.RequestState.sent, h.sess(0).clip_req);
     try testing.expectEqualSlices(u8, &text, rec.data[0..rec.len]);
 }
+
+test "MouseCross 0x50 (gate X6): a cancelled request is not sent, before or after its SendCmd" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    try testing.expect(h.runFor(5_000, bothConnected));
+    const before = h.side(0).n_sent;
+    try h.sess(0).requestMouseCross(3, 1);
+    h.sess(0).cancelMouseCross();
+    try testing.expectEqual(session.RequestState.failed, h.sess(0).cross_req);
+    h.runUntil(h.bridge.now + 300);
+    for (h.side(0).sent()[before..]) |t| try testing.expect(t != 0x50);
+    // Cancelled while its transmit waits for the grant.
+    h.sess(0).cross_req = .idle;
+    try h.sess(0).requestMouseCross(3, 1);
+    while (h.sess(0).tx == null or h.sess(0).tx.?.kind != .mouse_cross) h.runUntil(h.bridge.now + 1);
+    h.sess(0).cancelMouseCross();
+    try testing.expectEqual(session.RequestState.pending, h.sess(0).cross_req);
+    const flushes = h.sess(0).counters.flushes;
+    h.runUntil(h.bridge.now + 300);
+    try testing.expectEqual(session.RequestState.failed, h.sess(0).cross_req);
+    try testing.expectEqual(@as(?anyerror, error.Canceled), h.sess(0).cross_err);
+    try testing.expect(h.sess(0).counters.flushes > flushes);
+    for (h.side(0).sent()[before..]) |t| try testing.expect(t != 0x50);
+    try testing.expect(nextCross(h, 1) == null);
+}
+
+test "0x85 acks and 0x53 (gate G1): nothing queued for a link survives its loss" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    try testing.expect(h.runFor(5_000, bothConnected));
+    const s = h.sess(1);
+    s.acks[0] = 77;
+    s.n_acks = 1;
+    s.orien_pending = true;
+    // The transmit for the ack fails (no grant): the link goes down with it.
+    h.side(1).fail_send_cmd = 100;
+    h.runUntil(h.bridge.now + 300);
+    try testing.expect(!s.connected);
+    try testing.expectEqual(@as(usize, 0), s.n_acks);
+    try testing.expect(!s.orien_pending);
+}

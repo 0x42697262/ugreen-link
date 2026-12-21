@@ -304,6 +304,7 @@ pub fn Session(comptime Bus: type) type {
         cross_x: u16 = 0,
         cross_y: u16 = 0,
         cross_err: ?anyerror = null,
+        cross_cancelled: bool = false,
         /// Clipboard text to send (format 7, UTF-16LE + NUL; owned by the caller until
         /// `clip_req` is no longer pending) and where to build data packets (`clip_buf`, 0x80000).
         clip_req: RequestState = .idle,
@@ -364,6 +365,13 @@ pub fn Session(comptime Bus: type) type {
             if (self.stopping) self.stop_done = true;
             self.push(.device_lost);
             self.checkStatus();
+        }
+
+        /// The link is gone: nothing queued for the old link may go out on a new one (gate G1).
+        fn linkDown(self: *Self) void {
+            self.connected = false;
+            self.n_acks = 0;
+            self.orien_pending = false;
         }
 
         fn resetLink(self: *Self) void {
@@ -577,6 +585,7 @@ pub fn Session(comptime Bus: type) type {
             if (self.cross_req == .pending) return error.Busy;
             self.cross_req = .pending;
             self.cross_x = x;
+            self.cross_cancelled = false;
             self.cross_y = y;
             self.cross_err = null;
         }
@@ -627,6 +636,17 @@ pub fn Session(comptime Bus: type) type {
                 seq +%= 1;
                 if (seq == 0) seq = 1;
             }
+        }
+
+        /// The 0x50 asked for is no longer wanted (gate X6): dropped if it has not gone out. A
+        /// transmit already waiting for its grant is closed with FlushCmdReq when the grant comes.
+        pub fn cancelMouseCross(self: *Self) void {
+            if (self.cross_req != .pending) return;
+            if (self.tx) |tx| if (tx.kind == .mouse_cross) {
+                self.cross_cancelled = true;
+                return;
+            };
+            self.finishCross(error.Canceled);
         }
 
         fn finishCross(self: *Self, e: ?anyerror) void {
@@ -807,7 +827,7 @@ pub fn Session(comptime Bus: type) type {
             // Connected: 13 s without traffic -> disconnected (@0x47e9).
             if (self.connected and now -| self.alive_time >= self.timing.alive_timeout) {
                 self.log("link: no traffic for {d} ms, disconnected", .{now -| self.alive_time});
-                self.connected = false;
+                self.linkDown();
             }
             if (self.tx != null) return;
             // Ownership is free: user and delayed commands first (they wait on the same lock).
@@ -931,7 +951,7 @@ pub fn Session(comptime Bus: type) type {
             self.tx = null;
             self.grant = false;
             self.last_tx_end = now;
-            self.connected = false;
+            self.linkDown();
             self.cmdFlush() catch {};
             // A HID sequence still releasing keeps the stop open (aliveProc completes it later).
             if (tx.kind == .disconnect and self.stopping and self.hid_req != .pending) self.stop_done = true;
@@ -944,6 +964,15 @@ pub fn Session(comptime Bus: type) type {
             const t = self.t.?;
             var tx = self.tx.?;
             self.grant = false;
+            if (tx.kind == .mouse_cross and self.cross_cancelled) {
+                // Granted, but no longer wanted: close the request instead of sending.
+                self.tx = null;
+                self.last_tx_end = now;
+                self.cross_cancelled = false;
+                self.finishCross(error.Canceled);
+                self.cmdFlush() catch {};
+                return;
+            }
             const id = self.stream_ids.next();
             const pkt = switch (tx.kind) {
                 .connect => packet.dpConnect(id, .{ .clipboard = self.clipboard, .arrangement = self.arrangement }),
@@ -976,7 +1005,7 @@ pub fn Session(comptime Bus: type) type {
                 .alive => self.alive_time = now,
                 // A successful 0xC2 sets disconnected (@0x18eb3).
                 .disconnect => {
-                    self.connected = false;
+                    self.linkDown();
                     if (self.stopping and self.hid_req != .pending) self.stop_done = true;
                 },
                 .mouse_cross => {
@@ -1124,7 +1153,7 @@ pub fn Session(comptime Bus: type) type {
                 },
                 .dp_disconnect => {
                     self.log("peer sent 0xC2: disconnected", .{});
-                    self.connected = false;
+                    self.linkDown();
                     return true;
                 },
                 // `ReceiveDpChgOrien` @0x1709a: arrangement = mirror([0x10] - 1), clipboard = [0x11] bit 0.
@@ -1185,7 +1214,7 @@ pub fn Session(comptime Bus: type) type {
                 self.log("peer DpConnect version 0x{x:0>4}/0x{x:0>4}: MisMatch", .{ c.version_a, c.version_b });
                 self.connect_error |= 2;
                 if (slave) self.answer_connect = true;
-                self.connected = false;
+                self.linkDown();
                 return;
             }
             // The peer's clipboard setting wins.
