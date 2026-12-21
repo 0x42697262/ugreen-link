@@ -1,0 +1,1352 @@
+//! `ugreen-link daemon`: owns the bridge (interface 0 stays claimed), runs the session, and
+//! serves the control socket (JSON lines, docs/cli-spec.md section 1).
+//!
+//! One thread, one poll loop: the session's next wake time, the listening socket, the
+//! clients, a signalfd (SIGTERM/SIGINT/SIGHUP/SIGQUIT: clean stop) and a kernel uevent
+//! socket (wakes the reopen after a re-enumeration; a 1 s rescan is the fallback).
+//! Generic over the device provider so tests run it against the bridge simulator.
+
+const std = @import("std");
+const posix = std.posix;
+const linux = std.os.linux;
+const protocol = @import("protocol.zig");
+const packet = @import("packet.zig");
+const session = @import("session.zig");
+const transport = @import("transport.zig");
+const device = @import("device.zig");
+const config = @import("config.zig");
+const ipc = @import("ipc.zig");
+const bot = @import("bot.zig");
+
+pub const version = "0.2.0";
+pub const app_version = "1.0.001 (\"1.0.005\")";
+
+pub const Options = struct {
+    socket_path: []const u8,
+    config_path: ?[]const u8 = null,
+    /// Start (and keep running) without a device.
+    wait: bool = false,
+    /// Re-bind usb-storage to interface 0 on exit.
+    reattach: bool = true,
+    /// Log JSON events instead of human lines.
+    json_log: bool = false,
+    trace_path: ?[]const u8 = null,
+    quiet: bool = false,
+};
+
+pub const Clock = struct {
+    ctx: ?*anyopaque = null,
+    func: *const fn (?*anyopaque) u64 = monoMs,
+
+    pub fn now(self: Clock) u64 {
+        return self.func(self.ctx);
+    }
+};
+
+pub fn monoMs(_: ?*anyopaque) u64 {
+    var ts: linux.timespec = undefined;
+    _ = linux.clock_gettime(.MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.sec)) * 1000 + @as(u64, @intCast(ts.nsec)) / 1_000_000;
+}
+
+/// "2026-12-21T10:35:39.021Z" for the current wall-clock time.
+pub fn isoNow(buf: []u8) []const u8 {
+    var ts: linux.timespec = undefined;
+    _ = linux.clock_gettime(.REALTIME, &ts);
+    const secs: u64 = @intCast(ts.sec);
+    const ms: u64 = @as(u64, @intCast(ts.nsec)) / 1_000_000;
+    return isoFrom(buf, secs, ms);
+}
+
+pub fn isoFrom(buf: []u8, secs: u64, ms: u64) []const u8 {
+    const es = std.time.epoch.EpochSeconds{ .secs = secs };
+    const day = es.getEpochDay().calculateYearDay();
+    const md = day.calculateMonthDay();
+    const ds = es.getDaySeconds();
+    return std.fmt.bufPrint(buf, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}.{d:0>3}Z", .{
+        day.year, md.month.numeric(), md.day_index + 1, ds.getHoursIntoDay(), ds.getMinutesIntoHour(), ds.getSecondsIntoMinute(), ms,
+    }) catch buf[0..0];
+}
+
+/// The real device: 05e3:0627 through usbfs.
+pub const UsbProvider = struct {
+    pub const Bus = transport.DeviceBus;
+    dev: ?transport.Device = null,
+    reattach: bool = true,
+
+    pub fn open(self: *UsbProvider) transport.OpenError!*transport.Transport(Bus) {
+        self.dev = try transport.Device.open();
+        return &self.dev.?.transport;
+    }
+
+    pub fn close(self: *UsbProvider) void {
+        var d = &(self.dev orelse return);
+        if (self.reattach) d.close() catch {} else d.closeKeepDetached();
+        self.dev = null;
+    }
+
+    pub fn location(self: *const UsbProvider) ?device.Location {
+        return if (self.dev) |d| d.location else null;
+    }
+};
+
+// ---------------------------------------------------------------------------------------------
+// Trace file (`daemon --trace FILE`)
+// ---------------------------------------------------------------------------------------------
+
+pub const Tracer = struct {
+    file: std.fs.File,
+    buf: [64 * 1024]u8 = undefined,
+    fw: std.fs.File.Writer = undefined,
+    clock: Clock,
+    side_note: ?*const fn (ctx: ?*anyopaque, msg: []const u8) void = null,
+
+    pub fn init(self: *Tracer) void {
+        self.fw = self.file.writer(&self.buf);
+    }
+
+    pub fn hook(self: *Tracer) transport.Trace {
+        return .{ .ctx = self, .func = onEvent };
+    }
+
+    fn w(self: *Tracer) *std.Io.Writer {
+        return &self.fw.interface;
+    }
+
+    fn stamp(self: *Tracer) void {
+        const ms = self.clock.now();
+        self.w().print("{d}.{d:0>3} ", .{ ms / 1000, ms % 1000 }) catch {};
+    }
+
+    /// Hex with the trailing zero bytes elided ("+N zero").
+    fn hex(self: *Tracer, data: []const u8) void {
+        var end = data.len;
+        while (end > 0 and data[end - 1] == 0) end -= 1;
+        // Keep at least the 16-byte packet header visible.
+        if (data.len >= packet.header_len) end = @max(end, @min(data.len, packet.header_len));
+        for (data[0..end], 0..) |b, i| {
+            if (i > 0 and i % 4 == 0) self.w().writeByte(' ') catch {};
+            self.w().print("{x:0>2}", .{b}) catch {};
+        }
+        if (end < data.len) self.w().print(" (+{d} zero)", .{data.len - end}) catch {};
+    }
+
+    fn onEvent(ctx: *anyopaque, ev: transport.Trace.Event) void {
+        const self: *Tracer = @ptrCast(@alignCast(ctx));
+        self.stamp();
+        switch (ev) {
+            .cbw => |c| {
+                const cb_len = c[14];
+                self.w().print("CBW tag={x:0>8} len={d} dir={s} cdb=", .{
+                    std.mem.readInt(u32, c[4..8], .little),
+                    std.mem.readInt(u32, c[8..12], .little),
+                    if (c[12] & 0x80 != 0) "in" else if (std.mem.readInt(u32, c[8..12], .little) == 0) "none" else "out",
+                }) catch {};
+                for (c[15 .. 15 + cb_len]) |b| self.w().print("{x:0>2}", .{b}) catch {};
+            },
+            .data_out => |d| {
+                self.w().print("OUT {d}: ", .{d.len}) catch {};
+                self.hex(d);
+            },
+            .data_in => |d| {
+                self.w().print("IN  {d}: ", .{d.len}) catch {};
+                self.hex(d);
+            },
+            .csw => |c| self.w().print("CSW status={d} residue={d}", .{ c.status, c.residue }) catch {},
+            .failed => |e| self.w().print("ERR {s}", .{@errorName(e)}) catch {},
+        }
+        self.w().writeByte('\n') catch {};
+    }
+
+    pub fn note(self: *Tracer, msg: []const u8) void {
+        self.stamp();
+        self.w().print("# {s}\n", .{msg}) catch {};
+    }
+
+    pub fn flush(self: *Tracer) void {
+        self.w().flush() catch {};
+    }
+};
+
+// ---------------------------------------------------------------------------------------------
+// Daemon
+// ---------------------------------------------------------------------------------------------
+
+pub const max_clients = 16;
+/// Reopen delay after the device vanished (udev applies the ACL on the new node first).
+pub const reopen_delay_ms: u64 = 300;
+/// Fallback rescan while there is no device.
+pub const rescan_ms: u64 = 1000;
+/// Longest a `stop` waits for the DpDisconnect.
+pub const stop_timeout_ms: u64 = 5000;
+
+pub const EventMask = struct {
+    pub const device: u8 = 1;
+    pub const link: u8 = 2;
+    pub const leds: u8 = 4;
+    pub const config: u8 = 8;
+    pub const @"switch": u8 = 16;
+    pub const hotkey: u8 = 32;
+    pub const all: u8 = 0xFF;
+
+    pub fn parse(name: []const u8) ?u8 {
+        inline for (.{ "device", "link", "leds", "config", "switch", "hotkey" }) |n| {
+            if (std.mem.eql(u8, name, n)) return @field(EventMask, n);
+        }
+        // Phase 3 kinds: accepted, nothing is emitted yet.
+        if (std.mem.eql(u8, name, "transfer") or std.mem.eql(u8, name, "clipboard")) return 0;
+        return null;
+    }
+};
+
+const Pending = struct {
+    id: i64,
+    kind: enum { switch_ufp, hotkey },
+    wait_ms: u64 = 0,
+    sent_at: ?u64 = null,
+    link_at_request: session.LinkStatus = .disconnected,
+    key: protocol.KmKey = .L_SHIFT,
+};
+
+const Client = struct {
+    fd: posix.fd_t,
+    in: [ipc.max_line]u8 = undefined,
+    in_len: usize = 0,
+    out: std.ArrayList(u8) = .empty,
+    watch: u8 = 0,
+    pending: ?Pending = null,
+    /// Close once the output is flushed.
+    closing: bool = false,
+};
+
+pub fn Daemon(comptime Provider: type) type {
+    return struct {
+        const Self = @This();
+        pub const Sess = session.Session(Provider.Bus);
+
+        alloc: std.mem.Allocator,
+        provider: *Provider,
+        opts: Options,
+        clock: Clock = .{},
+        sess: Sess,
+        rx_buf: []u8,
+        cfg: config.Config = .{},
+        listen_fd: posix.fd_t = -1,
+        signal_fd: ?posix.fd_t = null,
+        uevent_fd: ?posix.fd_t = null,
+        clients: [max_clients]?*Client = [_]?*Client{null} ** max_clients,
+        next_open: u64 = 0,
+        open_err: ?anyerror = null,
+        stopping: bool = false,
+        stop_deadline: u64 = 0,
+        done: bool = false,
+        log_out: ?*std.Io.Writer = null,
+        tracer: ?*Tracer = null,
+
+        pub fn create(alloc: std.mem.Allocator, provider: *Provider, opts: Options, cfg: config.Config) !*Self {
+            const self = try alloc.create(Self);
+            errdefer alloc.destroy(self);
+            const rx = try alloc.alloc(u8, packet.max_len);
+            self.* = .{
+                .alloc = alloc,
+                .provider = provider,
+                .opts = opts,
+                .rx_buf = rx,
+                .cfg = cfg,
+                .sess = Sess.init(settingsFrom(cfg), rx),
+            };
+            self.sess.logger = .{ .ctx = self, .func = sessLog };
+            return self;
+        }
+
+        pub fn destroy(self: *Self) void {
+            for (&self.clients) |*c| if (c.*) |cl| self.dropClient(c, cl);
+            if (self.listen_fd >= 0) posix.close(self.listen_fd);
+            if (self.uevent_fd) |f| posix.close(f);
+            self.alloc.free(self.rx_buf);
+            self.alloc.destroy(self);
+        }
+
+        pub fn settingsFrom(cfg: config.Config) session.Settings {
+            return .{
+                .arrangement = cfg.boundary_mode,
+                .clipboard = cfg.clipboard_mode,
+                .km_key = cfg.km_key,
+                .extended_km_keys = cfg.allow_extended_km_keys,
+            };
+        }
+
+        /// Bind the control socket. AlreadyRunning -> exit 7.
+        pub fn listen(self: *Self) ipc.ListenError!void {
+            self.listen_fd = try ipc.listen(self.opts.socket_path);
+        }
+
+        /// Kernel uevents (NETLINK_KOBJECT_UEVENT, group 1); best effort.
+        pub fn openUevents(self: *Self) void {
+            const fd = posix.socket(linux.AF.NETLINK, posix.SOCK.DGRAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK, 15) catch return;
+            var addr = linux.sockaddr.nl{ .pid = 0, .groups = 1 };
+            posix.bind(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.nl)) catch {
+                posix.close(fd);
+                return;
+            };
+            self.uevent_fd = fd;
+        }
+
+        /// First open at start. Without --wait a missing device is an error for the caller.
+        pub fn openFirst(self: *Self) !void {
+            const now = self.clock.now();
+            self.tryOpen(now) catch |e| {
+                if (!self.opts.wait) return e;
+                self.noteOpenError(e);
+                self.next_open = now + rescan_ms;
+            };
+        }
+
+        fn tryOpen(self: *Self, now: u64) !void {
+            const t = try self.provider.open();
+            if (self.tracer) |tr| t.trace = tr.hook();
+            self.open_err = null;
+            if (@hasDecl(Provider, "location")) {
+                if (self.provider.location()) |loc| {
+                    self.log("device: 05e3:0627 at {s} (bus {d}, dev {d}), interface 0 claimed", .{ loc.name(), loc.busnum, loc.devnum });
+                }
+            }
+            self.sess.attach(t, now);
+        }
+
+        fn noteOpenError(self: *Self, e: anyerror) void {
+            if (self.open_err != null and self.open_err.? == e) return;
+            self.open_err = e;
+            switch (e) {
+                error.DeviceNotFound => self.log("device: 05e3:0627 not present; waiting for it", .{}),
+                error.PermissionDenied => self.log("device: permission denied on the usbfs node (udev rule missing, or not applied yet); retrying", .{}),
+                error.InterfaceBusy => self.log("device: interface 0 is held by another process; retrying", .{}),
+                else => self.log("device: open failed ({s}); retrying", .{@errorName(e)}),
+            }
+        }
+
+        // ---- loop ------------------------------------------------------------------------
+
+        pub fn run(self: *Self) void {
+            while (!self.done) {
+                const now = self.clock.now();
+                const wake = self.work(now);
+                const t: i32 = @intCast(@min(@max(wake, now) - now, 1000));
+                self.pollIo(t);
+            }
+            self.shutdown();
+        }
+
+        /// One iteration for tests: work at `now`, then handle I/O without blocking.
+        pub fn iterate(self: *Self, now: u64) u64 {
+            const wake = self.work(now);
+            self.pollIo(0);
+            return wake;
+        }
+
+        /// Device management, session step, events, pending requests. Returns the next wake.
+        pub fn work(self: *Self, now: u64) u64 {
+            if (!self.sess.hasDevice() and !self.stopping and now >= self.next_open) {
+                self.tryOpen(now) catch |e| {
+                    self.noteOpenError(e);
+                    self.next_open = now + rescan_ms;
+                };
+            }
+            var wake = self.sess.step(now);
+            if (self.sess.lost) {
+                self.provider.close();
+                self.sess.detach();
+                self.log("device: gone (re-enumeration or unplug); reopening", .{});
+                self.next_open = now + reopen_delay_ms;
+                wake = now;
+            }
+            self.drainEvents();
+            self.servicePending(now);
+            if (!self.sess.hasDevice()) wake = @min(wake, @max(self.next_open, now));
+            if (self.stopping and (self.sess.stop_done or !self.sess.hasDevice() or now >= self.stop_deadline)) self.done = true;
+            if (self.tracer) |tr| tr.flush();
+            self.flushLog();
+            return wake;
+        }
+
+        pub fn beginStop(self: *Self, why: []const u8) void {
+            if (self.stopping) return;
+            self.log("stopping ({s})", .{why});
+            self.stopping = true;
+            self.stop_deadline = self.clock.now() + stop_timeout_ms;
+            self.sess.beginStop();
+        }
+
+        pub fn shutdown(self: *Self) void {
+            if (self.sess.hasDevice()) {
+                self.provider.close();
+                self.sess.detach();
+                self.log("device: released interface 0{s}", .{if (self.opts.reattach) ", usb-storage re-attached" else " (--no-reattach: usb-storage left detached)"});
+            }
+            for (&self.clients) |*c| if (c.*) |cl| {
+                self.flushClient(cl);
+                self.dropClient(c, cl);
+            };
+            if (self.listen_fd >= 0) {
+                posix.close(self.listen_fd);
+                self.listen_fd = -1;
+                std.fs.cwd().deleteFile(self.opts.socket_path) catch {};
+            }
+            if (self.tracer) |tr| tr.flush();
+            self.flushLog();
+        }
+
+        fn pollIo(self: *Self, timeout: i32) void {
+            var fds: [max_clients + 3]posix.pollfd = undefined;
+            var who: [max_clients + 3]isize = undefined; // -1 listen, -2 signal, -3 uevent, else client index
+            var n: usize = 0;
+            if (self.listen_fd >= 0 and !self.stopping) {
+                fds[n] = .{ .fd = self.listen_fd, .events = posix.POLL.IN, .revents = 0 };
+                who[n] = -1;
+                n += 1;
+            }
+            if (self.signal_fd) |f| {
+                fds[n] = .{ .fd = f, .events = posix.POLL.IN, .revents = 0 };
+                who[n] = -2;
+                n += 1;
+            }
+            if (self.uevent_fd) |f| {
+                fds[n] = .{ .fd = f, .events = posix.POLL.IN, .revents = 0 };
+                who[n] = -3;
+                n += 1;
+            }
+            for (self.clients, 0..) |c, i| if (c) |cl| {
+                var ev: i16 = posix.POLL.IN;
+                if (cl.out.items.len > 0) ev |= posix.POLL.OUT;
+                fds[n] = .{ .fd = cl.fd, .events = ev, .revents = 0 };
+                who[n] = @intCast(i);
+                n += 1;
+            };
+            const ready = posix.poll(fds[0..n], timeout) catch 0;
+            if (ready == 0) return;
+            for (fds[0..n], who[0..n]) |p, w| {
+                if (p.revents == 0) continue;
+                switch (w) {
+                    -1 => self.acceptClients(),
+                    -2 => self.readSignal(),
+                    -3 => self.readUevents(),
+                    else => {
+                        const idx: usize = @intCast(w);
+                        const cl = self.clients[idx] orelse continue;
+                        if (p.revents & posix.POLL.OUT != 0) self.flushClient(cl);
+                        if (p.revents & (posix.POLL.IN | posix.POLL.HUP | posix.POLL.ERR) != 0) self.readClient(&self.clients[idx], cl);
+                    },
+                }
+            }
+            for (&self.clients) |*c| if (c.*) |cl| {
+                if (cl.closing and cl.out.items.len == 0) self.dropClient(c, cl);
+            };
+        }
+
+        fn readSignal(self: *Self) void {
+            var info: linux.signalfd_siginfo = undefined;
+            const n = posix.read(self.signal_fd.?, std.mem.asBytes(&info)) catch return;
+            if (n != @sizeOf(linux.signalfd_siginfo)) return;
+            var b: [32]u8 = undefined;
+            self.beginStop(std.fmt.bufPrint(&b, "signal {d}", .{info.signo}) catch "signal");
+        }
+
+        fn readUevents(self: *Self) void {
+            var buf: [8192]u8 = undefined;
+            while (true) {
+                const n = posix.read(self.uevent_fd.?, &buf) catch return;
+                if (n == 0) return;
+                const msg = buf[0..n];
+                // "PRODUCT=5e3/627/7802": the bridge (re)appeared or went away.
+                if (std.mem.indexOf(u8, msg, "PRODUCT=5e3/627/") == null) continue;
+                if (!self.sess.hasDevice() and std.mem.indexOf(u8, msg, "ACTION=add") != null) {
+                    self.next_open = @min(self.next_open, self.clock.now() + reopen_delay_ms);
+                }
+            }
+        }
+
+        fn acceptClients(self: *Self) void {
+            while (true) {
+                const fd = posix.accept(self.listen_fd, null, null, posix.SOCK.NONBLOCK | posix.SOCK.CLOEXEC) catch return;
+                const slot = for (&self.clients) |*c| {
+                    if (c.* == null) break c;
+                } else {
+                    _ = posix.write(fd, "{\"id\":0,\"ok\":false,\"error\":{\"code\":\"busy\",\"message\":\"too many clients\"}}\n") catch {};
+                    posix.close(fd);
+                    continue;
+                };
+                const cl = self.alloc.create(Client) catch {
+                    posix.close(fd);
+                    continue;
+                };
+                cl.* = .{ .fd = fd };
+                slot.* = cl;
+            }
+        }
+
+        fn dropClient(self: *Self, slot: *?*Client, cl: *Client) void {
+            posix.close(cl.fd);
+            cl.out.deinit(self.alloc);
+            self.alloc.destroy(cl);
+            slot.* = null;
+        }
+
+        fn readClient(self: *Self, slot: *?*Client, cl: *Client) void {
+            while (true) {
+                if (cl.in_len == cl.in.len) {
+                    self.dropClient(slot, cl);
+                    return;
+                }
+                const n = posix.read(cl.fd, cl.in[cl.in_len..]) catch |e| switch (e) {
+                    error.WouldBlock => break,
+                    else => {
+                        self.dropClient(slot, cl);
+                        return;
+                    },
+                };
+                if (n == 0) {
+                    // Client closed its side; keep it only while a request is pending? No: drop.
+                    self.dropClient(slot, cl);
+                    return;
+                }
+                cl.in_len += n;
+            }
+            while (std.mem.indexOfScalar(u8, cl.in[0..cl.in_len], '\n')) |i| {
+                const line = cl.in[0..i];
+                self.handleLine(cl, line);
+                std.mem.copyForwards(u8, &cl.in, cl.in[i + 1 .. cl.in_len]);
+                cl.in_len -= i + 1;
+            }
+        }
+
+        fn flushClient(self: *Self, cl: *Client) void {
+            _ = self;
+            while (cl.out.items.len > 0) {
+                const n = posix.write(cl.fd, cl.out.items) catch |e| switch (e) {
+                    error.WouldBlock => return,
+                    else => {
+                        cl.out.clearRetainingCapacity();
+                        cl.closing = true;
+                        return;
+                    },
+                };
+                std.mem.copyForwards(u8, cl.out.items, cl.out.items[n..]);
+                cl.out.shrinkRetainingCapacity(cl.out.items.len - n);
+            }
+        }
+
+        fn send(self: *Self, cl: *Client, line: []const u8) void {
+            if (cl.out.items.len + line.len > 1 << 20) {
+                cl.closing = true; // a watcher that does not read
+                return;
+            }
+            cl.out.appendSlice(self.alloc, line) catch return;
+            cl.out.append(self.alloc, '\n') catch return;
+            self.flushClient(cl);
+        }
+
+        // ---- requests --------------------------------------------------------------------
+
+        fn replyOk(self: *Self, cl: *Client, id: i64, result: []const u8) void {
+            var b: std.Io.Writer.Allocating = .init(self.alloc);
+            defer b.deinit();
+            b.writer.print("{{\"id\":{d},\"ok\":true,\"result\":{s}}}", .{ id, result }) catch return;
+            self.send(cl, b.written());
+        }
+
+        fn replyErr(self: *Self, cl: *Client, id: i64, code: ipc.ErrorCode, msg: []const u8) void {
+            var b: std.Io.Writer.Allocating = .init(self.alloc);
+            defer b.deinit();
+            b.writer.print("{{\"id\":{d},\"ok\":false,\"error\":", .{id}) catch return;
+            var s: std.json.Stringify = .{ .writer = &b.writer };
+            s.beginObject() catch return;
+            s.objectField("code") catch return;
+            s.write(@tagName(code)) catch return;
+            s.objectField("message") catch return;
+            s.write(msg) catch return;
+            s.endObject() catch return;
+            b.writer.writeAll("}") catch return;
+            self.send(cl, b.written());
+        }
+
+        fn handleLine(self: *Self, cl: *Client, line: []const u8) void {
+            var arena = std.heap.ArenaAllocator.init(self.alloc);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const parsed = std.json.parseFromSliceLeaky(std.json.Value, a, line, .{}) catch {
+                self.replyErr(cl, 0, .usage, "request is not valid JSON");
+                return;
+            };
+            if (parsed != .object) return self.replyErr(cl, 0, .usage, "request must be a JSON object");
+            const obj = parsed.object;
+            const id: i64 = if (obj.get("id")) |v| (if (v == .integer) v.integer else 0) else 0;
+            const cmd_v = obj.get("cmd") orelse return self.replyErr(cl, id, .usage, "missing \"cmd\"");
+            if (cmd_v != .string) return self.replyErr(cl, id, .usage, "\"cmd\" must be a string");
+            const args: ?std.json.ObjectMap = if (obj.get("args")) |v| (if (v == .object) v.object else null) else null;
+            const cmd = cmd_v.string;
+
+            if (std.mem.eql(u8, cmd, "status")) return self.replyJson(cl, id, writeStatus);
+            if (std.mem.eql(u8, cmd, "version")) return self.replyJson(cl, id, writeVersion);
+            if (std.mem.eql(u8, cmd, "hotkey_get")) return self.replyJson(cl, id, writeHotkey);
+            if (std.mem.eql(u8, cmd, "switch")) return self.cmdSwitch(cl, id, args);
+            if (std.mem.eql(u8, cmd, "hotkey_set")) return self.cmdHotkeySet(cl, id, args);
+            if (std.mem.eql(u8, cmd, "config_reload")) return self.cmdReload(cl, id);
+            if (std.mem.eql(u8, cmd, "watch")) return self.cmdWatch(cl, id, args);
+            if (std.mem.eql(u8, cmd, "stop")) {
+                self.replyOk(cl, id, "{\"stopping\":true}");
+                self.beginStop("stop request");
+                return;
+            }
+            self.replyErr(cl, id, .usage, "unknown command");
+        }
+
+        fn argBool(args: ?std.json.ObjectMap, name: []const u8) bool {
+            const a = args orelse return false;
+            const v = a.get(name) orelse return false;
+            return v == .bool and v.bool;
+        }
+
+        fn argNum(args: ?std.json.ObjectMap, name: []const u8) f64 {
+            const a = args orelse return 0;
+            const v = a.get(name) orelse return 0;
+            return switch (v) {
+                .integer => |i| @floatFromInt(i),
+                .float => |f| f,
+                else => 0,
+            };
+        }
+
+        fn replyJson(self: *Self, cl: *Client, id: i64, comptime f: fn (*Self, *std.json.Stringify) std.Io.Writer.Error!void) void {
+            var b: std.Io.Writer.Allocating = .init(self.alloc);
+            defer b.deinit();
+            var s: std.json.Stringify = .{ .writer = &b.writer };
+            f(self, &s) catch return;
+            self.replyOk(cl, id, b.written());
+        }
+
+        fn anyPending(self: *Self, kind: @FieldType(Pending, "kind")) bool {
+            for (self.clients) |c| if (c) |cl| if (cl.pending) |p| if (p.kind == kind) return true;
+            return false;
+        }
+
+        fn cmdSwitch(self: *Self, cl: *Client, id: i64, args: ?std.json.ObjectMap) void {
+            if (self.stopping) return self.replyErr(cl, id, .busy, "the daemon is stopping");
+            if (!self.sess.hasDevice()) return self.replyErr(cl, id, .no_device, "05e3:0627 is not open (not present, or between re-enumerations)");
+            const st = self.sess.status();
+            if (argBool(args, "require_link") and st != .connected)
+                return self.replyErr(cl, id, .not_linked, "no Data Link session with the peer (link is not Connected)");
+            if (self.anyPending(.switch_ufp)) return self.replyErr(cl, id, .busy, "a switch is already pending");
+            self.sess.requestSwitch() catch return self.replyErr(cl, id, .no_device, "no device");
+            const wait_s = @max(argNum(args, "wait"), 0);
+            cl.pending = .{ .id = id, .kind = .switch_ufp, .wait_ms = @intFromFloat(wait_s * 1000), .link_at_request = st };
+            self.log("switch requested (link: {s})", .{st.name()});
+        }
+
+        fn cmdHotkeySet(self: *Self, cl: *Client, id: i64, args: ?std.json.ObjectMap) void {
+            const name: []const u8 = blk: {
+                const a = args orelse break :blk "";
+                const v = a.get("key") orelse break :blk "";
+                break :blk if (v == .string) v.string else "";
+            };
+            const key = protocol.KmKey.parse(name) orelse return self.replyErr(cl, id, .usage, "unknown key (L_CTRL, L_SHIFT, L_ALT, R_CTRL, R_SHIFT, R_ALT)");
+            const extended = argBool(args, "extended");
+            if (!key.isUiChoice() and !extended and !self.cfg.allow_extended_km_keys)
+                return self.replyErr(cl, id, .refused, "extended KM key: pass --extended or set [ugreen-link] AllowExtendedKmKeys=1");
+            if (argBool(args, "require_link") and self.sess.statusCode() != 3)
+                return self.replyErr(cl, id, .not_linked, "the link is not Connected with this PC as Master");
+            if (!self.sess.hasDevice()) return self.replyErr(cl, id, .no_device, "05e3:0627 is not open");
+            if (self.anyPending(.hotkey)) return self.replyErr(cl, id, .busy, "a hotkey change is already pending");
+            self.sess.requestKmKey(key, extended) catch return self.replyErr(cl, id, .no_device, "no device");
+            cl.pending = .{ .id = id, .kind = .hotkey, .key = key };
+        }
+
+        fn cmdReload(self: *Self, cl: *Client, id: i64) void {
+            var buf: [64 * 1024]u8 = undefined;
+            const p = config.loadFrom(self.opts.config_path, &buf);
+            if (p.warning) |w| self.log("config line {d}: {s}", .{ w.line, w.message });
+            self.cfg = p.config;
+            self.sess.applySettings(settingsFrom(p.config));
+            self.replyOk(cl, id, "{\"reloaded\":true}");
+            self.broadcastConfig();
+        }
+
+        fn cmdWatch(self: *Self, cl: *Client, id: i64, args: ?std.json.ObjectMap) void {
+            var mask: u8 = 0;
+            const list: ?std.json.Value = if (args) |a| a.get("events") else null;
+            if (list) |l| {
+                if (l != .array) return self.replyErr(cl, id, .usage, "\"events\" must be an array of names");
+                for (l.array.items) |v| {
+                    if (v != .string) return self.replyErr(cl, id, .usage, "event names are strings");
+                    mask |= EventMask.parse(v.string) orelse return self.replyErr(cl, id, .usage, "unknown event name (device, link, leds, transfer, clipboard, config, switch, hotkey)");
+                }
+            } else mask = EventMask.all;
+            cl.watch = mask;
+            self.replyOk(cl, id, "{\"watching\":true}");
+            // Current state first, like the app's first checkStatus pass.
+            if (mask & EventMask.device != 0) self.sendEvent(cl, .device, if (self.sess.hasDevice()) .{ .device_opened = .{ .role = self.sess.role } } else .device_lost);
+            if (mask & EventMask.link != 0) self.sendEvent(cl, .link, .{ .link = .{ .status = self.sess.status(), .code = self.sess.statusCode() } });
+        }
+
+        fn servicePending(self: *Self, now: u64) void {
+            for (self.clients) |c| {
+                const cl = c orelse continue;
+                const p = &(cl.pending orelse continue);
+                switch (p.kind) {
+                    .switch_ufp => switch (self.sess.switch_req) {
+                        .pending => {},
+                        .failed => {
+                            const e = self.sess.switch_err orelse error.Unexpected;
+                            self.replyErr(cl, p.id, errorCodeFor(e), @errorName(e));
+                            cl.pending = null;
+                            self.sess.switch_req = .idle;
+                        },
+                        .sent, .idle => {
+                            if (p.sent_at == null) p.sent_at = now;
+                            const moved = !self.sess.hasDevice();
+                            if (p.wait_ms == 0 or moved or now >= p.sent_at.? + p.wait_ms) {
+                                var b: [160]u8 = undefined;
+                                const moved_s = if (p.wait_ms == 0) "null" else if (moved) "true" else "false";
+                                const r = std.fmt.bufPrint(&b, "{{\"sent\":true,\"link\":\"{s}\",\"moved\":{s}}}", .{ p.link_at_request.name(), moved_s }) catch continue;
+                                self.replyOk(cl, p.id, r);
+                                cl.pending = null;
+                                self.sess.switch_req = .idle;
+                            }
+                        },
+                    },
+                    .hotkey => switch (self.sess.km_req) {
+                        .pending => {},
+                        .failed => {
+                            const e = self.sess.km_err orelse error.Unexpected;
+                            self.replyErr(cl, p.id, errorCodeFor(e), @errorName(e));
+                            cl.pending = null;
+                            self.sess.km_req = .idle;
+                        },
+                        .sent, .idle => {
+                            var b: [96]u8 = undefined;
+                            const r = std.fmt.bufPrint(&b, "{{\"KmKey\":{d},\"name\":\"{s}\",\"sent\":true}}", .{ p.key.index(), @tagName(p.key) }) catch continue;
+                            self.replyOk(cl, p.id, r);
+                            cl.pending = null;
+                            self.sess.km_req = .idle;
+                        },
+                    },
+                }
+            }
+        }
+
+        // ---- events ----------------------------------------------------------------------
+
+        const Kind = enum { device, link, leds, config, @"switch", hotkey };
+
+        fn kindOf(e: session.Event) Kind {
+            return switch (e) {
+                .device_opened, .device_lost => .device,
+                .link => .link,
+                .leds => .leds,
+                .switch_sent => .@"switch",
+                .km_key_sent => .hotkey,
+            };
+        }
+
+        fn eventJson(self: *Self, out: *std.Io.Writer, e: session.Event) std.Io.Writer.Error!void {
+            var tb: [32]u8 = undefined;
+            var s: std.json.Stringify = .{ .writer = out };
+            try s.beginObject();
+            try s.objectField("t");
+            try s.write(isoNow(&tb));
+            try s.objectField("event");
+            try s.write(@tagName(kindOf(e)));
+            switch (e) {
+                .device_opened => |d| {
+                    try s.objectField("state");
+                    try s.write("opened");
+                    try s.objectField("role");
+                    try s.write(roleName(d.role));
+                    if (@hasDecl(Provider, "location")) if (self.provider.location()) |loc| {
+                        try s.objectField("port");
+                        try s.write(loc.name());
+                    };
+                },
+                .device_lost => {
+                    try s.objectField("state");
+                    try s.write(if (self.sess.hasDevice()) "opened" else "absent");
+                },
+                .link => |l| {
+                    try s.objectField("status");
+                    try s.write(l.status.name());
+                    try s.objectField("code");
+                    try s.write(l.code);
+                },
+                .leds => |b| try writeLeds(&s, b),
+                .switch_sent => {
+                    try s.objectField("sent");
+                    try s.write(true);
+                },
+                .km_key_sent => |k| {
+                    try s.objectField("KmKey");
+                    try s.write(k.index());
+                    try s.objectField("name");
+                    try s.write(@tagName(k));
+                },
+            }
+            try s.endObject();
+        }
+
+        fn sendEvent(self: *Self, cl: *Client, _: Kind, e: session.Event) void {
+            var b: std.Io.Writer.Allocating = .init(self.alloc);
+            defer b.deinit();
+            self.eventJson(&b.writer, e) catch return;
+            self.send(cl, b.written());
+        }
+
+        fn drainEvents(self: *Self) void {
+            while (self.sess.nextEvent()) |e| {
+                const k = kindOf(e);
+                const bit: u8 = @as(u8, 1) << @intFromEnum(k);
+                var b: std.Io.Writer.Allocating = .init(self.alloc);
+                defer b.deinit();
+                self.eventJson(&b.writer, e) catch continue;
+                for (self.clients) |c| if (c) |cl| if (cl.watch & bit != 0) self.send(cl, b.written());
+                if (self.opts.json_log) self.rawLog(b.written());
+            }
+        }
+
+        fn broadcastConfig(self: *Self) void {
+            var b: std.Io.Writer.Allocating = .init(self.alloc);
+            defer b.deinit();
+            var tb: [32]u8 = undefined;
+            var s: std.json.Stringify = .{ .writer = &b.writer };
+            s.beginObject() catch return;
+            s.objectField("t") catch return;
+            s.write(isoNow(&tb)) catch return;
+            s.objectField("event") catch return;
+            s.write("config") catch return;
+            writeConfigFields(&s, self.cfg) catch return;
+            s.endObject() catch return;
+            for (self.clients) |c| if (c) |cl| if (cl.watch & EventMask.config != 0) self.send(cl, b.written());
+            if (self.opts.json_log) self.rawLog(b.written());
+        }
+
+        // ---- result objects --------------------------------------------------------------
+
+        fn writeVersion(self: *Self, s: *std.json.Stringify) std.Io.Writer.Error!void {
+            try s.beginObject();
+            try s.objectField("version");
+            try s.write(version);
+            try s.objectField("protocol");
+            try s.write("0x0300/0x0102");
+            try s.objectField("app");
+            try s.write(app_version);
+            try s.objectField("device");
+            const inq = self.sess.inquiryData();
+            if (inq.len >= 0x33) {
+                try s.beginObject();
+                try s.objectField("vendor_tag");
+                try s.write(inq[0x28..0x2C]);
+                try s.objectField("vid_pid");
+                var b: [16]u8 = undefined;
+                try s.write(std.fmt.bufPrint(&b, "{x:0>2}{x:0>2}:{x:0>2}{x:0>2}", .{ inq[0x24], inq[0x25], inq[0x26], inq[0x27] }) catch "");
+                try s.objectField("bcd_device");
+                try s.write(std.fmt.bufPrint(&b, "{x:0>4}", .{std.mem.readInt(u16, inq[0x31..0x33], .little)}) catch "");
+                try s.endObject();
+            } else try s.write(null);
+            try s.endObject();
+        }
+
+        fn writeHotkey(self: *Self, s: *std.json.Stringify) std.Io.Writer.Error!void {
+            try s.beginObject();
+            try s.objectField("KmKey");
+            const k = self.sess.settings.km_key;
+            try s.write(if (k) |x| x.index() else 8);
+            try s.objectField("name");
+            try s.write(if (k) |x| @tagName(x) else "none");
+            try s.endObject();
+        }
+
+        fn writeStatus(self: *Self, s: *std.json.Stringify) std.Io.Writer.Error!void {
+            const ss = &self.sess;
+            const inq = ss.inquiryData();
+            const info = protocol.parseInquiry(inq);
+            try s.beginObject();
+            try s.objectField("device");
+            try s.beginObject();
+            try s.objectField("present");
+            try s.write(ss.hasDevice());
+            if (@hasDecl(Provider, "location")) if (self.provider.location()) |loc| {
+                try s.objectField("port");
+                try s.write(loc.name());
+                try s.objectField("busnum");
+                try s.write(loc.busnum);
+                try s.objectField("devnum");
+                try s.write(loc.devnum);
+            };
+            if (inq.len >= 0x33) {
+                var b: [8]u8 = undefined;
+                try s.objectField("bcd_device");
+                try s.write(std.fmt.bufPrint(&b, "{x:0>4}", .{std.mem.readInt(u16, inq[0x31..0x33], .little)}) catch "");
+                try s.objectField("inquiry");
+                try s.beginObject();
+                try s.objectField("vendor_check");
+                try s.write(info.matchesApp());
+                try s.objectField("role_byte");
+                const rb = [1]u8{if (info.role) |r| r.letter() else '?'};
+                try s.write(&rb);
+                try s.objectField("version_byte");
+                try s.write(info.version);
+                try s.endObject();
+            }
+            try s.endObject();
+            try s.objectField("role");
+            try s.write(if (ss.hasDevice()) roleName(ss.role) else null);
+            try s.objectField("link");
+            try s.beginObject();
+            try s.objectField("status");
+            try s.write(ss.status().name());
+            try s.objectField("code");
+            try s.write(ss.statusCode());
+            try s.objectField("connect_error");
+            try s.write(ss.connect_error);
+            try s.endObject();
+            try s.objectField("peer");
+            if (ss.peer) |p| {
+                try s.beginObject();
+                try s.objectField("clipboard");
+                try s.write(p.clipboard);
+                try s.objectField("arrangement_byte");
+                try s.write(p.arrangement_byte);
+                try s.objectField("connect_type");
+                try s.write(p.connect_type);
+                try s.objectField("max_transfer");
+                try s.write(p.max_transfer);
+                try s.endObject();
+            } else try s.write(null);
+            try s.objectField("leds");
+            try s.beginObject();
+            try writeLedFields(s, ss.leds);
+            try s.endObject();
+            try s.objectField("transfer");
+            try s.beginObject();
+            try s.objectField("active");
+            try s.write(false);
+            try s.endObject();
+            try s.objectField("config");
+            try s.beginObject();
+            try writeConfigFields(s, self.cfg);
+            try s.endObject();
+            const now = self.clock.now();
+            try s.objectField("session");
+            try s.beginObject();
+            try s.objectField("phase");
+            try s.write(@tagName(ss.phase));
+            try s.objectField("last_state");
+            if (ss.last_state) |b| {
+                var hb: [4]u8 = undefined;
+                try s.write(std.fmt.bufPrint(&hb, "0x{x:0>2}", .{b}) catch "");
+            } else try s.write(null);
+            try s.objectField("poll_interval_ms");
+            try s.write(ss.poll_interval);
+            try s.objectField("tx");
+            if (ss.tx) |tx| {
+                try s.beginObject();
+                try s.objectField("packet");
+                var hb: [4]u8 = undefined;
+                try s.write(std.fmt.bufPrint(&hb, "0x{x:0>2}", .{@intFromEnum(tx.kind.ty())}) catch "");
+                try s.objectField("send_cmds");
+                try s.write(tx.send_cmds);
+                try s.objectField("grant_deadline_in_ms");
+                try s.write(tx.deadline -| now);
+                try s.endObject();
+            } else try s.write(null);
+            try s.objectField("alive_age_ms");
+            try s.write(if (ss.connected) now -| ss.alive_time else null);
+            try s.objectField("arrangement");
+            try s.write(ss.arrangement);
+            try s.objectField("clipboard");
+            try s.write(ss.clipboard);
+            try s.endObject();
+            try s.objectField("counters");
+            try s.beginObject();
+            inline for (@typeInfo(session.Counters).@"struct".fields) |f| {
+                try s.objectField(f.name);
+                try s.write(@field(ss.counters, f.name));
+            }
+            try s.endObject();
+            try s.objectField("trace");
+            try s.write(self.opts.trace_path);
+            try s.endObject();
+        }
+
+        // ---- logging ---------------------------------------------------------------------
+
+        fn sessLog(ctx: ?*anyopaque, msg: []const u8) void {
+            const self: *Self = @ptrCast(@alignCast(ctx.?));
+            self.log("{s}", .{msg});
+        }
+
+        pub fn log(self: *Self, comptime fmt: []const u8, args: anytype) void {
+            var buf: [512]u8 = undefined;
+            const msg = std.fmt.bufPrint(&buf, fmt, args) catch buf[0..];
+            if (self.tracer) |tr| tr.note(msg);
+            if (self.opts.quiet) return;
+            const out = self.log_out orelse return;
+            if (self.opts.json_log) {
+                var tb: [32]u8 = undefined;
+                var s: std.json.Stringify = .{ .writer = out };
+                s.beginObject() catch return;
+                s.objectField("t") catch return;
+                s.write(isoNow(&tb)) catch return;
+                s.objectField("event") catch return;
+                s.write("log") catch return;
+                s.objectField("message") catch return;
+                s.write(msg) catch return;
+                s.endObject() catch return;
+                out.writeByte('\n') catch return;
+            } else {
+                var tb: [32]u8 = undefined;
+                out.print("{s} {s}\n", .{ isoNow(&tb), msg }) catch return;
+            }
+        }
+
+        fn rawLog(self: *Self, line: []const u8) void {
+            if (self.opts.quiet) return;
+            const out = self.log_out orelse return;
+            out.print("{s}\n", .{line}) catch {};
+        }
+
+        fn flushLog(self: *Self) void {
+            if (self.log_out) |o| o.flush() catch {};
+        }
+    };
+}
+
+pub fn roleName(r: ?protocol.Role) ?[]const u8 {
+    const x = r orelse return null;
+    return switch (x) {
+        .master => "Master",
+        .slave => "Slave",
+        _ => "unknown",
+    };
+}
+
+fn writeLedFields(s: *std.json.Stringify, b: u3) std.Io.Writer.Error!void {
+    // HID LED output report bits: 0 Num Lock, 1 Caps Lock, 2 Scroll Lock.
+    try s.objectField("num");
+    try s.write(b & 1 != 0);
+    try s.objectField("caps");
+    try s.write(b & 2 != 0);
+    try s.objectField("scroll");
+    try s.write(b & 4 != 0);
+}
+
+fn writeLeds(s: *std.json.Stringify, b: u3) std.Io.Writer.Error!void {
+    try writeLedFields(s, b);
+}
+
+fn writeConfigFields(s: *std.json.Stringify, c: config.Config) std.Io.Writer.Error!void {
+    try s.objectField("BoundaryMode");
+    try s.write(c.boundary_mode);
+    try s.objectField("ClipboardMode");
+    try s.write(@as(u8, @intFromBool(c.clipboard_mode)));
+    try s.objectField("FileMode");
+    try s.write(c.file_mode);
+    try s.objectField("KmKey");
+    try s.write(if (c.km_key) |k| k.index() else 8);
+}
+
+pub fn errorCodeFor(e: anyerror) ipc.ErrorCode {
+    if (session.isRefusal(e)) return .refused;
+    return switch (e) {
+        error.DeviceLost, error.DeviceNotFound, error.Poisoned => .no_device,
+        error.PermissionDenied => .permission,
+        error.Busy, error.InterfaceBusy => .busy,
+        error.Timeout => .timeout,
+        else => .@"error",
+    };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tests: the daemon on the bridge simulator, over a real unix socket
+// ---------------------------------------------------------------------------------------------
+
+const bridge_sim = @import("bridge_sim.zig");
+const testing = std.testing;
+
+/// Device provider on one side of a simulated bridge.
+pub const SimProvider = struct {
+    pub const Bus = bridge_sim.SimBus;
+    bridge: *bridge_sim.Bridge,
+    side: u1,
+    t: transport.Transport(Bus) = undefined,
+    open_now: bool = false,
+    closes: usize = 0,
+
+    pub fn open(self: *SimProvider) !*transport.Transport(Bus) {
+        const b = try self.bridge.open(self.side);
+        self.t = .{ .bus = b, .ep_in = 0x81, .ep_out = 0x02 };
+        self.open_now = true;
+        return &self.t;
+    }
+
+    pub fn close(self: *SimProvider) void {
+        self.open_now = false;
+        self.closes += 1;
+    }
+};
+
+const TestRig = struct {
+    bridge: bridge_sim.Bridge = .{},
+    prov: [2]SimProvider = undefined,
+    d: [2]*Daemon(SimProvider) = undefined,
+    tmp: std.testing.TmpDir,
+    paths: [2][std.fs.max_path_bytes]u8 = undefined,
+    path_len: [2]usize = undefined,
+    running: [2]bool = .{ true, true },
+
+    fn clockFn(ctx: ?*anyopaque) u64 {
+        const b: *bridge_sim.Bridge = @ptrCast(@alignCast(ctx.?));
+        return b.now;
+    }
+
+    fn create() !*TestRig {
+        const r = try testing.allocator.create(TestRig);
+        r.* = .{ .tmp = testing.tmpDir(.{}) };
+        var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+        const root = try r.tmp.dir.realpath(".", &pbuf);
+        for (0..2) |i| {
+            const p = try std.fmt.bufPrint(&r.paths[i], "{s}/s{d}/control.sock", .{ root, i });
+            r.path_len[i] = p.len;
+            r.prov[i] = .{ .bridge = &r.bridge, .side = @intCast(i) };
+            r.d[i] = try Daemon(SimProvider).create(testing.allocator, &r.prov[i], .{ .socket_path = r.path(i), .quiet = true }, .{});
+            r.d[i].clock = .{ .ctx = &r.bridge, .func = clockFn };
+            try r.d[i].listen();
+            try r.d[i].openFirst();
+        }
+        return r;
+    }
+
+    fn path(self: *TestRig, i: usize) []const u8 {
+        return self.paths[i][0..self.path_len[i]];
+    }
+
+    fn destroy(self: *TestRig) void {
+        for (self.d) |d| {
+            d.shutdown();
+            d.destroy();
+        }
+        self.tmp.cleanup();
+        testing.allocator.destroy(self);
+    }
+
+    /// Advance virtual time to `until`, iterating both daemons.
+    fn runUntil(self: *TestRig, until: u64) void {
+        while (self.bridge.now < until) {
+            var wake: u64 = until;
+            for (self.d, 0..) |d, i| if (self.running[i] and !d.done) {
+                wake = @min(wake, d.iterate(self.bridge.now));
+            };
+            if (self.bridge.back_at) |b| wake = @min(wake, b);
+            self.bridge.setTime(@max(wake, self.bridge.now + 1));
+        }
+    }
+
+    /// Send one request and run until a reply line arrives (or `limit` ms pass).
+    fn request(self: *TestRig, i: usize, line: []const u8, limit: u64, out: []u8) ![]const u8 {
+        const fd = try ipc.connect(self.path(i));
+        defer posix.close(fd);
+        try ipc.writeAll(fd, line);
+        try ipc.writeAll(fd, "\n");
+        return self.readLine(fd, limit, out);
+    }
+
+    fn readLine(self: *TestRig, fd: posix.fd_t, limit: u64, out: []u8) ![]const u8 {
+        const end = self.bridge.now + limit;
+        var n: usize = 0;
+        while (true) {
+            var p = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.IN, .revents = 0 }};
+            if ((try posix.poll(&p, 0)) > 0) {
+                const k = try posix.read(fd, out[n..]);
+                if (k == 0) return error.EndOfStream;
+                n += k;
+                if (std.mem.indexOfScalar(u8, out[0..n], '\n')) |i| return out[0..i];
+            }
+            if (self.bridge.now >= end) return error.Timeout;
+            self.runUntil(self.bridge.now + 5);
+        }
+    }
+};
+
+fn has(hay: []const u8, needle: []const u8) bool {
+    return std.mem.indexOf(u8, hay, needle) != null;
+}
+
+test "daemons on both sides link up; status over the socket shows role, link, last GetState and counters" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    r.runUntil(3_000);
+    var buf: [8192]u8 = undefined;
+    const m = try r.request(0, "{\"id\":7,\"cmd\":\"status\"}", 100, &buf);
+    try testing.expect(has(m, "\"id\":7,\"ok\":true"));
+    try testing.expect(has(m, "\"role\":\"Master\""));
+    try testing.expect(has(m, "\"status\":\"Connected\",\"code\":3"));
+    try testing.expect(has(m, "\"last_state\":\"0x"));
+    try testing.expect(has(m, "\"role_byte\":\"H\""));
+    try testing.expect(has(m, "\"bcd_device\":\"7802\""));
+    try testing.expect(has(m, "\"counters\":{\"get_state\":"));
+    try testing.expect(has(m, "\"grants\":"));
+    try testing.expect(has(m, "\"packets_out\":"));
+    try testing.expect(has(m, "\"timeouts\":0"));
+    try testing.expect(has(m, "\"config\":{\"BoundaryMode\":0,\"ClipboardMode\":1,\"FileMode\":1,\"KmKey\":1}"));
+    const s = try r.request(1, "{\"id\":8,\"cmd\":\"status\"}", 100, &buf);
+    try testing.expect(has(s, "\"role\":\"Slave\""));
+    try testing.expect(has(s, "\"status\":\"Connected\",\"code\":1"));
+    try testing.expect(has(s, "\"peer\":{\"clipboard\":true,\"arrangement_byte\":1"));
+}
+
+test "switch over the socket: --require-link refused while unlinked; sent and moved when linked" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    r.running[1] = false; // no peer daemon yet
+    r.runUntil(1_000);
+    var buf: [4096]u8 = undefined;
+    const e = try r.request(0, "{\"id\":1,\"cmd\":\"switch\",\"args\":{\"require_link\":true}}", 100, &buf);
+    try testing.expect(has(e, "\"ok\":false,\"error\":{\"code\":\"not_linked\""));
+    try testing.expectEqual(@as(usize, 0), r.bridge.sides[0].count(7, 0x80));
+    r.running[1] = true;
+    r.runUntil(r.bridge.now + 5_000);
+    const ok = try r.request(0, "{\"id\":2,\"cmd\":\"switch\",\"args\":{\"require_link\":true,\"wait\":5}}", 6_000, &buf);
+    try testing.expect(has(ok, "\"id\":2,\"ok\":true,\"result\":{\"sent\":true,\"link\":\"Connected\",\"moved\":true}"));
+    try testing.expectEqual(@as(usize, 1), r.bridge.switches);
+    // Both daemons reopen the re-enumerated bridge and link again with swapped roles.
+    r.runUntil(r.bridge.now + 3_000);
+    const st = try r.request(1, "{\"id\":3,\"cmd\":\"status\"}", 100, &buf);
+    try testing.expect(has(st, "\"role\":\"Master\""));
+    try testing.expect(has(st, "\"code\":3"));
+    try testing.expectEqual(@as(usize, 1), r.prov[0].closes);
+}
+
+test "switch with --wait on an unlinked bridge: sent, moved false" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    r.running[1] = false;
+    r.runUntil(600);
+    var buf: [4096]u8 = undefined;
+    const ok = try r.request(0, "{\"id\":4,\"cmd\":\"switch\",\"args\":{\"wait\":1}}", 7_000, &buf);
+    try testing.expect(has(ok, "\"sent\":true,\"link\":\"ForceConnected\",\"moved\":false"));
+}
+
+test "watch streams the current state, then link and switch events" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    r.running[1] = false;
+    r.runUntil(600);
+    const fd = try ipc.connect(r.path(0));
+    defer posix.close(fd);
+    try ipc.writeAll(fd, "{\"id\":1,\"cmd\":\"watch\",\"args\":{\"events\":[\"link\",\"device\"]}}\n");
+    var acc: [16384]u8 = undefined;
+    var n: usize = 0;
+    r.running[1] = true;
+    const end = r.bridge.now + 3_000;
+    while (r.bridge.now < end) {
+        var p = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.IN, .revents = 0 }};
+        if ((try posix.poll(&p, 0)) > 0) n += try posix.read(fd, acc[n..]);
+        r.runUntil(r.bridge.now + 5);
+    }
+    const all = acc[0..n];
+    try testing.expect(has(all, "\"watching\":true"));
+    try testing.expect(has(all, "\"event\":\"device\",\"state\":\"opened\",\"role\":\"Master\""));
+    try testing.expect(has(all, "\"event\":\"link\",\"status\":\"Connected\",\"code\":3"));
+    try testing.expect(!has(all, "\"event\":\"leds\""));
+    // KmKey went out on the status changes, but "hotkey" events were not asked for.
+    try testing.expect(r.bridge.sides[0].count(8, null) >= 2);
+    try testing.expect(!has(all, "\"event\":\"hotkey\""));
+}
+
+test "hotkey over the socket: UI key sent; extended key refused without opt-in; unknown key is a usage error" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    r.runUntil(2_000);
+    var buf: [4096]u8 = undefined;
+    const ok = try r.request(0, "{\"id\":1,\"cmd\":\"hotkey_set\",\"args\":{\"key\":\"r_alt\"}}", 200, &buf);
+    try testing.expect(has(ok, "\"result\":{\"KmKey\":6,\"name\":\"R_ALT\",\"sent\":true}"));
+    const g = try r.request(0, "{\"id\":2,\"cmd\":\"hotkey_get\"}", 100, &buf);
+    try testing.expect(has(g, "\"KmKey\":6"));
+    const ref = try r.request(0, "{\"id\":3,\"cmd\":\"hotkey_set\",\"args\":{\"key\":\"F1\"}}", 100, &buf);
+    try testing.expect(has(ref, "\"code\":\"refused\""));
+    const bad = try r.request(0, "{\"id\":4,\"cmd\":\"hotkey_set\",\"args\":{\"key\":\"SHIFT\"}}", 100, &buf);
+    try testing.expect(has(bad, "\"code\":\"usage\""));
+    const ext = try r.request(0, "{\"id\":5,\"cmd\":\"hotkey_set\",\"args\":{\"key\":\"F1\",\"extended\":true}}", 200, &buf);
+    try testing.expect(has(ext, "\"name\":\"F1\",\"sent\":true"));
+    const junk = try r.request(0, "not json", 100, &buf);
+    try testing.expect(has(junk, "\"code\":\"usage\""));
+}
+
+test "stop: DpDisconnect when linked, interface released, socket removed" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    r.runUntil(2_000);
+    var buf: [4096]u8 = undefined;
+    const ok = try r.request(1, "{\"id\":9,\"cmd\":\"stop\"}", 100, &buf);
+    try testing.expect(has(ok, "\"stopping\":true"));
+    r.runUntil(r.bridge.now + 500);
+    try testing.expect(r.d[1].done);
+    try testing.expectEqual(@as(u8, 0xC2), r.bridge.sides[1].sent()[r.bridge.sides[1].n_sent - 1]);
+    r.d[1].shutdown();
+    try testing.expect(!r.prov[1].open_now);
+    try testing.expectError(error.NoDaemon, ipc.connect(r.path(1)));
+    r.running[1] = false;
+    r.runUntil(r.bridge.now + 100);
+    try testing.expectEqual(session.LinkStatus.force_connected, r.d[0].sess.status());
+}
+
+test "a missing device at start: --wait keeps running and opens it when it appears" {
+    var bridge = bridge_sim.Bridge{};
+    bridge.sides[0].present = false;
+    var prov = SimProvider{ .bridge = &bridge, .side = 0 };
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmp.dir.realpath(".", &pbuf);
+    var sbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const sock = try std.fmt.bufPrint(&sbuf, "{s}/control.sock", .{root});
+    const d = try Daemon(SimProvider).create(testing.allocator, &prov, .{ .socket_path = sock, .quiet = true }, .{});
+    defer d.destroy();
+    d.clock = .{ .ctx = &bridge, .func = TestRig.clockFn };
+    try testing.expectError(error.DeviceNotFound, d.openFirst());
+    d.opts.wait = true;
+    try d.openFirst();
+    try testing.expect(!d.sess.hasDevice());
+    bridge.sides[0].present = true;
+    while (bridge.now < 2_000) {
+        const w = d.iterate(bridge.now);
+        bridge.setTime(@max(w, bridge.now + 1));
+    }
+    try testing.expect(d.sess.hasDevice());
+    try testing.expectEqual(@as(u8, 4), d.sess.statusCode());
+}
+
+test "trace lines: CBW, data and CSW with trailing zeros elided" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const f = try tmp.dir.createFile("t.log", .{ .read = true });
+    var bridge = bridge_sim.Bridge{};
+    var tr = Tracer{ .file = f, .clock = .{ .ctx = &bridge, .func = TestRig.clockFn } };
+    tr.init();
+    var t = transport.Transport(bridge_sim.SimBus){ .bus = try bridge.open(0), .ep_in = 0x81, .ep_out = 0x02, .trace = tr.hook() };
+    bridge.sides[0].granted = true;
+    _ = try t.getState();
+    try t.transmitPacket(&packet.dpAlive(3));
+    tr.note("hello");
+    tr.flush();
+    f.close();
+    var rb: [4096]u8 = undefined;
+    const text = try tmp.dir.readFile("t.log", &rb);
+    try testing.expect(has(text, "CBW tag=00000001 len=1 dir=in cdb=f2090400000000010000000000000000"));
+    try testing.expect(has(text, "IN  1: 80"));
+    try testing.expect(has(text, "CSW status=0 residue=0"));
+    try testing.expect(has(text, "OUT 2048: 00080000 00000000 03000000 c3000100 (+2032 zero)"));
+    try testing.expect(has(text, "# hello"));
+}
+
+test "ISO timestamps" {
+    var b: [32]u8 = undefined;
+    try testing.expectEqualStrings("2026-12-21T10:35:39.021Z", isoFrom(&b, 1797849339, 21));
+}

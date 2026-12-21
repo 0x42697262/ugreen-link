@@ -289,6 +289,9 @@ pub const OpenError = device.FindError || device.DescriptorError || usbfs.Error 
     OpenFailed,
 };
 
+/// The bus type of a real `Device` (for code outside this file that is generic over buses).
+pub const DeviceBus = usbfs.Port;
+
 pub const Device = struct {
     transport: Transport(usbfs.Port),
     location: device.Location,

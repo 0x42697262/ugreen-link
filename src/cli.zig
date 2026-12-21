@@ -1,0 +1,580 @@
+//! Client commands (docs/cli-spec.md section 3): each sends one request over the control
+//! socket and prints the reply. `config` and `arrangement` edit the file and work without a
+//! daemon; they ask a running daemon to reload.
+
+const std = @import("std");
+const ugreen = @import("ugreen");
+const ipc = ugreen.ipc;
+const config = ugreen.config;
+const protocol = ugreen.protocol;
+const daemon = ugreen.daemon;
+const posix = std.posix;
+
+pub const Global = struct {
+    json: bool = false,
+    quiet: bool = false,
+    verbose: u8 = 0,
+    socket: ?[]const u8 = null,
+    config_path: ?[]const u8 = null,
+};
+
+/// Exit codes (docs/cli-spec.md).
+pub const Exit = struct {
+    pub const ok: u8 = 0;
+    pub const failed: u8 = 1;
+    pub const usage: u8 = 2;
+    pub const no_daemon: u8 = 3;
+    pub const timeout: u8 = 8;
+};
+
+pub const client_commands = [_][]const u8{ "status", "switch", "hotkey", "config", "arrangement", "watch", "stop", "version" };
+
+pub fn isClientCommand(name: []const u8) bool {
+    for (client_commands) |c| if (std.mem.eql(u8, c, name)) return true;
+    return false;
+}
+
+const Reply = struct {
+    arena: std.heap.ArenaAllocator,
+    ok: bool,
+    /// `result` or `error` object.
+    body: std.json.Value,
+    raw_body: []const u8,
+
+    fn deinit(self: *Reply) void {
+        self.arena.deinit();
+    }
+
+    fn errCode(self: *const Reply) ipc.ErrorCode {
+        if (self.body != .object) return .@"error";
+        const c = self.body.object.get("code") orelse return .@"error";
+        return if (c == .string) ipc.ErrorCode.parse(c.string) else .@"error";
+    }
+
+    fn errMessage(self: *const Reply) []const u8 {
+        if (self.body != .object) return "";
+        const m = self.body.object.get("message") orelse return "";
+        return if (m == .string) m.string else "";
+    }
+};
+
+fn sockPath(buf: []u8, g: Global) []const u8 {
+    return ipc.socketPath(buf, g.socket) catch "/nonexistent";
+}
+
+fn parseReply(alloc: std.mem.Allocator, line: []const u8) !Reply {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    errdefer arena.deinit();
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), line, .{});
+    if (v != .object) return error.BadReply;
+    const ok_v = v.object.get("ok") orelse return error.BadReply;
+    const ok = ok_v == .bool and ok_v.bool;
+    const body = v.object.get(if (ok) "result" else "error") orelse .null;
+    // Re-serialize the body for --json output.
+    var w: std.Io.Writer.Allocating = .init(arena.allocator());
+    std.json.Stringify.value(body, .{}, &w.writer) catch return error.BadReply;
+    return .{ .arena = arena, .ok = ok, .body = body, .raw_body = w.written() };
+}
+
+/// One request, one reply. NoDaemon -> exit 3 (printed here).
+fn call(alloc: std.mem.Allocator, g: Global, req: []const u8, err: *std.Io.Writer) !Reply {
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const fd = ipc.connect(sockPath(&pb, g)) catch |e| {
+        if (e == error.NoDaemon) {
+            try err.writeAll("error: the ugreen-link daemon is not running (start it with `ugreen-link daemon`)\n");
+            return error.NoDaemon;
+        }
+        try err.print("error: cannot connect to the daemon ({s})\n", .{@errorName(e)});
+        return error.ConnectFailed;
+    };
+    defer posix.close(fd);
+    ipc.writeAll(fd, req) catch return error.ConnectFailed;
+    ipc.writeAll(fd, "\n") catch return error.ConnectFailed;
+    var lr = ipc.LineReader{ .fd = fd };
+    const line = (lr.next() catch return error.ConnectFailed) orelse return error.ConnectFailed;
+    return parseReply(alloc, line);
+}
+
+fn callExit(e: anyerror) u8 {
+    return if (e == error.NoDaemon) Exit.no_daemon else Exit.failed;
+}
+
+/// With --json, errors also go to stdout as {"ok":false,"error":{...}} (cli-spec.md section 2).
+fn callExitJson(g: Global, out: *std.Io.Writer, e: anyerror) u8 {
+    if (g.json) {
+        const code: []const u8 = if (e == error.NoDaemon) "no_daemon" else "error";
+        out.print("{{\"ok\":false,\"error\":{{\"code\":\"{s}\",\"message\":\"{s}\"}}}}\n", .{ code, if (e == error.NoDaemon) "the daemon is not running" else "cannot talk to the daemon" }) catch {};
+    }
+    return callExit(e);
+}
+
+/// Print an error reply; returns its exit code.
+fn failReply(r: *const Reply, g: Global, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
+    if (g.json) try out.print("{{\"ok\":false,\"error\":{s}}}\n", .{r.raw_body});
+    try err.print("error: {s} ({s})\n", .{ r.errMessage(), @tagName(r.errCode()) });
+    return r.errCode().exitCode();
+}
+
+fn hasFlag(args: []const []const u8, f: []const u8) bool {
+    for (args) |a| if (std.mem.eql(u8, a, f)) return true;
+    return false;
+}
+
+fn flagValue(args: []const []const u8, f: []const u8) ?[]const u8 {
+    for (args, 0..) |a, i| if (std.mem.eql(u8, a, f) and i + 1 < args.len) return args[i + 1];
+    return null;
+}
+
+fn get(v: std.json.Value, path: []const []const u8) ?std.json.Value {
+    var cur = v;
+    for (path) |k| {
+        if (cur != .object) return null;
+        cur = cur.object.get(k) orelse return null;
+    }
+    return cur;
+}
+
+fn str(v: std.json.Value, path: []const []const u8) []const u8 {
+    const x = get(v, path) orelse return "-";
+    return switch (x) {
+        .string => |s| s,
+        else => "-",
+    };
+}
+
+fn int(v: std.json.Value, path: []const []const u8) ?i64 {
+    const x = get(v, path) orelse return null;
+    return if (x == .integer) x.integer else null;
+}
+
+fn boolean(v: std.json.Value, path: []const []const u8) bool {
+    const x = get(v, path) orelse return false;
+    return x == .bool and x.bool;
+}
+
+const boundary_names = [_][]const u8{ "left", "right", "top", "down" };
+const file_names = [_][]const u8{ "ignore", "overwrite", "rename" };
+
+fn kmName(idx: i64) []const u8 {
+    if (idx == 8) return "none";
+    const k = std.meta.intToEnum(protocol.KmKey, @as(u8, @intCast(@max(0, @min(idx, 255))))) catch return "?";
+    return @tagName(k);
+}
+
+/// Human `status` output (cli-spec.md 3.2) plus the phase-2 diagnostics.
+pub fn printStatus(out: *std.Io.Writer, s: std.json.Value) !void {
+    if (boolean(s, &.{ "device", "present" })) {
+        try out.print("device      : 05e3:0627 at {s} (bus {d}, dev {d}), firmware bcd {s}\n", .{
+            str(s, &.{ "device", "port" }), int(s, &.{ "device", "busnum" }) orelse 0, int(s, &.{ "device", "devnum" }) orelse 0, str(s, &.{ "device", "bcd_device" }),
+        });
+    } else try out.writeAll("device      : not present (unplugged, or between re-enumerations)\n");
+    const role = str(s, &.{"role"});
+    try out.print("role        : {s}{s}\n", .{ role, if (std.mem.eql(u8, role, "Master")) " (H)            # this PC has the keyboard and mouse" else if (std.mem.eql(u8, role, "Slave")) " (S)             # the other PC has the keyboard and mouse" else "" });
+    try out.print("link        : {s} (code {d}", .{ str(s, &.{ "link", "status" }), int(s, &.{ "link", "code" }) orelse 0 });
+    if (int(s, &.{ "link", "connect_error" })) |ce| if (ce != 0) try out.print(", connect_error {d}", .{ce});
+    try out.writeAll(")\n");
+    if (get(s, &.{"peer"})) |p| if (p == .object) {
+        const ab = int(s, &.{ "peer", "arrangement_byte" }) orelse 0;
+        try out.print("peer        : clipboard {s}, arrangement {s}, connect type {d}\n", .{
+            if (boolean(s, &.{ "peer", "clipboard" })) "on" else "off",
+            if (ab >= 1 and ab <= 4) boundary_names[@intCast(ab - 1)] else "?",
+            int(s, &.{ "peer", "connect_type" }) orelse 0,
+        });
+    } else try out.writeAll("peer        : -\n");
+    try out.print("keyboard LED: num {s}, caps {s}, scroll {s}\n", .{
+        if (boolean(s, &.{ "leds", "num" })) "on" else "off", if (boolean(s, &.{ "leds", "caps" })) "on" else "off", if (boolean(s, &.{ "leds", "scroll" })) "on" else "off",
+    });
+    try out.writeAll("transfer    : idle\n");
+    const bm = int(s, &.{ "config", "BoundaryMode" }) orelse 0;
+    const fm = int(s, &.{ "config", "FileMode" }) orelse 1;
+    try out.print("config      : arrangement={s} clipboard={s} files={s} hotkey={s}\n", .{
+        if (bm >= 0 and bm < 4) boundary_names[@intCast(bm)] else "?",
+        if ((int(s, &.{ "config", "ClipboardMode" }) orelse 1) != 0) "on" else "off",
+        if (fm >= 0 and fm < 3) file_names[@intCast(fm)] else "?",
+        kmName(int(s, &.{ "config", "KmKey" }) orelse 1),
+    });
+    try out.print("session     : phase {s}, last GetState {s}, poll {d} ms", .{
+        str(s, &.{ "session", "phase" }), str(s, &.{ "session", "last_state" }), int(s, &.{ "session", "poll_interval_ms" }) orelse 0,
+    });
+    if (get(s, &.{ "session", "tx" })) |tx| if (tx == .object) {
+        try out.print(", waiting for a grant for {s} ({d} requests, {d} ms left)", .{
+            str(s, &.{ "session", "tx", "packet" }), int(s, &.{ "session", "tx", "send_cmds" }) orelse 0, int(s, &.{ "session", "tx", "grant_deadline_in_ms" }) orelse 0,
+        });
+    };
+    try out.writeAll("\n");
+    try out.print("counters    : GetState {d}, SendCmd {d}, grants {d}, timeouts {d}, packets out {d} / in {d}, dropped {d}, errors {d}, device opens {d}\n", .{
+        int(s, &.{ "counters", "get_state" }) orelse 0,   int(s, &.{ "counters", "send_cmds" }) orelse 0,
+        int(s, &.{ "counters", "grants" }) orelse 0,      int(s, &.{ "counters", "timeouts" }) orelse 0,
+        int(s, &.{ "counters", "packets_out" }) orelse 0, int(s, &.{ "counters", "packets_in" }) orelse 0,
+        int(s, &.{ "counters", "dropped" }) orelse 0,     int(s, &.{ "counters", "errors" }) orelse 0,
+        int(s, &.{ "counters", "device_opens" }) orelse 0,
+    });
+    if (get(s, &.{"trace"})) |t| if (t == .string) try out.print("trace       : {s}\n", .{t.string});
+}
+
+pub fn run(alloc: std.mem.Allocator, g: Global, cmd: []const u8, args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
+    if (std.mem.eql(u8, cmd, "status")) return cmdStatus(alloc, g, out, err);
+    if (std.mem.eql(u8, cmd, "switch")) return cmdSwitch(alloc, g, args, out, err);
+    if (std.mem.eql(u8, cmd, "hotkey")) return cmdHotkey(alloc, g, args, out, err);
+    if (std.mem.eql(u8, cmd, "config")) return cmdConfig(alloc, g, args, out, err);
+    if (std.mem.eql(u8, cmd, "arrangement")) {
+        if (args.len != 1) {
+            try err.writeAll("usage: ugreen-link arrangement left|right|top|down\n");
+            return Exit.usage;
+        }
+        return cmdConfig(alloc, g, &.{ "set", "BoundaryMode", args[0] }, out, err);
+    }
+    if (std.mem.eql(u8, cmd, "watch")) return cmdWatch(alloc, g, args, out, err);
+    if (std.mem.eql(u8, cmd, "stop")) return cmdStop(alloc, g, out, err);
+    if (std.mem.eql(u8, cmd, "version")) return cmdVersion(alloc, g, out, err);
+    return Exit.usage;
+}
+
+fn cmdStatus(alloc: std.mem.Allocator, g: Global, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
+    var r = call(alloc, g, "{\"id\":1,\"cmd\":\"status\"}", err) catch |e| return callExitJson(g, out, e);
+    defer r.deinit();
+    if (!r.ok) return failReply(&r, g, out, err);
+    if (g.json) {
+        try out.print("{s}\n", .{r.raw_body});
+    } else try printStatus(out, r.body);
+    return if (boolean(r.body, &.{ "device", "present" })) Exit.ok else 4;
+}
+
+fn cmdSwitch(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
+    var wait: f64 = 0;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--require-link")) continue;
+        if (std.mem.eql(u8, args[i], "--wait") and i + 1 < args.len) {
+            i += 1;
+            wait = std.fmt.parseFloat(f64, args[i]) catch -1;
+            if (wait < 0 or wait > 3600) {
+                try err.print("switch: --wait takes seconds (0..3600), got '{s}'\n", .{args[i]});
+                return Exit.usage;
+            }
+            continue;
+        }
+        try err.print("switch: unexpected argument '{s}'\n", .{args[i]});
+        return Exit.usage;
+    }
+    var rb: [160]u8 = undefined;
+    const req = try std.fmt.bufPrint(&rb, "{{\"id\":1,\"cmd\":\"switch\",\"args\":{{\"require_link\":{},\"wait\":{d}}}}}", .{ hasFlag(args, "--require-link"), wait });
+    var r = call(alloc, g, req, err) catch |e| return callExitJson(g, out, e);
+    defer r.deinit();
+    if (!r.ok) return failReply(&r, g, out, err);
+    const link = str(r.body, &.{"link"});
+    const moved = get(r.body, &.{"moved"});
+    if (g.json) {
+        try out.print("{s}\n", .{r.raw_body});
+    } else if (!g.quiet) {
+        try out.print("switch sent (link: {s})\n", .{link});
+        if (!std.mem.eql(u8, link, "Connected"))
+            try err.writeAll("warning: not linked with the peer; captures show the firmware ignores the switch without a session\n");
+        if (moved) |m| if (m == .bool) {
+            if (m.bool) try out.writeAll("KM moved to the other PC\n") else try out.print("no switch observed within {d} s\n", .{wait});
+        };
+    }
+    if (moved) |m| if (m == .bool and !m.bool) return Exit.timeout;
+    return Exit.ok;
+}
+
+fn cmdHotkey(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
+    if (args.len == 0) {
+        // Show: the daemon's current key, or the config file when no daemon runs.
+        var pb: [std.fs.max_path_bytes]u8 = undefined;
+        if (ipc.connect(sockPath(&pb, g))) |fd| {
+            posix.close(fd);
+            var r = call(alloc, g, "{\"id\":1,\"cmd\":\"hotkey_get\"}", err) catch |e| return callExitJson(g, out, e);
+            defer r.deinit();
+            if (!r.ok) return failReply(&r, g, out, err);
+            if (g.json) try out.print("{s}\n", .{r.raw_body}) else try out.print("hotkey: {s}\n", .{str(r.body, &.{"name"})});
+            return Exit.ok;
+        } else |_| {}
+        var buf: [64 * 1024]u8 = undefined;
+        const c = config.loadFrom(g.config_path, &buf).config;
+        const name = if (c.km_key) |k| @tagName(k) else "none";
+        const idx: u8 = if (c.km_key) |k| k.index() else 8;
+        if (g.json) try out.print("{{\"KmKey\":{d},\"name\":\"{s}\"}}\n", .{ idx, name }) else try out.print("hotkey: {s} (config file; daemon not running)\n", .{name});
+        return Exit.ok;
+    }
+    if (!std.mem.eql(u8, args[0], "set") or args.len < 2) {
+        try err.writeAll("usage: ugreen-link hotkey [set <KEY> [--extended] [--require-link]]\n");
+        return Exit.usage;
+    }
+    const key = protocol.KmKey.parse(args[1]) orelse {
+        try err.print("hotkey: unknown key '{s}' (L_CTRL, L_SHIFT, L_ALT, R_CTRL, R_SHIFT, R_ALT)\n", .{args[1]});
+        return Exit.usage;
+    };
+    for (args[2..]) |a| if (!std.mem.eql(u8, a, "--extended") and !std.mem.eql(u8, a, "--require-link")) {
+        try err.print("hotkey: unexpected argument '{s}'\n", .{a});
+        return Exit.usage;
+    };
+    var rb: [160]u8 = undefined;
+    const req = try std.fmt.bufPrint(&rb, "{{\"id\":1,\"cmd\":\"hotkey_set\",\"args\":{{\"key\":\"{s}\",\"extended\":{},\"require_link\":{}}}}}", .{
+        @tagName(key), hasFlag(args, "--extended"), hasFlag(args, "--require-link"),
+    });
+    var r = call(alloc, g, req, err) catch |e| return callExitJson(g, out, e);
+    defer r.deinit();
+    if (!r.ok) return failReply(&r, g, out, err);
+    var vb: [8]u8 = undefined;
+    config.save(g.config_path, .KmKey, std.fmt.bufPrint(&vb, "{d}", .{key.index()}) catch "1") catch |e| {
+        try err.print("warning: sent, but the config file could not be written ({s})\n", .{@errorName(e)});
+    };
+    if (g.json) try out.print("{s}\n", .{r.raw_body}) else if (!g.quiet) try out.print("hotkey: {s} (sent)\n", .{@tagName(key)});
+    return Exit.ok;
+}
+
+/// Ask a running daemon to re-read the config; silent when none runs.
+fn notifyReload(alloc: std.mem.Allocator, g: Global) void {
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const fd = ipc.connect(sockPath(&pb, g)) catch return;
+    posix.close(fd);
+    var dummy: [256]u8 = undefined;
+    var w = std.Io.Writer.fixed(&dummy);
+    var r = call(alloc, g, "{\"id\":1,\"cmd\":\"config_reload\"}", &w) catch return;
+    r.deinit();
+}
+
+fn cmdConfig(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = g.config_path orelse (config.path(&pbuf) orelse {
+        try err.writeAll("config: neither XDG_CONFIG_HOME nor HOME is set; pass --config PATH\n");
+        return Exit.failed;
+    });
+    if (args.len >= 1 and std.mem.eql(u8, args[0], "path")) {
+        try out.print("{s}\n", .{path});
+        return Exit.ok;
+    }
+    var buf: [64 * 1024]u8 = undefined;
+    const text = std.fs.cwd().readFile(path, &buf) catch "";
+    if (args.len == 0 or (args.len == 2 and std.mem.eql(u8, args[0], "get"))) {
+        const keys: []const config.Key = if (args.len == 0) std.enums.values(config.Key) else blk: {
+            const k = config.Key.parse(args[1]) orelse {
+                try err.print("config: unknown key '{s}'\n", .{args[1]});
+                return Exit.usage;
+            };
+            break :blk &[_]config.Key{k};
+        };
+        if (g.json) try out.writeAll("{");
+        for (keys, 0..) |k, i| {
+            const raw = config.rawValue(text, k) orelse k.default();
+            const v = config.normalize(k, raw) orelse config.normalize(k, k.default()).?;
+            if (g.json) {
+                if (i > 0) try out.writeAll(",");
+                try out.print("\"{s}\":{{\"value\":", .{@tagName(k)});
+                if (std.fmt.parseInt(i64, v.file(), 10)) |n| try out.print("{d}", .{n}) else |_| try std.json.Stringify.value(v.file(), .{}, out);
+                try out.writeAll(",\"name\":");
+                try std.json.Stringify.value(v.name, .{}, out);
+                try out.writeAll("}");
+            } else if (v.name.len > 0 and !std.mem.eql(u8, v.name, v.file())) {
+                try out.print("{s}={s} ({s})\n", .{ @tagName(k), v.file(), v.name });
+            } else try out.print("{s}={s}\n", .{ @tagName(k), v.file() });
+        }
+        if (g.json) try out.writeAll("}\n");
+        return Exit.ok;
+    }
+    if (args.len == 3 and std.mem.eql(u8, args[0], "set")) {
+        const k = config.Key.parse(args[1]) orelse {
+            try err.print("config: unknown key '{s}'\n", .{args[1]});
+            return Exit.usage;
+        };
+        const v = config.normalize(k, args[2]) orelse {
+            try err.print("config: invalid value '{s}' for {s}\n", .{ args[2], @tagName(k) });
+            return Exit.usage;
+        };
+        config.save(path, k, v.file()) catch |e| {
+            try err.print("config: cannot write {s} ({s})\n", .{ path, @errorName(e) });
+            return Exit.failed;
+        };
+        notifyReload(alloc, g);
+        if (g.json) {
+            try out.print("{{\"{s}\":{{\"value\":\"{s}\",\"name\":\"{s}\"}}}}\n", .{ @tagName(k), v.file(), v.name });
+        } else if (!g.quiet) try out.print("{s}={s}{s}{s}{s}\n", .{ @tagName(k), v.file(), if (v.name.len > 0) " (" else "", v.name, if (v.name.len > 0) ")" else "" });
+        if (k == .BoundaryMode or k == .ClipboardMode)
+            if (!g.quiet and !g.json) try err.writeAll("note: phase 2 stores this setting; the peer learns it at the next DpConnect (0x53 ChgOrien is not sent yet)\n");
+        return Exit.ok;
+    }
+    try err.writeAll("usage: ugreen-link config [get KEY | set KEY VALUE | path]\n");
+    return Exit.usage;
+}
+
+fn cmdWatch(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
+    var req: std.Io.Writer.Allocating = .init(alloc);
+    defer req.deinit();
+    try req.writer.writeAll("{\"id\":1,\"cmd\":\"watch\"");
+    if (flagValue(args, "--events")) |list| {
+        try req.writer.writeAll(",\"args\":{\"events\":[");
+        var it = std.mem.splitScalar(u8, list, ',');
+        var first = true;
+        while (it.next()) |n| {
+            if (daemon.EventMask.parse(n) == null) {
+                try err.print("watch: unknown event '{s}' (link, device, leds, transfer, clipboard, config, switch, hotkey)\n", .{n});
+                return Exit.usage;
+            }
+            try req.writer.print("{s}\"{s}\"", .{ if (first) "" else ",", n });
+            first = false;
+        }
+        try req.writer.writeAll("]}");
+    }
+    try req.writer.writeAll("}\n");
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const fd = ipc.connect(sockPath(&pb, g)) catch |e| {
+        try err.writeAll(if (e == error.NoDaemon) "error: the ugreen-link daemon is not running (start it with `ugreen-link daemon`)\n" else "error: cannot connect to the daemon\n");
+        return if (e == error.NoDaemon) Exit.no_daemon else Exit.failed;
+    };
+    defer posix.close(fd);
+    ipc.writeAll(fd, req.written()) catch return Exit.failed;
+    var lr = ipc.LineReader{ .fd = fd };
+    var first = true;
+    while (lr.next() catch null) |line| {
+        if (first) {
+            first = false;
+            var r = parseReply(alloc, line) catch return Exit.failed;
+            defer r.deinit();
+            if (!r.ok) return failReply(&r, g, out, err);
+            continue;
+        }
+        if (g.json) {
+            try out.print("{s}\n", .{line});
+        } else {
+            var arena = std.heap.ArenaAllocator.init(alloc);
+            defer arena.deinit();
+            const v = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), line, .{}) catch continue;
+            try out.print("{s} {s}", .{ str(v, &.{"t"}), str(v, &.{"event"}) });
+            if (v == .object) {
+                var it = v.object.iterator();
+                while (it.next()) |e| {
+                    if (std.mem.eql(u8, e.key_ptr.*, "t") or std.mem.eql(u8, e.key_ptr.*, "event")) continue;
+                    try out.print(" {s}=", .{e.key_ptr.*});
+                    switch (e.value_ptr.*) {
+                        .string => |s| try out.writeAll(s),
+                        .integer => |n| try out.print("{d}", .{n}),
+                        .bool => |b| try out.writeAll(if (b) "true" else "false"),
+                        else => try out.writeAll("?"),
+                    }
+                }
+            }
+            try out.writeAll("\n");
+        }
+        try out.flush();
+    }
+    return Exit.ok;
+}
+
+fn cmdStop(alloc: std.mem.Allocator, g: Global, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
+    var r = call(alloc, g, "{\"id\":1,\"cmd\":\"stop\"}", err) catch |e| return callExitJson(g, out, e);
+    defer r.deinit();
+    if (!r.ok) return failReply(&r, g, out, err);
+    if (g.json) try out.print("{s}\n", .{r.raw_body}) else if (!g.quiet) try out.writeAll("daemon stopping (DpDisconnect if linked, then usb-storage is re-attached)\n");
+    return Exit.ok;
+}
+
+fn cmdVersion(alloc: std.mem.Allocator, g: Global, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    var dev_json: []const u8 = "null";
+    var r_opt: ?Reply = null;
+    defer if (r_opt) |*r| r.deinit();
+    if (ipc.connect(sockPath(&pb, g))) |fd| {
+        posix.close(fd);
+        var dummy: [256]u8 = undefined;
+        var w = std.Io.Writer.fixed(&dummy);
+        r_opt = call(alloc, g, "{\"id\":1,\"cmd\":\"version\"}", &w) catch null;
+    } else |_| {}
+    _ = err;
+    if (g.json) {
+        if (r_opt) |r| if (r.ok) {
+            try out.print("{s}\n", .{r.raw_body});
+            return Exit.ok;
+        };
+        try out.print("{{\"version\":\"{s}\",\"protocol\":\"0x0300/0x0102\",\"app\":\"{s}\",\"device\":{s}}}\n", .{ daemon.version, "1.0.001 (\\\"1.0.005\\\")", dev_json });
+        return Exit.ok;
+    }
+    try out.print("ugreen-link {s}\n", .{daemon.version});
+    try out.writeAll("protocol    : DpConnect version 0x0300 / 0x0102 (Host_bridge_Framework 1.03)\n");
+    try out.print("mirrors app : UGREEN Data Link App {s}\n", .{daemon.app_version});
+    if (r_opt) |r| if (r.ok) if (get(r.body, &.{"device"})) |d| if (d == .object) {
+        try out.print("device      : \"{s}\" {s}, bcd {s}\n", .{ str(d, &.{"vendor_tag"}), str(d, &.{"vid_pid"}), str(d, &.{"bcd_device"}) });
+        dev_json = "";
+    };
+    return Exit.ok;
+}
+
+const testing = std.testing;
+
+test "status human output from a daemon reply" {
+    const json =
+        \\{"device":{"present":true,"port":"4-2","busnum":4,"devnum":31,"bcd_device":"7802","inquiry":{"vendor_check":true,"role_byte":"H","version_byte":2}},
+        \\ "role":"Master","link":{"status":"Connected","code":3,"connect_error":0},
+        \\ "peer":{"clipboard":true,"arrangement_byte":2,"connect_type":2,"max_transfer":524288},"leds":{"num":false,"caps":true,"scroll":false},
+        \\ "transfer":{"active":false},"config":{"BoundaryMode":0,"ClipboardMode":1,"FileMode":1,"KmKey":1},
+        \\ "session":{"phase":"running","last_state":"0x02","poll_interval_ms":20,"tx":null,"alive_age_ms":100,"arrangement":0,"clipboard":true},
+        \\ "counters":{"get_state":100,"send_cmds":3,"grants":3,"timeouts":0,"packets_out":3,"packets_in":2,"dropped":0,"flushes":1,"errors":0,"refused":0,"km_keys":2,"switches":0,"device_opens":1},"trace":"/tmp/t.log"}
+    ;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), json, .{});
+    var buf: [4096]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try printStatus(&w, v);
+    const o = w.buffered();
+    try testing.expect(std.mem.indexOf(u8, o, "device      : 05e3:0627 at 4-2 (bus 4, dev 31), firmware bcd 7802\n") != null);
+    try testing.expect(std.mem.indexOf(u8, o, "role        : Master (H)") != null);
+    try testing.expect(std.mem.indexOf(u8, o, "link        : Connected (code 3)\n") != null);
+    try testing.expect(std.mem.indexOf(u8, o, "peer        : clipboard on, arrangement right, connect type 2\n") != null);
+    try testing.expect(std.mem.indexOf(u8, o, "keyboard LED: num off, caps on, scroll off\n") != null);
+    try testing.expect(std.mem.indexOf(u8, o, "config      : arrangement=left clipboard=on files=overwrite hotkey=L_SHIFT\n") != null);
+    try testing.expect(std.mem.indexOf(u8, o, "last GetState 0x02") != null);
+    try testing.expect(std.mem.indexOf(u8, o, "grants 3, timeouts 0, packets out 3 / in 2") != null);
+    try testing.expect(std.mem.indexOf(u8, o, "trace       : /tmp/t.log\n") != null);
+}
+
+test "client commands without a daemon: exit 3; config works offline" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmp.dir.realpath(".", &pb);
+    var sb: [std.fs.max_path_bytes]u8 = undefined;
+    var cb: [std.fs.max_path_bytes]u8 = undefined;
+    const g = Global{ .socket = try std.fmt.bufPrint(&sb, "{s}/none.sock", .{root}), .config_path = try std.fmt.bufPrint(&cb, "{s}/c/config.ini", .{root}) };
+    var ob: [4096]u8 = undefined;
+    var eb: [4096]u8 = undefined;
+    var o = std.Io.Writer.fixed(&ob);
+    var e = std.Io.Writer.fixed(&eb);
+    for ([_][]const u8{ "status", "switch", "stop" }) |c| try testing.expectEqual(Exit.no_daemon, try run(testing.allocator, g, c, &.{}, &o, &e));
+    try testing.expectEqual(Exit.no_daemon, try run(testing.allocator, g, "hotkey", &.{ "set", "L_ALT" }, &o, &e));
+    try testing.expectEqual(Exit.usage, try run(testing.allocator, g, "hotkey", &.{ "set", "SHIFT" }, &o, &e));
+    try testing.expectEqual(Exit.usage, try run(testing.allocator, g, "switch", &.{ "--wait", "x" }, &o, &e));
+    try testing.expectEqual(Exit.ok, try run(testing.allocator, g, "arrangement", &.{"Top"}, &o, &e));
+    try testing.expectEqual(Exit.ok, try run(testing.allocator, g, "config", &.{ "set", "kmkey", "r_ctrl" }, &o, &e));
+    try testing.expectEqual(Exit.usage, try run(testing.allocator, g, "config", &.{ "set", "BoundaryMode", "bottom" }, &o, &e));
+    var o2 = std.Io.Writer.fixed(&ob);
+    try testing.expectEqual(Exit.ok, try run(testing.allocator, g, "config", &.{}, &o2, &e));
+    try testing.expect(std.mem.indexOf(u8, o2.buffered(), "BoundaryMode=2 (top)\n") != null);
+    try testing.expect(std.mem.indexOf(u8, o2.buffered(), "KmKey=4 (R_CTRL)\n") != null);
+    try testing.expect(std.mem.indexOf(u8, o2.buffered(), "FileMode=1 (overwrite)\n") != null);
+    var o3 = std.Io.Writer.fixed(&ob);
+    try testing.expectEqual(Exit.ok, try run(testing.allocator, g, "hotkey", &.{}, &o3, &e));
+    try testing.expect(std.mem.indexOf(u8, o3.buffered(), "hotkey: R_CTRL") != null);
+}
+
+test "--json: errors on stdout too, and config get as JSON" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmp.dir.realpath(".", &pb);
+    var sb: [std.fs.max_path_bytes]u8 = undefined;
+    var cb: [std.fs.max_path_bytes]u8 = undefined;
+    const g = Global{ .json = true, .socket = try std.fmt.bufPrint(&sb, "{s}/none.sock", .{root}), .config_path = try std.fmt.bufPrint(&cb, "{s}/config.ini", .{root}) };
+    var ob: [4096]u8 = undefined;
+    var eb: [4096]u8 = undefined;
+    var o = std.Io.Writer.fixed(&ob);
+    var e = std.Io.Writer.fixed(&eb);
+    try testing.expectEqual(Exit.no_daemon, try run(testing.allocator, g, "status", &.{}, &o, &e));
+    try testing.expectEqualStrings("{\"ok\":false,\"error\":{\"code\":\"no_daemon\",\"message\":\"the daemon is not running\"}}\n", o.buffered());
+    var o2 = std.Io.Writer.fixed(&ob);
+    try testing.expectEqual(Exit.ok, try run(testing.allocator, g, "config", &.{ "get", "BoundaryMode" }, &o2, &e));
+    try testing.expectEqualStrings("{\"BoundaryMode\":{\"value\":0,\"name\":\"left\"}}\n", o2.buffered());
+    var o3 = std.Io.Writer.fixed(&ob);
+    try testing.expectEqual(Exit.ok, try run(testing.allocator, g, "config", &.{}, &o3, &e));
+    try testing.expect(std.mem.indexOf(u8, o3.buffered(), "\"LogLevel\":{\"value\":\"info\",\"name\":\"info\"}") != null);
+}

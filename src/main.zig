@@ -1,5 +1,5 @@
-//! ugreen-link command line. Phase 1: `debug` subcommands that open the host bridge directly
-//! (one process owns the device; the daemon arrives in Phase 2).
+//! ugreen-link command line: `daemon` (phase 2), the client commands that talk to it over the
+//! control socket (`cli.zig`), and the phase-1 `debug` subcommands that open the bridge directly.
 
 const std = @import("std");
 const ugreen = @import("ugreen");
@@ -8,6 +8,29 @@ const device = ugreen.device;
 const transport = ugreen.transport;
 const config = ugreen.config;
 const linux = std.os.linux;
+const cli = @import("cli.zig");
+const ipc = ugreen.ipc;
+const daemon_mod = ugreen.daemon;
+
+const top_usage =
+    \\usage: ugreen-link [--json] [--socket PATH] [--config PATH] [-q] <command> [ARGS]
+    \\
+    \\Commands:
+    \\  daemon [--wait] [--trace FILE] [--no-reattach] [--device auto]
+    \\                           own the bridge and run the Data Link session (foreground)
+    \\  status                   device, role, link state, last GetState, counters
+    \\  switch [--require-link] [--wait SECONDS]
+    \\                           "Invoke Port-Switching" (SwitchUFP 0x80)
+    \\  hotkey [set KEY [--extended] [--require-link]]
+    \\                           show / set the KM switching hotkey (L_CTRL ... R_ALT)
+    \\  config [get KEY | set KEY VALUE | path]
+    \\  arrangement left|right|top|down
+    \\  watch [--events link,device,leds,config,switch,hotkey]
+    \\  stop                     stop the daemon (DpDisconnect if linked)
+    \\  version
+    \\  debug <command>          direct device access without a daemon (see `debug --help`)
+    \\
+;
 
 const usage =
     \\usage: ugreen-link debug <command>
@@ -71,10 +94,160 @@ pub fn main() !u8 {
     defer out.flush() catch {};
     defer err.flush() catch {};
 
-    const code = run(args[1..], out, err, .{}) catch |e| switch (e) {
+    return runAll(args[1..], out, err, .{}) catch |e| switch (e) {
         error.WriteFailed => return @intFromEnum(ExitCode.failed),
     };
-    return @intFromEnum(code);
+}
+
+/// Global options, then the command (cli-spec.md section 2).
+fn runAll(args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer, env: Env) error{WriteFailed}!u8 {
+    var g = cli.Global{};
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (std.mem.eql(u8, a, "--json")) {
+            g.json = true;
+        } else if (std.mem.eql(u8, a, "-q") or std.mem.eql(u8, a, "--quiet")) {
+            g.quiet = true;
+        } else if (std.mem.eql(u8, a, "-v") or std.mem.eql(u8, a, "--verbose")) {
+            g.verbose +|= 1;
+        } else if (std.mem.eql(u8, a, "--socket") and i + 1 < args.len) {
+            g.socket = args[i + 1];
+            i += 1;
+        } else if (std.mem.eql(u8, a, "--config") and i + 1 < args.len) {
+            g.config_path = args[i + 1];
+            i += 1;
+        } else if (std.mem.eql(u8, a, "--version")) {
+            try out.print("ugreen-link {s}\n", .{daemon_mod.version});
+            return 0;
+        } else break;
+    }
+    const rest = args[i..];
+    if (rest.len == 0 or isHelp(rest[0])) {
+        try (if (rest.len == 0) err else out).writeAll(top_usage);
+        return if (rest.len == 0) @intFromEnum(ExitCode.usage) else 0;
+    }
+    const cmd = rest[0];
+    if (std.mem.eql(u8, cmd, "debug")) {
+        var e = env;
+        e.config_path = g.config_path;
+        return @intFromEnum(try run(rest, out, err, e));
+    }
+    if (std.mem.eql(u8, cmd, "daemon")) return cmdDaemon(g, rest[1..], err);
+    if (cli.isClientCommand(cmd)) {
+        // --json and -q are also accepted after the command.
+        var sub: [64][]const u8 = undefined;
+        var n: usize = 0;
+        for (rest[1..]) |a| {
+            if (std.mem.eql(u8, a, "--json")) {
+                g.json = true;
+            } else if (std.mem.eql(u8, a, "-q") or std.mem.eql(u8, a, "--quiet")) {
+                g.quiet = true;
+            } else if (n < sub.len) {
+                sub[n] = a;
+                n += 1;
+            }
+        }
+        return cli.run(std.heap.page_allocator, g, cmd, sub[0..n], out, err) catch |e| switch (e) {
+            error.WriteFailed => error.WriteFailed,
+            else => blk: {
+                try err.print("error: {s}\n", .{@errorName(e)});
+                break :blk @intFromEnum(ExitCode.failed);
+            },
+        };
+    }
+    try err.print("unknown command '{s}'\n\n", .{cmd});
+    try err.writeAll(top_usage);
+    return @intFromEnum(ExitCode.usage);
+}
+
+/// `ugreen-link daemon` (cli-spec.md 3.1).
+fn cmdDaemon(g: cli.Global, args: []const []const u8, err: *std.Io.Writer) error{WriteFailed}!u8 {
+    var opts = daemon_mod.Options{ .socket_path = "", .config_path = g.config_path, .json_log = g.json, .quiet = g.quiet };
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (std.mem.eql(u8, a, "--foreground")) {
+            // The default (and only) mode.
+        } else if (std.mem.eql(u8, a, "--wait")) {
+            opts.wait = true;
+        } else if (std.mem.eql(u8, a, "--no-reattach")) {
+            opts.reattach = false;
+        } else if (std.mem.eql(u8, a, "--json")) {
+            opts.json_log = true;
+        } else if (std.mem.eql(u8, a, "--trace") and i + 1 < args.len) {
+            opts.trace_path = args[i + 1];
+            i += 1;
+        } else if (std.mem.eql(u8, a, "--device") and i + 1 < args.len) {
+            if (!std.mem.eql(u8, args[i + 1], "auto")) {
+                try err.writeAll("daemon: --device takes only 'auto' in this version (one bridge per PC, found by 05e3:0627)\n");
+                return @intFromEnum(ExitCode.usage);
+            }
+            i += 1;
+        } else {
+            try err.print("daemon: unexpected argument '{s}'\n", .{a});
+            return @intFromEnum(ExitCode.usage);
+        }
+    }
+    var sbuf: [std.fs.max_path_bytes]u8 = undefined;
+    opts.socket_path = ipc.socketPath(&sbuf, g.socket) catch {
+        try err.writeAll("daemon: socket path too long\n");
+        return @intFromEnum(ExitCode.usage);
+    };
+    var cbuf: [64 * 1024]u8 = undefined;
+    const parsed = config.loadFrom(g.config_path, &cbuf);
+    if (parsed.warning) |w| try err.print("warning: config line {d}: {s}\n", .{ w.line, w.message });
+
+    // Interface 0 stays detached for the daemon's whole life: every blockable signal stays
+    // blocked (safety.md); TERM/INT/HUP/QUIT arrive through a signalfd for a clean stop.
+    const old_mask = blockSignals();
+    defer _ = linux.sigprocmask(linux.SIG.SETMASK, &old_mask, null);
+    var stop_set = linux.sigemptyset();
+    for ([_]u6{ linux.SIG.TERM, linux.SIG.INT, linux.SIG.HUP, linux.SIG.QUIT }) |s| linux.sigaddset(&stop_set, s);
+    const sfd = std.posix.signalfd(-1, &stop_set, linux.SFD.CLOEXEC | linux.SFD.NONBLOCK) catch {
+        try err.writeAll("daemon: signalfd failed\n");
+        return @intFromEnum(ExitCode.failed);
+    };
+    defer std.posix.close(sfd);
+
+    var provider = daemon_mod.UsbProvider{ .reattach = opts.reattach };
+    const D = daemon_mod.Daemon(daemon_mod.UsbProvider);
+    const d = D.create(std.heap.page_allocator, &provider, opts, parsed.config) catch {
+        try err.writeAll("daemon: out of memory\n");
+        return @intFromEnum(ExitCode.failed);
+    };
+    defer d.destroy();
+    d.signal_fd = sfd;
+    d.log_out = err;
+    d.listen() catch |e| {
+        switch (e) {
+            error.AlreadyRunning => try err.print("daemon: another daemon is running ({s})\n", .{opts.socket_path}),
+            error.DirectoryInsecure => try err.print("daemon: the directory of {s} is not private to this user\n", .{opts.socket_path}),
+            else => try err.print("daemon: cannot listen on {s} ({s})\n", .{ opts.socket_path, @errorName(e) }),
+        }
+        return @intFromEnum(if (e == error.AlreadyRunning) ExitCode.busy else ExitCode.failed);
+    };
+    var tracer: daemon_mod.Tracer = undefined;
+    if (opts.trace_path) |tp| {
+        const f = std.fs.cwd().createFile(tp, .{ .truncate = true }) catch |e| {
+            try err.print("daemon: cannot create the trace file {s} ({s})\n", .{ tp, @errorName(e) });
+            d.shutdown();
+            return @intFromEnum(ExitCode.failed);
+        };
+        tracer = .{ .file = f, .clock = d.clock };
+        tracer.init();
+        d.tracer = &tracer;
+    }
+    defer if (opts.trace_path != null) tracer.file.close();
+    d.openUevents();
+    d.log("ugreen-link {s} daemon: socket {s}{s}{s}", .{ daemon_mod.version, opts.socket_path, if (opts.trace_path != null) ", trace " else "", opts.trace_path orelse "" });
+    d.openFirst() catch |e| {
+        try reportError(err, e, null);
+        d.shutdown();
+        return @intFromEnum(exitCodeFor(e));
+    };
+    d.run();
+    return 0;
 }
 
 fn run(args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer, env: Env) error{WriteFailed}!ExitCode {
@@ -424,11 +597,13 @@ pub const Env = struct {
     open: *const fn (ctx: ?*anyopaque) transport.OpenError!transport.Device = openReal,
     /// Config override (tests); null = read ~/.config/ugreen-link/config.ini.
     config: ?config.Config = null,
+    /// `--config PATH`.
+    config_path: ?[]const u8 = null,
 
     fn loadConfig(self: Env, err: *std.Io.Writer) config.Config {
         if (self.config) |c| return c;
         var buf: [16 * 1024]u8 = undefined;
-        const p = config.load(&buf);
+        const p = config.loadFrom(self.config_path, &buf);
         if (p.warning) |w| {
             err.print("warning: config line {d}: {s}\n", .{ w.line, w.message }) catch {};
         }
@@ -1132,4 +1307,23 @@ test "after ignored kills our handler is re-armed: a later real fault still re-a
     errdefer std.debug.print("status=0x{x} pipe='{s}'\n", .{ status, got });
     try std.testing.expect(linux.W.IFSIGNALED(status) and linux.W.TERMSIG(status) == linux.SIG.SEGV);
     try std.testing.expectEqualStrings("KC", got);
+}
+
+test {
+    _ = cli;
+}
+
+test "top-level dispatch: usage, --version, unknown command, daemon argument errors" {
+    var ob: [4096]u8 = undefined;
+    var eb: [4096]u8 = undefined;
+    var o = std.Io.Writer.fixed(&ob);
+    var e = std.Io.Writer.fixed(&eb);
+    try std.testing.expectEqual(@as(u8, 2), try runAll(&.{}, &o, &e, .{ .config = .{} }));
+    try std.testing.expectEqual(@as(u8, 0), try runAll(&.{"--version"}, &o, &e, .{ .config = .{} }));
+    try std.testing.expect(std.mem.indexOf(u8, o.buffered(), "ugreen-link 0.2.0") != null);
+    try std.testing.expectEqual(@as(u8, 2), try runAll(&.{"frobnicate"}, &o, &e, .{ .config = .{} }));
+    try std.testing.expectEqual(@as(u8, 2), try runAll(&.{ "daemon", "--device", "4:31" }, &o, &e, .{ .config = .{} }));
+    try std.testing.expectEqual(@as(u8, 2), try runAll(&.{ "daemon", "--bogus" }, &o, &e, .{ .config = .{} }));
+    // Global options before the command still reach `debug`.
+    try std.testing.expectEqual(@as(u8, 0), try runAll(&.{ "--json", "debug", "keys" }, &o, &e, .{ .config = .{} }));
 }

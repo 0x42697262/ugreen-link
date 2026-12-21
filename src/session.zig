@@ -116,12 +116,12 @@ pub const Logger = struct {
     func: *const fn (ctx: ?*anyopaque, msg: []const u8) void,
 };
 
-const TxKind = enum {
+pub const TxKind = enum {
     connect,
     alive,
     disconnect,
 
-    fn ty(self: TxKind) packet.Type {
+    pub fn ty(self: TxKind) packet.Type {
         return switch (self) {
             .connect => .dp_connect,
             .alive => .dp_alive,
@@ -130,7 +130,7 @@ const TxKind = enum {
     }
 };
 
-const Tx = struct {
+pub const Tx = struct {
     kind: TxKind,
     deadline: u64,
     send_cmds: u32,
