@@ -20,6 +20,7 @@ pub const eis = @import("eis.zig");
 pub const dbus = @import("dbus.zig");
 pub const portal = @import("portal.zig");
 pub const clipboard = @import("clipboard.zig");
+pub const wayland_clip = @import("wayland_clip.zig");
 
 test {
     @import("std").testing.refAllDeclsRecursive(@This());
