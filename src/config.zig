@@ -41,6 +41,11 @@ pub const Config = struct {
     scroll_step: u32 = 15,
     /// Return after this many seconds without input while forwarding (0 = never).
     idle_release_s: u32 = 0,
+    /// Unlinked edge return: the other PC's screen size (0 x 0 = off).
+    peer_w: u32 = 0,
+    peer_h: u32 = 0,
+    /// Peer pixels per forwarded pixel, in hundredths (100 = 1.0; a flat profile on the peer).
+    peer_gain_pct: u32 = 100,
 };
 
 pub const Warning = struct {
@@ -74,6 +79,8 @@ pub const Key = enum {
     PointerScale,
     ScrollStep,
     IdleReleaseS,
+    PeerScreen,
+    PeerPointerGain,
     LogLevel,
 
     pub fn section(self: Key) Section {
@@ -109,6 +116,8 @@ pub const Key = enum {
             .PointerScale => "1.0",
             .ScrollStep => "15",
             .IdleReleaseS => "0",
+            .PeerScreen => "",
+            .PeerPointerGain => "1.0",
             .LogLevel => "info",
         };
     }
@@ -214,7 +223,17 @@ pub fn normalize(key: Key, v: []const u8) ?Value {
             out.len = s.len;
             out.name_is_file = true;
         },
-        .PointerScale => {
+        .PeerScreen => {
+            if (t.len == 0 or std.mem.eql(u8, t, "0") or std.ascii.eqlIgnoreCase(t, "off")) {
+                out.set("", "off");
+                return out;
+            }
+            const wh = parseScreen(t) orelse return null;
+            const s = std.fmt.bufPrint(&out.buf, "{d}x{d}", .{ wh[0], wh[1] }) catch return null;
+            out.len = s.len;
+            out.name_is_file = true;
+        },
+        .PointerScale, .PeerPointerGain => {
             const pct = parseScalePct(t) orelse return null;
             const s = std.fmt.bufPrint(&out.buf, "{d}.{d:0>2}", .{ pct / 100, pct % 100 }) catch return null;
             out.len = s.len;
@@ -227,6 +246,15 @@ pub fn normalize(key: Key, v: []const u8) ?Value {
         },
     }
     return out;
+}
+
+/// "1920x1080" -> {1920, 1080}; each side 16..65535.
+fn parseScreen(v: []const u8) ?[2]u32 {
+    const x = std.mem.indexOfAny(u8, v, "xX") orelse return null;
+    const w = std.fmt.parseInt(u32, std.mem.trim(u8, v[0..x], " "), 10) catch return null;
+    const h = std.fmt.parseInt(u32, std.mem.trim(u8, v[x + 1 ..], " "), 10) catch return null;
+    if (w < 16 or h < 16 or w > 65535 or h > 65535) return null;
+    return .{ w, h };
 }
 
 /// "1", "1.0", "0.75", "2.5" -> hundredths, 10..1000 (0.1 .. 10.0). At most two decimals.
@@ -325,6 +353,12 @@ pub fn parse(text: []const u8) Parsed {
             .ScrollStep => out.config.scroll_step = std.fmt.parseInt(u32, f, 10) catch 15,
             .IdleReleaseS => out.config.idle_release_s = std.fmt.parseInt(u32, f, 10) catch 0,
             .PointerScale => out.config.pointer_scale_pct = parseScalePct(f) orelse 100,
+            .PeerPointerGain => out.config.peer_gain_pct = parseScalePct(f) orelse 100,
+            .PeerScreen => {
+                const wh = parseScreen(f) orelse [2]u32{ 0, 0 };
+                out.config.peer_w = wh[0];
+                out.config.peer_h = wh[1];
+            },
             else => {},
         }
     }
@@ -644,6 +678,9 @@ test "Value: the display name survives the copy for every key (no slice into a d
         .{ .PointerScale, "0.5", "0.50" },
         .{ .ScrollStep, "30", "30" },
         .{ .IdleReleaseS, "600", "600" },
+        .{ .PeerScreen, "2560 x 1440", "2560x1440" },
+        .{ .PeerScreen, "off", "off" },
+        .{ .PeerPointerGain, "0.8", "0.80" },
         .{ .LogLevel, "debug", "debug" },
     };
     for (samples) |s| {
@@ -657,4 +694,18 @@ test "Value: the display name survives the copy for every key (no slice into a d
         for (samples) |s| found = found or @intFromEnum(s[0]) == f.value;
         try testing.expect(found);
     }
+}
+
+test "PeerScreen and PeerPointerGain: parsed, bounded, off by default" {
+    const d = parse("").config;
+    try testing.expectEqual(@as(u32, 0), d.peer_w);
+    try testing.expectEqual(@as(u32, 100), d.peer_gain_pct);
+    const c = parse("[ugreen-link]\nPeerScreen=1920x1080\nPeerPointerGain=0.5\n").config;
+    try testing.expectEqual(@as(u32, 1920), c.peer_w);
+    try testing.expectEqual(@as(u32, 1080), c.peer_h);
+    try testing.expectEqual(@as(u32, 50), c.peer_gain_pct);
+    try testing.expect(normalize(.PeerScreen, "10x10") == null);
+    try testing.expect(normalize(.PeerScreen, "1920") == null);
+    try testing.expect(normalize(.PeerScreen, "70000x1080") == null);
+    try testing.expectEqual(@as(u32, 0), parse("[ugreen-link]\nPeerScreen=off\n").config.peer_w);
 }
