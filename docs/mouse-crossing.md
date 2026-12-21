@@ -602,4 +602,30 @@ Deviations from the sections above, decided while building:
   Left Shift is the switch firmware's default KM hotkey (KmKey L_SHIFT) and should take no part by
   default. With `ReturnHotkey=none` and `AppReturnHotkey=0` only the compositor's escape and
   `ugreen-link mouse disable` bring input back.
+- **Local cursor moving while captured (KDE):** KWin behavior, not ours; section 15.2.
 
+### 15.2 The local cursor moves while captured on KDE (KWin 6.8.2)
+
+Observed: while crossed, shaking the mouse makes KDE's "shake cursor" effect show a big cursor on
+NixOS; clicks do nothing locally.
+
+Cause (SOURCE `src/pointer_input.cpp` `processMotionInternal`, `src/plugins/shakecursor/shakecursor.cpp`,
+`src/plugins/eis/eisinputcapturemanager.cpp`): KWin updates the pointer position
+(`updatePosition`) **before** it runs the input spies and filters. The InputCapture filter
+(`EisInputCaptureFilter::pointerMotion`) only consumes the event, so no window gets it, and
+`barrierHit` hides the cursor (`Cursors::self()->hideCursor()`), but the hidden pointer still
+wanders, and every spy still sees the motion. The shake-cursor effect is a spy: it detects the shake
+and draws its own enlarged cursor item (`effects->hideCursor()` + its own item), which makes the
+hidden cursor visible. Hyprland behaves differently: `CPointerManager::move` returns before
+`warpTo` while captured, so its pointer stays put.
+
+Not ours: we call the portal as specified (barriers on the outer edge, `Enable`, `Release` with
+`cursor_position`), and the cursor is hidden by KWin itself. Effects of the KWin behavior on us:
+none, because every release passes `cursor_position` (the activation point, 1 px inside the edge),
+which warps the wandered pointer back.
+
+Mitigation: turn the shake effect off on the PC you cross from (System Settings → Accessibility →
+Shake Cursor, or `kwriteconfig6 --file kwinrc --group Plugins --key shakecursorEnabled false`
+then `qdbus6 org.kde.KWin /KWin reconfigure`). Worth an upstream KWin report: the InputCapture
+filter could freeze the position (or the shake effect could ignore motion while a capture is
+active).
