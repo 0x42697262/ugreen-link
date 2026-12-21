@@ -1,0 +1,101 @@
+# Mouse crossing: setup guide
+
+One keyboard and mouse for two PCs through the UGREEN CM691: push the cursor past the screen edge
+toward the other PC and your mouse, keyboard and touchpad drive that PC. Design and internals:
+`docs/mouse-crossing.md`. Test steps: `docs/hardware-test-mouse.md`.
+
+## 1. Per PC, once
+
+1. **Binary and udev rule** as for the daemon (`docs/udev.md`).
+2. **App id for the portal** (KDE names the app in its dialog and can remember the permission):
+   ```sh
+   mkdir -p ~/.local/share/applications
+   cp share/applications/io.github.ugreen_link.UgreenLink.desktop ~/.local/share/applications/
+   ```
+   (the Nix package installs it in `share/applications/`).
+3. **Flat acceleration for the bridge mouse.** Both compositors send already accelerated motion,
+   and the receiving PC would accelerate the bridge mouse a second time. The device is called
+   **590A01 USB Storage Mouse** (USB 05e3:0627).
+   - KDE: System Settings → Mouse & Touchpad → Mouse → "590A01 USB Storage Mouse" → acceleration
+     profile **Flat**, pointer speed 0. In a file: `~/.config/kcminputrc`, group
+     `[Libinput][1507][1575][590A01 USB Storage Mouse]`, `PointerAccelerationProfile=1`,
+     `PointerAcceleration=0`.
+   - Hyprland 0.57 (Lua config, `~/.config/hypr/hyprland.lua`):
+     ```lua
+     hl.device({ name = "590a01-usb-storage-mouse", accel_profile = "flat", sensitivity = 0 })
+     ```
+   - Then keep `PointerScale=1.0`; change it only to fine-tune.
+4. **An escape key that does not depend on ugreen-link.**
+   - KDE: **Meta+Shift+Esc** is built in.
+   - Hyprland has none by default. Add, then check with `hyprctl binds`:
+     ```lua
+     hl.bind("SUPER + SHIFT + Escape", hl.dsp.release_input_capture(), { allow_input_capture = true })
+     ```
+   - Other desktops: see the support table in `docs/mouse-crossing.md` 3a.2.
+5. **KDE only, optional:** turn off "Shake Cursor" (Accessibility); KWin moves its hidden cursor
+   while captured and the effect shows it (`docs/mouse-crossing.md` 15.2).
+
+## 2. Arrangement
+
+Say where the other PC is, from this PC's point of view, consistently on both PCs. Example:
+NixOS on the left, CachyOS on the right:
+```sh
+ugreen-link arrangement left      # on NixOS  (exit edge: right)
+ugreen-link arrangement right     # on CachyOS (exit edge: left)
+```
+While linked, the PC holding the KM imposes its arrangement (mirrored) on the other one.
+
+## 3. Turn it on
+
+```sh
+ugreen-link mouse enable          # on each PC that should be able to send its input
+ugreen-link mouse                 # armed (edge: right, backend: portal, ...)
+```
+KDE asks once ("Input Capture Requested"); allow it. Hyprland asks nothing (unless
+`ecosystem:enforce_permissions` is on).
+
+- **Linked** (both daemons Connected): enable on both PCs. The cursor goes over in both directions
+  at the edges. While your cursor is on the other PC, that PC's own keyboard and touchpad also move
+  it; it is one cursor.
+- **Not linked** (the other PC runs no ugreen-link): set `MouseCrossingUnlinked=1` on this PC only.
+  Coming back: the return hotkey, or, with `PeerScreen` set, pushing back over the other PC's edge.
+
+## 4. Getting back
+
+In this order:
+1. **Right Shift + Right Alt** (`ReturnHotkey`; the app's Left Shift + Left Alt only with
+   `AppReturnHotkey=1`, because Left Shift is the switch's KM hotkey).
+2. Move the cursor back over the edge (linked; or unlinked with `PeerScreen`).
+3. The compositor's escape (section 1.4). Crossing is then off until `ugreen-link mouse enable`.
+4. From the other PC's own keyboard: `ssh <this-pc> pkill -TERM -f 'ugreen-link daemon'`. Whenever
+   the daemon ends, the compositor gives the input back.
+5. A key or button stuck on the other PC: press it again there, or restart this PC's daemon (it
+   sends all keys and buttons up when it opens the bridge).
+
+## 5. Settings (`[ugreen-link]` in the config, `ugreen-link config set KEY VALUE`)
+
+| Key | Default | Meaning |
+|---|---|---|
+| `MouseCrossing` | 0 | crossing on (`mouse enable`) |
+| `MouseCrossingUnlinked` | 0 | also cross into a PC without ugreen-link |
+| `ReturnHotkey` | RSHIFT+RALT | return chord; `none` for none |
+| `AppReturnHotkey` | 0 | also accept LSHIFT+LALT |
+| `EdgeResistance` | 40 | pixels to push past the edge before crossing |
+| `PointerScale` | 1.0 | multiplier on forwarded motion |
+| `ScrollStep` | 15 | touchpad scroll pixels per wheel click |
+| `IdleReleaseS` | 0 | return after this many idle seconds (0 = never) |
+| `PeerScreen` | off | unlinked: the other PC's screen, e.g. `1920x1080` (edge return) |
+| `PeerPointerGain` | 1.0 | unlinked: the other PC's pixels per forwarded pixel (1.0 with a flat profile) |
+
+## 6. Troubleshooting
+
+| `ugreen-link mouse` says | Meaning | Do |
+|---|---|---|
+| `off (reason: unavailable)` | no InputCapture portal on this desktop | see the support table |
+| `off (reason: denied)` | the permission was refused | `ugreen-link mouse enable` again |
+| `off (reason: escaped)` | the compositor's escape was used | `ugreen-link mouse enable` |
+| `off (reason: no_barrier)` | no screen edge on the configured side | check `arrangement` |
+| `off (reason: capture_stuck)` | input kept arriving after a release | reopens by itself after 5 s; send the log |
+| `idle` | no device, or not linked and `MouseCrossingUnlinked=0` | check `ugreen-link status` |
+| `starting` for more than 30 s | the portal does not answer | `ugreen-link mouse disable`, send the log |
+| last return `cross_failed` | the 0x50 could not be sent (link trouble) | check `ugreen-link status` |

@@ -148,3 +148,19 @@ daemons running and `link: Connected` on both.
 
 Record for each: what happened, `ugreen-link mouse` on both PCs, and the daemon log lines with
 `mouse:` and `0x50`.
+
+## 6. M5: unlinked edge return and several screens
+
+Unlinked edge return (CachyOS **without** its daemon; NixOS with the KM):
+1. `ugreen-link config set MouseCrossingUnlinked 1` and `ugreen-link config set PeerScreen 1920x1080`
+   (CachyOS's logical screen size; `hyprctl monitors` shows it) on NixOS. The flat profile on
+   CachyOS (section 0b) makes the tracking exact.
+2. Cross from NixOS. Expected: the CachyOS cursor jumps to CachyOS's **left** edge first, then
+   follows your mouse.
+3. Move around on CachyOS, then push left past its left edge by about 40 px: the cursor comes back
+   to NixOS (`last return: edge_return`). Record whether it came back at the right moment (too
+   early or too late means the tracking drifted: try `PeerPointerGain`).
+
+Several screens (only if you have an external monitor on the PC you cross from): attach it on the
+exit side, cross, come back with the hotkey and from the peer; the cursor must always reappear on a
+screen, never in empty space.

@@ -706,3 +706,19 @@ gone while linked. Unlinked, it stays (`MouseCrossingUnlinked` on one PC only).
 
 Status: `ugreen-link mouse --json` counters `peer_crosses`; `status --json` session counters
 `cross_out`, `cross_in`; the watch stream has a `mouse` event (`{"event":"mouse","cross_in":{x,y}}`).
+
+## 17. M5: unlinked edge return, several screens, setup guide
+
+- **Unlinked edge return** (5.1, now built): with `PeerScreen=WxH` and unlinked crossing, the
+  daemon first moves the peer cursor onto its entry edge with the peer's width (or height) plus
+  254 px of motion in 127 steps (the peer clamps it at its edge whatever its acceleration), then
+  tracks the cursor along the crossing axis (`PointerScale` × `PeerPointerGain` peer pixels per
+  forwarded pixel, clamped to the peer screen). Pushing it back past the entry edge by
+  `EdgeResistance` returns (`edge_return`). Exact only with a flat profile for the bridge mouse on
+  the peer; errors are corrected at both edges by the clamping. Linked crossing does not track
+  (the peer's own barrier is exact).
+- **Several screens:** barriers go on every screen that has the exit edge; release and entry
+  points are moved along the edge into the nearest such screen, so the cursor never lands in a gap
+  beside a smaller screen.
+- **Setup guide:** `docs/setup-mouse.md` (app id, flat profile per desktop and device, escape key,
+  arrangement, settings, troubleshooting).

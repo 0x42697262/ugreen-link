@@ -432,6 +432,10 @@ PointerScale=1.0
 ScrollStep=15
 # return after this many seconds without input while on the other PC (0 = never)
 IdleReleaseS=0
+# unlinked edge return: the other PC's screen, e.g. 1920x1080 (off = no tracking)
+PeerScreen=
+# unlinked edge return: the other PC's pixels per forwarded pixel (1.0 with a flat profile)
+PeerPointerGain=1.0
 # error | warn | info | debug
 LogLevel=info
 ```
