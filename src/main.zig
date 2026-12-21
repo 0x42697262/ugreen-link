@@ -251,7 +251,7 @@ fn runDaemon(comptime P: type, provider: *P, g: cli.Global, args: []const []cons
     };
     var tracer: daemon_mod.Tracer = undefined;
     if (opts.trace_path) |tp| {
-        const f = std.fs.cwd().createFile(tp, .{ .truncate = true }) catch |e| {
+        const f = daemon_mod.openTraceFile(tp) catch |e| {
             try err.print("daemon: cannot create the trace file {s} ({s})\n", .{ tp, @errorName(e) });
             d.shutdown();
             return @intFromEnum(ExitCode.failed);

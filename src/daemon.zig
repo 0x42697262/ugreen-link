@@ -2158,3 +2158,38 @@ test "mouse: capturing is enabled only once the device runs (not during its star
     try testing.expectEqual(session.Phase.running, r.d[0].sess.phase);
     try testing.expectEqual(capture.State.armed, m.state);
 }
+
+/// The trace file holds every HID report, so it can hold keystrokes while crossing: create it
+/// 0600, make an existing one 0600, and never follow a symlink (it may sit in /tmp).
+pub fn openTraceFile(path: []const u8) !std.fs.File {
+    const fd = try posix.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .NOFOLLOW = true, .CLOEXEC = true }, 0o600);
+    errdefer posix.close(fd);
+    try posix.fchmod(fd, 0o600);
+    return .{ .handle = fd };
+}
+
+test "trace file: 0600 when created and when it existed, a symlink is refused" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmp.dir.realpath(".", &pb);
+    var b1: [std.fs.max_path_bytes]u8 = undefined;
+    const p = try std.fmt.bufPrint(&b1, "{s}/t.trace", .{root});
+    const old = umaskSet(0o022);
+    defer _ = umaskSet(old);
+    var f = try openTraceFile(p);
+    f.close();
+    try testing.expectEqual(@as(u32, 0o600), @as(u32, @intCast((try std.fs.cwd().statFile(p)).mode & 0o777)));
+    try std.posix.fchmodat(posix.AT.FDCWD, p, 0o644, 0);
+    f = try openTraceFile(p);
+    f.close();
+    try testing.expectEqual(@as(u32, 0o600), @as(u32, @intCast((try std.fs.cwd().statFile(p)).mode & 0o777)));
+    var b2: [std.fs.max_path_bytes]u8 = undefined;
+    const l = try std.fmt.bufPrint(&b2, "{s}/link.trace", .{root});
+    try std.posix.symlink(p, l);
+    try testing.expectError(error.SymLinkLoop, openTraceFile(l));
+}
+
+fn umaskSet(m: u32) u32 {
+    return @intCast(linux.syscall1(.umask, m));
+}
