@@ -55,3 +55,13 @@ out switch_km_key:PAGE_UP   00 00 4b 00 00 00 00 00 00 00 00
 out switch_km_key:DELETE    00 00 4c 00 00 00 00 00 00 00 00
 out switch_km_key:END       00 00 4d 00 00 00 00 00 00 00 00
 out switch_km_key:PAGE_DOWN 00 00 4e 00 00 00 00 00 00 00 00
+
+# The macOS settings menu ("KM Function Keys:", mKmKeyGroup @app:0x1000081c0) offers exactly these
+# six keys; value = GlSetKmKey index (protocol.md section 6). Only these are allowed by default.
+#   ui <KEY> <index>
+ui L_CTRL  00
+ui L_SHIFT 01
+ui L_ALT   02
+ui R_CTRL  04
+ui R_SHIFT 05
+ui R_ALT   06

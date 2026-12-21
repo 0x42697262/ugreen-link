@@ -607,7 +607,7 @@ test "KmKey payload for every allowed key" {
         try testing.expectEqual(k, KmKey.fromPayload(&k.payload()).?);
     }
     try testing.expectEqual(KmKey.L_SHIFT, KmKey.default);
-    try testing.expectEqual(@as(usize, 6), KmKey.ui_choices.len);
+    try testing.expectEqualSlices(KmKey, &.{ .L_CTRL, .L_SHIFT, .L_ALT, .R_CTRL, .R_SHIFT, .R_ALT }, &KmKey.ui_choices);
 }
 
 test "KmKey name parsing" {

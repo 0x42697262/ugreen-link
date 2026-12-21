@@ -66,7 +66,7 @@ fn commandFromName(name: []const u8) !?protocol.Command {
     return error.BadFixture;
 }
 
-const Counts = struct { km_ui: usize = 0, km_extended: usize = 0, off: usize = 0, cdb: usize = 0, cbw: usize = 0, csw: usize = 0, out: usize = 0, in: usize = 0 };
+const Counts = struct { ui: usize = 0, km_ui: usize = 0, km_extended: usize = 0, off: usize = 0, cdb: usize = 0, cbw: usize = 0, csw: usize = 0, out: usize = 0, in: usize = 0 };
 
 fn checkVectors(text: []const u8) !Counts {
     const alloc = testing.allocator;
@@ -75,6 +75,16 @@ fn checkVectors(text: []const u8) !Counts {
     var n = Counts{};
 
     for (vectors) |v| {
+        if (std.mem.eql(u8, v.kind, "ui")) {
+            // protocol.md section 6: the macOS menu keys, pinned against KmKey.ui_choices.
+            const k = protocol.KmKey.parse(v.name) orelse return error.BadFixture;
+            try testing.expectEqual(v.bytes[0], k.index());
+            try testing.expect(k.isUiChoice());
+            try testing.expectEqual(@as(usize, 1), v.bytes.len);
+            try testing.expectEqual(protocol.KmKey.ui_choices[n.ui], k);
+            n.ui += 1;
+            continue;
+        }
         if (std.mem.eql(u8, v.kind, "off")) {
             // App command that is disabled until a phase needs it: valid checksum, but refused.
             try testing.expectEqual(@as(u8, 0), protocol.byteSum(v.bytes));
@@ -169,6 +179,7 @@ test "golden vectors from protocol.md" {
     try testing.expectEqual(@as(usize, 2 + 27), n.out);
     try testing.expectEqual(@as(usize, 6), n.km_ui);
     try testing.expectEqual(@as(usize, 21), n.km_extended);
+    try testing.expectEqual(protocol.KmKey.ui_choices.len, n.ui);
 }
 
 test "capture covers every F2 command type the app sent" {
