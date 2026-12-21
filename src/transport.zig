@@ -277,20 +277,21 @@ pub const Device = struct {
             n += rc;
         }
         const eps = try device.parseStorageEndpoints(blob[0..n], device.vendor_id, device.product_id, loc.configuration, device.storage_interface);
-        return attach(p, loc, eps);
+        return attach(&p, loc, eps);
     }
 
     /// Take interface 0 on an open port: detach its kernel driver, claim it. On failure the
     /// driver is re-attached and the port closed.
-    pub fn attach(p: usbfs.Port, loc: device.Location, eps: device.StorageEndpoints) OpenError!Device {
+    /// Takes ownership of `p` (success or failure): the caller's copy no longer closes the fd.
+    pub fn attach(p: *usbfs.Port, loc: device.Location, eps: device.StorageEndpoints) OpenError!Device {
         var dev = Device{
-            .transport = .{ .bus = p, .ep_in = eps.bulk_in, .ep_out = eps.bulk_out },
+            .transport = .{ .bus = p.take(), .ep_in = eps.bulk_in, .ep_out = eps.bulk_out },
             .location = loc,
             .endpoints = eps,
         };
         const pt = dev.port();
         errdefer pt.close();
-        errdefer active_port = null;
+        errdefer usbfs.crash_port = null;
         // Any failure after this point re-attaches the kernel driver (EBUSY if still bound).
         errdefer reattach(pt) catch {};
 
@@ -298,13 +299,13 @@ pub const Device = struct {
         if (try pt.getDriver(&gd)) |name| {
             if (std.mem.eql(u8, name, "usbfs")) return error.InterfaceBusy;
             // From here on a panic re-attaches the driver (see panicReattach).
-            active_port = pt.*;
+            usbfs.crash_port = pt.*;
             if (try pt.disconnectDriver()) {
                 @memcpy(dev.detached_driver_buf[0..name.len], name);
                 dev.detached_driver_len = name.len;
             }
         }
-        active_port = pt.*;
+        usbfs.crash_port = pt.*;
 
         pt.claim() catch |e| return switch (e) {
             error.Busy => error.InterfaceBusy,
@@ -321,21 +322,17 @@ pub const Device = struct {
     pub fn close(self: *Device) usbfs.Error!void {
         const pt = self.port();
         defer pt.close();
-        defer active_port = null;
+        defer usbfs.crash_port = null;
         pt.release() catch {};
         try reattach(pt);
     }
 };
 
-/// Port of the device whose interface 0 is detached right now (one device per process).
-/// Read only by `panicReattach`.
-var active_port: ?usbfs.Port = null;
-
 /// Best-effort re-attach of usb-storage from a panic handler: release interface 0 and CONNECT,
 /// reopening the node if the fd is no longer usable. Never fails, never panics.
 pub fn panicReattach() void {
-    var p = active_port orelse return;
-    active_port = null;
+    var p = usbfs.crash_port orelse return;
+    usbfs.crash_port = null;
     p.release() catch {};
     p.connectDriver() catch |e| switch (e) {
         error.Busy, error.DeviceLost => {},
@@ -629,6 +626,11 @@ fn fakeDevicePort(f: *usbfs.FakeSys, s: *usbfs.Sys) usbfs.Port {
     return usbfs.Port.init(7, "/dev/bus/usb/004/041", s);
 }
 
+fn attachTestDevice(f: *usbfs.FakeSys, s: *usbfs.Sys) OpenError!Device {
+    var p = fakeDevicePort(f, s);
+    return Device.attach(&p, test_loc, test_eps);
+}
+
 fn expectKinds(f: *const usbfs.FakeSys, want: []const Kind) !void {
     var buf: [64]Kind = undefined;
     try testing.expectEqualSlices(Kind, want, f.kinds(&buf));
@@ -642,7 +644,7 @@ fn expectKinds(f: *const usbfs.FakeSys, want: []const Kind) !void {
 test "Device: detach usb-storage, claim, then release and re-attach" {
     var f = usbfs.FakeSys{};
     var s: usbfs.Sys = undefined;
-    var dev = try Device.attach(fakeDevicePort(&f, &s), test_loc, test_eps);
+    var dev = try attachTestDevice(&f, &s);
     try testing.expectEqualStrings("usb-storage", dev.detachedDriver().?);
     try expectKinds(&f, &.{ .getdriver, .disconnect, .claim });
     try dev.close();
@@ -653,7 +655,7 @@ test "Device: detach usb-storage, claim, then release and re-attach" {
 test "Device: claim failure after detach re-attaches the driver" {
     var f = usbfs.FakeSys{ .claim_err = .BUSY };
     var s: usbfs.Sys = undefined;
-    try testing.expectError(error.InterfaceBusy, Device.attach(fakeDevicePort(&f, &s), test_loc, test_eps));
+    try testing.expectError(error.InterfaceBusy, attachTestDevice(&f, &s));
     try expectKinds(&f, &.{ .getdriver, .disconnect, .claim, .connect, .close });
     try testing.expectEqualStrings("usb-storage", f.driver.?);
 }
@@ -661,14 +663,14 @@ test "Device: claim failure after detach re-attaches the driver" {
 test "Device: other claim errors after detach also re-attach" {
     var f = usbfs.FakeSys{ .claim_err = .NODEV };
     var s: usbfs.Sys = undefined;
-    try testing.expectError(error.DeviceLost, Device.attach(fakeDevicePort(&f, &s), test_loc, test_eps));
+    try testing.expectError(error.DeviceLost, attachTestDevice(&f, &s));
     try expectKinds(&f, &.{ .getdriver, .disconnect, .claim, .connect, .close });
 }
 
 test "Device: interface held through usbfs by another process -> busy, no detach" {
     var f = usbfs.FakeSys{ .driver = "usbfs" };
     var s: usbfs.Sys = undefined;
-    try testing.expectError(error.InterfaceBusy, Device.attach(fakeDevicePort(&f, &s), test_loc, test_eps));
+    try testing.expectError(error.InterfaceBusy, attachTestDevice(&f, &s));
     try testing.expectEqual(@as(usize, 0), f.count(.disconnect));
     try testing.expectEqual(@as(usize, 0), f.count(.claim));
     try testing.expectEqualStrings("usbfs", f.driver.?);
@@ -677,7 +679,7 @@ test "Device: interface held through usbfs by another process -> busy, no detach
 test "Device: close re-attaches even when this process detached nothing (claim race)" {
     var f = usbfs.FakeSys{ .driver = null };
     var s: usbfs.Sys = undefined;
-    var dev = try Device.attach(fakeDevicePort(&f, &s), test_loc, test_eps);
+    var dev = try attachTestDevice(&f, &s);
     try testing.expectEqual(@as(?[]const u8, null), dev.detachedDriver());
     try dev.close();
     try expectKinds(&f, &.{ .getdriver, .claim, .release, .connect, .close });
@@ -687,15 +689,15 @@ test "Device: close re-attaches even when this process detached nothing (claim r
 test "Device: EBUSY and a lost device on re-attach count as success" {
     var f = usbfs.FakeSys{};
     var s: usbfs.Sys = undefined;
-    var dev = try Device.attach(fakeDevicePort(&f, &s), test_loc, test_eps);
+    var dev = try attachTestDevice(&f, &s);
     f.connect_err = .BUSY;
     try dev.close();
     var g = usbfs.FakeSys{};
-    var dev2 = try Device.attach(fakeDevicePort(&g, &s), test_loc, test_eps);
+    var dev2 = try attachTestDevice(&g, &s);
     g.connect_err = .NODEV;
     try dev2.close();
     var h = usbfs.FakeSys{};
-    var dev3 = try Device.attach(fakeDevicePort(&h, &s), test_loc, test_eps);
+    var dev3 = try attachTestDevice(&h, &s);
     h.connect_err = .PERM;
     try testing.expectError(error.PermissionDenied, dev3.close());
     try testing.expectEqual(@as(usize, 1), h.count(.close));
@@ -704,7 +706,7 @@ test "Device: EBUSY and a lost device on re-attach count as success" {
 test "Device: a poisoned port is reopened to re-attach the driver" {
     var f = usbfs.FakeSys{ .replies = &.{.{ .when = .never }}, .reap_block_err = .NODEV, .open_result = 9 };
     var s: usbfs.Sys = undefined;
-    var dev = try Device.attach(fakeDevicePort(&f, &s), test_loc, test_eps);
+    var dev = try attachTestDevice(&f, &s);
     try testing.expectError(error.Poisoned, dev.transport.bus.bulk(0x81, @constCast(&[_]u8{0} ** 13), 2));
     f.reap_block_err = .SUCCESS;
     try dev.close();
@@ -733,10 +735,10 @@ test "only transport.zig drives the bus (bulk, clear halt, reset, raw ioctls)" {
 }
 
 test "panicReattach: release + CONNECT on interface 0 while a device is attached, then nothing" {
-    active_port = null; // independent of earlier tests
+    usbfs.crash_port = null; // independent of earlier tests
     var f = usbfs.FakeSys{};
     var s: usbfs.Sys = undefined;
-    var dev = try Device.attach(fakeDevicePort(&f, &s), test_loc, test_eps);
+    var dev = try attachTestDevice(&f, &s);
     _ = &dev;
     panicReattach();
     try expectKinds(&f, &.{ .getdriver, .disconnect, .claim, .release, .connect });
@@ -746,10 +748,10 @@ test "panicReattach: release + CONNECT on interface 0 while a device is attached
 }
 
 test "panicReattach: reopens the node when the fd is gone" {
-    active_port = null; // independent of earlier tests
+    usbfs.crash_port = null; // independent of earlier tests
     var f = usbfs.FakeSys{ .open_result = 11 };
     var s: usbfs.Sys = undefined;
-    var dev = try Device.attach(fakeDevicePort(&f, &s), test_loc, test_eps);
+    var dev = try attachTestDevice(&f, &s);
     dev.transport.bus.close(); // fd closed behind the global's back
     panicReattach();
     var buf: [64]Kind = undefined;
@@ -759,10 +761,10 @@ test "panicReattach: reopens the node when the fd is gone" {
 }
 
 test "panicReattach: no-op after a clean close" {
-    active_port = null; // independent of earlier tests
+    usbfs.crash_port = null; // independent of earlier tests
     var f = usbfs.FakeSys{};
     var s: usbfs.Sys = undefined;
-    var dev = try Device.attach(fakeDevicePort(&f, &s), test_loc, test_eps);
+    var dev = try attachTestDevice(&f, &s);
     try dev.close();
     const n = f.n;
     panicReattach();
@@ -774,7 +776,8 @@ pub fn attachFake(f: *usbfs.FakeSys, s: *usbfs.Sys) OpenError!Device {
     var loc = test_loc;
     @memcpy(loc.name_buf[0..3], "4-2");
     loc.name_len = 3;
-    return Device.attach(fakeDevicePort(f, s), loc, test_eps);
+    var p = fakeDevicePort(f, s);
+    return Device.attach(&p, loc, test_eps);
 }
 
 /// Test support: a Device on any `usbfs.Sys` (e.g. a wrapper around `FakeSys`).
@@ -782,7 +785,8 @@ pub fn attachWithSys(s: *const usbfs.Sys) OpenError!Device {
     var loc = test_loc;
     @memcpy(loc.name_buf[0..3], "4-2");
     loc.name_len = 3;
-    return Device.attach(usbfs.Port.init(7, "/dev/bus/usb/004/041", s), loc, test_eps);
+    var p = usbfs.Port.init(7, "/dev/bus/usb/004/041", s);
+    return Device.attach(&p, loc, test_eps);
 }
 
 test "invalid CSWs trigger Reset Recovery: short, bad signature, status 3" {
@@ -862,4 +866,41 @@ test "data-in transfer is cut to dCBWDataTransferLength even with a bigger buffe
     const c = try t.execute(.get_state, .{ .in = &big });
     try testing.expectEqual(@as(usize, 1), t.bus.in_lens[0]);
     try testing.expectEqual(@as(usize, 1), c.actual_in);
+}
+
+test "attach takes ownership: the caller's Port never closes the fd a second time" {
+    var s: usbfs.Sys = undefined;
+    // Failure: attach closes the fd; open()'s errdefer on its own copy must not close it again.
+    var f = usbfs.FakeSys{ .claim_err = .BUSY };
+    var p = fakeDevicePort(&f, &s);
+    try testing.expectError(error.InterfaceBusy, Device.attach(&p, test_loc, test_eps));
+    p.close();
+    try testing.expectEqual(@as(usize, 1), f.count(.close));
+    // Success: only the Device closes it.
+    var g = usbfs.FakeSys{};
+    var s2: usbfs.Sys = undefined;
+    var q = fakeDevicePort(&g, &s2);
+    var dev = try Device.attach(&q, test_loc, test_eps);
+    q.close();
+    try testing.expectEqual(@as(usize, 0), g.count(.close));
+    try dev.close();
+    try testing.expectEqual(@as(usize, 1), g.count(.close));
+}
+
+test "panicReattach never uses the old fd number after the port was closed (poisoned)" {
+    usbfs.crash_port = null;
+    var f = usbfs.FakeSys{ .open_result = 11 };
+    var s: usbfs.Sys = undefined;
+    var dev = try attachTestDevice(&f, &s);
+    dev.transport.bus.close(); // what poisoning does
+    const before = f.n;
+    panicReattach();
+    for (f.events[before..f.n]) |e| if (e.fd == 7) {
+        std.debug.print("event {s} on the closed fd 7\n", .{@tagName(e.kind)});
+        return error.TestUnexpectedResult;
+    };
+    var buf: [64]Kind = undefined;
+    const k = f.kinds(&buf);
+    try testing.expectEqualSlices(Kind, &.{ .open, .connect, .close }, k[before..]);
+    try testing.expectEqual(@as(posix.fd_t, 11), f.events[before + 1].fd);
 }

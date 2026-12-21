@@ -160,6 +160,11 @@ const IoctlResult = union(enum) { ok: usize, err: linux.E };
 // Port: one open usbfs node
 // ---------------------------------------------------------------------------------------------
 
+/// The port whose interface 0 is detached right now (one device per process), for crash-time
+/// re-attach (`transport.panicReattach`). `Port.close` marks it closed, so the stale fd number
+/// is never used; the node is reopened instead.
+pub var crash_port: ?Port = null;
+
 pub const BulkResult = struct {
     /// Bytes actually transferred (valid even when the endpoint stalled).
     actual: usize,
@@ -265,11 +270,23 @@ pub const Port = struct {
         _ = try self.ioctl(CONTROL, @intFromPtr(&ct));
     }
 
-    /// Close the fd (idempotent; a poisoned port is already closed).
+    /// Close the fd (idempotent; a poisoned port is already closed). If this is the port in
+    /// `crash_port`, mark that copy closed too, so a crash handler never uses the stale fd number.
     pub fn close(self: *Port) void {
         if (self.poisoned) return;
+        if (crash_port) |*c| {
+            if (c.fd == self.fd and c.sys == self.sys) c.poisoned = true;
+        }
         self.sys.close(self.sys.ctx, self.fd);
         self.poisoned = true;
+    }
+
+    /// Move ownership of the fd out of this value: the returned copy owns it, and closing this
+    /// one afterwards is a no-op (prevents a double close of a reused fd number).
+    pub fn take(self: *Port) Port {
+        const owned = self.*;
+        self.poisoned = true;
+        return owned;
     }
 
     /// Close the fd so the kernel kills every URB of this file synchronously.
@@ -451,7 +468,11 @@ pub const FakeSys = struct {
 
     fn fakeIoctl(ctx: ?*anyopaque, fd: posix.fd_t, req: u32, arg: usize) usize {
         const self: *FakeSys = @ptrCast(@alignCast(ctx.?));
-        if (self.closed) return errno(.BADF);
+        if (self.closed) {
+            // Recorded, so tests can assert that no ioctl ever hits a closed fd.
+            self.record(.{ .kind = .other, .fd = fd });
+            return errno(.BADF);
+        }
         switch (req) {
             CLAIMINTERFACE, RELEASEINTERFACE => {
                 const n: *const c_uint = @ptrFromInt(arg);
