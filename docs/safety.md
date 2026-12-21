@@ -219,8 +219,10 @@ Still refused:
 - any piggyback other than the DpConnect report.
 
 Only an explicit user command sends these. `ugreen-link debug hid mouse|key` sends type-2
-commands, 10 ms apart, like `HidCmdProc` (usleep(10000) @0x17df4) and `ReceiveCtrlAltDel`
-(@0x17c20). They are never piggybacked: the app can piggyback a mouse/key report on the next
+commands, 10 ms apart. That is never faster than the app: `HidCmdProc` drains its queue with
+`RunHidCmd` @0x17e20 and usleep(1000) @0x17dfe, and `IssueHidCmd` waits up to 10 ms for a
+piggyback (@0x8eb0), so the app sends about 1..11 ms apart (its usleep(10000) @0x17df4 runs only
+after a release-all, @0x17dba; `ReceiveCtrlAltDel` sleeps 10 ms, @0x17c20). They are never piggybacked: the app can piggyback a mouse/key report on the next
 GetState (IssueHidCmd offers it for 10 ms, @0x8eb0, then sends it as type 2, @0x8ebd..0x8f01);
 ugreen-link piggybacks only the DpConnect report, which is narrower.
 - When a daemon runs, the request goes through its socket (`hid` command). The session sends the
@@ -232,6 +234,14 @@ ugreen-link piggybacks only the DpConnect report, which is narrower.
   The phase-1 `debug` commands (probe, state, flush, switch, kmkey) do not run this check.
 - Moves larger than 127 are split into steps. A held button is released with a final
   `01 00 00…`. A key is pressed, then released with `02 00 00…`.
+
+**When the app sends them (I1, for phase 3).** `HidCmdProc` drains the HID queue only while
+`GetMousePosition() == 3`, the cursor being on the other PC (@0x17e16..0x17e20); otherwise it
+flushes the queue unsent (@0x17e27..0x17e40). Position 3 is set by `GlCursorJumpToOtherPC`
+@0x16d47..0x16d6d (with `SetMasterMode(0)`). The one exception is `ReceiveCtrlAltDel` (@0x17c0c),
+which sends its keyboard sequence when the 0x52 packet arrives. `debug hid` sends in any role,
+link or cursor state: the shapes are the app's exactly, the timing is wider, which is acceptable
+for a command typed on purpose. Phase-3 mouse crossing must mirror the `MousePosition == 3` gate.
 
 ### A press is always followed by its release
 

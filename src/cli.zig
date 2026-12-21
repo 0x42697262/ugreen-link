@@ -204,6 +204,14 @@ pub fn printStatus(out: *std.Io.Writer, s: std.json.Value) !void {
         });
     };
     try out.writeAll("\n");
+    if (boolean(s, &.{ "session", "hid_held", "key" }) or boolean(s, &.{ "session", "hid_held", "button" })) {
+        try out.print("HID held    : {s}{s} may still be held down on the other PC; release with:{s}{s}\n", .{
+            if (boolean(s, &.{ "session", "hid_held", "key" })) "a key" else "",
+            if (boolean(s, &.{ "session", "hid_held", "button" })) (if (boolean(s, &.{ "session", "hid_held", "key" })) " and a mouse button" else "a mouse button") else "",
+            if (boolean(s, &.{ "session", "hid_held", "key" })) " ugreen-link debug hid key 0" else "",
+            if (boolean(s, &.{ "session", "hid_held", "button" })) " ugreen-link debug hid mouse 0 0" else "",
+        });
+    }
     try out.print("counters    : GetState {d}, SendCmd {d}, grants {d}, timeouts {d}, packets out {d} / in {d}, dropped {d}, errors {d}, device opens {d}\n", .{
         int(s, &.{ "counters", "get_state" }) orelse 0,   int(s, &.{ "counters", "send_cmds" }) orelse 0,
         int(s, &.{ "counters", "grants" }) orelse 0,      int(s, &.{ "counters", "timeouts" }) orelse 0,
@@ -579,4 +587,22 @@ test "--json: errors on stdout too, and config get as JSON" {
     var o3 = std.Io.Writer.fixed(&ob);
     try testing.expectEqual(Exit.ok, try run(testing.allocator, g, "config", &.{}, &o3, &e));
     try testing.expect(std.mem.indexOf(u8, o3.buffered(), "\"LogLevel\":{\"value\":\"info\",\"name\":\"info\"}") != null);
+}
+
+test "I2: status shows keys or buttons still held on the other PC" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const held = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(),
+        \\{"device":{"present":true},"session":{"phase":"running","hid_held":{"key":true,"button":true}}}
+    , .{});
+    var buf: [4096]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try printStatus(&w, held);
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "HID held    : a key and a mouse button may still be held down on the other PC; release with: ugreen-link debug hid key 0 ugreen-link debug hid mouse 0 0\n") != null);
+    const clear = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(),
+        \\{"device":{"present":true},"session":{"phase":"running","hid_held":{"key":false,"button":false}}}
+    , .{});
+    var w2 = std.Io.Writer.fixed(&buf);
+    try printStatus(&w2, clear);
+    try testing.expect(std.mem.indexOf(u8, w2.buffered(), "HID held") == null);
 }

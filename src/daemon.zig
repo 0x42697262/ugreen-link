@@ -1042,6 +1042,14 @@ pub fn Daemon(comptime Provider: type) type {
             try s.write(ss.arrangement);
             try s.objectField("clipboard");
             try s.write(ss.clipboard);
+            // Keys / buttons this PC may still hold down on the other PC (a release given up).
+            try s.objectField("hid_held");
+            try s.beginObject();
+            try s.objectField("key");
+            try s.write(ss.hid_held.key);
+            try s.objectField("button");
+            try s.write(ss.hid_held.button);
+            try s.endObject();
             try s.endObject();
             try s.objectField("counters");
             try s.beginObject();
@@ -1767,4 +1775,17 @@ test "hid G5: the daemon never finishes a stop with releases queued, even if the
     r.runUntil(r.bridge.now + 100);
     try testing.expect(r.d[0].done);
     try testing.expectEqualSlices(u8, &.{ 1, 0, 0, 0, 0, 0, 0, 0 }, &s.hid_reports[s.n_hid - 1]);
+}
+
+test "I2: status --json reports what may still be held on the other PC" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    r.running[1] = false;
+    r.runUntil(600);
+    var buf: [8192]u8 = undefined;
+    const a = try r.request(0, "{\"id\":1,\"cmd\":\"status\"}", 100, &buf);
+    try testing.expect(has(a, "\"hid_held\":{\"key\":false,\"button\":false}"));
+    r.d[0].sess.hid_held = .{ .key = true };
+    const b = try r.request(0, "{\"id\":2,\"cmd\":\"status\"}", 100, &buf);
+    try testing.expect(has(b, "\"hid_held\":{\"key\":true,\"button\":false}"));
 }
