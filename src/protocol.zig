@@ -478,7 +478,7 @@ pub const AllowError = error{
     PayloadNotAllowed,
     /// A KM hotkey outside the 6 UI keys without the extended opt-in (`Policy`).
     KmKeyNotEnabled,
-    /// Type-0 payload that is not a phase-2 link packet (see `packet.checkOutbound`).
+    /// Type-0 payload that is not one of the packets the app builds (see `packet.checkOutbound`).
     PacketNotAllowed,
 };
 
@@ -665,7 +665,7 @@ test "disabled command types are rejected even with app-valid arguments" {
     try testing.expectError(error.CommandNotEnabled, checkAllowed(&cdbWith(9, 0, 1), .out, 1, &.{0x10}));
 }
 
-test "type 0 carries only phase-2 link packets of 0x800 bytes" {
+test "type 0 carries only the app's packet shapes" {
     const c = cdbWith(0, 0, 0x800);
     try testing.expectEqualSlices(u8, &.{ 0xF2, 0x06, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00 }, c[0..8]);
     // The app's CDB with an all-zero packet: not a link packet.

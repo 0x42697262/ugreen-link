@@ -1,11 +1,13 @@
 //! Data Link packets between the two PCs (docs/protocol.md sections 7 and 8).
 //!
-//! Phase 2 builds exactly three packet types, all 0x800 bytes: 0xC1 DpConnect, 0xC2
-//! DpDisconnect, 0xC3 DpAlive. `checkOutbound` is the packet rule of the allowlist: the type-0
-//! transmit payload must be one of these, byte for byte in the shape the app's builders make
-//! (`SendDpConnect` @0x16ea2 + the fields `GlTransmitPacket` @0x1886d writes itself,
-//! `SendDpDisconnect` @0x17230, `SendDpAlive` @0x17b17). Everything inside a packet is
-//! little-endian.
+//! The packets we build, each in the exact shape of the app's builder: 0xC1 DpConnect, 0xC2
+//! DpDisconnect, 0xC3 DpAlive (phase 2), 0x53 ChgOrien and the 0x85 code-4 ack (3a), 0x50
+//! MouseCross (3b), and the clipboard text stream 0x41 + 0x88 (3b). `checkOutbound` is the packet
+//! rule of the allowlist (docs/safety.md): the type-0 transmit payload must be one of these, byte
+//! for byte (`SendDpConnect` @0x16ea2 + the fields `GlTransmitPacket` @0x1886d writes itself,
+//! `SendDpDisconnect` @0x17230, `SendDpAlive` @0x17b17, `SendDpChgOrien` @0x16f63, `ReceiveData`
+//! @0x1918a, `SendDpMouseCross` @0x17372, `SendDpClipboard` @0x17631). Everything inside a packet
+//! is little-endian.
 
 const std = @import("std");
 
@@ -231,9 +233,9 @@ pub fn parseDpConnect(buf: []const u8) ?ConnectInfo {
 
 pub const OutboundError = error{PacketNotAllowed};
 
-/// Allowlist rule for the type-0 transmit payload (phase 2): exactly one 0x800-byte packet of
-/// type 0xC1, 0xC2 or 0xC3 in the shape built above. Any other packet type, size, flag,
-/// header field or non-zero byte outside the evidenced fields is refused.
+/// Allowlist rule for the type-0 transmit payload: exactly one packet in a shape built above (0x800
+/// bytes, except clipboard data up to 0x80000). Any other packet type, size, flag, header field or
+/// non-zero byte outside the evidenced fields is refused.
 pub fn checkOutbound(data: []const u8) OutboundError!void {
     if (data.len < min_len) return error.PacketNotAllowed;
     const h = parseHeader(data).?;
@@ -500,6 +502,16 @@ test "MouseCross 0x50: SendDpMouseCross @0x17372 layout; the allowlist takes exa
     for (p[0x15..]) |b| try testing.expectEqual(@as(u8, 0), b);
     try checkOutbound(&p);
     try checkOutbound(&mouseCross(1, 0xFFC, 4095));
+    // The exact bound: 0x0FFF passes, 0x1000 does not (gate G02, G03).
+    var lim = mouseCross(1, 0, 0);
+    std.mem.writeInt(u16, lim[0x10..0x12], 0x0FFF, .little);
+    std.mem.writeInt(u16, lim[0x12..0x14], 0x0FFF, .little);
+    try checkOutbound(&lim);
+    std.mem.writeInt(u16, lim[0x10..0x12], 0x1000, .little);
+    try testing.expectError(error.PacketNotAllowed, checkOutbound(&lim));
+    std.mem.writeInt(u16, lim[0x10..0x12], 0x0FFF, .little);
+    std.mem.writeInt(u16, lim[0x12..0x14], 0x1000, .little);
+    try testing.expectError(error.PacketNotAllowed, checkOutbound(&lim));
     // Clamped to 0..4095 by the builder.
     try testing.expectEqual(@as(u16, 0xFFF), std.mem.readInt(u16, mouseCross(1, 9000, 0)[0x10..0x12], .little));
     const E = error.PacketNotAllowed;
