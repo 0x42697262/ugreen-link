@@ -346,12 +346,16 @@ const keep_inherited_ign = [_]u6{ linux.SIG.TRAP, linux.SIG.SYS, linux.SIG.ABRT 
 /// Install `faultHandler` for every signal in `fault_signals` (SA_SIGINFO | SA_RESETHAND, all
 /// other signals blocked while it runs), except TRAP/SYS/ABRT when they were inherited as
 /// SIG_IGN. Call once at startup, after Zig installed its own handlers.
-pub fn installFaultHandlers() void {
-    var act = linux.Sigaction{
+fn faultAction() linux.Sigaction {
+    return .{
         .handler = .{ .sigaction = faultHandler },
         .mask = linux.sigfillset(),
         .flags = linux.SA.SIGINFO | linux.SA.RESETHAND,
     };
+}
+
+pub fn installFaultHandlers() void {
+    var act = faultAction();
     for (fault_signals, 0..) |s, i| {
         _ = linux.sigaction(s, null, &previous_fault_actions[i]);
         if (isIgnored(previous_fault_actions[i]) and std.mem.indexOfScalar(u6, &keep_inherited_ign, s) != null) continue;
@@ -368,7 +372,7 @@ fn isIgnored(a: linux.Sigaction) bool {
 /// to the previous handler (Zig's dump, which aborts) or, with SA_RESETHAND having restored
 /// SIG_DFL, re-raise it so the default action (core dump / termination) happens.
 /// A signal the process ignored before (previous SIG_IGN) that was sent by kill/tkill/sigqueue
-/// (si_code <= 0) is ignored again: no re-attach, the command keeps running.
+/// (si_code <= 0) is ignored again: no re-attach, the command keeps running, handler re-armed.
 fn faultHandler(sig: i32, info: *const linux.siginfo_t, ctx: ?*anyopaque) callconv(.c) void {
     const idx = for (fault_signals, 0..) |s, i| {
         if (s == sig) break i;
@@ -376,7 +380,10 @@ fn faultHandler(sig: i32, info: *const linux.siginfo_t, ctx: ?*anyopaque) callco
     if (idx) |i| {
         const prev = previous_fault_actions[i];
         if (isIgnored(prev) and info.code <= 0) {
-            _ = linux.sigaction(@intCast(sig), &prev, null);
+            // Re-arm our handler (SA_RESETHAND removed it): `previous_fault_actions` stays IGN,
+            // so later kills are ignored again and a later real fault still re-attaches.
+            var act = faultAction();
+            _ = linux.sigaction(@intCast(sig), &act, null);
             return;
         }
     }
@@ -1082,4 +1089,46 @@ test "fault signals inherited as blocked are unblocked while detached: real faul
         try std.testing.expectEqualStrings("C", got);
     }
     try std.testing.expectEqualSlices(u6, &.{ linux.SIG.SEGV, linux.SIG.BUS, linux.SIG.ILL, linux.SIG.FPE, linux.SIG.TRAP, linux.SIG.SYS }, &unblocked_while_detached);
+}
+
+/// Child for the re-arm test: SIGSEGV inherited as SIG_IGN; two user-sent SEGVs (ignored), then a
+/// real fault, which must still re-attach.
+fn rearmChild(pipe_w: i32) noreturn {
+    _ = linux.prctl(@intFromEnum(linux.PR.SET_DUMPABLE), 0, 0, 0, 0);
+    _ = linux.syscall1(.alarm, 5);
+    var ign = linux.Sigaction{ .handler = .{ .handler = linux.SIG.IGN }, .mask = linux.sigemptyset(), .flags = 0 };
+    _ = linux.sigaction(linux.SIG.SEGV, &ign, null);
+    installFaultHandlers();
+    var ps = PipeSys{ .pipe_fd = pipe_w };
+    const s = ps.sys();
+    var dev = transport.attachWithSys(&s) catch linux.exit_group(10);
+    _ = &dev;
+    _ = blockSignals();
+    _ = linux.tkill(linux.gettid(), linux.SIG.SEGV);
+    _ = linux.kill(linux.getpid(), linux.SIG.SEGV);
+    _ = linux.write(pipe_w, "K", 1); // survived both kills
+    const p: *volatile u8 = @ptrFromInt(8);
+    p.* = 1;
+    _ = linux.write(pipe_w, "R", 1);
+    linux.exit_group(33);
+}
+
+test "after ignored kills our handler is re-armed: a later real fault still re-attaches" {
+    var fds: [2]i32 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), linux.pipe(&fds));
+    const pid = linux.fork();
+    if (pid == 0) {
+        _ = linux.close(fds[0]);
+        rearmChild(fds[1]);
+    }
+    _ = linux.close(fds[1]);
+    var status: u32 = 0;
+    _ = linux.waitpid(@intCast(pid), &status, 0);
+    var buf: [8]u8 = undefined;
+    const n = linux.read(fds[0], &buf, buf.len);
+    _ = linux.close(fds[0]);
+    const got = buf[0..@min(n, buf.len)];
+    errdefer std.debug.print("status=0x{x} pipe='{s}'\n", .{ status, got });
+    try std.testing.expect(linux.W.IFSIGNALED(status) and linux.W.TERMSIG(status) == linux.SIG.SEGV);
+    try std.testing.expectEqualStrings("KC", got);
 }
