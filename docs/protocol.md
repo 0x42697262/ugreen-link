@@ -460,8 +460,9 @@ Sent when the cursor leaves this PC at the configured edge (9.3). Retry wrapper,
 | 0x12 | u16 | Y | same |
 | 0x14 | u8 | Drag | 1 = a Finder file drag is in progress (forced 0 unless `s_cfg+0xE` and file transfer enabled) |
 
-OBSERVED @0x173c9..0x17406. Handler (own thread): optional boundary strip, ping-pong guard (sleeps 100–300
-ms if this PC crossed less than 300 ms ago), this PC becomes the cursor owner, stores the entry point,
+OBSERVED @0x173c9..0x17406. Handler (own thread): optional boundary strip, ping-pong guard (meant as 100–300 ms if this PC
+crossed less than 300 ms ago, but the sleeps are `usleep(300/200/100)`, i.e. **microseconds**
+@0x17587..0x175ab, so in practice there is none), this PC becomes the cursor owner, stores the entry point,
 then sends all-keys-up / all-buttons-up HID reports through its own bridge to the PC that just lost
 control. OBSERVED @0x174ef..0x1760a. There is no acknowledgement (0x51 is never sent). OBSERVED.
 
@@ -592,38 +593,51 @@ Keyboard (report ID 2, boot layout, one key slot): `[02, modifiers, usage, 0, 0,
 `[02, modifiers, 00, …]`. Modifier bits: 01 LCtrl, 02 LShift, 04 LAlt, 08 LGUI, 10 RCtrl, 20 RShift,
 40 RAlt, 80 RGUI. OBSERVED `SendKeyboardCommand` @0x10b57. macOS keycode → HID usage table
 `KeyCodeTable` @0x1b6e0 (108 × 8 bytes); it maps Right Ctrl to 0x10 and Right Option to 0x40, which are
-modifier bits, not usages (INFERRED bug; send 0xE4 / 0xE6). OBSERVED values.
+modifier bits, not usages (INFERRED bug: the peer sees Ctrl+M and Alt+F7). The bridge descriptor has 6 key
+slots with logical max 0x65, so E0..E7 in a slot are ignored by the receiving OS: send modifiers in the
+modifier byte only. OBSERVED values; descriptor OBSERVED.
 
 Other: `00 01 00 00 00 00 00 00` after DpConnect (report ID 0, purpose UNKNOWN).
 
 ### 9.2 Delivery
 
-Reports go into an 8-slot ring (`AddHidCmd` @0x17f2d); `HidCmdProc` @0x17d34 sends them only while the
+Reports go into an 8-slot ring with 7 usable slots; when it is full the newest report is dropped
+(`AddHidCmd` @0x17f2d). After each report the sender sleeps 1 ms; the poll loop skips its wait while
+reports are pending (@0x18501); `HidCmdProc` @0x17d34 sends them only while the
 cursor is on the other PC (`s_mousePos == 3`) and flushes the ring otherwise. `IssueHidCmd` @0x8e07
 offers each report to the next type 0/1/4 command for 10 ms (piggyback, 3.4), else sends it alone as
 type 2. OBSERVED. INFERRED: the firmware presents type-2 / piggybacked reports on the **other** PC's
-HID interface (that is how the peer's input reaches this PC's interface 1). UNKNOWN whether it requires
-a live session.
+HID interface (that is how the peer's input reaches this PC's interface 1). Hardware (phase 2 test d and the 20:43
+re-test): it needs no session, and it works from either role (H and S).
 
 ### 9.3 Crossing state machine (macOS reference)
 
 1. Both PCs start as cursor owner (`bIsMaster = 1`, data @0x260e8). A CGEventTap sees every event
    (`MyCGEventCallback` @0xf7ef). OBSERVED.
 2. Edge detection (`checkMouseState` @0xfd98), owner only, while linked: the cursor must sit on the exit
-   edge for 20 consecutive move events (edge resistance; skipped in pipe debug mode or while dragging),
-   ≥ 1 s after the last crossing. Exit edge by arrangement (`s_cfg[0]`): 0 Left → right edge, 1 Right →
+   edge for 20 consecutive move events (the crossing happens on the 21st; edge resistance; skipped in pipe debug mode or while dragging),
+   ≥ 1 s after the last crossing attempt and ≥ 0.3 s after becoming owner (@0xff17, @0xfe31). While
+   linked, `ReleaseALLKey` (117 local key-ups) runs on every edge event. Exit edge by arrangement (`s_cfg[0]`): 0 Left → right edge, 1 Right →
    left edge, 2 Top → bottom edge, 3 Down → top edge. OBSERVED @0xe6fb. INFERRED: the value says where
    *this* PC sits relative to the other.
 3. Cross: release local keys, send 0x50 with the entry point normalized to 0..4095 (crossing axis 3 or
    0xFFC), then hide and park the local cursor, `s_mousePos = 3`. OBSERVED @0x10500..0x105cd.
 4. While `s_mousePos == 3`, local input is swallowed and forwarded as HID reports (9.1). The peer's OS
-   sees a normal USB mouse and keyboard.
+   sees a normal USB mouse and keyboard. Mouse: CGEvent integer deltas (already accelerated), one
+   button value (button number ≥ 2 → 4), any button-up sends `01 00…`, vertical wheel only. Keyboard: one key
+   slot, key-up always sends usage 0. `SlaveMouseMoveCommand` @0xe626 is dead code (its only caller
+   `SendMousePosition` @0xc4f1 has no callers). OBSERVED.
 5. Return: the peer's own edge detection sends 0x50 back; this PC becomes owner, warps the cursor to the
    entry point, stops forwarding. Escapes: the hard-coded hotkey **Left Shift + Left Option** (hotkey
-   index 0, `GlSetHotKey` never called), peer 0xC2, 13 s alive timeout, device removal. OBSERVED.
+   index 0 of the table @0x10d0c: 0 LShift+LOption, 1 RShift+ROption, 2 both Shifts, 3 both Cmds, 4 both
+   Options; `GlSetHotKey` never called; the cursor goes to the center of the main display and no packet is
+   sent), peer 0xC2, 13 s alive timeout, transmit/receive failures, device removal, sleep, quit. Only the
+   hotkey and a received 0x50 send the release reports (`01 00…` if a button was held, `02 00…`); 0xC2,
+   timeouts and device loss send none. OBSERVED.
 6. ForceConnected (no peer app, role 'H', `s_cfg+0xC = 1`): at the edge `GlCursorJumpToOtherPC` @0x16d47
-   starts forwarding **without any packet**; only the hotkey returns. OBSERVED. This is a pure
-   "KVM over the bridge" mode and needs no software on the other PC (INFERRED; untested).
+   starts forwarding **without any packet**; only the hotkey, device removal, sleep or quit return. OBSERVED. This is a pure
+   "KVM over the bridge" mode and needs no software on the other PC (OBSERVED on hardware: injection works
+   without a daemon on the other PC, from either role).
 
 Boundary strip: a 5-pixel window at the exit edge (`GetBoundaryRect` @0xe824, `BoundaryWindowController`),
 shown only if `s_cfg+0x99` is set; the macOS app sets it to 0, so it is never shown. OBSERVED.
@@ -709,8 +723,8 @@ For phase 2 (session):
 5. INQUIRY bytes 0x2C, 0x30, 0x33..0x46 and the bytes the device does not send (0x37..0x47).
 
 For mouse crossing (phase 3b):
-6. Does the firmware forward type-2 / piggybacked HID reports to the other PC without a session, or only
-   from role 'H'? Is the report ID byte passed through or stripped?
-7. The exact HID report layout the other PC sees (wheel before X/Y; horizontal wheel?), and the rate limit.
+6. Answered: type-2 reports reach the other PC without a session, from either role.
+7. Answered by the interface-1 report descriptor: mouse = 5 button bits, wheel, X, Y (no horizontal wheel);
+   keyboard = modifiers + 6 key slots, logical max 0x65, no reserved byte. Open: the rate limit (round trip).
 8. GetState bit 3.
 9. Whether a Windows peer sends 0x52, 0x89, 0x51 or clipboard format 5, and with what payloads.
