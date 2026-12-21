@@ -178,7 +178,7 @@ Exit codes: 0 sent (and moved, when `--wait`), 6, 8 (with `--wait`: sent but no 
 
 ```
 ugreen-link hotkey                 # show
-ugreen-link hotkey set <KEY>       # KEY: L_CTRL | L_SHIFT | L_ALT | R_CTRL | R_SHIFT | R_ALT
+ugreen-link hotkey set <KEY> [--extended]   # KEY: L_CTRL | L_SHIFT | L_ALT | R_CTRL | R_SHIFT | R_ALT
 ```
 
 Maps to: **Advanced Setting → HW Switching Key** (window "UGREEN Setup", label "KM Function Keys:",
@@ -189,11 +189,13 @@ combo box with exactly these six items) → `ChangeKmkey:` app:0x100003a9a → `
 - The daemon re-sends it whenever the link status changes, like `checkStatus` app:0x1000042d5.
 - The app only enables the combo box when the status is 3 (Connected, Master). We allow `set` in any
   state but print the link state; `--require-link` refuses unless Connected/Master (exit 6).
-- The framework supports more keys (CapsLock, Insert, F1..F12, Home, PgUp, Delete, End, PgDn) but the
-  app never offers them. They are not accepted (allowlist).
+- The framework's index table knows 21 more keys (L_GUI, R_GUI, CAPS_LOCK, INSERT, F1..F12, HOME,
+  PAGE_UP, DELETE, END, PAGE_DOWN) that the app never offers. The allowlist refuses them by default
+  (exit 9). They are accepted only after an explicit opt-in: `[ugreen-link] AllowExtendedKmKeys=1`
+  in the config file (section 4), or `--extended` on the command (`hotkey set F1 --extended`).
 
 Output: `hotkey: L_SHIFT (sent)`. JSON: `{"KmKey":1,"name":"L_SHIFT","sent":true}`.
-Exit codes: 0, 2 (unknown key), 6, 3, 4.
+Exit codes: 0, 2 (unknown key), 9 (extended key without opt-in), 6, 3, 4.
 
 ### 3.5 `config` (phase 2)
 
@@ -353,19 +355,22 @@ device (exit 7). Every command goes through the same allowlist as the daemon.
 
 ```
 ugreen-link debug find                   # locate 05e3:0627 in sysfs, check write access (no I/O)
-ugreen-link debug keys                   # list KmKey names and payloads (no I/O)
+ugreen-link debug keys [--extended]      # list KmKey names, payloads and which are allowed now (no I/O)
 ugreen-link debug probe                  # vendor INQUIRY + GetState; prints role H/S and raw bytes
 ugreen-link debug state                  # GetState (1 byte, as the app reads it)
 ugreen-link debug flush                  # FlushCmdReq
 ugreen-link debug switch [--arg 0x80|0x01]
-ugreen-link debug kmkey <KEY>
+ugreen-link debug kmkey <KEY> [--extended]
 ```
 
-`debug kmkey` accepts the six UI names plus the other names the framework's index table knows
-(L_GUI, R_GUI, CAPS_LOCK, INSERT, F1..F12, HOME, PAGE_UP, DELETE, END, PAGE_DOWN), for hardware tests only;
-`hotkey set` accepts only the six UI names.
+`debug kmkey` follows the same KmKey policy as `hotkey set`: by default only the six macOS menu
+names (L_CTRL, L_SHIFT, L_ALT, R_CTRL, R_SHIFT, R_ALT). The other 21 names of the framework's
+index table (L_GUI, R_GUI, CAPS_LOCK, INSERT, F1..F12, HOME, PAGE_UP, DELETE, END, PAGE_DOWN) need
+`--extended` or `[ugreen-link] AllowExtendedKmKeys=1`; without it the command exits 9 before the
+device is opened. The policy is enforced by the transport allowlist, not only by the CLI.
+`debug keys` shows which keys are allowed with the current config and flags.
 
-Output: the CDB sent, the CSW status, data bytes as hex. JSON: `{"cdb":"f2…","status":0,"data":"…"}`.
+Output: the CDB sent, the CSW status, data bytes as hex. Phase 1 has no `--json` for `debug`.
 Exit codes: 0, 2, 4, 5, 7, 8, 9, 1.
 
 ## 4. Config file
@@ -382,6 +387,8 @@ FileMode=1
 KmKey=1
 
 [ugreen-link]
+# 0 | 1: allow all 27 KM hotkeys of the firmware table, not only the 6 macOS menu keys
+AllowExtendedKmKeys=0
 # auto | wayland | x11 | none
 ClipboardBackend=auto
 # directory for incoming files when the peer pushes without an explicit paste

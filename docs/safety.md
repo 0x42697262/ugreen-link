@@ -33,11 +33,16 @@ These are USB / Bulk-Only housekeeping, not vendor commands:
 | CLEAR_FEATURE(ENDPOINT_HALT) via `USBDEVFS_CLEAR_HALT` on interface 0's bulk-in / bulk-out | after a STALL (BOT 6.7), and in Reset Recovery | the real-app capture shows CLEAR_HALT after the bulk-in stall of the short INQUIRY |
 | Bulk-Only Mass Storage Reset, setup `21 FF 0000 0000 0000` (class request, interface 0) | Reset Recovery only: phase error, invalid CSW, CBW failure, timeout | standard BOT; **not** seen in the capture (no error happened there) |
 
-Host-side usbfs operations (no USB traffic of their own) on interface 0 only: GETDRIVER,
-DISCONNECT (unbind usb-storage), CLAIMINTERFACE, RELEASEINTERFACE, CONNECT (rebind usb-storage).
+Host-side usbfs operations on interface 0 only: GETDRIVER, DISCONNECT (unbind usb-storage),
+CLAIMINTERFACE, RELEASEINTERFACE, CONNECT (rebind usb-storage). The first four cause no USB
+traffic. **CONNECT does, indirectly:** the kernel re-probes usb-storage and the SCSI/sr drivers,
+which send their own standard traffic exactly as at plug-in (GET MAX LUN, TEST UNIT READY,
+standard INQUIRY, READ CAPACITY, MODE SENSE, ...). That is kernel-driver traffic, not ours,
+and it happens once per `debug` command (each one detaches and re-attaches). The Phase 2 daemon
+keeps interface 0 claimed, so it re-attaches only on exit.
 
-Never sent: REQUEST SENSE, TEST UNIT READY, GET MAX LUN, any other SCSI opcode, SET_CONFIGURATION,
-SET_INTERFACE, port reset (`USBDEVFS_RESET`), anything on interface 1.
+ugreen-link itself never sends: REQUEST SENSE, TEST UNIT READY, GET MAX LUN, any other SCSI
+opcode, SET_CONFIGURATION, SET_INTERFACE, port reset (`USBDEVFS_RESET`), anything on interface 1.
 
 ## Interface 1 (HID) is never touched
 
