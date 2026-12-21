@@ -754,6 +754,14 @@ pub fn attachFake(f: *usbfs.FakeSys, s: *usbfs.Sys) OpenError!Device {
     return Device.attach(fakeDevicePort(f, s), loc, test_eps);
 }
 
+/// Test support: a Device on any `usbfs.Sys` (e.g. a wrapper around `FakeSys`).
+pub fn attachWithSys(s: *const usbfs.Sys) OpenError!Device {
+    var loc = test_loc;
+    @memcpy(loc.name_buf[0..3], "4-2");
+    loc.name_len = 3;
+    return Device.attach(usbfs.Port.init(7, "/dev/bus/usb/004/041", s), loc, test_eps);
+}
+
 test "invalid CSWs trigger Reset Recovery: short, bad signature, status 3" {
     const cases = [_]FakeBus.Step{
         .{ .csw = .{ .short = true } },

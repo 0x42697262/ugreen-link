@@ -64,12 +64,22 @@ Tests assert the interface number of every recorded ioctl.
 
 - While interface 0 is detached, every blockable signal is blocked (`sigfillset`), so Ctrl-C,
   Ctrl-\, Ctrl-Z, SIGTERM or SIGHUP cannot end or stop the process with usb-storage unbound.
-  Pending signals are delivered after the re-attach. The synchronous fault signals (SEGV, BUS,
-  ILL, FPE, TRAP, SYS) and ABRT stay unblocked: blocked, the kernel would kill the process
-  without running any handler.
+  Pending signals are delivered after the re-attach.
+- SEGV, BUS, ILL, FPE, TRAP, SYS and ABRT stay unblocked (a blocked synchronous fault is
+  force-delivered with the default action, so no handler would run). `main` installs a
+  `sigaction` for each of them at startup (SA_SIGINFO | SA_RESETHAND, all other signals masked).
+  The handler calls `transport.panicReattach()`, which uses only ioctl, open and close
+  (async-signal-safe). It then chains to the handler that was there before (Zig's segfault
+  handler for SEGV/BUS/ILL/FPE in safe builds, which prints the fault and aborts) or, where that
+  was SIG_DFL, re-raises the signal so the default action (termination, core dump) happens.
+  This covers faults in our code and the same signals sent by another process with `kill`.
+- Note: Zig's segfault handler never calls the root `panic`; without our handler a fault would
+  leave interface 0 detached.
 - The panic handler (`src/main.zig`) first calls `transport.panicReattach()`: release interface 0
-  and CONNECT, reopening the node if the fd is gone. Zig turns fault signals into panics, so a
-  crash takes the same path.
+  and CONNECT, reopening the node if the fd is gone.
+- SIGKILL cannot be handled: after `kill -9`, usb-storage stays detached until the next replug
+  or button switch (re-enumeration), or until any `debug` command runs (its close always
+  re-attaches).
 - `debug` commands close the device on every path out, including a failed write to stdout.
 
 ## KM hotkeys: 6 by default, 27 only on opt-in

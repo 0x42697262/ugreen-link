@@ -55,6 +55,8 @@ fn exitCodeFor(e: anyerror) ExitCode {
 }
 
 pub fn main() !u8 {
+    // Re-attach usb-storage on SEGV/BUS/ILL/FPE/TRAP/SYS/ABRT too (they bypass `panic`).
+    installFaultHandlers();
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
     const args = try std.process.argsAlloc(arena.allocator());
@@ -305,17 +307,64 @@ test "groupName parses /etc/group" {
 
 /// Block every signal that can be blocked while interface 0 is detached from usb-storage, so
 /// no signal (Ctrl-C, Ctrl-\, Ctrl-Z, SIGTERM, SIGHUP...) can end or stop the process with the
-/// driver unbound. Pending signals are delivered after cleanup. The synchronous fault signals
-/// stay unblocked: the kernel would kill the process for a blocked SEGV/BUS/ILL/FPE/TRAP/SYS
-/// without running a handler, whereas unblocked they reach Zig's handler, which panics into
-/// `panic` below and re-attaches the driver. ABRT stays unblocked so abort() works.
+/// driver unbound. Pending signals are delivered after cleanup. The fault signals in
+/// `fault_signals` stay unblocked: a blocked synchronous SEGV/BUS/ILL/FPE is force-delivered
+/// with the default action (no handler runs). Unblocked, they reach `faultHandler`, which
+/// re-attaches the driver first (see `installFaultHandlers`).
 pub fn blockSignals() linux.sigset_t {
     var set = linux.sigfillset();
-    for ([_]u6{ linux.SIG.SEGV, linux.SIG.BUS, linux.SIG.ILL, linux.SIG.FPE, linux.SIG.TRAP, linux.SIG.SYS, linux.SIG.ABRT }) |s|
-        linux.sigdelset(&set, s);
+    for (fault_signals) |s| linux.sigdelset(&set, s);
     var old: linux.sigset_t = undefined;
     _ = linux.sigprocmask(linux.SIG.BLOCK, &set, &old);
     return old;
+}
+
+/// Signals that end the process abnormally without passing through `panic`: the synchronous
+/// faults (Zig's own segfault handler dumps and aborts, it never calls `panic`), plus TRAP, SYS
+/// and ABRT (also when sent by another process with kill).
+pub const fault_signals = [_]u6{ linux.SIG.SEGV, linux.SIG.BUS, linux.SIG.ILL, linux.SIG.FPE, linux.SIG.TRAP, linux.SIG.SYS, linux.SIG.ABRT };
+
+/// The handlers that were installed before ours (Zig's segfault handler for SEGV/BUS/ILL/FPE
+/// in safe builds, SIG_DFL otherwise), chained after the re-attach.
+var previous_fault_actions: [fault_signals.len]linux.Sigaction = undefined;
+
+/// Install `faultHandler` for every signal in `fault_signals` (SA_SIGINFO | SA_RESETHAND, all
+/// other signals blocked while it runs). Call once at startup, after Zig installed its own.
+pub fn installFaultHandlers() void {
+    var act = linux.Sigaction{
+        .handler = .{ .sigaction = faultHandler },
+        .mask = linux.sigfillset(),
+        .flags = linux.SA.SIGINFO | linux.SA.RESETHAND,
+    };
+    for (fault_signals, 0..) |s, i| _ = linux.sigaction(s, &act, &previous_fault_actions[i]);
+    _ = &act;
+}
+
+/// Async-signal-safe: `transport.panicReattach` uses only ioctl/open/close. Then hand the signal
+/// to the previous handler (Zig's dump, which aborts) or, with SA_RESETHAND having restored
+/// SIG_DFL, re-raise it so the default action (core dump / termination) happens.
+fn faultHandler(sig: i32, info: *const linux.siginfo_t, ctx: ?*anyopaque) callconv(.c) void {
+    transport.panicReattach();
+    const idx = for (fault_signals, 0..) |s, i| {
+        if (s == sig) break i;
+    } else null;
+    if (idx) |i| {
+        const prev = previous_fault_actions[i];
+        const raw = @intFromPtr(prev.handler.handler);
+        if (raw == @intFromPtr(linux.SIG.IGN)) {
+            _ = linux.sigaction(@intCast(sig), &prev, null);
+            return;
+        }
+        if (raw != @intFromPtr(linux.SIG.DFL)) {
+            if (prev.flags & linux.SA.SIGINFO != 0) {
+                prev.handler.sigaction.?(sig, info, ctx);
+            } else prev.handler.handler.?(sig);
+            return;
+        }
+    }
+    // Disposition is SIG_DFL again (SA_RESETHAND). The signal is blocked while we run, so it is
+    // delivered with the default action as soon as this handler returns.
+    _ = linux.tkill(linux.gettid(), sig);
 }
 
 /// Re-attach usb-storage before the default panic output and abort.
@@ -714,4 +763,111 @@ test "debug find prints the hint line" {
     var w2 = std.Io.Writer.fixed(&obuf);
     try printAccess(&w2, .{ .writable = true });
     try std.testing.expectEqualStrings("access: read/write (ok)\n", w2.buffered());
+}
+
+/// Test Sys: FakeSys, plus a byte written to a pipe on every CONNECT (visible across fork).
+const PipeSys = struct {
+    fake: ugreen.usbfs.FakeSys = .{},
+    inner: ugreen.usbfs.Sys = undefined,
+    pipe_fd: i32,
+
+    fn ioctl(ctx: ?*anyopaque, fd: std.posix.fd_t, req: u32, arg: usize) usize {
+        const self: *PipeSys = @ptrCast(@alignCast(ctx.?));
+        if (req == ugreen.usbfs.IOCTL_) {
+            const r: *const ugreen.usbfs.IoctlReq = @ptrFromInt(arg);
+            if (@as(u32, @bitCast(r.ioctl_code)) == ugreen.usbfs.CONNECT and r.ifno == 0) _ = linux.write(self.pipe_fd, "C", 1);
+        }
+        return self.inner.ioctl(self.inner.ctx, fd, req, arg);
+    }
+    fn poll(ctx: ?*anyopaque, fd: std.posix.fd_t, t: i32) i16 {
+        const self: *PipeSys = @ptrCast(@alignCast(ctx.?));
+        return self.inner.poll(self.inner.ctx, fd, t);
+    }
+    fn open(ctx: ?*anyopaque, p: [*:0]const u8) usize {
+        const self: *PipeSys = @ptrCast(@alignCast(ctx.?));
+        return self.inner.open(self.inner.ctx, p);
+    }
+    fn close(ctx: ?*anyopaque, fd: std.posix.fd_t) void {
+        const self: *PipeSys = @ptrCast(@alignCast(ctx.?));
+        self.inner.close(self.inner.ctx, fd);
+    }
+    fn sys(self: *PipeSys) ugreen.usbfs.Sys {
+        self.inner = self.fake.sys();
+        return .{ .ctx = self, .ioctl = ioctl, .poll = poll, .open = open, .close = close };
+    }
+};
+
+var chain_pipe_fd: i32 = -1;
+fn fakePreviousHandler(_: i32) callconv(.c) void {
+    _ = linux.write(chain_pipe_fd, "P", 1);
+    linux.exit_group(42);
+}
+
+/// Child process: attach a scripted device, install the fault handlers over `previous`
+/// (SIG_DFL or a fake "Zig" handler), raise `sig`. Never returns.
+fn faultChild(sig: u6, pipe_w: i32, chain: bool) noreturn {
+    _ = linux.prctl(@intFromEnum(linux.PR.SET_DUMPABLE), 0, 0, 0, 0); // no core files
+    _ = linux.syscall1(.alarm, 5); // a looping handler must fail the test, not hang it
+    var ps = PipeSys{ .pipe_fd = pipe_w };
+    const s = ps.sys();
+    var dev = transport.attachWithSys(&s) catch linux.exit_group(10);
+    _ = &dev;
+    chain_pipe_fd = pipe_w;
+    var prev = linux.Sigaction{ .handler = .{ .handler = if (chain) fakePreviousHandler else linux.SIG.DFL }, .mask = linux.sigemptyset(), .flags = 0 };
+    _ = linux.sigaction(sig, &prev, null);
+    installFaultHandlers();
+    var set = linux.sigemptyset();
+    linux.sigaddset(&set, sig);
+    _ = linux.sigprocmask(linux.SIG.UNBLOCK, &set, null);
+    _ = linux.tkill(linux.gettid(), sig);
+    linux.exit_group(11); // not reached if the signal terminated us
+}
+
+test "fault signals re-attach usb-storage, then chain to the previous handler or die by the signal" {
+    for (fault_signals) |sig| for ([_]bool{ false, true }) |chain| {
+        var fds: [2]i32 = undefined;
+        try std.testing.expectEqual(@as(usize, 0), linux.pipe(&fds));
+        const pid = linux.fork();
+        if (pid == 0) {
+            _ = linux.close(fds[0]);
+            faultChild(sig, fds[1], chain);
+        }
+        _ = linux.close(fds[1]);
+        var status: u32 = 0;
+        _ = linux.waitpid(@intCast(pid), &status, 0);
+        var buf: [8]u8 = undefined;
+        const n = linux.read(fds[0], &buf, buf.len);
+        _ = linux.close(fds[0]);
+        const got = buf[0..@min(n, buf.len)];
+        errdefer std.debug.print("signal {d} chain={} status=0x{x} pipe='{s}'\n", .{ sig, chain, status, got });
+        if (chain) {
+            try std.testing.expect(linux.W.IFEXITED(status) and linux.W.EXITSTATUS(status) == 42);
+            try std.testing.expectEqualStrings("CP", got); // re-attach first, then the old handler
+        } else {
+            try std.testing.expect(linux.W.IFSIGNALED(status) and linux.W.TERMSIG(status) == sig);
+            try std.testing.expectEqualStrings("C", got);
+        }
+    };
+}
+
+test "fault handlers are installed for every listed signal with SA_RESETHAND" {
+    try std.testing.expectEqualSlices(u6, &.{ linux.SIG.SEGV, linux.SIG.BUS, linux.SIG.ILL, linux.SIG.FPE, linux.SIG.TRAP, linux.SIG.SYS, linux.SIG.ABRT }, &fault_signals);
+    var saved: [fault_signals.len]linux.Sigaction = undefined;
+    for (fault_signals, 0..) |s, i| _ = linux.sigaction(s, null, &saved[i]);
+    defer for (fault_signals, 0..) |s, i| {
+        _ = linux.sigaction(s, &saved[i], null);
+    };
+    installFaultHandlers();
+    for (fault_signals) |s| {
+        var cur: linux.Sigaction = undefined;
+        _ = linux.sigaction(s, null, &cur);
+        try std.testing.expect(cur.handler.sigaction == faultHandler);
+        try std.testing.expect(cur.flags & linux.SA.RESETHAND != 0);
+        try std.testing.expect(cur.flags & linux.SA.SIGINFO != 0);
+    }
+    // main() installs them before anything else.
+    const src = @embedFile("main.zig");
+    const m = std.mem.indexOf(u8, src, "pub fn main() !u8 {").?;
+    const first_stmt = std.mem.indexOf(u8, src[m..], "installFaultHandlers();").?;
+    try std.testing.expect(first_stmt < std.mem.indexOf(u8, src[m..], "argsAlloc").?);
 }
