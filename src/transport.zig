@@ -718,20 +718,28 @@ test "Device: a poisoned port is reopened to re-attach the driver" {
 }
 
 test "only transport.zig drives the bus (bulk, clear halt, reset, raw ioctls)" {
-    const others = [_]struct { name: []const u8, src: []const u8 }{
-        .{ .name = "main.zig", .src = @embedFile("main.zig") },
-        .{ .name = "protocol.zig", .src = @embedFile("protocol.zig") },
-        .{ .name = "bot.zig", .src = @embedFile("bot.zig") },
-        .{ .name = "device.zig", .src = @embedFile("device.zig") },
-        .{ .name = "root.zig", .src = @embedFile("root.zig") },
-    };
+    // Every src/*.zig file (listed by build.zig), so new files are covered automatically.
+    const files = @import("lint_files").src_files;
+    comptime var checked = 0;
     const forbidden = [_][]const u8{ ".bulk(", ".clearHalt(", ".massStorageReset(", "linux.ioctl(", "usbfs.Port", ".bus." };
-    for (others) |o| for (forbidden) |needle| {
-        if (std.mem.indexOf(u8, o.src, needle) != null) {
-            std.debug.print("{s} contains '{s}': only transport.zig may drive the bus\n", .{ o.name, needle });
-            return error.TestUnexpectedResult;
+    inline for (files) |name| {
+        if (comptime std.mem.eql(u8, name, "transport.zig") or std.mem.eql(u8, name, "usbfs.zig")) continue;
+        checked += 1;
+        const src = @embedFile(name);
+        for (forbidden) |needle| {
+            if (std.mem.indexOf(u8, src, needle) != null) {
+                std.debug.print("{s} contains '{s}': only transport.zig may drive the bus\n", .{ name, needle });
+                return error.TestUnexpectedResult;
+            }
         }
-    };
+    }
+    // Guard against an empty or stale list: the files known today must be in it.
+    inline for (.{ "main.zig", "protocol.zig", "bot.zig", "device.zig", "root.zig", "gate.zig", "config.zig" }) |want| {
+        comptime var found = false;
+        inline for (files) |name| found = found or comptime std.mem.eql(u8, name, want);
+        try testing.expect(found);
+    }
+    try testing.expectEqual(files.len - 2, checked);
 }
 
 test "panicReattach: release + CONNECT on interface 0 while a device is attached, then nothing" {

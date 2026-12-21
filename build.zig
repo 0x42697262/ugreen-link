@@ -10,6 +10,8 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    // Every src/*.zig file name, for the "only transport.zig drives the bus" lint test.
+    lib_mod.addOptions("lint_files", lintFiles(b));
 
     const exe = b.addExecutable(.{
         .name = "ugreen-link",
@@ -44,4 +46,23 @@ pub fn build(b: *std.Build) void {
         }),
     });
     test_step.dependOn(&b.addRunArtifact(golden_tests).step);
+}
+
+/// Names of all .zig files in src/ (sorted), exposed as `@import("lint_files").src_files`.
+fn lintFiles(b: *std.Build) *std.Build.Step.Options {
+    var names: std.ArrayList([]const u8) = .empty;
+    var dir = std.fs.cwd().openDir(b.pathFromRoot("src"), .{ .iterate = true }) catch @panic("cannot list src/");
+    defer dir.close();
+    var it = dir.iterate();
+    while (it.next() catch @panic("cannot list src/")) |e| {
+        if (e.kind == .file and std.mem.endsWith(u8, e.name, ".zig")) names.append(b.allocator, b.dupe(e.name)) catch @panic("OOM");
+    }
+    std.mem.sort([]const u8, names.items, {}, struct {
+        fn lt(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.lt);
+    const opts = b.addOptions();
+    opts.addOption([]const []const u8, "src_files", names.items);
+    return opts;
 }
