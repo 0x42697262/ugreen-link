@@ -504,6 +504,12 @@ test "allowlist rejects disallowed CDBs" {
         .{ .cdb = &cdbWith(4, 0, 8), .dir = .in, .len = 8, .out = null, .err = error.LengthNotAllowed },
         // Disabled packet-layer types.
         .{ .cdb = &cdbWith(1, 0, 0x100), .dir = .in, .len = 0x100, .out = null, .err = error.CommandNotEnabled },
+        // Right direction, but the transfer length differs from the CDB length field.
+        .{ .cdb = &cdbWith(4, 0, 1), .dir = .in, .len = 8, .out = null, .err = error.TransferMismatch },
+        .{ .cdb = &cdbWith(8, 0, 11), .dir = .out, .len = 12, .out = &([_]u8{0x02} ++ [_]u8{0} ** 11), .err = error.TransferMismatch },
+        // hid_cmd with a report length other than 8.
+        .{ .cdb = &cdbWith(2, 0, 7), .dir = .out, .len = 7, .out = &[_]u8{ 0, 1, 0, 0, 0, 0, 0 }, .err = error.LengthNotAllowed },
+        .{ .cdb = &cdbWith(2, 0, 9), .dir = .out, .len = 9, .out = &[_]u8{ 0, 1, 0, 0, 0, 0, 0, 0, 0 }, .err = error.LengthNotAllowed },
         // Direction mismatch.
         .{ .cdb = &cdbWith(4, 0, 1), .dir = .out, .len = 1, .out = &[_]u8{0}, .err = error.TransferMismatch },
         .{ .cdb = &cdbWith(7, 0x80, 0), .dir = .in, .len = 0, .out = null, .err = error.TransferMismatch },
