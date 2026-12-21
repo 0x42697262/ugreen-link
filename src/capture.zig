@@ -415,6 +415,7 @@ pub const Capture = struct {
 
     fn onActivated(self: *Capture, now: u64, id: u32, cursor: ?Point) void {
         self.counters.activations += 1;
+        if (cursor) |c| self.log("activated {d} at ({d:.1}, {d:.1})", .{ id, c.x, c.y }) else self.log("activated {d} (no position)", .{id});
         self.activation_id = id;
         self.activation_at = self.sanePoint(cursor);
         if (self.state != .armed or !self.allowed()) {
