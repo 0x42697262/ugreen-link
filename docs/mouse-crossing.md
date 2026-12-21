@@ -654,3 +654,23 @@ each receiving PC. The motion then matches the sending PC's own feel, and `Point
   ```
 - `PointerScale` (default 1.0) is for fine tuning, or for a PC where the profile cannot be set (the
   user's 0.5 works around the double acceleration).
+
+### 15.4 Gate findings (reports/mouse-m3-gate.md) and what changed
+
+| Finding | Change |
+|---|---|
+| K1 a burst of more than 256 EIS events dropped releases | the portal hands EIS events out one by one from the receiver's own queue, which stops reading the socket when full (nothing is dropped); a test sends 404 events past a stalled dispatch |
+| K2 a fast double letter folded into one on KDE | repeat folding only when the release and the press are within 2 ms (Hyprland's synthetic pairs) |
+| L1 a refused Release went unnoticed | a Release error closes the session (which releases); and input that keeps arriving for 300 ms while we do not capture closes the session too (`reason: capture_stuck`), then it reopens after 5 s |
+| L2 Deactivated / zone change ended forwarding without Release | they also send Release (idempotent) |
+| L3 signals not checked by sender or path | the portal's unique name is learned (GetNameOwner) and followed (NameOwnerChanged ends the session); signals from anyone else, InputCapture signals on another path, and malformed signals are dropped and counted; match rules name the sender; zones no screen has are dropped |
+| L4 a rejected Activated replaced the activation id | a rejected activation is released by its own id; the current id stays |
+| L5 no answer deadlines | zones (after ready) and barriers must answer within 10 s, else the session is closed and reopened; the permission dialog before `ready` has no limit |
+| survivors (capture) | tests for closed / zones while forwarding, Activated while idle or forwarding |
+| D-Bus / EIS parsing (section 4) | oversized messages skipped, stray fds closed per message, reads capped per call, auto-replies dropped under backlog, pongs flushed between reads, 32-bit length overflow fixed; tests for the surviving checks |
+| P1 trace file world-readable | created 0600 (an existing one is made 0600), symlinks refused |
+| D1..D5 hardware test doc | "Ways back" section (no local terminal while captured; ssh from the other PC), Hyprland bind check, paths, trace in `~` |
+
+Not changed: EIS `start_emulating.sequence` is not compared with the activation id (gate 4.4).
+KWin and Hyprland start emulating before the D-Bus `Activated` arrives, so the id is not known yet
+when input starts; input outside pending / forwarding is ignored by the state machine anyway.

@@ -279,6 +279,11 @@ access to `/dev/input`. The capture ends:
 - with the compositor's escape: KWin Meta+Shift+Esc (built in, works even if unbound); Hyprland has
   none by default, the setup adds a `release_input_capture` bind (docs/mouse-crossing.md 3a.3).
 
+If the compositor keeps sending input for 300 ms after we released the capture (a Release that did
+not work), the daemon closes the portal session, which always releases (`capture_stuck`); a
+refused Release closes it at once. Only the portal's own signals (checked by its unique bus name)
+are trusted.
+
 **Every press gets its release** (docs/mouse-crossing.md section 6): forwarding always ends through
 the session's `HidHeld` ledger, which sends `02 00..` / `01 00..` for what the wire holds before a
 stop completes, after a send error (one retry), and first thing after a reopen. With
