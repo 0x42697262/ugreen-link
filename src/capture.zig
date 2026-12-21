@@ -35,6 +35,8 @@ pub const State = enum {
     idle,
     armed,
     pending,
+    /// Linked: the 0x50 MouseCross is on its way; the cursor stays hidden until it is sent.
+    crossing,
     forwarding,
 
     pub fn name(self: State) []const u8 {
@@ -71,6 +73,10 @@ pub const Reason = enum {
     too_soon,
     /// Input kept arriving after we released the capture: the session was closed.
     capture_stuck,
+    /// The peer sent 0x50: the cursor went to it (or came back from it).
+    peer_took,
+    /// Our 0x50 could not be sent.
+    cross_failed,
 
     pub fn name(self: Reason) []const u8 {
         return @tagName(self);
@@ -147,6 +153,11 @@ pub const Config = struct {
     cooldown_ms: u64 = 1000,
     /// No edge logic for this long after becoming the owner again (@0xfe31: 0.3 s).
     quiet_ms: u64 = 300,
+    /// Linked: drop captured input for this long after our 0x50 went out (the peer's last
+    /// reports still arrive on this PC's bridge mouse until it reads the 0x50).
+    cross_grace_ms: u64 = 50,
+    /// Linked: give up on a 0x50 that is not sent within this time.
+    cross_timeout_ms: u64 = 5000,
     /// The portal answers zones and barriers within this time (the permission dialog before
     /// `ready` has no limit); else the session is closed and opened again.
     answer_ms: u64 = 10_000,
@@ -165,6 +176,9 @@ pub const Sink = struct {
     attach: *const fn (ctx: *anyopaque, src: SourceRef) anyerror!void,
     /// Stop pulling; the session sends the releases for what the wire holds.
     detach: *const fn (ctx: *anyopaque, why: anyerror) void,
+    /// Linked: send a 0x50 MouseCross with the entry point (0..4095 each). The result comes back
+    /// through `Capture.crossResult`.
+    cross: *const fn (ctx: *anyopaque, x: u16, y: u16) anyerror!void,
 };
 
 /// What the sink pulls from (the session wraps it in its `HidSource`).
@@ -187,6 +201,8 @@ pub const SourceRef = struct {
 
 pub const Counters = struct {
     activations: u64 = 0,
+    /// 0x50 received from the peer.
+    peer_crosses: u64 = 0,
     crossings: u64 = 0,
     returns: u64 = 0,
     starts: u64 = 0,
@@ -238,6 +254,11 @@ pub const Capture = struct {
     /// Stray input (arriving while not pending or forwarding): start of the current run, and the
     /// last one. Gaps over `stray_gap_ms` start a new run.
     stray_since: ?u64 = null,
+    /// Linked crossing: when the 0x50 was requested, and input is dropped until `grace_until`.
+    crossing_since: u64 = 0,
+    grace_until: u64 = 0,
+    /// A release point that overrides the activation point (the peer's entry point).
+    release_override: ?Point = null,
     /// Waiting for an answer that has a deadline (zones after ready, a barriers answer).
     waiting_since: ?u64 = null,
     last_stray: u64 = 0,
@@ -306,7 +327,7 @@ pub const Capture = struct {
         switch (self.state) {
             .idle => if (self.allowed() and !self.barriers_pending) self.enableBackend(),
             .armed => if (!self.allowed()) self.disableBackend(),
-            .pending, .forwarding => if (!self.allowed()) {
+            .pending, .crossing, .forwarding => if (!self.allowed()) {
                 self.endForwarding(if (self.has_device) .link_lost else .no_device, true);
                 self.disableBackend();
             },
@@ -473,7 +494,7 @@ pub const Capture = struct {
         self.pending_since = now;
         self.last_motion = now;
         self.n_down = 0;
-        if (self.cfg.edge_resistance <= 0) self.cross(now);
+        if (self.cfg.edge_resistance <= 0) self.beginCross(now);
     }
 
     const Input = union(enum) {
@@ -501,12 +522,14 @@ pub const Capture = struct {
                     self.releaseTo(.moved_back, 2);
                     return;
                 }
-                if (self.pushed >= self.cfg.edge_resistance) self.cross(now);
+                if (self.pushed >= self.cfg.edge_resistance) self.beginCross(now);
             },
             .forwarding => {
                 self.last_input = now;
+                if (now < self.grace_until) return;
                 self.out.motion(dx, dy);
             },
+            .crossing => {},
             else => self.strayInput(now),
         }
     }
@@ -523,8 +546,10 @@ pub const Capture = struct {
                 };
                 if (is_press) self.releaseTo(.pending_input, 1);
             },
+            .crossing => {},
             .forwarding => {
                 self.last_input = now;
+                if (now < self.grace_until) return;
                 switch (in) {
                     .key => |k| {
                         self.out.now = now;
@@ -595,6 +620,97 @@ pub const Capture = struct {
         return has_last;
     }
 
+    /// The push is through. Linked: announce it with 0x50 first (`checkMouseState` @0x10500:
+    /// the app forwards only after `SendDpMouseCross` succeeded). Unlinked (opt-in): forward at
+    /// once, the ForceConnected way (`GlCursorJumpToOtherPC` @0x16d47).
+    fn beginCross(self: *Capture, now: u64) void {
+        if (!self.linked) return self.cross(now);
+        const e = self.entryPoint();
+        // State first: a sink may answer at once (crossResult).
+        self.state = .crossing;
+        self.crossing_since = now;
+        self.sink.cross(self.sink.ctx, e.x, e.y) catch |err| {
+            self.log("cannot send the 0x50 MouseCross: {s}", .{@errorName(err)});
+            if (self.cfg.unlinked) return self.cross(now);
+            self.releaseTo(.cross_failed, 1);
+            return;
+        };
+    }
+
+    /// The 0x50 went out (or not).
+    pub fn crossResult(self: *Capture, now: u64, ok: bool) void {
+        self.now = now;
+        if (self.state != .crossing) return;
+        if (!ok) {
+            self.log("the 0x50 MouseCross was not sent: the cursor stays here", .{});
+            self.releaseTo(.cross_failed, 1);
+            return;
+        }
+        self.cross(now);
+        if (self.state == .forwarding) self.grace_until = now + self.cfg.cross_grace_ms;
+    }
+
+    /// The peer sent 0x50 (`ReceiveDpMouseCross` @0x174ef): the cursor is now on this PC at the
+    /// entry point (x, y in 0..4095). End our forwarding, and place the cursor where it enters
+    /// (`CursorGoToSideForDefault` @0xde1d: own exit edge, 5 px inside).
+    pub fn onPeerCross(self: *Capture, now: u64, x: u16, y: u16) void {
+        self.now = now;
+        self.counters.peer_crosses += 1;
+        const p = self.entryFromPeer(x, y);
+        switch (self.state) {
+            .forwarding, .pending => {
+                self.release_override = p;
+                self.endForwarding(.peer_took, true);
+            },
+            .crossing => {
+                // Both crossed at once: both become owners (no loop).
+                self.release_override = p;
+                self.backend.release(self.activation_id, self.nextReleasePoint(1));
+                self.noteReleased(now);
+                self.last_return = .peer_took;
+                self.state = if (self.enabled) .armed else .idle;
+            },
+            // Not capturing: Wayland gives us no way to place the cursor.
+            else => self.log("the other PC sent the cursor here; it stays where it is", .{}),
+        }
+        self.quiet_until = now + self.cfg.quiet_ms;
+    }
+
+    /// Our entry point on the peer (`SetPositonForOutOfMonitorForDefault` @0xe778): 3 or 0xFFC on
+    /// the crossing axis, the position along the edge as value · 4096 / size.
+    fn entryPoint(self: *const Capture) struct { x: u16, y: u16 } {
+        const b = self.unionBounds() orelse return .{ .x = 2048, .y = 2048 };
+        const p = self.activation_at orelse self.barrierMiddle() orelse Point{ .x = (b.x0 + b.x1) / 2, .y = (b.y0 + b.y1) / 2 };
+        const along_y = norm(p.y - b.y0, b.y1 - b.y0);
+        const along_x = norm(p.x - b.x0, b.x1 - b.x0);
+        return switch (self.cfg.edge) {
+            .right => .{ .x = 3, .y = along_y },
+            .left => .{ .x = 0xFFC, .y = along_y },
+            .bottom => .{ .x = along_x, .y = 3 },
+            .top => .{ .x = along_x, .y = 0xFFC },
+        };
+    }
+
+    fn norm(v: f64, size: f64) u16 {
+        if (!(size > 0)) return 2048;
+        const n = @trunc(v * 4096.0 / size);
+        return @intFromFloat(std.math.clamp(n, 0, 4095));
+    }
+
+    /// Where the peer's entry point lands here: our exit edge (the peer is on that side), 5 px
+    /// inside, along the edge at value · size / 4096.
+    fn entryFromPeer(self: *const Capture, x: u16, y: u16) ?Point {
+        const b = self.unionBounds() orelse return null;
+        const fx: f64 = @floatFromInt(@min(x, 4095));
+        const fy: f64 = @floatFromInt(@min(y, 4095));
+        return switch (self.cfg.edge) {
+            .right => .{ .x = b.x1 - 1 - 5, .y = b.y0 + fy * (b.y1 - b.y0) / 4096.0 },
+            .left => .{ .x = b.x0 + 5, .y = b.y0 + fy * (b.y1 - b.y0) / 4096.0 },
+            .bottom => .{ .x = b.x0 + fx * (b.x1 - b.x0) / 4096.0, .y = b.y1 - 1 - 5 },
+            .top => .{ .x = b.x0 + fx * (b.x1 - b.x0) / 4096.0, .y = b.y0 + 5 },
+        };
+    }
+
     fn cross(self: *Capture, now: u64) void {
         self.sink.attach(self.sink.ctx, .{ .cap = self }) catch |e| {
             self.log("cannot forward: {s}", .{@errorName(e)});
@@ -638,7 +754,7 @@ pub const Capture = struct {
     /// already ended it).
     fn endForwarding(self: *Capture, why: Reason, release_capture: bool) void {
         const was = self.state;
-        if (was != .pending and was != .forwarding) return;
+        if (was != .pending and was != .forwarding and was != .crossing) return;
         if (was == .forwarding) {
             self.sink.detach(self.sink.ctx, reasonError(why));
             self.counters.returns += 1;
@@ -648,8 +764,17 @@ pub const Capture = struct {
         self.n_down = 0;
         self.last_return = why;
         self.quiet_until = self.now + self.cfg.quiet_ms;
-        if (release_capture) self.backend.release(self.activation_id, self.releasePoint(1));
+        if (release_capture) self.backend.release(self.activation_id, self.nextReleasePoint(1));
+        self.release_override = null;
         self.state = if (self.enabled) .armed else .idle;
+    }
+
+    fn nextReleasePoint(self: *Capture, inset: f64) ?Point {
+        if (self.release_override) |p| {
+            self.release_override = null;
+            return p;
+        }
+        return self.releasePoint(inset);
     }
 
     /// The session ended the stream (send error, device lost, stop): the releases are its job;
@@ -693,6 +818,14 @@ pub const Capture = struct {
             }
             wake = @min(wake, w + self.cfg.answer_ms);
         };
+        if (self.state == .crossing) {
+            const due = self.crossing_since + self.cfg.cross_timeout_ms;
+            if (now >= due) {
+                self.releaseTo(.cross_failed, 1);
+                return now + 1000;
+            }
+            wake = @min(wake, due);
+        }
         switch (self.state) {
             .pending => {
                 const due = self.last_motion + self.cfg.pending_timeout_ms;
@@ -762,14 +895,7 @@ pub const Capture = struct {
     /// barrier), `inset` pixels inside the exit edge.
     fn releasePoint(self: *const Capture, inset: f64) ?Point {
         const b = self.unionBounds() orelse return null;
-        var p: Point = self.activation_at orelse blk: {
-            if (self.n_barriers == 0) return null;
-            const bar = self.barriers[0];
-            break :blk .{
-                .x = (@as(f64, @floatFromInt(bar.x1)) + @as(f64, @floatFromInt(bar.x2))) / 2,
-                .y = (@as(f64, @floatFromInt(bar.y1)) + @as(f64, @floatFromInt(bar.y2))) / 2,
-            };
-        };
+        var p: Point = self.activation_at orelse (self.barrierMiddle() orelse return null);
         p.x = std.math.clamp(p.x, b.x0, b.x1 - 1);
         p.y = std.math.clamp(p.y, b.y0, b.y1 - 1);
         switch (self.cfg.edge) {
@@ -779,6 +905,15 @@ pub const Capture = struct {
             .top => p.y = b.y0 + inset,
         }
         return p;
+    }
+
+    fn barrierMiddle(self: *const Capture) ?Point {
+        if (self.n_barriers == 0) return null;
+        const bar = self.barriers[0];
+        return .{
+            .x = (@as(f64, @floatFromInt(bar.x1)) + @as(f64, @floatFromInt(bar.x2))) / 2,
+            .y = (@as(f64, @floatFromInt(bar.y1)) + @as(f64, @floatFromInt(bar.y2))) / 2,
+        };
     }
 
     pub fn status(self: *const Capture) struct { state: State, reason: Reason, last_return: Reason } {
@@ -915,6 +1050,13 @@ pub const FakeBackend = struct {
 /// A sink that records attach / detach and drains reports like the session.
 const FakeSink = struct {
     src: ?SourceRef = null,
+    cap: ?*Capture = null,
+    /// Answer each 0x50 request at once with success.
+    auto_cross: bool = true,
+    fail_cross: bool = false,
+    crosses: usize = 0,
+    cross_x: u16 = 0,
+    cross_y: u16 = 0,
     attaches: usize = 0,
     detaches: usize = 0,
     detach_why: ?anyerror = null,
@@ -937,8 +1079,16 @@ const FakeSink = struct {
         s.detaches += 1;
         s.detach_why = why;
     }
+    fn crossFn(p: *anyopaque, x: u16, y: u16) anyerror!void {
+        const s = cast(p);
+        if (s.fail_cross) return error.NotLinked;
+        s.crosses += 1;
+        s.cross_x = x;
+        s.cross_y = y;
+        if (s.auto_cross) if (s.cap) |c| c.crossResult(c.now, true);
+    }
     fn sink(self: *FakeSink) Sink {
-        return .{ .ctx = self, .attach = attach, .detach = detach };
+        return .{ .ctx = self, .attach = attach, .detach = detach, .cross = crossFn };
     }
     fn drain(self: *FakeSink) void {
         const s = self.src orelse return;
@@ -955,9 +1105,13 @@ const Rig = struct {
     fb: FakeBackend = .{},
     fs: FakeSink = .{},
     cap: Capture = undefined,
+    keep_grace: bool = false,
 
     fn init(self: *Rig, cfg: Config) void {
         self.cap = Capture.init(self.fb.backend(), self.fs.sink(), cfg);
+        self.fs.cap = &self.cap;
+        // Most tests check what happens right after the crossing: no grace unless asked for.
+        if (!self.keep_grace) self.cap.cfg.cross_grace_ms = 0;
     }
 
     /// Enable, ready, zones, barriers accepted, device + link: armed.
@@ -1464,4 +1618,136 @@ test "capture: no zones or no barriers answer within 10 s: the session is closed
     d.cap.enable(0);
     _ = d.cap.tick(600_000);
     try testing.expectEqual(State.starting, d.cap.state);
+}
+
+// ---- M4: linked crossing with 0x50 ----------------------------------------------------------
+
+test "capture (M4): linked, the push sends 0x50 with the entry point first; forwarding starts when it is out" {
+    var r = Rig{};
+    try r.arm(.{});
+    r.fs.auto_cross = false;
+    r.cap.onEvent(10, .{ .activated = .{ .activation_id = 1, .cursor = .{ .x = 1920, .y = 500 }, .barrier_id = 1 } });
+    r.cap.onEvent(11, .{ .motion = .{ .dx = 50, .dy = 0 } });
+    try testing.expectEqual(State.crossing, r.cap.state);
+    try testing.expectEqual(@as(usize, 1), r.fs.crosses);
+    try testing.expectEqual(@as(u16, 3), r.fs.cross_x); // the peer's left side (@0xe778, arrangement Left)
+    try testing.expectEqual(@as(u16, 1896), r.fs.cross_y); // 500 * 4096 / 1080
+    try testing.expectEqual(@as(usize, 0), r.fs.attaches);
+    // Input while the 0x50 is on its way goes nowhere.
+    r.cap.onEvent(12, .{ .key = .{ .code = 30, .pressed = true } });
+    try testing.expect(!r.cap.out.pending());
+    r.cap.crossResult(20, true);
+    try testing.expectEqual(State.forwarding, r.cap.state);
+    try testing.expectEqual(@as(usize, 1), r.fs.attaches);
+}
+
+test "capture (M4): the 0x50 fails or times out: the cursor comes back, nothing forwarded" {
+    var r = Rig{};
+    try r.arm(.{});
+    r.fs.auto_cross = false;
+    r.cap.onEvent(10, .{ .activated = .{ .activation_id = 1, .cursor = null, .barrier_id = 1 } });
+    r.cap.onEvent(11, .{ .motion = .{ .dx = 50, .dy = 0 } });
+    r.cap.crossResult(12, false);
+    try testing.expectEqual(State.armed, r.cap.state);
+    try testing.expectEqual(Reason.cross_failed, r.cap.last_return);
+    try testing.expectEqual(@as(usize, 1), r.fb.count(.release));
+    try testing.expectEqual(@as(usize, 0), r.fs.attaches);
+    r.cap.onEvent(2000, .{ .activated = .{ .activation_id = 2, .cursor = null, .barrier_id = 1 } });
+    r.cap.onEvent(2001, .{ .motion = .{ .dx = 50, .dy = 0 } });
+    try testing.expectEqual(State.crossing, r.cap.state);
+    _ = r.cap.tick(6000);
+    try testing.expectEqual(State.crossing, r.cap.state);
+    _ = r.cap.tick(7002);
+    try testing.expectEqual(State.armed, r.cap.state);
+    try testing.expectEqual(@as(usize, 2), r.fb.count(.release));
+    // The sink refuses at once (not linked after all): released, unless unlinked crossing is on.
+    r.fs.fail_cross = true;
+    r.cap.onEvent(9000, .{ .activated = .{ .activation_id = 3, .cursor = null, .barrier_id = 1 } });
+    r.cap.onEvent(9001, .{ .motion = .{ .dx = 50, .dy = 0 } });
+    try testing.expectEqual(State.armed, r.cap.state);
+    r.cap.cfg.unlinked = true;
+    r.cap.onEvent(11000, .{ .activated = .{ .activation_id = 4, .cursor = null, .barrier_id = 1 } });
+    r.cap.onEvent(11001, .{ .motion = .{ .dx = 50, .dy = 0 } });
+    try testing.expectEqual(State.forwarding, r.cap.state);
+}
+
+test "capture (M4): entry points for each edge; unlinked crossing sends no 0x50" {
+    for ([_]struct { Edge, f64, f64, u16, u16 }{
+        .{ .left, -50, 0, 0xFFC, 2048 },
+        .{ .bottom, 0, 50, 2048, 3 },
+        .{ .top, 0, -50, 2048, 0xFFC },
+    }) |c| {
+        var r = Rig{};
+        try r.arm(.{ .edge = c[0] });
+        r.cap.onEvent(1, .{ .activated = .{ .activation_id = 1, .cursor = .{ .x = 960, .y = 540 }, .barrier_id = 1 } });
+        r.cap.onEvent(2, .{ .motion = .{ .dx = c[1], .dy = c[2] } });
+        try testing.expectEqual(c[3], r.fs.cross_x);
+        try testing.expectEqual(c[4], r.fs.cross_y);
+    }
+    var u = Rig{};
+    u.init(.{ .unlinked = true });
+    u.cap.setLink(0, true, false);
+    u.cap.enable(0);
+    u.cap.onEvent(0, .{ .zones = &screen });
+    u.cap.onEvent(0, .{ .barriers_set = .{ .failed = 0 } });
+    u.cap.onEvent(1, .{ .activated = .{ .activation_id = 1, .cursor = null, .barrier_id = 1 } });
+    u.cap.onEvent(2, .{ .motion = .{ .dx = 50, .dy = 0 } });
+    try testing.expectEqual(State.forwarding, u.cap.state);
+    try testing.expectEqual(@as(usize, 0), u.fs.crosses);
+}
+
+test "capture (M4): input in the first 50 ms after our 0x50 is dropped (the peer's last reports)" {
+    var r = Rig{ .keep_grace = true };
+    try r.arm(.{});
+    r.fs.auto_cross = false;
+    r.cap.onEvent(10, .{ .activated = .{ .activation_id = 1, .cursor = null, .barrier_id = 1 } });
+    r.cap.onEvent(11, .{ .motion = .{ .dx = 40, .dy = 0 } });
+    r.cap.crossResult(100, true);
+    r.cap.onEvent(120, .{ .motion = .{ .dx = 5, .dy = 0 } });
+    r.cap.onEvent(140, .{ .key = .{ .code = 30, .pressed = true } });
+    try testing.expect(!r.cap.out.pending());
+    r.cap.onEvent(151, .{ .motion = .{ .dx = 5, .dy = 0 } });
+    try testing.expect(r.cap.out.pending());
+}
+
+test "capture (M4): the peer's 0x50 ends our forwarding and puts the cursor at the entry point" {
+    var r = Rig{};
+    try r.arm(.{});
+    try r.crossRight(1, 1);
+    r.cap.onEvent(2, .{ .key = .{ .code = 30, .pressed = true } });
+    r.cap.onPeerCross(3, 0xFFC, 2048);
+    try testing.expectEqual(State.armed, r.cap.state);
+    try testing.expectEqual(Reason.peer_took, r.cap.last_return);
+    try testing.expectEqual(@as(usize, 1), r.fs.detaches);
+    const rel = r.fb.last().release;
+    try testing.expectEqual(@as(u32, 1), rel.id);
+    try testing.expectEqual(@as(f64, 1914), rel.cursor.?.x); // own right edge, 5 px inside
+    try testing.expectEqual(@as(f64, 540), rel.cursor.?.y); // 2048 * 1080 / 4096
+    // The cursor came in at the edge: no instant bounce (quiet time).
+    r.cap.onEvent(100, .{ .activated = .{ .activation_id = 2, .cursor = null, .barrier_id = 1 } });
+    try testing.expectEqual(State.armed, r.cap.state);
+    try testing.expectEqual(Reason.too_soon, r.cap.last_return);
+}
+
+test "capture (M4): both crossed at once (0x50 while ours is on its way): both become owners" {
+    var r = Rig{};
+    try r.arm(.{});
+    r.fs.auto_cross = false;
+    r.cap.onEvent(10, .{ .activated = .{ .activation_id = 1, .cursor = null, .barrier_id = 1 } });
+    r.cap.onEvent(11, .{ .motion = .{ .dx = 50, .dy = 0 } });
+    r.cap.onPeerCross(12, 3, 100);
+    try testing.expectEqual(State.armed, r.cap.state);
+    try testing.expectEqual(@as(usize, 1), r.fb.count(.release));
+    try testing.expectEqual(@as(usize, 0), r.fs.detaches);
+    // Our 0x50 then goes out: too late, nothing starts.
+    r.cap.crossResult(13, true);
+    try testing.expectEqual(State.armed, r.cap.state);
+    try testing.expectEqual(@as(usize, 0), r.fs.attaches);
+    // A 0x50 while only armed: nothing to release, counted; the edge stays quiet for 0.3 s.
+    r.cap.onPeerCross(5000, 3, 100);
+    try testing.expectEqual(@as(usize, 1), r.fb.count(.release));
+    try testing.expectEqual(@as(u64, 2), r.cap.counters.peer_crosses);
+    r.cap.onEvent(5100, .{ .activated = .{ .activation_id = 2, .cursor = null, .barrier_id = 1 } });
+    try testing.expectEqual(State.armed, r.cap.state);
+    try testing.expectEqual(Reason.too_soon, r.cap.last_return);
 }
