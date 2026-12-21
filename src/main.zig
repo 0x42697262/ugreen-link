@@ -80,7 +80,7 @@ fn exitCodeFor(e: anyerror) ExitCode {
         error.BadCdbLength, error.OpcodeNotAllowed, error.InquiryNotAllowed, error.BadChecksum,
         error.UnknownCommandType, error.CommandNotEnabled, error.ArgumentNotAllowed, error.TrailingBytesNotAllowed,
         error.LengthNotAllowed, error.TransferMismatch, error.PayloadNotAllowed, error.CbwNotAllowed, error.KmKeyNotEnabled,
-        error.PacketNotAllowed => .refused,
+        error.PacketNotAllowed, error.InquiryCheckFailed => .refused,
         else => .failed,
     };
 }
@@ -770,7 +770,7 @@ fn printCdb(out: *std.Io.Writer, cmd: protocol.Command) error{WriteFailed}!void 
     try out.writeAll("\n");
 }
 
-fn perform(dev: *transport.Device, action: Action, out: *std.Io.Writer) (transport.Error || error{WriteFailed})!void {
+fn perform(dev: *transport.Device, action: Action, out: *std.Io.Writer) (transport.Error || error{ WriteFailed, InquiryCheckFailed })!void {
     const t = &dev.transport;
     switch (action) {
         .probe => {
@@ -817,6 +817,11 @@ fn perform(dev: *transport.Device, action: Action, out: *std.Io.Writer) (transpo
             try printCdb(out, .{ .switch_km_key = key });
         },
         .hid => |req| {
+            // Like the daemon (F1): only a bridge that passes the app's INQUIRY check
+            // (`checkFwContent` @0xa299) gets anything after the INQUIRY.
+            const inq = try t.inquiry();
+            const info = inq.info();
+            if (!(info.matchesApp() and info.gene_offset.? == 0x28)) return error.InquiryCheckFailed;
             var rb: [32]protocol.HidReport = undefined;
             const reports = req.reports(&rb) catch unreachable; // checked before the open
             var held = protocol.HidHeld{};
@@ -897,6 +902,7 @@ fn reportError(err: *std.Io.Writer, e: anyerror, path: ?[]const u8) error{WriteF
         error.InvalidCsw => "invalid or missing status wrapper (reset recovery done)",
         error.ShortData => "the device answered without the expected data bytes (no reset needed)",
         error.CommandNotEnabled, error.CbwNotAllowed => "refused by the command allowlist",
+        error.InquiryCheckFailed => "this 05e3:0627 failed the INQUIRY check (\"GENE\" at 0x28, byte 0x2f == 2): no HID report is sent to it",
         error.KmKeyNotEnabled => "extended KM key refused: pass --extended or set [ugreen-link] AllowExtendedKmKeys=1",
         error.NoStorageInterface, error.NotBulkOnly, error.MissingBulkEndpoints, error.WrongDevice, error.MalformedDescriptors => "unexpected USB descriptors: is this really the CM691 host bridge?",
         else => "",
@@ -1587,12 +1593,20 @@ test "debug hid: parsing, refusals before any device access, and the daemon rout
     try std.testing.expectEqual(@as(u8, 2), k.key.modifiers);
 }
 
-test "debug hid without a daemon: opens the device and sends each report as type 2" {
+/// The kernel side of the vendor INQUIRY as the real bridge answers it: CBW, 55 of 72 bytes
+/// then a bulk-in stall, CSW with residue 17 (tag 1).
+const epipe = -@as(i32, @intFromEnum(linux.E.PIPE));
+var inquiry_csw = ugreen.bot.encodeCsw(.{ .tag = 1, .residue = 17, .status = .passed });
+fn inquiryReplies(template: []const u8) [3]ugreen.usbfs.FakeSys.UrbReply {
+    return .{ .{}, .{ .data = template, .status = epipe }, .{ .data = &inquiry_csw } };
+}
+
+test "debug hid without a daemon: INQUIRY check, then each report as type 2" {
     var fe: FakeEnv = undefined;
     fe.f = .{};
-    fe.csw = ugreen.bot.encodeCsw(.{ .tag = 1, .residue = 0, .status = .passed });
-    var csw2 = ugreen.bot.encodeCsw(.{ .tag = 2, .residue = 0, .status = .passed });
-    var replies = [_]ugreen.usbfs.FakeSys.UrbReply{ .{}, .{}, .{ .data = &fe.csw }, .{}, .{}, .{ .data = &csw2 } };
+    fe.csw = ugreen.bot.encodeCsw(.{ .tag = 2, .residue = 0, .status = .passed });
+    var csw2 = ugreen.bot.encodeCsw(.{ .tag = 3, .residue = 0, .status = .passed });
+    var replies = inquiryReplies(&ugreen.bridge_sim.inquiry_template) ++ [_]ugreen.usbfs.FakeSys.UrbReply{ .{}, .{}, .{ .data = &fe.csw }, .{}, .{}, .{ .data = &csw2 } };
     fe.f.replies = &replies;
     var env = fe.env();
     env.socket = "/nonexistent/ugreen-link.sock";
@@ -1602,9 +1616,10 @@ test "debug hid without a daemon: opens the device and sends each report as type
     var e = std.Io.Writer.fixed(&eb);
     try std.testing.expectEqual(ExitCode.ok, try run(&.{ "debug", "hid", "key", "4", "--mod", "2" }, &o, &e, env));
     // CBW (type 2, 8 bytes out), then the report, twice: press and release.
-    try std.testing.expectEqualSlices(u8, &.{ 0xF2, 0x04, 0x02, 0x00, 0x00, 0x00, 0x00, 0x08 }, nthSubmit(&fe.f, 0).data[15..23]);
-    try std.testing.expectEqualSlices(u8, &.{ 2, 2, 4, 0, 0, 0, 0, 0 }, nthSubmit(&fe.f, 1).data[0..8]);
-    try std.testing.expectEqualSlices(u8, &.{ 2, 0, 0, 0, 0, 0, 0, 0 }, nthSubmit(&fe.f, 4).data[0..8]);
+    try std.testing.expectEqualSlices(u8, &.{ 0x12, 0x00, 0x00, 0x55, 0x48, 0x00 }, nthSubmit(&fe.f, 0).data[15..21]);
+    try std.testing.expectEqualSlices(u8, &.{ 0xF2, 0x04, 0x02, 0x00, 0x00, 0x00, 0x00, 0x08 }, nthSubmit(&fe.f, 3).data[15..23]);
+    try std.testing.expectEqualSlices(u8, &.{ 2, 2, 4, 0, 0, 0, 0, 0 }, nthSubmit(&fe.f, 4).data[0..8]);
+    try std.testing.expectEqualSlices(u8, &.{ 2, 0, 0, 0, 0, 0, 0, 0 }, nthSubmit(&fe.f, 7).data[0..8]);
     try expectReattached(&fe.f);
 }
 
@@ -1671,10 +1686,10 @@ test "hid G1, direct mode: a report that fails mid-sequence is followed by the r
     var fe: FakeEnv = undefined;
     fe.f = .{};
     const B = ugreen.bot;
-    var c1 = B.encodeCsw(.{ .tag = 1, .residue = 0, .status = .passed });
-    var c2 = B.encodeCsw(.{ .tag = 2, .residue = 0, .status = .failed });
-    var c3 = B.encodeCsw(.{ .tag = 3, .residue = 0, .status = .passed });
-    var replies = [_]ugreen.usbfs.FakeSys.UrbReply{
+    var c1 = B.encodeCsw(.{ .tag = 2, .residue = 0, .status = .passed });
+    var c2 = B.encodeCsw(.{ .tag = 3, .residue = 0, .status = .failed });
+    var c3 = B.encodeCsw(.{ .tag = 4, .residue = 0, .status = .passed });
+    var replies = inquiryReplies(&ugreen.bridge_sim.inquiry_template) ++ [_]ugreen.usbfs.FakeSys.UrbReply{
         .{}, .{}, .{ .data = &c1 }, // move 1 with button 1: ok
         .{}, .{}, .{ .data = &c2 }, // move 2: CSW status 1
         .{}, .{}, .{ .data = &c3 }, // release 01 00..
@@ -1687,8 +1702,8 @@ test "hid G1, direct mode: a report that fails mid-sequence is followed by the r
     var o = std.Io.Writer.fixed(&ob);
     var e = std.Io.Writer.fixed(&eb);
     try std.testing.expectEqual(ExitCode.failed, try run(&.{ "debug", "hid", "mouse", "300", "0", "--buttons", "1" }, &o, &e, env));
-    try std.testing.expectEqualSlices(u8, &.{ 1, 1, 0, 127, 0, 0, 0, 0 }, nthSubmit(&fe.f, 1).data[0..8]);
-    try std.testing.expectEqualSlices(u8, &.{ 1, 0, 0, 0, 0, 0, 0, 0 }, nthSubmit(&fe.f, 7).data[0..8]);
+    try std.testing.expectEqualSlices(u8, &.{ 1, 1, 0, 127, 0, 0, 0, 0 }, nthSubmit(&fe.f, 4).data[0..8]);
+    try std.testing.expectEqualSlices(u8, &.{ 1, 0, 0, 0, 0, 0, 0, 0 }, nthSubmit(&fe.f, 10).data[0..8]);
     try std.testing.expect(std.mem.indexOf(u8, o.buffered(), "release 0100000000000000: sent after the error") != null);
     try expectReattached(&fe.f);
 }
@@ -1696,8 +1711,8 @@ test "hid G1, direct mode: a report that fails mid-sequence is followed by the r
 test "hid G1, direct mode: device lost after the press: no send on the dead device, the way to release is printed" {
     var fe: FakeEnv = undefined;
     fe.f = .{};
-    var c1 = ugreen.bot.encodeCsw(.{ .tag = 1, .residue = 0, .status = .passed });
-    var replies = [_]ugreen.usbfs.FakeSys.UrbReply{
+    var c1 = ugreen.bot.encodeCsw(.{ .tag = 2, .residue = 0, .status = .passed });
+    var replies = inquiryReplies(&ugreen.bridge_sim.inquiry_template) ++ [_]ugreen.usbfs.FakeSys.UrbReply{
         .{}, .{}, .{ .data = &c1 }, // press: ok
         .{ .status = -@as(i32, @intFromEnum(linux.E.NODEV)) }, // release CBW: device gone
     };
@@ -1711,5 +1726,35 @@ test "hid G1, direct mode: device lost after the press: no send on the dead devi
     try std.testing.expectEqual(ExitCode.no_device, try run(&.{ "debug", "hid", "key", "4" }, &o, &e, env));
     try std.testing.expect(std.mem.indexOf(u8, o.buffered(), "release 0200000000000000: FAILED") != null);
     try std.testing.expect(std.mem.indexOf(u8, o.buffered(), "to release it: ugreen-link debug hid key 0") != null);
-    try std.testing.expectEqual(@as(usize, 4), fe.f.count(.submit)); // nothing after the lost CBW
+    try std.testing.expectEqual(@as(usize, 7), fe.f.count(.submit)); // nothing after the lost CBW
+}
+
+test "G3: direct debug hid sends nothing but the INQUIRY to a bridge that fails the check" {
+    // Byte 0x2f wrong; "GENE" gone; "GENE" present but not at 0x28.
+    for (0..3) |case| {
+        var inq = ugreen.bridge_sim.inquiry_template;
+        switch (case) {
+            0 => inq[0x2f] = 3,
+            1 => inq[0x28] = 'X',
+            else => {
+                inq[0x28] = 'X';
+                @memcpy(inq[0x08..0x0c], "GENE");
+            },
+        }
+        var fe: FakeEnv = undefined;
+        fe.f = .{};
+        var replies = inquiryReplies(&inq);
+        fe.f.replies = &replies;
+        var env = fe.env();
+        env.socket = "/nonexistent/ugreen-link.sock";
+        var ob: [4096]u8 = undefined;
+        var eb: [4096]u8 = undefined;
+        var o = std.Io.Writer.fixed(&ob);
+        var e = std.Io.Writer.fixed(&eb);
+        try std.testing.expectEqual(ExitCode.refused, try run(&.{ "debug", "hid", "key", "4" }, &o, &e, env));
+        try std.testing.expectEqual(@as(usize, 3), fe.f.count(.submit)); // INQUIRY CBW, data, CSW only
+        for (0..3) |i| try std.testing.expect(nthSubmit(&fe.f, i).data[15] != 0xF2);
+        try std.testing.expect(std.mem.indexOf(u8, e.buffered(), "failed the INQUIRY check") != null);
+        try expectReattached(&fe.f);
+    }
 }

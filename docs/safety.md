@@ -196,7 +196,10 @@ commands, never piggybacked, 10 ms apart (the app offers each report for 10 ms, 
 - When a daemon runs, the request goes through its socket (`hid` command). The session sends the
   reports between polls, and does not wait for a pending transmit grant: `IssueHidCmd` @0x8e07
   takes no transmit lock.
-- Without a daemon, the command opens the device like the other `debug` commands.
+- Without a daemon, the command opens the device like the other `debug` commands. It runs the
+  vendor INQUIRY first and refuses (exit 9) unless the app's check passes ("GENE" at 0x28,
+  byte 0x2F = 2), so a bridge that fails it gets nothing but the INQUIRY, as in the daemon (F1).
+  The phase-1 `debug` commands (probe, state, flush, switch, kmkey) do not run this check.
 - Moves larger than 127 are split into steps. A held button is released with a final
   `01 00 00…`. A key is pressed, then released with `02 00 00…`.
 
