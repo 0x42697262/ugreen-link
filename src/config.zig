@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const protocol = @import("protocol.zig");
+const capture = @import("capture.zig");
 
 pub const Config = struct {
     /// BoundaryMode: 0 Left, 1 Right, 2 Top, 3 Down (app default 0).
@@ -24,6 +25,20 @@ pub const Config = struct {
     /// Default off: any process of this user could otherwise type on the other PC through a
     /// running daemon. Direct `debug hid` (no daemon) does not need it.
     allow_socket_hid: bool = false,
+    /// Mouse crossing (docs/mouse-crossing.md). Default off (D3): `ugreen-link mouse enable`.
+    mouse_crossing: bool = false,
+    /// Cross into a peer that is not linked (no ugreen-link there). Default off (D4).
+    mouse_crossing_unlinked: bool = false,
+    /// An extra return chord besides the app's LSHIFT+LALT.
+    return_hotkey: ?capture.Chord = null,
+    /// Pixels pushed past the edge before crossing.
+    edge_resistance: u32 = 40,
+    /// Multiplier on captured pointer motion, in hundredths (100 = 1.0).
+    pointer_scale_pct: u32 = 100,
+    /// Smooth-scroll pixels per wheel click.
+    scroll_step: u32 = 15,
+    /// Return after this many seconds without input while forwarding (0 = never).
+    idle_release_s: u32 = 0,
 };
 
 pub const Warning = struct {
@@ -50,6 +65,12 @@ pub const Key = enum {
     ClipboardBackend,
     AutoPasteDir,
     MouseCrossing,
+    MouseCrossingUnlinked,
+    ReturnHotkey,
+    EdgeResistance,
+    PointerScale,
+    ScrollStep,
+    IdleReleaseS,
     LogLevel,
 
     pub fn section(self: Key) Section {
@@ -77,7 +98,13 @@ pub const Key = enum {
             .AllowSocketHid => "0",
             .ClipboardBackend => "auto",
             .AutoPasteDir => "",
-            .MouseCrossing => "1",
+            .MouseCrossing => "0",
+            .MouseCrossingUnlinked => "0",
+            .ReturnHotkey => "",
+            .EdgeResistance => "40",
+            .PointerScale => "1.0",
+            .ScrollStep => "15",
+            .IdleReleaseS => "0",
             .LogLevel => "info",
         };
     }
@@ -140,7 +167,7 @@ pub fn normalize(key: Key, v: []const u8) ?Value {
             out.len = s.len;
             out.name = @tagName(k);
         },
-        .AllowExtendedKmKeys, .AllowSocketHid, .MouseCrossing => {
+        .AllowExtendedKmKeys, .AllowSocketHid, .MouseCrossing, .MouseCrossingUnlinked => {
             const b = parseBool(t) orelse return null;
             out.set(if (b) "1" else "0", if (b) "on" else "off");
         },
@@ -152,6 +179,34 @@ pub fn normalize(key: Key, v: []const u8) ?Value {
             const i = indexOfName(&level_names, t) orelse return null;
             out.set(level_names[i], level_names[i]);
         },
+        .ReturnHotkey => {
+            if (t.len == 0 or std.ascii.eqlIgnoreCase(t, "none")) {
+                out.set("", "none");
+                return out;
+            }
+            if (t.len > out.buf.len) return null;
+            _ = capture.Chord.parse(t) orelse return null;
+            out.set(t, "");
+            out.name = out.buf[0..t.len];
+        },
+        .EdgeResistance, .ScrollStep, .IdleReleaseS => {
+            const lim: struct { u32, u32 } = switch (key) {
+                .EdgeResistance => .{ 0, 2000 },
+                .ScrollStep => .{ 1, 1000 },
+                else => .{ 0, 86400 },
+            };
+            const n = std.fmt.parseInt(u32, t, 10) catch return null;
+            if (n < lim[0] or n > lim[1]) return null;
+            const s = std.fmt.bufPrint(&out.buf, "{d}", .{n}) catch return null;
+            out.len = s.len;
+            out.name = out.buf[0..s.len];
+        },
+        .PointerScale => {
+            const pct = parseScalePct(t) orelse return null;
+            const s = std.fmt.bufPrint(&out.buf, "{d}.{d:0>2}", .{ pct / 100, pct % 100 }) catch return null;
+            out.len = s.len;
+            out.name = out.buf[0..s.len];
+        },
         .AutoPasteDir => {
             if (t.len > out.buf.len or std.mem.indexOfAny(u8, t, "\r\n") != null) return null;
             out.set(t, "");
@@ -159,6 +214,22 @@ pub fn normalize(key: Key, v: []const u8) ?Value {
         },
     }
     return out;
+}
+
+/// "1", "1.0", "0.75", "2.5" -> hundredths, 10..1000 (0.1 .. 10.0). At most two decimals.
+fn parseScalePct(v: []const u8) ?u32 {
+    const dot = std.mem.indexOfScalar(u8, v, '.');
+    const whole_s = if (dot) |d| v[0..d] else v;
+    const frac_s = if (dot) |d| v[d + 1 ..] else "";
+    if (whole_s.len == 0 or whole_s.len > 2 or frac_s.len > 2) return null;
+    for (whole_s) |c| if (!std.ascii.isDigit(c)) return null;
+    for (frac_s) |c| if (!std.ascii.isDigit(c)) return null;
+    const whole = std.fmt.parseInt(u32, whole_s, 10) catch return null;
+    var frac: u32 = 0;
+    if (frac_s.len > 0) frac = (std.fmt.parseInt(u32, frac_s, 10) catch return null) * (if (frac_s.len == 1) @as(u32, 10) else 1);
+    const pct = whole * 100 + frac;
+    if (pct < 10 or pct > 1000) return null;
+    return pct;
 }
 
 fn parseBool(v: []const u8) ?bool {
@@ -233,6 +304,13 @@ pub fn parse(text: []const u8) Parsed {
             .KmKey => out.config.km_key = if (std.mem.eql(u8, f, "8")) null else protocol.KmKey.parse(f),
             .AllowExtendedKmKeys => out.config.allow_extended_km_keys = f[0] == '1',
             .AllowSocketHid => out.config.allow_socket_hid = f[0] == '1',
+            .MouseCrossing => out.config.mouse_crossing = f[0] == '1',
+            .MouseCrossingUnlinked => out.config.mouse_crossing_unlinked = f[0] == '1',
+            .ReturnHotkey => out.config.return_hotkey = if (f.len == 0) null else capture.Chord.parse(f),
+            .EdgeResistance => out.config.edge_resistance = std.fmt.parseInt(u32, f, 10) catch 40,
+            .ScrollStep => out.config.scroll_step = std.fmt.parseInt(u32, f, 10) catch 15,
+            .IdleReleaseS => out.config.idle_release_s = std.fmt.parseInt(u32, f, 10) catch 0,
+            .PointerScale => out.config.pointer_scale_pct = parseScalePct(f) orelse 100,
             else => {},
         }
     }
@@ -476,4 +554,47 @@ test "AllowSocketHid: off by default, on only as [ugreen-link] AllowSocketHid=1"
     try testing.expect(parse("[ugreen-link]\nAllowSocketHid=1\n").config.allow_socket_hid);
     try testing.expect(!parse("[ugreen-link]\nAllowSocketHid=0\n").config.allow_socket_hid);
     try testing.expectEqualStrings("1", normalize(.AllowSocketHid, "on").?.file());
+}
+
+test "mouse keys: defaults off, values parsed and bounded, bad values keep the default" {
+    const d = parse("").config;
+    try testing.expect(!d.mouse_crossing);
+    try testing.expect(!d.mouse_crossing_unlinked);
+    try testing.expect(d.return_hotkey == null);
+    try testing.expectEqual(@as(u32, 40), d.edge_resistance);
+    try testing.expectEqual(@as(u32, 100), d.pointer_scale_pct);
+    try testing.expectEqual(@as(u32, 15), d.scroll_step);
+    try testing.expectEqual(@as(u32, 0), d.idle_release_s);
+    const c = parse("[ugreen-link]\nMouseCrossing=1\nMouseCrossingUnlinked=on\nReturnHotkey=RCTRL+RSHIFT\nEdgeResistance=0\nPointerScale=0.75\nScrollStep=30\nIdleReleaseS=600\n").config;
+    try testing.expect(c.mouse_crossing);
+    try testing.expect(c.mouse_crossing_unlinked);
+    try testing.expectEqualSlices(u32, &.{ 97, 54 }, c.return_hotkey.?.slice());
+    try testing.expectEqual(@as(u32, 0), c.edge_resistance);
+    try testing.expectEqual(@as(u32, 75), c.pointer_scale_pct);
+    try testing.expectEqual(@as(u32, 30), c.scroll_step);
+    try testing.expectEqual(@as(u32, 600), c.idle_release_s);
+    // Top-level copies are ignored (the keys live in [ugreen-link]).
+    try testing.expect(!parse("MouseCrossing=1\n").config.mouse_crossing);
+    const bad = parse("[ugreen-link]\nEdgeResistance=5000\nPointerScale=20\nScrollStep=0\nReturnHotkey=A+B\nIdleReleaseS=-1\n");
+    try testing.expect(bad.warning != null);
+    try testing.expectEqual(@as(u32, 40), bad.config.edge_resistance);
+    try testing.expectEqual(@as(u32, 100), bad.config.pointer_scale_pct);
+    try testing.expectEqual(@as(u32, 15), bad.config.scroll_step);
+    try testing.expect(bad.config.return_hotkey == null);
+    try testing.expectEqual(@as(u32, 0), bad.config.idle_release_s);
+}
+
+test "mouse keys: normalized file values" {
+    try testing.expectEqualStrings("1.00", normalize(.PointerScale, "1").?.file());
+    try testing.expectEqualStrings("0.50", normalize(.PointerScale, "0.5").?.file());
+    try testing.expectEqualStrings("2.25", normalize(.PointerScale, "2.25").?.file());
+    try testing.expect(normalize(.PointerScale, "0.05") == null);
+    try testing.expect(normalize(.PointerScale, "1.234") == null);
+    try testing.expect(normalize(.PointerScale, "x") == null);
+    try testing.expectEqualStrings("", normalize(.ReturnHotkey, "none").?.file());
+    try testing.expectEqualStrings("LCTRL+F12", normalize(.ReturnHotkey, "LCTRL+F12").?.file());
+    try testing.expect(normalize(.ReturnHotkey, "LCTRL") == null);
+    try testing.expectEqualStrings("2000", normalize(.EdgeResistance, "2000").?.file());
+    try testing.expect(normalize(.EdgeResistance, "2001") == null);
+    try testing.expectEqualStrings("off", normalize(.MouseCrossingUnlinked, "0").?.name);
 }
