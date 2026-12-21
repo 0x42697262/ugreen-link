@@ -34,6 +34,9 @@
           zigBuildFlags = [ "-Dtarget=x86_64-linux-musl" ];
           zigCheckFlags = [ "-Dtarget=x86_64-linux-musl" ];
           doCheck = true;
+          # Keep `#!/usr/bin/env bash` in share/ugreen-link/phase2-hwtest.sh: it is copied to other
+          # distributions (CachyOS) where a /nix/store interpreter does not exist.
+          dontPatchShebangs = true;
           postInstall = ''
             install -Dm444 packaging/udev/70-ugreen-link.rules \
               $out/lib/udev/rules.d/70-ugreen-link.rules
