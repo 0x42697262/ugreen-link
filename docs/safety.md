@@ -171,19 +171,27 @@ the same:
 - That device instance (same bus address) is not opened again. The check runs again only after
   the bridge re-enumerates or is plugged in again.
 
-## Write access to the bridge = a keyboard and mouse on the other PC
+## Write access to the bridge = a keyboard on the other PC, and this PC's input
 
 On hardware, type-2 reports injected from **either** PC, the KM owner (H) or the other one (S),
 reached the other PC as keyboard and mouse input. So anyone who can open the bridge's usbfs node
 for writing can type into the other machine's active session. That session may be a root shell,
 whether or not the user there is the one working right now.
 
+- **It also works inbound.** Write access to the usbfs node lets any program of that user detach
+  `usbhid` from interface 1 and claim it (`USBDEVFS_DISCONNECT` and claim need no capability; it is
+  how ugreen-link detaches `usb-storage` from interface 0). Interface 1 carries the keyboard and
+  mouse input that reaches **this** PC through the bridge (protocol.md section 2). Such a program
+  can read everything typed into this PC on the shared keyboard (passwords included), block it,
+  or send SwitchUFP. ugreen-link never names interface 1 (`usbfs.zig` hard-wires interface 0);
+  other programs with the same access are not held to that.
 - **The real boundary is the udev rule**, not the allowlist. The allowlist runs in user space: it
   limits what ugreen-link sends, not what another program of the same user can send through usbfs.
   - `70-ugreen-link.rules` (uaccess) gives this only to the user at the local seat.
   - The optional `71-ugreen-link-group.rules` gives it to **every member of the `ugreen-link`
     group, including SSH sessions and services**: each of them gets a remote keyboard on the other
-    PC. Install it only if that is acceptable (docs/udev.md).
+    PC **and the ability to read or block the input this PC gets on the shared keyboard**.
+    Install it only if that is acceptable (docs/udev.md).
 - **The daemon's `hid` socket command is off by default** (`[ugreen-link] AllowSocketHid=0`). It
   adds no capability beyond uaccess (the socket is 0600 in a private 0700 directory, so only this
   user reaches it). It would still be a ready-made keystroke API in a long-running process, so it
@@ -211,8 +219,10 @@ Still refused:
 - any piggyback other than the DpConnect report.
 
 Only an explicit user command sends these. `ugreen-link debug hid mouse|key` sends type-2
-commands, 10 ms apart, like `HidCmdProc` (usleep(10000) @0x17df4) and `ReceiveCtrlAltDel`
-(@0x17c20). They are never piggybacked: the app can piggyback a mouse/key report on the next
+commands, 10 ms apart. That is never faster than the app: `HidCmdProc` drains its queue with
+`RunHidCmd` @0x17e20 and usleep(1000) @0x17dfe, and `IssueHidCmd` waits up to 10 ms for a
+piggyback (@0x8eb0), so the app sends about 1..11 ms apart (its usleep(10000) @0x17df4 runs only
+after a release-all, @0x17dba; `ReceiveCtrlAltDel` sleeps 10 ms, @0x17c20). They are never piggybacked: the app can piggyback a mouse/key report on the next
 GetState (IssueHidCmd offers it for 10 ms, @0x8eb0, then sends it as type 2, @0x8ebd..0x8f01);
 ugreen-link piggybacks only the DpConnect report, which is narrower.
 - When a daemon runs, the request goes through its socket (`hid` command). The session sends the
@@ -225,6 +235,14 @@ ugreen-link piggybacks only the DpConnect report, which is narrower.
 - Moves larger than 127 are split into steps. A held button is released with a final
   `01 00 00…`. A key is pressed, then released with `02 00 00…`.
 
+**When the app sends them (I1, for phase 3).** `HidCmdProc` drains the HID queue only while
+`GetMousePosition() == 3`, the cursor being on the other PC (@0x17e16..0x17e20); otherwise it
+flushes the queue unsent (@0x17e27..0x17e40). Position 3 is set by `GlCursorJumpToOtherPC`
+@0x16d47..0x16d6d (with `SetMasterMode(0)`). The one exception is `ReceiveCtrlAltDel` (@0x17c0c),
+which sends its keyboard sequence when the 0x52 packet arrives. `debug hid` sends in any role,
+link or cursor state: the shapes are the app's exactly, the timing is wider, which is acceptable
+for a command typed on purpose. Phase-3 mouse crossing must mirror the `MousePosition == 3` gate.
+
 ### A press is always followed by its release
 
 The app has an explicit release-all path: `HidCmdProc` @0x17d76..0x17de8 flushes the queue, then
@@ -234,8 +252,8 @@ Whenever a sequence is cut short, the rest is replaced by the matching release r
 
 | Path | What happens |
 |---|---|
-| `stop`, SIGTERM/SIGINT/SIGHUP (daemon) | `beginStop` cuts the queue to the releases; the stop completes only after they are out (or after the daemon's 5 s stop limit). Nothing pressed yet: nothing is sent. |
-| Send error (daemon) | The failed report counts as possibly delivered (a press may have reached the other PC before the error), so its release is sent. A failed release is retried once after BOT recovery, then given up (`hid_held` stays set). A gate refusal never reached the wire and counts as nothing. |
+| `stop`, SIGTERM/SIGINT/SIGHUP (daemon) | `beginStop` cuts the queue to the releases; the stop completes only after they are out (or after the daemon's 5 s stop limit), linked or not: neither a sent nor a failed DpDisconnect ends the stop while releases are queued, and the daemon itself also waits for them. Nothing pressed yet: nothing is sent. |
+| Send error (daemon) | The failed report counts as possibly delivered (a press may have reached the other PC before the error), so its release is sent. A failed release is retried once after BOT recovery, then given up (`hid_held` stays set, shown in `status`); the next release (key, then button) is still attempted, as the app runs them independently (HidCmdProc @0x17da9, @0x17de3). A gate refusal never reached the wire and counts as nothing. |
 | Device lost (daemon) | `hid_held` survives the reopen. After the bridge re-enumerates and passes the INQUIRY check, the releases are the first type-2 commands sent. |
 | Client disconnects mid-request | The request keeps running; its releases go out. A request and EOF that arrive together are still executed. |
 | Send error (direct `debug hid`) | Before the device closes, the releases are sent best effort, each tried twice. Signals are blocked during the sequence, so Ctrl-C cannot interrupt it. |

@@ -150,10 +150,11 @@ pub const Phase = enum {
 
 pub const RequestState = enum { idle, pending, sent, failed };
 
-/// Gap between HID reports: `HidCmdProc` sleeps 10 ms between reports (usleep(10000) @0x17df4),
-/// and so does `ReceiveCtrlAltDel` (@0x17c20). (IssueHidCmd's own 10 ms wait @0x8eb0 is how long
-/// it offers a report for a GetState piggyback before sending it as type 2; ugreen-link never
-/// piggybacks mouse or keyboard reports, only the DpConnect report.)
+/// Gap between HID reports: 10 ms, never faster than the app. `HidCmdProc` drains its queue with
+/// `RunHidCmd` @0x17e20 then usleep(1000) @0x17dfe, and `IssueHidCmd` itself waits up to 10 ms
+/// for a GetState piggyback (@0x8eb0) before sending type 2: about 1..11 ms per report. The
+/// usleep(10000) @0x17df4 runs only after a release-all (@0x17dba); `ReceiveCtrlAltDel` sleeps
+/// 10 ms between its reports (@0x17c20). ugreen-link never piggybacks mouse or keyboard reports.
 pub const hid_gap_ms: u64 = 10;
 
 pub fn Session(comptime Bus: type) type {
@@ -409,7 +410,11 @@ pub fn Session(comptime Bus: type) type {
                         self.hid_retried = true;
                         return;
                     }
-                    self.finishHid(self.hid_abort_err orelse e);
+                    // Give this release up (it stays marked held) and go on with the next one: the
+                    // app runs its releases independently (HidCmdProc @0x17da9, @0x17de3).
+                    self.hid_pos += 1;
+                    self.hid_retried = false;
+                    if (self.hid_pos == self.hid_len) self.finishHid(self.hid_abort_err orelse e);
                     return;
                 }
                 self.abortHid(e);
@@ -687,7 +692,8 @@ pub fn Session(comptime Bus: type) type {
             self.last_tx_end = now;
             self.connected = false;
             self.cmdFlush() catch {};
-            if (tx.kind == .disconnect and self.stopping) self.stop_done = true;
+            // A HID sequence still releasing keeps the stop open (aliveProc completes it later).
+            if (tx.kind == .disconnect and self.stopping and self.hid_req != .pending) self.stop_done = true;
         }
 
         /// Grant arrived: type 0 with the packet (`GlTransmitPacket` @0x18aa5).
@@ -723,7 +729,7 @@ pub fn Session(comptime Bus: type) type {
                 // A successful 0xC2 sets disconnected (@0x18eb3).
                 .disconnect => {
                     self.connected = false;
-                    if (self.stopping) self.stop_done = true;
+                    if (self.stopping and self.hid_req != .pending) self.stop_done = true;
                 },
             }
         }

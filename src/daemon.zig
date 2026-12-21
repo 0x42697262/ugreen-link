@@ -388,7 +388,10 @@ pub fn Daemon(comptime Provider: type) type {
             self.drainEvents();
             self.servicePending(now);
             if (!self.sess.hasDevice()) wake = @min(wake, @max(self.next_open, now));
-            if (self.stopping and (self.sess.stop_done or !self.sess.hasDevice() or now >= self.stop_deadline)) self.done = true;
+            // Done once the session is: never with HID releases still queued, unless the device is
+            // gone or the 5 s stop limit passed.
+            const releases_pending = self.sess.hid_req == .pending;
+            if (self.stopping and ((self.sess.stop_done and !releases_pending) or !self.sess.hasDevice() or now >= self.stop_deadline)) self.done = true;
             if (self.tracer) |tr| tr.flush();
             self.flushLog();
             return wake;
@@ -1039,6 +1042,14 @@ pub fn Daemon(comptime Provider: type) type {
             try s.write(ss.arrangement);
             try s.objectField("clipboard");
             try s.write(ss.clipboard);
+            // Keys / buttons this PC may still hold down on the other PC (a release given up).
+            try s.objectField("hid_held");
+            try s.beginObject();
+            try s.objectField("key");
+            try s.write(ss.hid_held.key);
+            try s.objectField("button");
+            try s.write(ss.hid_held.button);
+            try s.endObject();
             try s.endObject();
             try s.objectField("counters");
             try s.beginObject();
@@ -1703,4 +1714,78 @@ test "G2: the hid socket command is refused unless [ugreen-link] AllowSocketHid=
     try testing.expect(has(ok, "\"reloaded\":true"));
     const s = try r.request(0, "{\"id\":3,\"cmd\":\"hid\",\"args\":{\"kind\":\"key\",\"usage\":4}}", 200, &buf);
     try testing.expect(has(s, "\"sent\":2"));
+}
+
+/// Linked rig, client A presses a key, client B stops the daemon `delay_ms` after the press.
+/// Returns side 0's held state once the daemon is done.
+fn linkedStopCase(delay_ms: u64, fail_send_cmd: bool, grant_fast: bool) !struct { done: bool, n_hid: usize, held: bool, last: [8]u8 } {
+    const r = try TestRig.create();
+    defer r.destroy();
+    r.bridge.grant_needs_peer = !grant_fast;
+    r.d[0].cfg.allow_socket_hid = true;
+    r.runUntil(3_000);
+    try testing.expectEqual(session.LinkStatus.connected, r.d[0].sess.status());
+    const a = try ipc.connect(r.path(0));
+    defer posix.close(a);
+    const b = try ipc.connect(r.path(0));
+    defer posix.close(b);
+    r.runUntil(r.bridge.now + 2);
+    try ipc.writeAll(a, "{\"id\":1,\"cmd\":\"hid\",\"args\":{\"kind\":\"key\",\"usage\":4}}\n");
+    const s = &r.bridge.sides[0];
+    while (s.n_hid == 0) r.runUntil(r.bridge.now + 1);
+    r.runUntil(r.bridge.now + delay_ms);
+    if (fail_send_cmd) s.fail_send_cmd = 1; // the DpDisconnect's SendCmd fails (txFailed path)
+    try ipc.writeAll(b, "{\"id\":2,\"cmd\":\"stop\"}\n");
+    r.runUntil(r.bridge.now + 500);
+    return .{ .done = r.d[0].done, .n_hid = s.n_hid, .held = r.d[0].sess.hid_held.any(), .last = s.hid_reports[s.n_hid - 1] };
+}
+
+test "hid G5: a linked stop releases before it completes, whatever the timing of the DpDisconnect" {
+    // DpDisconnect's SendCmd fails at once (txFailed): still released.
+    const f = try linkedStopCase(0, true, false);
+    try testing.expect(f.done);
+    try testing.expectEqual(@as(usize, 2), f.n_hid);
+    try testing.expectEqualSlices(u8, &.{ 2, 0, 0, 0, 0, 0, 0, 0 }, &f.last);
+    try testing.expect(!f.held);
+    // Grant on the next poll (the DpDisconnect can beat the 10 ms release), stop 0..24 ms after
+    // the press.
+    for (0..25) |k| {
+        const c = try linkedStopCase(k, false, true);
+        errdefer std.debug.print("delay {d} ms: n_hid {d} held {}\n", .{ k, c.n_hid, c.held });
+        try testing.expect(c.done);
+        try testing.expect(!c.held);
+        try testing.expectEqualSlices(u8, &.{ 2, 0, 0, 0, 0, 0, 0, 0 }, &c.last);
+    }
+}
+
+test "hid G5: the daemon never finishes a stop with releases queued, even if the session says done" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    r.running[1] = false;
+    r.d[0].cfg.allow_socket_hid = true;
+    r.runUntil(1_000);
+    var buf: [8]protocol.HidReport = undefined;
+    try r.d[0].sess.requestHid(try protocol.mouseMove(300, 0, 1, 0, &buf));
+    const s = &r.bridge.sides[0];
+    while (s.n_hid == 0) r.runUntil(r.bridge.now + 1);
+    r.d[0].beginStop("test");
+    r.d[0].sess.stop_done = true; // a session bug claiming done too early
+    _ = r.d[0].iterate(r.bridge.now);
+    try testing.expect(!r.d[0].done);
+    r.runUntil(r.bridge.now + 100);
+    try testing.expect(r.d[0].done);
+    try testing.expectEqualSlices(u8, &.{ 1, 0, 0, 0, 0, 0, 0, 0 }, &s.hid_reports[s.n_hid - 1]);
+}
+
+test "I2: status --json reports what may still be held on the other PC" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    r.running[1] = false;
+    r.runUntil(600);
+    var buf: [8192]u8 = undefined;
+    const a = try r.request(0, "{\"id\":1,\"cmd\":\"status\"}", 100, &buf);
+    try testing.expect(has(a, "\"hid_held\":{\"key\":false,\"button\":false}"));
+    r.d[0].sess.hid_held = .{ .key = true };
+    const b = try r.request(0, "{\"id\":2,\"cmd\":\"status\"}", 100, &buf);
+    try testing.expect(has(b, "\"hid_held\":{\"key\":true,\"button\":false}"));
 }

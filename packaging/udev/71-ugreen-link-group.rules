@@ -8,6 +8,9 @@
 #
 # WARNING: write access to this device is a keyboard and mouse on the OTHER PC (HID reports go
 # through the bridge from either PC). Every member of the group can type into whatever session
-# is active there, SSH sessions included. Add only users you would let do that.
+# is active there, SSH sessions included. It ALSO lets them detach usbhid from interface 1 of
+# this device and read or block the keyboard/mouse input THIS PC receives through the bridge
+# (everything typed here on the shared keyboard, passwords included). Add only users you would
+# trust with both.
 
 SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="05e3", ATTR{idProduct}=="0627", MODE="0660", GROUP="ugreen-link"
