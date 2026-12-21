@@ -1,6 +1,297 @@
+//! ugreen-link command line. Phase 1: `debug` subcommands that open the host bridge directly
+//! (one process owns the device; the daemon arrives in Phase 2).
+
 const std = @import("std");
 const ugreen = @import("ugreen");
+const protocol = ugreen.protocol;
+const device = ugreen.device;
+const transport = ugreen.transport;
+const linux = std.os.linux;
 
-pub fn main() !void {
-    _ = ugreen;
+const usage =
+    \\usage: ugreen-link debug <command>
+    \\
+    \\Commands (each opens 05e3:0627 over usbfs, detaches usb-storage from interface 0,
+    \\runs, then re-attaches usb-storage):
+    \\  find                     locate the device in sysfs (no device I/O)
+    \\  probe                    vendor INQUIRY + GetState; prints role H/S and raw bytes
+    \\  state                    GetState (1 byte)
+    \\  flush                    FlushCmdReq
+    \\  switch [--arg 0x80|0x01] SwitchUFP (default 0x80 = "Invoke Port-Switching")
+    \\  kmkey <KEY>              SwitchKmKey; KEY is one of the names from `debug keys`
+    \\  keys                     list KM hotkey names (no device I/O)
+    \\
+    \\Only commands the UGREEN app sends are allowed; everything else is refused.
+    \\
+;
+
+const ExitCode = enum(u8) { ok = 0, failed = 1, usage = 2 };
+
+pub fn main() !u8 {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const args = try std.process.argsAlloc(arena.allocator());
+
+    var out_buf: [4096]u8 = undefined;
+    var out_w = std.fs.File.stdout().writer(&out_buf);
+    const out = &out_w.interface;
+    var err_buf: [1024]u8 = undefined;
+    var err_w = std.fs.File.stderr().writer(&err_buf);
+    const err = &err_w.interface;
+    defer out.flush() catch {};
+    defer err.flush() catch {};
+
+    const code = run(args[1..], out, err) catch |e| switch (e) {
+        error.WriteFailed => return @intFromEnum(ExitCode.failed),
+    };
+    return @intFromEnum(code);
+}
+
+fn run(args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer) error{WriteFailed}!ExitCode {
+    if (args.len == 0 or isHelp(args[0])) {
+        try (if (args.len == 0) err else out).writeAll(usage);
+        return if (args.len == 0) .usage else .ok;
+    }
+    if (!std.mem.eql(u8, args[0], "debug") or args.len < 2) {
+        try err.writeAll(usage);
+        return .usage;
+    }
+    const sub = args[1];
+    const rest = args[2..];
+
+    if (std.mem.eql(u8, sub, "keys")) return cmdKeys(out);
+    if (std.mem.eql(u8, sub, "find")) return cmdFind(out, err);
+
+    // Parse everything before touching the device.
+    var action: Action = undefined;
+    if (std.mem.eql(u8, sub, "probe")) {
+        action = .probe;
+    } else if (std.mem.eql(u8, sub, "state")) {
+        action = .state;
+    } else if (std.mem.eql(u8, sub, "flush")) {
+        action = .flush;
+    } else if (std.mem.eql(u8, sub, "switch")) {
+        var arg: protocol.SwitchUfpArg = .invoke;
+        var i: usize = 0;
+        while (i < rest.len) : (i += 1) {
+            if (std.mem.eql(u8, rest[i], "--arg") and i + 1 < rest.len) {
+                i += 1;
+                const v = std.fmt.parseInt(u8, rest[i], 0) catch 0;
+                arg = protocol.SwitchUfpArg.fromByte(v) orelse {
+                    try err.print("switch: --arg must be 0x80 or 0x01 (the only values the app sends), got '{s}'\n", .{rest[i]});
+                    return .usage;
+                };
+            } else {
+                try err.print("switch: unexpected argument '{s}'\n", .{rest[i]});
+                return .usage;
+            }
+        }
+        action = .{ .switch_ufp = arg };
+    } else if (std.mem.eql(u8, sub, "kmkey")) {
+        if (rest.len != 1) {
+            try err.writeAll("kmkey: expected one key name, see `ugreen-link debug keys`\n");
+            return .usage;
+        }
+        const key = protocol.KmKey.parse(rest[0]) orelse {
+            try err.print("kmkey: unknown key '{s}', see `ugreen-link debug keys`\n", .{rest[0]});
+            return .usage;
+        };
+        action = .{ .kmkey = key };
+    } else {
+        try err.print("unknown debug command '{s}'\n\n", .{sub});
+        try err.writeAll(usage);
+        return .usage;
+    }
+    return withDevice(action, out, err);
+}
+
+fn isHelp(a: []const u8) bool {
+    return std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "help");
+}
+
+const Action = union(enum) {
+    probe,
+    state,
+    flush,
+    switch_ufp: protocol.SwitchUfpArg,
+    kmkey: protocol.KmKey,
+};
+
+fn cmdKeys(out: *std.Io.Writer) error{WriteFailed}!ExitCode {
+    try out.writeAll("KM hotkey names (GlSetKmKey index, payload [modifier, 0, keycode, 0 x 8]):\n");
+    inline for (@typeInfo(protocol.KmKey).@"enum".fields) |f| {
+        const k: protocol.KmKey = @enumFromInt(f.value);
+        const c = k.code();
+        try out.print("  {s:<10} index {d:>2}  modifier 0x{x:0>2} keycode 0x{x:0>2}{s}{s}\n", .{
+            f.name,                                         f.value, c.modifier, c.keycode,
+            if (k.isUiChoice()) "  (macOS app menu)" else "", if (k == protocol.KmKey.default) " (app default)" else "",
+        });
+    }
+    return .ok;
+}
+
+fn cmdFind(out: *std.Io.Writer, err: *std.Io.Writer) error{WriteFailed}!ExitCode {
+    const loc = device.find(device.vendor_id, device.product_id) catch |e| {
+        try reportError(err, e, null);
+        return .failed;
+    };
+    var pbuf: [32]u8 = undefined;
+    const path = loc.devPath(&pbuf) catch unreachable;
+    try out.print("device: {s} bus {d:0>3} dev {d:0>3} -> {s}\n", .{ loc.name(), loc.busnum, loc.devnum, path });
+    const writable = std.posix.accessZ(path, std.posix.W_OK) catch null;
+    try out.print("access: {s}\n", .{if (writable != null) "read/write (ok)" else "no write access (install the udev rule, see docs/udev.md)"});
+    return .ok;
+}
+
+/// Block termination signals while interface 0 is detached from usb-storage, so Ctrl-C cannot
+/// leave the kernel driver unbound. A pending signal is delivered after cleanup.
+fn blockSignals() linux.sigset_t {
+    var set = linux.sigemptyset();
+    linux.sigaddset(&set, linux.SIG.INT);
+    linux.sigaddset(&set, linux.SIG.TERM);
+    linux.sigaddset(&set, linux.SIG.HUP);
+    var old: linux.sigset_t = undefined;
+    _ = linux.sigprocmask(linux.SIG.BLOCK, &set, &old);
+    return old;
+}
+
+fn withDevice(action: Action, out: *std.Io.Writer, err: *std.Io.Writer) error{WriteFailed}!ExitCode {
+    const old_mask = blockSignals();
+    defer _ = linux.sigprocmask(linux.SIG.SETMASK, &old_mask, null);
+
+    var dev = transport.Device.open() catch |e| {
+        try reportError(err, e, null);
+        return .failed;
+    };
+    var pbuf: [32]u8 = undefined;
+    const path = dev.location.devPath(&pbuf) catch unreachable;
+    try out.print("device: {s} ({s}), interface 0 bulk-in 0x{x:0>2} bulk-out 0x{x:0>2}, detached driver: {s}\n", .{
+        dev.location.name(), path, dev.endpoints.bulk_in, dev.endpoints.bulk_out, dev.detachedDriver() orelse "none",
+    });
+    try out.flush();
+
+    const result = perform(&dev, action, out);
+    dev.close() catch |e| {
+        try err.print("warning: could not re-attach {s} to interface 0: {s}\n", .{ dev.detachedDriver() orelse "driver", @errorName(e) });
+    };
+    result catch |e| switch (e) {
+        error.WriteFailed => return error.WriteFailed,
+        else => |te| {
+            try reportError(err, te, path);
+            return .failed;
+        },
+    };
+    return .ok;
+}
+
+fn printCdb(out: *std.Io.Writer, cmd: protocol.Command) error{WriteFailed}!void {
+    const req = protocol.encode(cmd) catch unreachable;
+    try out.print("  CDB {x}", .{req.cdb()});
+    if (req.fixedOut()) |d| try out.print("  data-out {x}", .{d});
+    try out.writeAll("\n");
+}
+
+fn perform(dev: *transport.Device, action: Action, out: *std.Io.Writer) (transport.Error || error{WriteFailed})!void {
+    const t = &dev.transport;
+    switch (action) {
+        .probe => {
+            const inq = try t.inquiry();
+            try out.print("inquiry: {d} bytes, residue {d}\n", .{ inq.len, inq.residue });
+            try hexdump(out, inq.data());
+            const info = inq.info();
+            if (info.gene_offset) |o| {
+                try out.print("  \"GENE\" at 0x{x:0>2}\n", .{o});
+            } else try out.writeAll("  \"GENE\" not found (the app would reject this device)\n");
+            if (info.role) |r| {
+                const what = switch (r) {
+                    .master => "H (Master: this host owns the KM)",
+                    .slave => "S (Slave: the other host owns the KM)",
+                    _ => "unknown",
+                };
+                try out.print("  role (byte 0x2e): 0x{x:0>2} {s}\n", .{ r.letter(), what });
+            } else try out.writeAll("  role: not present (short INQUIRY data)\n");
+            if (info.version) |v| try out.print("  byte 0x2f: 0x{x:0>2}{s}\n", .{ v, if (v == 2) " (ok)" else " (app expects 0x02: MisMatch)" });
+            try printState(out, try t.getState());
+        },
+        .state => try printState(out, try t.getState()),
+        .flush => {
+            try t.flushCmdReq();
+            try out.writeAll("FlushCmdReq: ok\n");
+            try printCdb(out, .flush_cmd_req);
+        },
+        .switch_ufp => |arg| {
+            try t.switchUfp(arg);
+            try out.print("SwitchUFP 0x{x:0>2}: ok (CSW passed)\n", .{@intFromEnum(arg)});
+            try printCdb(out, .{ .switch_ufp = arg });
+            try out.writeAll("  If the KM moved, the bridge re-enumerates with a new address.\n");
+        },
+        .kmkey => |key| {
+            try t.setKmKey(key);
+            try out.print("SwitchKmKey {s} (index {d}): ok (CSW passed)\n", .{ @tagName(key), key.index() });
+            try printCdb(out, .{ .switch_km_key = key });
+        },
+    }
+}
+
+fn printState(out: *std.Io.Writer, s: protocol.State) error{WriteFailed}!void {
+    try out.print("state: 0x{x:0>2} (grant-send {d}, peer-data {d}, keyboard LEDs 0b{b:0>3})\n", .{
+        s.raw, @intFromBool(s.grantSend()), @intFromBool(s.peerData()), s.leds(),
+    });
+}
+
+fn hexdump(out: *std.Io.Writer, data: []const u8) error{WriteFailed}!void {
+    var i: usize = 0;
+    while (i < data.len) : (i += 16) {
+        const line = data[i..@min(i + 16, data.len)];
+        try out.print("  {x:0>4}: ", .{i});
+        for (line) |b| try out.print("{x:0>2} ", .{b});
+        for (line.len..16) |_| try out.writeAll("   ");
+        try out.writeAll(" |");
+        for (line) |b| try out.writeByte(if (std.ascii.isPrint(b)) b else '.');
+        try out.writeAll("|\n");
+    }
+}
+
+fn reportError(err: *std.Io.Writer, e: anyerror, path: ?[]const u8) error{WriteFailed}!void {
+    const msg: []const u8 = switch (e) {
+        error.DeviceNotFound => "05e3:0627 (UGREEN host bridge) not found in /sys/bus/usb/devices",
+        error.MultipleDevices => "more than one 05e3:0627 device found; unplug the extra one",
+        error.PermissionDenied => "permission denied on the usbfs node: install packaging/udev/70-ugreen-link.rules and replug (see docs/udev.md)",
+        error.DeviceLost => "the device disappeared (it re-enumerates with a new address after every switch); run the command again",
+        error.InterfaceBusy => "interface 0 is claimed by another process (another ugreen-link?)",
+        error.Timeout => "the device did not answer in time (Bulk-Only reset done)",
+        error.CommandFailed => "the device reported command failure (CSW status 1)",
+        error.PhaseError => "Bulk-Only phase error (reset recovery done)",
+        error.InvalidCsw => "invalid or missing status wrapper (reset recovery done)",
+        error.NoStorageInterface, error.NotBulkOnly, error.MissingBulkEndpoints, error.WrongDevice, error.MalformedDescriptors => "unexpected USB descriptors: is this really the CM691 host bridge?",
+        else => "",
+    };
+    if (msg.len > 0) {
+        try err.print("error: {s} ({s})", .{ msg, @errorName(e) });
+    } else {
+        try err.print("error: {s}", .{@errorName(e)});
+    }
+    if (path) |p| try err.print(" [{s}]", .{p});
+    try err.writeAll("\n");
+}
+
+test "argument parsing never touches the device for bad input" {
+    var buf: [4096]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    var ebuf: [4096]u8 = undefined;
+    var ew = std.Io.Writer.fixed(&ebuf);
+    const cases = [_][]const []const u8{
+        &.{},
+        &.{"bogus"},
+        &.{ "debug", "switch", "--arg", "0x02" },
+        &.{ "debug", "switch", "--arg", "0x00" },
+        &.{ "debug", "switch", "--port", "1" },
+        &.{ "debug", "kmkey", "SHIFT" },
+        &.{ "debug", "kmkey", "8" },
+        &.{ "debug", "kmkey" },
+        &.{ "debug", "reset" },
+    };
+    for (cases) |c| try std.testing.expectEqual(ExitCode.usage, try run(c, &w, &ew));
+    try std.testing.expectEqual(ExitCode.ok, try run(&.{ "debug", "keys" }, &w, &ew));
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "L_SHIFT") != null);
 }
