@@ -126,3 +126,25 @@ Run this only with crossing **off** on NixOS (`ugreen-link mouse disable` there)
 - `~/m3-daemon.log` (and `~/m3-cachy.log` from CachyOS), `~/m3.trace` (mode 0600; it contains your keystrokes as
   HID reports: delete it after review if you typed anything private), the table above filled in.
 - `ugreen-link status --json` from NixOS after the tests.
+
+## 5. M4: both ways (linked)
+
+Prerequisites: sections 0, 0b and the Hyprland bind check of section 3 (CachyOS) done; both
+daemons running and `link: Connected` on both.
+
+1. Arrangement, consistent on both PCs (the Master's wins at link-up, and the role follows the KM):
+   NixOS `ugreen-link arrangement left`, CachyOS `./ugreen-link arrangement right`.
+2. Enable crossing on **both**: `ugreen-link mouse enable` (NixOS: allow the KDE dialog;
+   CachyOS: no dialog). `ugreen-link mouse` shows `armed` on both.
+
+| # | Do | Expect |
+|---|---|---|
+| M1 | From NixOS, push past the right edge at about one third of the screen height. | The cursor appears on CachyOS's **left** edge at about the same height. NixOS log: `forwarding`; `status --json` on NixOS: `cross_out` 1; on CachyOS: `cross_in` 1. |
+| M2 | Move the cursor (now on CachyOS, driven from NixOS) back to CachyOS's left edge and push. | The cursor reappears on NixOS's **right** edge at about the same height; the KDE notification closes. CachyOS log: `forwarding`, NixOS log: `back on this PC (peer_took)`. Now CachyOS's built-in touchpad and keyboard move the NixOS cursor (expected: one cursor). |
+| M3 | With CachyOS's touchpad, move the NixOS cursor to NixOS's right edge and push. | The cursor goes to CachyOS's left edge; CachyOS's capture ends (its cursor visible again at the left edge, at the same height). |
+| M4 | Type and click in both directions (as T2/T3); Right Shift + Right Alt on either side brings that side's cursor back. | Same as M3 tests. After a hotkey return both PCs are owners (each uses its own devices) until the next crossing. |
+| M5 | While NixOS forwards, stop the CachyOS daemon from CachyOS's **own** keyboard (NixOS captures only its own devices): `./ugreen-link stop`. | The link drops (DpDisconnect); NixOS returns at once (`link_lost`), no stuck keys on CachyOS. |
+| M6 | Cross from NixOS, then press the switch's hardware button. | As T7: NixOS input back at once; after the reopen both re-arm once linked again. |
+
+Record for each: what happened, `ugreen-link mouse` on both PCs, and the daemon log lines with
+`mouse:` and `0x50`.

@@ -674,3 +674,35 @@ each receiving PC. The motion then matches the sending PC's own feel, and `Point
 Not changed: EIS `start_emulating.sequence` is not compared with the activation id (gate 4.4).
 KWin and Hyprland start emulating before the D-Bus `Activated` arrives, so the id is not known yet
 when input starts; input outside pending / forwarding is ignored by the state machine anyway.
+
+## 16. M4: linked crossing with 0x50, both ways
+
+Built as designed in 5.2:
+- **Sending** (`capture.beginCross`): when the push is through and the link is Connected, the
+  daemon sends **0x50 MouseCross** with the entry point (3 / 0xFFC on the crossing axis, the
+  position along the edge as value · 4096 / size, @0xe778) and starts forwarding only when it is
+  out (state `crossing`; input in between goes nowhere). If it cannot be sent (no grant within 4 s,
+  device loss) the cursor comes back (`cross_failed`). Unlinked crossing (opt-in) sends nothing,
+  as before.
+- **Receiving** (`capture.onPeerCross`): a 0x50 from the peer ends our forwarding (releases first)
+  and releases the capture **at the entry point** on our exit edge, 5 px inside
+  (`CursorGoToSideForDefault` @0xde1d). If both sent 0x50 at once, both become owners. When we
+  are not capturing, the cursor cannot be placed (Wayland) and stays where it is.
+- **Grace:** the first 50 ms after our 0x50 went out are dropped: they are the peer's last
+  reports, still arriving on this PC's bridge mouse.
+- **Quiet time:** 0.3 s after the peer's 0x50, a new activation is given back at once
+  (`too_soon`), so the cursor does not bounce.
+- **Wire:** the 0x50 transmit is the one gate widening (safety.md, "Phase 3b widening"); a
+  received 0x50 is accepted only while linked.
+- **Arrangement:** at DpConnect the Slave takes the Master's arrangement mirrored (Left ↔ Right,
+  Top ↔ Down); the role follows the KM. Configure both PCs consistently (for example NixOS
+  `left`, CachyOS `right`), so the result is the same whichever PC holds the KM.
+- **The one-cursor consequence** (section 2): after the cursor comes back from B to A, B keeps
+  its capture and B's own keyboard and touchpad drive A's cursor. B releases when the cursor goes
+  back to B (A sends 0x50), on B's return hotkey, or B's compositor escape.
+
+Both PCs need `MouseCrossing=1` for linked crossing; the restriction "one PC at a time" of M3 is
+gone while linked. Unlinked, it stays (`MouseCrossingUnlinked` on one PC only).
+
+Status: `ugreen-link mouse --json` counters `peer_crosses`; `status --json` session counters
+`cross_out`, `cross_in`; the watch stream has a `mouse` event (`{"event":"mouse","cross_in":{x,y}}`).
