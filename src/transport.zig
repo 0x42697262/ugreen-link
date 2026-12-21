@@ -275,6 +275,12 @@ pub fn Transport(comptime Bus: type) type {
             _ = try self.execute(.transmit_packet, .{ .out = pkt });
         }
 
+        /// Type 0 with a longer packet (clipboard data, a multiple of 0x800 up to 0x80000).
+        pub fn transmitLong(self: *Self, pkt: []const u8) Error!void {
+            const len = std.math.cast(u32, pkt.len) orelse return error.BufferTooSmall;
+            _ = try self.execute(.{ .transmit_long = len }, .{ .out = pkt });
+        }
+
         /// Type 1: read `buf.len` bytes of peer data. Returns the bytes received.
         pub fn receiveData(self: *Self, buf: []u8) Error!usize {
             const len = std.math.cast(u32, buf.len) orelse return error.BufferTooSmall;

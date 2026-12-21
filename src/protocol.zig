@@ -336,8 +336,11 @@ pub const Command = union(enum) {
     /// `GlIssueScsiCommand` @0x8d09..0x8d74): byte 3 = 8, bytes 8..15 = the report.
     get_state_hid,
     /// Type 0: transmit one Data Link packet of 0x800 bytes. The payload comes from the caller
-    /// (`Io.out`) and must pass `packet.checkOutbound` (0xC1/0xC2/0xC3 only).
+    /// (`Io.out`) and must pass `packet.checkOutbound`.
     transmit_packet,
+    /// Type 0 with a longer packet (a clipboard data packet: a multiple of 0x800 up to 0x80000,
+    /// `GlTransmitPacket` @0x18aa5 sends the rounded Length). Also checked by `checkOutbound`.
+    transmit_long: u32,
     /// Type 1: read `len` bytes of peer packet data (0x800, or a stream's announced size).
     receive_data: u32,
     /// Type 6.
@@ -418,6 +421,7 @@ pub fn encode(cmd: Command) EncodeError!Request {
             return r;
         },
         .transmit_packet => return simple(.transmit_packet, 0, .out, packet.min_len, &.{}),
+        .transmit_long => |len| return simple(.transmit_packet, 0, .out, len, &.{}),
         .receive_data => |len| return simple(.receive_data, 0, .in, len, &.{}),
         .flush_cmd_req => return simple(.flush_cmd_req, 0, .none, 0, &.{}),
         .switch_ufp => |arg| return simple(.switch_ufp, @intFromEnum(arg), .none, 0, &.{}),
@@ -519,8 +523,8 @@ pub fn checkAllowedWith(policy: Policy, cdb: []const u8, direction: Direction, d
 
     const want: struct { dir: Direction, len_ok: bool } = switch (ty) {
         .abort_transfer, .cmd_file_transfer => unreachable, // typeEnabled
-        // Phase 2 sends only 0x800-byte link packets.
-        .transmit_packet => .{ .dir = .out, .len_ok = len == packet.min_len },
+        // 0x800-byte link packets; longer ones only as clipboard data (checkOutbound decides).
+        .transmit_packet => .{ .dir = .out, .len_ok = packet.validReadLength(len) },
         .receive_data => .{ .dir = .in, .len_ok = packet.validReadLength(len) },
         .hid_cmd => .{ .dir = .out, .len_ok = len == hid_report_len },
         .send_cmd => .{ .dir = .out, .len_ok = len == 1 },
@@ -675,9 +679,16 @@ test "type 0 carries only phase-2 link packets of 0x800 bytes" {
     var r = packet.dpAlive(4);
     r[0x0C] = 0x85;
     try testing.expectError(error.PacketNotAllowed, checkAllowed(&c, .out, 0x800, &r));
-    // Lengths other than 0x800 (the app sends up to 0x80000 for data packets).
+    // Longer lengths: only multiples of 0x800 up to 0x80000, and only for a clipboard data packet.
     const big = [_]u8{0} ** 0x1000;
-    try testing.expectError(error.LengthNotAllowed, checkAllowed(&cdbWith(0, 0, 0x1000), .out, 0x1000, &big));
+    try testing.expectError(error.PacketNotAllowed, checkAllowed(&cdbWith(0, 0, 0x1000), .out, 0x1000, &big));
+    const odd = [_]u8{0} ** 0x900;
+    try testing.expectError(error.LengthNotAllowed, checkAllowed(&cdbWith(0, 0, 0x900), .out, 0x900, &odd));
+    var dbuf: [0x1000]u8 = undefined;
+    const long = packet.clipData(&dbuf, 3, 2, &([_]u8{0x61} ** 0x7F0), 0);
+    try testing.expectEqual(@as(usize, 0x1000), long.len);
+    try checkAllowed(&cdbWith(0, 0, 0x1000), .out, 0x1000, long);
+    try checkRequest(&(try encode(.{ .transmit_long = 0x1000 })), long);
     // Encoder: type 0, 0x800 out, payload supplied by the caller.
     const req = try encode(.transmit_packet);
     try testing.expectEqualSlices(u8, &c, req.cdb());

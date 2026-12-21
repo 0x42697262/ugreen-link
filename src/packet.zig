@@ -235,8 +235,11 @@ pub const OutboundError = error{PacketNotAllowed};
 /// type 0xC1, 0xC2 or 0xC3 in the shape built above. Any other packet type, size, flag,
 /// header field or non-zero byte outside the evidenced fields is refused.
 pub fn checkOutbound(data: []const u8) OutboundError!void {
-    if (data.len != min_len) return error.PacketNotAllowed;
+    if (data.len < min_len) return error.PacketNotAllowed;
     const h = parseHeader(data).?;
+    // Phase 3b: the clipboard stream (text, format 7) in the shapes of `SendDpClipboard`.
+    if (h.ty == .clipboard or h.ty == .data) return checkClipboardOutbound(data, h);
+    if (data.len != min_len) return error.PacketNotAllowed;
     if (h.length != min_len or h.next_size != 0 or h.stream_id == 0) return error.PacketNotAllowed;
     // RespCode only in a 0x85 (checked below).
     if ((h.resp != 0 and h.ty != .response) or h.flags != flag_last or h.tx_seq != 0) return error.PacketNotAllowed;
@@ -271,6 +274,85 @@ pub fn checkOutbound(data: []const u8) OutboundError!void {
         else => return error.PacketNotAllowed,
     };
     for (data[payload_end..]) |b| if (b != 0) return error.PacketNotAllowed;
+}
+
+/// Clipboard text in the app's format 7: UTF-16LE plus a 2-byte NUL (protocol.md 8.9).
+pub const clip_format_text: u8 = 7;
+/// The longest clipboard text we send or accept: 4 MiB of UTF-16 (2 Mi code units), plus the NUL.
+pub const max_clip_bytes: u64 = 4 * 1024 * 1024 + 2;
+/// Payload bytes per data packet: [0x10] u32 DataSize, data from 0x18.
+pub const data_offset: u32 = 0x18;
+
+/// `SendDpClipboard` @0x17631 (format != 1): header 0x41 with flags 0x02 (@0x17713), [0x04] = the
+/// first data packet's length (@0x17703; rounded by `GlTransmitPacket` @0x1893f), [0x10] u64
+/// total size (@0x1770b), [0x18] format (@0x1770f); TxSeq 1 (`GlTransmitPacket` @0x18acd).
+pub fn clipHeader(stream_id: u32, total: u64, first_chunk: u32) Packet {
+    var p = header(.clipboard, stream_id);
+    p[0x0E] = flag_sequenced;
+    p[0x0F] = 1;
+    std.mem.writeInt(u32, p[4..8], roundUp(first_chunk + data_offset), .little);
+    std.mem.writeInt(u64, p[0x10..0x18], total, .little);
+    p[0x18] = clip_format_text;
+    return p;
+}
+
+/// One 0x88 data packet of the stream (@0x17754..0x177f2): Length = chunk + 0x18 rounded, [0x10]
+/// u32 DataSize, data at 0x18, flags 0x02, the last one 0x03 with [0x04] = 0, else [0x04] = the
+/// next packet's length. Written into `buf` (at least `roundUp(chunk.len + 0x18)` bytes).
+pub fn clipData(buf: []u8, stream_id: u32, seq: u8, chunk: []const u8, next_chunk: u32) []u8 {
+    const len = roundUp(@intCast(chunk.len + data_offset));
+    const p = buf[0..len];
+    @memset(p, 0);
+    std.mem.writeInt(u32, p[0..4], len, .little);
+    std.mem.writeInt(u32, p[4..8], if (next_chunk == 0) 0 else roundUp(next_chunk + data_offset), .little);
+    std.mem.writeInt(u32, p[8..12], stream_id, .little);
+    p[0x0C] = @intFromEnum(Type.data);
+    p[0x0E] = flag_sequenced | (if (next_chunk == 0) flag_last else 0);
+    p[0x0F] = seq;
+    std.mem.writeInt(u32, p[0x10..0x14], @intCast(chunk.len), .little);
+    @memcpy(p[data_offset..][0..chunk.len], chunk);
+    return p;
+}
+
+fn checkClipboardOutbound(data: []const u8, h: Header) OutboundError!void {
+    if (data.len % min_len != 0 or data.len > max_len or h.length != data.len) return error.PacketNotAllowed;
+    if (h.stream_id == 0 or h.resp != 0) return error.PacketNotAllowed;
+    switch (h.ty) {
+        .clipboard => {
+            if (data.len != min_len or h.flags != flag_sequenced or h.tx_seq != 1) return error.PacketNotAllowed;
+            if (!validReadLength(h.next_size)) return error.PacketNotAllowed;
+            const total = std.mem.readInt(u64, data[0x10..0x18], .little);
+            if (total == 0 or total > max_clip_bytes) return error.PacketNotAllowed;
+            if (data[0x18] != clip_format_text) return error.PacketNotAllowed;
+            for (data[0x19..]) |b| if (b != 0) return error.PacketNotAllowed;
+        },
+        .data => {
+            const last = h.flags == flag_sequenced | flag_last;
+            if (!last and h.flags != flag_sequenced) return error.PacketNotAllowed;
+            if (h.tx_seq < 2) return error.PacketNotAllowed;
+            if (last != (h.next_size == 0)) return error.PacketNotAllowed;
+            if (!last and !validReadLength(h.next_size)) return error.PacketNotAllowed;
+            const size = std.mem.readInt(u32, data[0x10..0x14], .little);
+            if (size == 0 or roundUp(size + data_offset) != data.len) return error.PacketNotAllowed;
+            for (data[0x14..data_offset]) |b| if (b != 0) return error.PacketNotAllowed;
+            for (data[data_offset + size ..]) |b| if (b != 0) return error.PacketNotAllowed;
+        },
+        else => unreachable,
+    }
+}
+
+/// A received 0x41 header: total size and format.
+pub fn parseClipHeader(buf: []const u8) ?struct { total: u64, format: u8 } {
+    if (buf.len < 0x19) return null;
+    return .{ .total = std.mem.readInt(u64, buf[0x10..0x18], .little), .format = buf[0x18] };
+}
+
+/// A received 0x88: its payload (bounded by the packet).
+pub fn dataPayload(buf: []const u8) ?[]const u8 {
+    if (buf.len < data_offset) return null;
+    const size = std.mem.readInt(u32, buf[0x10..0x14], .little);
+    if (size > buf.len - data_offset) return null;
+    return buf[data_offset..][0..size];
 }
 
 /// Round a length up to a multiple of 0x800 (`GlTransmitPacket` @0x1892a..0x18956).
@@ -502,4 +584,81 @@ test "0x85 end-of-stream ack: ReceiveData @0x1918a layout; only code 4 with a ta
     const r = parseResponse(&p).?;
     try testing.expectEqual(@as(u8, 4), r.code);
     try testing.expectEqual(@as(u32, 0x1234), r.target);
+}
+
+test "clipboard 0x41 + 0x88: SendDpClipboard @0x17631 shapes; the allowlist takes exactly these" {
+    const h = clipHeader(5, 10, 10);
+    try testing.expectEqual(@as(u32, 0x800), std.mem.readInt(u32, h[0..4], .little));
+    try testing.expectEqual(@as(u32, 0x800), std.mem.readInt(u32, h[4..8], .little)); // 10 + 0x18 rounded
+    try testing.expectEqual(@as(u8, 0x41), h[0x0C]);
+    try testing.expectEqual(@as(u8, 0x02), h[0x0E]);
+    try testing.expectEqual(@as(u8, 1), h[0x0F]);
+    try testing.expectEqual(@as(u64, 10), std.mem.readInt(u64, h[0x10..0x18], .little));
+    try testing.expectEqual(@as(u8, 7), h[0x18]);
+    try checkOutbound(&h);
+    var buf: [0x2000]u8 = undefined;
+    const text = "h\x00i\x00\x00\x00"; // "hi" + NUL, UTF-16LE
+    const d = clipData(&buf, 5, 2, text, 0);
+    try testing.expectEqual(@as(usize, 0x800), d.len);
+    try testing.expectEqual(@as(u8, 0x88), d[0x0C]);
+    try testing.expectEqual(@as(u8, 0x03), d[0x0E]);
+    try testing.expectEqual(@as(u8, 2), d[0x0F]);
+    try testing.expectEqual(@as(u32, 6), std.mem.readInt(u32, d[0x10..0x14], .little));
+    try testing.expectEqualSlices(u8, text, d[0x18..0x1E]);
+    try checkOutbound(d);
+    try testing.expectEqualSlices(u8, text, dataPayload(d).?);
+    // A middle packet of a long stream: 0x7FFE8 bytes, flags 0x02, [0x04] = the next length.
+    const big = try testing.allocator.alloc(u8, max_len);
+    defer testing.allocator.free(big);
+    const chunk = try testing.allocator.alloc(u8, max_len - data_offset);
+    defer testing.allocator.free(chunk);
+    @memset(chunk, 0x41);
+    const m = clipData(big, 5, 3, chunk, 100);
+    try testing.expectEqual(@as(usize, max_len), m.len);
+    try testing.expectEqual(@as(u8, 0x02), m[0x0E]);
+    try testing.expectEqual(@as(u32, 0x800), std.mem.readInt(u32, m[4..8], .little));
+    try checkOutbound(m);
+    const E = error.PacketNotAllowed;
+    // Header mutations.
+    for ([_][2]usize{ .{ 0x0E, 3 }, .{ 0x0F, 2 }, .{ 0x18, 2 }, .{ 0x19, 1 }, .{ 0x0D, 1 } }) |mu| {
+        var q = h;
+        q[mu[0]] = @intCast(mu[1]);
+        try testing.expectError(E, checkOutbound(&q));
+    }
+    var tot = h;
+    std.mem.writeInt(u64, tot[0x10..0x18], max_clip_bytes + 1, .little);
+    try testing.expectError(E, checkOutbound(&tot));
+    var nx = h;
+    std.mem.writeInt(u32, nx[4..8], 0x801, .little);
+    try testing.expectError(E, checkOutbound(&nx));
+    // Data mutations.
+    var dd: [0x800]u8 = undefined;
+    for ([_][2]usize{ .{ 0x0E, 1 }, .{ 0x0F, 1 }, .{ 0x14, 1 }, .{ 0x1E, 1 } }) |mu| {
+        @memcpy(&dd, d);
+        dd[mu[0]] = @intCast(mu[1]);
+        try testing.expectError(E, checkOutbound(&dd));
+    }
+    @memcpy(&dd, d);
+    std.mem.writeInt(u32, dd[0x10..0x14], 0x800, .little); // DataSize does not fit
+    try testing.expectError(E, checkOutbound(&dd));
+    @memcpy(&dd, d);
+    std.mem.writeInt(u32, dd[4..8], 0x800, .little); // last packet with a next size
+    try testing.expectError(E, checkOutbound(&dd));
+    @memcpy(&dd, d);
+    std.mem.writeInt(u32, dd[0..4], 0x1000, .little); // Length field != size
+    try testing.expectError(E, checkOutbound(&dd));
+    // A 0x1000-byte payload of another type stays refused.
+    var other = [_]u8{0} ** 0x1000;
+    std.mem.writeInt(u32, other[0..4], 0x1000, .little);
+    other[0x0C] = 0xC3;
+    other[0x0E] = 1;
+    other[8] = 1;
+    try testing.expectError(E, checkOutbound(&other));
+    // Parsing a received header.
+    const ph = parseClipHeader(&h).?;
+    try testing.expectEqual(@as(u64, 10), ph.total);
+    try testing.expectEqual(@as(u8, 7), ph.format);
+    var bad = [_]u8{0} ** 0x20;
+    std.mem.writeInt(u32, bad[0x10..0x14], 100, .little);
+    try testing.expect(dataPayload(&bad) == null);
 }

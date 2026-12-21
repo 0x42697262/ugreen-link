@@ -318,3 +318,15 @@ A file drag (drag = 1) is refused: file transfer is not built. Receiving 0x50 ne
 | Type 0 transmit of a 0x85 with RespCode 4 | header as above but RespCode = 4; [0x10] u32 = the acknowledged StreamId (≠ 0); every other byte zero. RespCodes 0..3 (resume, skip, cancel) stay refused | `ReceiveData` @0x19176..0x191bb (`movb $-0x7b` type, `movl $0x0` StreamId, `movl %eax` target, `movq $0x800`, `orb $0x1`, `movb $0x4` code), sent for every received packet with flags bits 0 and 1 set (@0x19154..0x19167) | the app's sender of a sequenced stream (clipboard, files) expects this ack |
 
 Receiving 0x53 and 0x85 needs no widening (type-1 reads). Both are accepted only while linked.
+
+### Phase 3b widening: the clipboard text stream (0x41 + 0x88)
+
+| Widening | Exact rule | Evidence | Why |
+|---|---|---|---|
+| Type 0 lengths above 0x800 | a multiple of 0x800 up to 0x80000, and the payload must be a clipboard data packet (below); every other packet type stays exactly 0x800 | `GlTransmitPacket` @0x1892a..0x1893d (Length rounded to 0x800) and @0x18aa5 (type-0 CDB with that Length); MaxPacketSize 0x80000 | text longer than 2 KiB |
+| 0x41 clipboard header | 0x800 bytes; flags exactly 0x02; TxSeq 1; RespCode 0; StreamId ≠ 0; [0x04] a valid read length (the first data packet's length); [0x10] u64 total 1..0x400002 (4 MiB + NUL); [0x18] format = 7 (text); every other byte zero | `SendDpClipboard` @0x17693 (type), @0x17697 (StreamId new), @0x17703..0x17708 ([0x04] = first chunk + 0x18, rounded by @0x1893f), @0x1770b (total), @0x1770f (format), @0x17713 (`orb $0x2`); TxSeq by `GlTransmitPacket` @0x18acd | announce the text |
+| 0x88 clipboard data | Length = [0x00] = roundUp(DataSize + 0x18) = the transfer size; flags 0x02, or 0x03 on the last packet; TxSeq ≥ 2; [0x04] = 0 exactly on the last packet, else a valid read length; [0x10] u32 DataSize ≥ 1; [0x14..0x18] zero; bytes after the data zero. The data bytes themselves are the user's clipboard text (UTF-16LE). | @0x17754 (`movb $-0x78`, type 0x88), @0x1775b (the header's StreamId), @0x17763 (Length), @0x17765 (DataSize), @0x17769 (`orb $0x2`), @0x1777e (data at 0x18), @0x177b6 / @0x177eb..0x177f2 ([0x04], last flag) | the text itself |
+
+Formats other than 7 (files placeholder 1, images 2 / 5) stay refused. Text is sent only while
+clipboard sharing is on, the link is Connected and this PC owns the cursor, never for items marked
+`x-kde-passwordManagerHint: secret` (docs/clipboard.md).
