@@ -107,18 +107,19 @@ pub fn Transport(comptime Bus: type) type {
                 .in => {
                     const d = self.bus.bulk(self.ep_in, in_buf, t) catch |e| return self.recoverAfter(e);
                     actual_in = d.actual;
-                    if (d.stalled) try self.bus.clearHalt(self.ep_in);
+                    if (d.stalled) try self.clearHaltOrRecover(self.ep_in);
                 },
                 .out => {
                     // usbfs only reads an OUT buffer; the cast does not lead to a write.
                     const d = self.bus.bulk(self.ep_out, @constCast(out.?), t) catch |e| return self.recoverAfter(e);
-                    if (d.stalled) try self.bus.clearHalt(self.ep_out);
+                    if (d.stalled) try self.clearHaltOrRecover(self.ep_out);
                 },
             }
 
             // Status phase.
             const csw = try self.readCsw(t);
-            if (csw.tag != tag) {
+            // Valid: tag matches. Meaningful (BOT 6.3): phase error, or residue <= dCBWDataTransferLength.
+            if (csw.tag != tag or (csw.status != .phase_error and csw.residue > chk.data_len)) {
                 try self.resetRecovery();
                 return error.InvalidCsw;
             }
@@ -138,7 +139,7 @@ pub fn Transport(comptime Bus: type) type {
             while (attempt < 2) : (attempt += 1) {
                 const r = self.bus.bulk(self.ep_in, &buf, t) catch |e| return self.recoverAfter(e);
                 if (r.stalled) {
-                    try self.bus.clearHalt(self.ep_in);
+                    try self.clearHaltOrRecover(self.ep_in);
                     continue;
                 }
                 if (r.actual != bot.csw_len) break;
@@ -146,6 +147,11 @@ pub fn Transport(comptime Bus: type) type {
             }
             try self.resetRecovery();
             return error.InvalidCsw;
+        }
+
+        /// A clear-halt that fails leaves the endpoint state unknown: Reset Recovery.
+        fn clearHaltOrRecover(self: *Self, ep: u8) Error!void {
+            self.bus.clearHalt(ep) catch |e| return self.recoverAfter(e);
         }
 
         /// Timeouts and bus errors leave the device in an unknown phase: reset it, then report
@@ -372,7 +378,18 @@ pub const FakeBus = struct {
         /// Expect an IN transfer; fill `data`, optionally stall after it.
         in: struct { data: []const u8, stall: bool = false },
         /// Expect an IN transfer for the CSW; reply with a CSW for the last CBW's tag (+ offset).
-        csw: struct { status: bot.Status = .passed, residue: u32 = 0, tag_offset: u32 = 0, stall: bool = false },
+        csw: struct {
+            status: bot.Status = .passed,
+            residue: u32 = 0,
+            tag_offset: u32 = 0,
+            stall: bool = false,
+            /// Report 12 bytes instead of 13.
+            short: bool = false,
+            /// Corrupt the signature.
+            bad_signature: bool = false,
+            /// Raw status byte (overrides `status`), e.g. 3.
+            raw_status: ?u8 = null,
+        },
         /// Expect a transfer that fails with this error.
         fail: usbfs.Error,
     };
@@ -388,6 +405,8 @@ pub const FakeBus = struct {
     halts: [8]u8 = undefined,
     n_halt: usize = 0,
     resets: usize = 0,
+    /// The next clearHalt fails with this error.
+    clear_halt_err: ?usbfs.Error = null,
 
     fn next(self: *FakeBus) Step {
         if (self.pos >= self.script.len) @panic("fake bus: script exhausted");
@@ -422,13 +441,19 @@ pub const FakeBus = struct {
             .csw => |c| {
                 if (ep & 0x80 == 0) @panic("fake bus: expected IN");
                 if (c.stall) return .{ .actual = 0, .stalled = true };
-                const b = bot.encodeCsw(.{ .tag = self.last_tag +% c.tag_offset, .residue = c.residue, .status = c.status });
+                var b = bot.encodeCsw(.{ .tag = self.last_tag +% c.tag_offset, .residue = c.residue, .status = c.status });
+                if (c.bad_signature) b[3] = 'C';
+                if (c.raw_status) |rs| b[12] = rs;
                 @memcpy(buf[0..bot.csw_len], &b);
-                return .{ .actual = bot.csw_len, .stalled = false };
+                return .{ .actual = if (c.short) bot.csw_len - 1 else bot.csw_len, .stalled = false };
             },
         }
     }
     pub fn clearHalt(self: *FakeBus, ep: u8) usbfs.Error!void {
+        if (self.clear_halt_err) |e| {
+            self.clear_halt_err = null;
+            return e;
+        }
         self.halts[self.n_halt] = ep;
         self.n_halt += 1;
     }
@@ -723,4 +748,40 @@ pub fn attachFake(f: *usbfs.FakeSys, s: *usbfs.Sys) OpenError!Device {
     @memcpy(loc.name_buf[0..3], "4-2");
     loc.name_len = 3;
     return Device.attach(fakeDevicePort(f, s), loc, test_eps);
+}
+
+test "invalid CSWs trigger Reset Recovery: short, bad signature, status 3" {
+    const cases = [_]FakeBus.Step{
+        .{ .csw = .{ .short = true } },
+        .{ .csw = .{ .bad_signature = true } },
+        .{ .csw = .{ .raw_status = 3 } },
+    };
+    for (cases) |c| {
+        const script = [_]FakeBus.Step{ .{ .out = .{} }, c };
+        var t = fake(&script);
+        try testing.expectError(error.InvalidCsw, t.flushCmdReq());
+        try testing.expectEqual(@as(usize, 1), t.bus.resets);
+        try testing.expectEqualSlices(u8, &.{ 0x81, 0x02 }, t.bus.halts[0..t.bus.n_halt]);
+    }
+}
+
+test "CSW residue larger than the transfer length is not meaningful: Reset Recovery" {
+    var t = fake(&.{ .{ .out = .{} }, .{ .in = .{ .data = &.{0} } }, .{ .csw = .{ .residue = 2 } } });
+    try testing.expectError(error.InvalidCsw, t.getState());
+    try testing.expectEqual(@as(usize, 1), t.bus.resets);
+    // residue == length is fine (nothing transferred).
+    var v = fake(&.{ .{ .out = .{} }, .{ .in = .{ .data = &.{} } }, .{ .csw = .{ .residue = 1 } } });
+    _ = try v.execute(.get_state, .{ .in = @constCast(&[_]u8{0}) });
+    try testing.expectEqual(@as(usize, 0), v.bus.resets);
+}
+
+test "a failed clear-halt in the data phase triggers Reset Recovery" {
+    var t = fake(&.{ .{ .out = .{} }, .{ .in = .{ .data = &inquiry_55, .stall = true } } });
+    t.bus.clear_halt_err = error.TransferFailed;
+    try testing.expectError(error.TransferFailed, t.inquiry());
+    try testing.expectEqual(@as(usize, 1), t.bus.resets);
+    var u = fake(&.{ .{ .out = .{} }, .{ .out = .{ .stall = true } } });
+    u.bus.clear_halt_err = error.Stall;
+    try testing.expectError(error.Stall, u.setKmKey(.L_SHIFT));
+    try testing.expectEqual(@as(usize, 1), u.bus.resets);
 }
