@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=ugreen-link
+Comment=One keyboard and mouse for two PCs through the UGREEN CM691 bridge
+Exec=ugreen-link daemon
+Terminal=false
+NoDisplay=true
+Categories=Utility;

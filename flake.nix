@@ -43,6 +43,9 @@
             install -Dm444 packaging/udev/71-ugreen-link-group.rules \
               $out/share/ugreen-link/udev/71-ugreen-link-group.rules
             install -Dm755 packaging/hwtest/phase2-hwtest.sh $out/share/ugreen-link/phase2-hwtest.sh
+            # The portal app id (docs/mouse-crossing.md D6): Registry.Register needs this file.
+            install -Dm444 packaging/desktop/io.github.ugreen_link.UgreenLink.desktop \
+              $out/share/applications/io.github.ugreen_link.UgreenLink.desktop
           '';
           meta = {
             description = "Linux driver/CLI for the UGREEN CM691 USB-C sharing switch host bridge";
