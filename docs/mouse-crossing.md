@@ -74,6 +74,20 @@ design copies the app's model and does not tie anything to the KM role:
   the same as the app's start state (`bIsMaster = 1` on both).
 - The role ('H'/'S') only decides where the USB KM is physically attached. It does not decide who sends.
 
+What the user sees:
+- **After a return to A, B stays the forwarder.** B's built-in keyboard and touchpad drive A's cursor, B's
+  cursor is hidden, and KDE shows its "Input Capture Started" notification on B for as long as that lasts.
+  It ends when the cursor goes back to B, or with the hotkey (or Meta+Shift+Esc) on B, which makes both
+  hosts owners again.
+- The benefit: the receiver of every 0x50 is normally the host that holds the active capture, so it can
+  place the cursor exactly at the entry point (Release with `cursor_position`). Wayland offers no other warp.
+
+Rejected alternative: "each laptop keeps its own devices", where only the host that started a crossing
+forwards and both are owners after a return. With only 0x50 on the wire, a host cannot tell "the peer
+stopped forwarding into me" (hotkey return) from "the peer is still forwarding". Its next barrier hit
+would then be ambiguous: is it a return, or its own crossing? That model needs a new packet type with no
+evidence in the app, so the gate would refuse it (decision D2).
+
 Per-host crossing states (the daemon's `capture` module):
 
 ```
@@ -445,3 +459,18 @@ Summary of the RE pass done for this design; full notes with addresses: `docs/mo
    skips its wait while reports are pending.
 9. The bridge's keyboard report has 6 key slots and no reserved byte (descriptor), so the app's single
    usage sits in slot 1.
+
+## 14. Decisions for the user
+
+| # | Question | Recommendation |
+|---|---|---|
+| D1 | Packaging | A: pure Zig D-Bus + EIS, one static binary (section 11) |
+| D2 | Crossing model | one cursor, as the app does (section 2); the "own devices" alternative needs a packet with no evidence |
+| D3 | `MouseCrossing` default | 0: the user runs `ugreen-link mouse enable` once (it shows KDE's dialog and creates a remote keyboard) |
+| D4 | Crossing into a peer without ugreen-link | opt-in `MouseCrossingUnlinked=1`, default off (loop hazard, 5.1) |
+| D5 | Meta+Shift+Esc | treat as "off until `mouse enable`"; the hotkey only returns and stays armed |
+| D6 | App id for the portal | a reverse-DNS id plus a NoDisplay `.desktop` file, e.g. `io.github.ugreen_link.UgreenLink`; enables the restore token (no dialog after the first time) |
+| D7 | `mouse jump` in cli-spec | drop it (InputCapture cannot activate on demand); a RemoteDesktop-portal variant would add another dialog |
+| D8 | Report slot | 10 ms now; lower (down to 2 ms) only after measuring the round trip |
+| D9 | 6 key slots / 5 buttons in the descriptor | do not use them (the app never does; no shape widening) |
+| D10 | Edge resistance | 40 px (the app needs 21 edge events) |
