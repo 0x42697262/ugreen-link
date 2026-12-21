@@ -42,7 +42,7 @@ pub const Options = struct {
     test_fd: ?posix.fd_t = null,
 };
 
-const Op = enum { name_owner, register, create_session, start, connect_eis, get_zones, set_barriers, enable, disable, release, close };
+const Op = enum { start_service, name_owner, register, create_session, start, connect_eis, get_zones, set_barriers, enable, disable, release, close };
 
 const Pending = struct { serial: u32, op: Op };
 
@@ -181,14 +181,25 @@ pub const PortalBackend = struct {
         _ = try c.addMatch("type='signal',sender='" ++ portal_dest ++ "',interface='" ++ ic_iface ++ "',path='" ++ portal_path ++ "'");
         _ = try c.addMatch("type='signal',sender='" ++ portal_dest ++ "',interface='" ++ session_iface ++ "',member='Closed'");
         _ = try c.addMatch("type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='" ++ portal_dest ++ "'");
-        // Who is the portal? Signals from anyone else are dropped.
+        // Start the portal if it is not running yet (D-Bus activation; GetNameOwner alone would
+        // not, gate N3), then ask who it is: signals from anyone else are dropped.
+        var sb = dbus.Builder.init(self.gpa);
+        defer sb.deinit();
+        try sb.string(portal_dest);
+        try sb.uint32(0);
+        const s1 = try c.call(dbus.bus_name, "/org/freedesktop/DBus", "org.freedesktop.DBus", "StartServiceByName", &sb);
+        try self.track(s1, .start_service);
+        self.phase = .registering;
+        self.flushAll();
+    }
+
+    fn askOwner(self: *PortalBackend) !void {
+        const c = &(self.conn orelse return error.NotConnected);
         var nb = dbus.Builder.init(self.gpa);
         defer nb.deinit();
         try nb.string(portal_dest);
         const serial = try c.call(dbus.bus_name, "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetNameOwner", &nb);
         try self.track(serial, .name_owner);
-        self.phase = .registering;
-        self.flushAll();
     }
 
     /// Registry.Register must be the first portal call; it may fail (no .desktop file).
@@ -462,6 +473,8 @@ pub const PortalBackend = struct {
             // A Release the portal refused leaves the capture on: close the session, which
             // always releases.
             .release => self.fail(.io_error),
+            // Started or not (already running, or no activation file): ask for the owner anyway.
+            .start_service => self.askOwner() catch self.fail(.io_error),
             .name_owner => self.fail(.unavailable),
             .disable, .close => {},
             else => self.fail(if (isMissing(name)) .unavailable else .io_error),
@@ -477,6 +490,7 @@ pub const PortalBackend = struct {
 
     fn onReturn(self: *PortalBackend, op: Op, m: *dbus.Message) !void {
         switch (op) {
+            .start_service => try self.askOwner(),
             .name_owner => {
                 var r = m.body();
                 const o = try r.readString();
@@ -710,7 +724,9 @@ pub const PortalBackend = struct {
     fn loadToken(self: *PortalBackend) void {
         self.token_len = 0;
         const p = self.opts.token_path orelse return;
-        const f = std.fs.cwd().openFile(p, .{}) catch return;
+        // Never through a symlink (gate N4).
+        const fd = posix.open(p, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true }, 0) catch return;
+        const f = std.fs.File{ .handle = fd };
         defer f.close();
         const n = f.readAll(&self.token_buf) catch return;
         const t = std.mem.trim(u8, self.token_buf[0..n], " \t\r\n");
@@ -735,10 +751,15 @@ pub const PortalBackend = struct {
         const p = self.opts.token_path orelse return;
         if (std.fs.path.dirname(p)) |d| {
             std.fs.cwd().makePath(d) catch return;
-            posix.fchmodat(posix.AT.FDCWD, d, 0o700, 0) catch {};
+            // The directory itself: 0700, but never through a symlink (gate N4).
+            const dfd = posix.open(d, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0) catch return;
+            defer posix.close(dfd);
+            posix.fchmod(dfd, 0o700) catch {};
         }
         const fd = posix.open(p, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .NOFOLLOW = true, .CLOEXEC = true }, 0o600) catch return;
         defer posix.close(fd);
+        // An existing file keeps its mode on open: make it 0600.
+        posix.fchmod(fd, 0o600) catch {};
         _ = posix.write(fd, t) catch {};
     }
 };
@@ -1414,4 +1435,64 @@ test "portal: a Start answer without a restore token removes the used one and re
     try k.pb.start();
     try k.pump();
     try testing.expect(k.lastOf(.ready).?.ready.remembered);
+}
+
+test "portal (gate N3): the portal is D-Bus-activated before its owner is asked" {
+    var r = Rig{};
+    try r.init(.{});
+    defer r.deinit();
+    try r.pb.start();
+    try r.pump();
+    try testing.expectEqual(@as(u32, 1), r.fp.srv.service_starts);
+    try testing.expectEqual(Phase.running, r.pb.phase);
+}
+
+test "portal (gate N4): the token is never read or written through a symlink, an existing file becomes 0600" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmp.dir.realpath(".", &pbuf);
+    var tb: [std.fs.max_path_bytes]u8 = undefined;
+    const tpath = try std.fmt.bufPrint(&tb, "{s}/inputcapture.token", .{root});
+    var ob: [std.fs.max_path_bytes]u8 = undefined;
+    const other = try std.fmt.bufPrint(&ob, "{s}/elsewhere", .{root});
+    try std.fs.cwd().writeFile(.{ .sub_path = other, .data = "planted-token" });
+    try std.posix.symlink(other, tpath);
+    var r = Rig{};
+    try r.init(.{ .token_path = tpath });
+    defer r.deinit();
+    try r.pb.start();
+    try r.pump();
+    try testing.expect(r.fp.last_restore_token == null); // not read through the link
+    var b: [64]u8 = undefined;
+    try testing.expectEqualStrings("planted-token", try std.fs.cwd().readFile(other, &b)); // not written through it
+    // A plain existing 0644 file is made 0600 on save.
+    try std.fs.cwd().deleteFile(tpath);
+    try std.fs.cwd().writeFile(.{ .sub_path = tpath, .data = "old" });
+    try std.posix.fchmodat(posix.AT.FDCWD, tpath, 0o644, 0);
+    var k = Rig{};
+    try k.init(.{ .token_path = tpath });
+    defer k.deinit();
+    try k.pb.start();
+    try k.pump();
+    const st = try std.fs.cwd().statFile(tpath);
+    try testing.expectEqual(@as(u32, 0o600), @as(u32, @intCast(st.mode & 0o777)));
+}
+
+test "portal (gate tests): the trusted portal's Closed for another session and a Response for another request are ignored" {
+    var r = Rig{};
+    try r.init(.{});
+    defer r.deinit();
+    try r.pb.start();
+    try r.pump();
+    try r.fp.srv.signal("/org/freedesktop/portal/desktop/session/1_42/other", session_iface, "Closed", null);
+    var b = dbus.Builder.init(testing.allocator);
+    defer b.deinit();
+    try b.uint32(1); // "denied" for a request that is not ours
+    try b.beginVardict();
+    try b.endVardict();
+    try r.fp.srv.signal("/org/freedesktop/portal/desktop/request/1_42/other", request_iface, "Response", &b);
+    try r.pump();
+    try testing.expectEqual(@as(usize, 0), r.count(.closed));
+    try testing.expectEqual(Phase.running, r.pb.phase);
 }

@@ -1910,6 +1910,7 @@ pub const TestServer = struct {
     received: std.ArrayList(Message) = .empty,
     match_rules: std.ArrayList([]u8) = .empty,
     hello_count: u32 = 0,
+    service_starts: u32 = 0,
 
     /// Takes ownership of `fd` on success.
     pub fn init(gpa: Allocator, fd: posix.fd_t) ConnError!TestServer {
@@ -1946,6 +1947,12 @@ pub const TestServer = struct {
                 var b = Builder.init(gpa);
                 defer b.deinit();
                 try b.string(self.unique_name);
+                _ = try self.conn.send(.{ .type = .method_return, .reply_serial = msg.serial, .destination = self.unique_name, .sender = bus_name }, &b);
+            } else if (std.mem.eql(u8, m, "StartServiceByName")) {
+                self.service_starts += 1;
+                var b = Builder.init(gpa);
+                defer b.deinit();
+                try b.uint32(2); // DBUS_START_REPLY_ALREADY_RUNNING
                 _ = try self.conn.send(.{ .type = .method_return, .reply_serial = msg.serial, .destination = self.unique_name, .sender = bus_name }, &b);
             } else if (std.mem.eql(u8, m, "GetNameOwner")) {
                 // Every well-known name is owned by the fake service.
