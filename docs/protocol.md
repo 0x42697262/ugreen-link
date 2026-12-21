@@ -711,6 +711,17 @@ A connected client turns on debug mode (no edge resistance). OBSERVED `MacPipeLi
    not every 100 ms.
 9. Type 9 is never sent by the macOS build.
 
+## 12a. Phase 3a (implemented)
+
+- 0x53 ChgOrien is sent on a local arrangement or clipboard change while linked and applied when
+  received (8.6), in the exact shape of `SendDpChgOrien` @0x16f63.
+- Every received packet with flags bits 0 and 1 set is answered with a 0x85 code 4 for its
+  StreamId (7.3 step 6, @0x19154..0x191d3).
+- The retry wrapper `GlTransmitPacketWithRetryAndSleep` @0x17007 retries only while connected;
+  a transmit without a grant disconnects (7.2), so a failed 0x50 / 0x53 is not retried (the app
+  behaves the same after its first failure). The data-stream resend path (`GlTransmitPacketEnd`,
+  0x85 codes 0..3) comes with the clipboard and file streams.
+
 ## 13. Open questions
 
 For phase 2 (session):

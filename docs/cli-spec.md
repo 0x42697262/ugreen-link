@@ -485,8 +485,10 @@ What the phase-2 code does where this spec left room or differs:
   and `hotkey` (SwitchKmKey sent). `transfer` and `clipboard` are accepted and stay silent until
   phase 3. A new watcher first gets the current `device` and `link` state.
 - `stop` has no `--force` yet (there are no transfers in phase 2).
-- `config set BoundaryMode|ClipboardMode` while linked does not send 0x53 ChgOrien (not in the
-  phase-2 allowlist); the peer learns the value at the next DpConnect.
+- `config set BoundaryMode|ClipboardMode` (and `arrangement`) while linked sends 0x53 ChgOrien
+  (phase 3a); the peer mirrors the arrangement and takes the clipboard flag. Unlinked, the peer
+  learns them at the next DpConnect. A peer's 0x53 shows up in `watch` as a `config` event with
+  `"source":"peer"`. Received sequenced streams are acknowledged with 0x85 code 4.
 - The link state is reset when the device disappears; after a switch both sides handshake
   again (the macOS app keeps `s_bConnected` across a re-enumeration).
 - A bridge that fails the INQUIRY check is released at once and only re-checked after it
