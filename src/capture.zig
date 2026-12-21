@@ -187,6 +187,9 @@ pub const Sink = struct {
     /// Linked: send a 0x50 MouseCross with the entry point (0..4095 each). The result comes back
     /// through `Capture.crossResult`.
     cross: *const fn (ctx: *anyopaque, x: u16, y: u16) anyerror!void,
+    /// The 0x50 asked for is no longer wanted (timeout, collision, Deactivated): drop it if it
+    /// has not gone out yet (gate X6).
+    cancel_cross: *const fn (ctx: *anyopaque) void,
 };
 
 /// What the sink pulls from (the session wraps it in its `HidSource`).
@@ -271,8 +274,18 @@ pub const Capture = struct {
     grace_until: u64 = 0,
     /// A release point that overrides the activation point (the peer's entry point).
     release_override: ?Point = null,
-    /// After a too-early activation capturing rests (disabled) until this time.
-    rest_until: ?u64 = null,
+    /// A pending activation may cross only from this time on (quiet time, cooldown).
+    cross_not_before: u64 = 0,
+    /// The edge the current barriers were set for (an edge change while busy is applied after).
+    barrier_edge: ?Edge = null,
+    /// Forwarding started with a 0x50 (linked): a link loss ends it even with unlinked crossing on.
+    crossed_linked: bool = false,
+    /// Stray input: the last Release we sent for it (rate limit).
+    stray_release_at: ?u64 = null,
+    /// The last zones event (Hyprland sends Disabled after a monitor layout change).
+    zones_at: ?u64 = null,
+    /// A Disabled that may still turn out to be a screen change (decided 1 s later).
+    disabled_at: ?u64 = null,
     /// The last session's permission: presented from a stored token, and remembered for next time.
     permission_restored: bool = false,
     permission_remembered: bool = false,
@@ -344,12 +357,12 @@ pub const Capture = struct {
 
     fn applyPolicy(self: *Capture) void {
         switch (self.state) {
-            .idle => if (self.allowed() and !self.barriers_pending and self.rest_until == null) {
+            .idle => if (self.allowed() and !self.barriers_pending and self.disabled_at == null) {
                 // A disabled capture lost its barriers (KWin clears them): set them again first.
                 if (self.needs_barriers) self.setBarriers() else self.enableBackend();
             },
             .armed => if (!self.allowed()) self.disableBackend(),
-            .pending, .crossing, .forwarding => if (!self.allowed()) {
+            .pending, .crossing, .forwarding => if (!self.allowed() or (self.crossed_linked and !self.linked and self.state == .forwarding)) {
                 self.endForwarding(if (self.has_device) .link_lost else .no_device, true);
                 self.disableBackend();
             },
@@ -359,6 +372,7 @@ pub const Capture = struct {
 
     fn startBackend(self: *Capture) void {
         self.waiting_since = null;
+        self.disabled_at = null;
         self.counters.starts += 1;
         self.state = .starting;
         self.reason = .none;
@@ -398,6 +412,7 @@ pub const Capture = struct {
         };
         self.barriers_pending = true;
         self.waiting_since = self.now;
+        self.barrier_edge = self.cfg.edge;
         self.state = .idle;
     }
 
@@ -434,9 +449,16 @@ pub const Capture = struct {
             .zones => |zs| {
                 self.waiting_since = null;
                 const n = @min(zs.len, self.zones.len);
+                // A real screen change (not the first zones of a session).
+                const changed = self.n_zones > 0 and (n != self.n_zones or !std.mem.eql(u8, std.mem.sliceAsBytes(self.zones[0..n]), std.mem.sliceAsBytes(zs[0..n])));
                 @memcpy(self.zones[0..n], zs[0..n]);
                 self.n_zones = n;
-                if (self.state == .pending or self.state == .forwarding) {
+                if (changed) self.zones_at = now;
+                if (changed and self.disabled_at != null) {
+                    self.disabled_at = null;
+                    self.log("capturing was disabled after a screen change: setting it up again", .{});
+                }
+                if (self.state == .pending or self.state == .crossing or self.state == .forwarding) {
                     // The compositor suspends capturing on a zone change. Release too: harmless if
                     // the capture is already gone, and it ends one that is not.
                     self.endForwarding(.compositor, true);
@@ -458,7 +480,7 @@ pub const Capture = struct {
             .activated => |a| self.onActivated(now, a.activation_id, a.cursor),
             .deactivated => |d| {
                 if (d.activation_id != self.activation_id) return;
-                if (self.state == .pending or self.state == .forwarding) {
+                if (self.state == .pending or self.state == .crossing or self.state == .forwarding) {
                     // Release as well (idempotent): a Deactivated that is not the compositor's
                     // own must not leave the capture on.
                     self.endForwarding(.compositor, true);
@@ -466,12 +488,21 @@ pub const Capture = struct {
                 }
             },
             .disabled => {
-                // The compositor's escape (KWin Meta+Shift+Esc, Hyprland release_input_capture):
-                // off until `mouse enable` (D5).
+                // Forwarding ends at once (releases first), whatever the reason.
                 self.endForwarding(.escaped, false);
-                self.wanted = false;
-                self.backend.stop();
-                self.goOff(.escaped);
+                self.enabled = false;
+                self.needs_barriers = true;
+                if (self.state != .off and self.state != .starting) self.state = .idle;
+                // Hyprland also disables the session after a monitor layout change (with
+                // ZonesChanged): then set it up again (gate N6). Otherwise it is the compositor's
+                // escape (KWin Meta+Shift+Esc, Hyprland release_input_capture): off until
+                // `mouse enable` (D5), decided in `tick` when no zone change follows within 1 s.
+                if (self.zones_at) |z| if (now -| z <= 2000) {
+                    self.log("capturing was disabled after a screen change: setting it up again", .{});
+                    if (self.n_zones > 0) self.setBarriers();
+                    return;
+                };
+                self.disabled_at = now;
             },
             .closed => |why| {
                 self.endForwarding(.session_closed, false);
@@ -508,16 +539,11 @@ pub const Capture = struct {
             self.noteReleased(now);
             return;
         }
-        if (now < self.quiet_until or now < self.cooldown_until) {
-            self.backend.release(id, self.releasePoint(0));
-            self.noteReleased(now);
-            self.last_return = .too_soon;
-            // Stop capturing until the quiet time is over: the compositor would activate again on
-            // the next motion at the edge, and every activation shows a notification (KDE).
-            self.rest_until = @max(self.quiet_until, self.cooldown_until);
-            self.disableBackend();
-            return;
-        }
+        // Inside the quiet time or the cooldown: keep the capture (releasing would make the
+        // compositor activate again on the next motion at the edge, with a notification each time
+        // on KDE; and Disable does not reach KWin, gate N1) but do not cross before it is over.
+        self.cross_not_before = @max(self.quiet_until, self.cooldown_until);
+        if (now < self.cross_not_before) self.last_return = .too_soon;
         self.activation_id = id;
         self.activation_at = self.sanePoint(cursor);
         self.stray_since = null;
@@ -526,7 +552,7 @@ pub const Capture = struct {
         self.pending_since = now;
         self.last_motion = now;
         self.n_down = 0;
-        if (self.cfg.edge_resistance <= 0) self.beginCross(now);
+        if (self.cfg.edge_resistance <= 0 and now >= self.cross_not_before) self.beginCross(now);
     }
 
     const Input = union(enum) {
@@ -554,7 +580,7 @@ pub const Capture = struct {
                     self.releaseTo(.moved_back, 2);
                     return;
                 }
-                if (self.pushed >= self.cfg.edge_resistance) self.beginCross(now);
+                if (self.pushed >= self.cfg.edge_resistance and now >= self.cross_not_before) self.beginCross(now);
             },
             .forwarding => {
                 self.last_input = now;
@@ -578,7 +604,15 @@ pub const Capture = struct {
                 };
                 if (is_press) self.releaseTo(.pending_input, 1);
             },
-            .crossing => {},
+            .crossing => switch (in) {
+                // The return hotkey works while the 0x50 waits for its grant (gate X4).
+                .key => |k| if (k.pressed) {
+                    self.noteDown(k.code);
+                    const hit = (if (self.cfg.hotkey) |c| self.chordDone(c, k.code) else false) or (self.cfg.app_hotkey and self.chordDone(app_hotkey, k.code));
+                    if (hit) self.releaseTo(.hotkey, 1); // cancels the 0x50 too
+                } else self.noteUp(k.code),
+                else => {},
+            },
             .forwarding => {
                 self.last_input = now;
                 if (now < self.grace_until) return;
@@ -614,6 +648,12 @@ pub const Capture = struct {
     /// before an Activated signal, are normal; a continuous stream for `stuck_ms` is not.
     fn strayInput(self: *Capture, now: u64) void {
         if (self.state == .off or self.state == .starting) return;
+        // The compositor captures although we think it does not (KDE: an Activated the portal
+        // frontend dropped after our Disable, gate N1): give the cursor back, at most every 50 ms.
+        if (self.stray_release_at == null or now -| self.stray_release_at.? >= 50) {
+            self.stray_release_at = now;
+            self.backend.release(self.activation_id, self.releasePoint(2));
+        }
         if (self.stray_since == null or now -| self.last_stray > stray_gap_ms) self.stray_since = now;
         self.last_stray = now;
         if (now -| self.stray_since.? < self.cfg.stuck_ms) return;
@@ -662,8 +702,9 @@ pub const Capture = struct {
         self.state = .crossing;
         self.crossing_since = now;
         self.sink.cross(self.sink.ctx, e.x, e.y) catch |err| {
+            // Never forward without the 0x50 while linked: the peer may be capturing too, and
+            // both would echo each other's input (gate X5).
             self.log("cannot send the 0x50 MouseCross: {s}", .{@errorName(err)});
-            if (self.cfg.unlinked) return self.cross(now);
             self.releaseTo(.cross_failed, 1);
             return;
         };
@@ -696,6 +737,7 @@ pub const Capture = struct {
             },
             .crossing => {
                 // Both crossed at once: both become owners (no loop).
+                self.sink.cancel_cross(self.sink.ctx);
                 self.release_override = p;
                 self.backend.release(self.activation_id, self.nextReleasePoint(1));
                 self.noteReleased(now);
@@ -751,6 +793,7 @@ pub const Capture = struct {
         };
         self.state = .forwarding;
         self.counters.crossings += 1;
+        self.crossed_linked = self.linked;
         self.cooldown_until = now + self.cfg.cooldown_ms;
         self.last_input = now;
         self.watch_mark = self.drained;
@@ -765,7 +808,9 @@ pub const Capture = struct {
             .bottom, .top => self.cfg.peer_h,
         };
         if (!self.linked and size > 0) {
-            const slam: f64 = -(@as(f64, @floatFromInt(size)) + 254);
+            // The peer moves `peer_gain` px per unit: enough units to cross its whole screen.
+            const gain = if (self.cfg.peer_gain > 0) @min(self.cfg.peer_gain, 1.0) else 1.0;
+            const slam: f64 = -(@as(f64, @floatFromInt(size)) + 254) / gain;
             switch (self.cfg.edge) {
                 .right => self.out.motionRaw(slam, 0),
                 .left => self.out.motionRaw(-slam, 0),
@@ -825,6 +870,7 @@ pub const Capture = struct {
 
     /// Pending -> armed: the cursor reappears `inset` pixels inside the edge.
     fn releaseTo(self: *Capture, why: Reason, inset: f64) void {
+        if (self.state == .crossing and why != .cross_failed) self.sink.cancel_cross(self.sink.ctx);
         self.backend.release(self.activation_id, self.releasePoint(inset));
         self.last_return = why;
         self.cooldown_until = self.now + self.cfg.cooldown_ms;
@@ -837,6 +883,7 @@ pub const Capture = struct {
     fn endForwarding(self: *Capture, why: Reason, release_capture: bool) void {
         const was = self.state;
         if (was != .pending and was != .forwarding and was != .crossing) return;
+        if (was == .crossing) self.sink.cancel_cross(self.sink.ctx);
         if (was == .forwarding) {
             self.sink.detach(self.sink.ctx, reasonError(why));
             self.counters.returns += 1;
@@ -889,11 +936,19 @@ pub const Capture = struct {
     pub fn tick(self: *Capture, now: u64) u64 {
         self.now = now;
         var wake: u64 = now + 1000;
-        if (self.rest_until) |r| {
-            if (now >= r) {
-                self.rest_until = null;
-                if (self.state == .idle and self.allowed() and !self.barriers_pending) self.setBarriers();
-            } else wake = @min(wake, r);
+        if (self.disabled_at) |d| {
+            if (now -| d >= 1000) {
+                self.disabled_at = null;
+                self.wanted = false;
+                self.backend.stop();
+                self.goOff(.escaped);
+                return now + 1000;
+            }
+            wake = @min(wake, d + 1000);
+        }
+        // An edge change that came while busy (gate X1).
+        if ((self.state == .armed or self.state == .idle) and !self.barriers_pending and self.n_zones > 0) {
+            if (self.barrier_edge) |e| if (e != self.cfg.edge) self.setBarriers();
         }
         if (self.waiting_since) |w| if (self.state == .starting or self.state == .idle) {
             if (now -| w >= self.cfg.answer_ms) {
@@ -909,6 +964,7 @@ pub const Capture = struct {
         if (self.state == .crossing) {
             const due = self.crossing_since + self.cfg.cross_timeout_ms;
             if (now >= due) {
+                self.sink.cancel_cross(self.sink.ctx);
                 self.releaseTo(.cross_failed, 1);
                 return now + 1000;
             }
@@ -916,6 +972,12 @@ pub const Capture = struct {
         }
         switch (self.state) {
             .pending => {
+                // A crossing held back by the quiet time / cooldown goes now if the push is through.
+                if (self.pushed >= self.cfg.edge_resistance and now >= self.cross_not_before) {
+                    self.beginCross(now);
+                    return now + 10;
+                }
+                if (now < self.cross_not_before) wake = @min(wake, self.cross_not_before);
                 const due = self.last_motion + self.cfg.pending_timeout_ms;
                 if (now >= due) self.releaseTo(.pending_timeout, 1) else wake = @min(wake, due);
             },
@@ -1166,6 +1228,7 @@ const FakeSink = struct {
     /// Answer each 0x50 request at once with success.
     auto_cross: bool = true,
     fail_cross: bool = false,
+    cancels: usize = 0,
     crosses: usize = 0,
     cross_x: u16 = 0,
     cross_y: u16 = 0,
@@ -1191,6 +1254,9 @@ const FakeSink = struct {
         s.detaches += 1;
         s.detach_why = why;
     }
+    fn cancelFn(p: *anyopaque) void {
+        cast(p).cancels += 1;
+    }
     fn crossFn(p: *anyopaque, x: u16, y: u16) anyerror!void {
         const s = cast(p);
         if (s.fail_cross) return error.NotLinked;
@@ -1200,7 +1266,7 @@ const FakeSink = struct {
         if (s.auto_cross) if (s.cap) |c| c.crossResult(c.now, true);
     }
     fn sink(self: *FakeSink) Sink {
-        return .{ .ctx = self, .attach = attach, .detach = detach, .cross = crossFn };
+        return .{ .ctx = self, .attach = attach, .detach = detach, .cross = crossFn, .cancel_cross = cancelFn };
     }
     fn drain(self: *FakeSink) void {
         const s = self.src orelse return;
@@ -1322,28 +1388,6 @@ test "capture: a key or click while pending releases at once; pending times out 
     try testing.expectEqual(@as(usize, 0), r.fs.attaches);
 }
 
-test "capture: an activation inside the cooldown or the quiet time is released at once" {
-    var r = Rig{};
-    try r.arm(.{});
-    try r.crossRight(10, 1);
-    // Return with the hotkey, then hit the edge again 100 ms later.
-    r.cap.onEvent(20, .{ .key = .{ .code = 54, .pressed = true } });
-    r.cap.onEvent(21, .{ .key = .{ .code = 100, .pressed = true } });
-    try testing.expectEqual(State.armed, r.cap.state);
-    r.cap.onEvent(120, .{ .activated = .{ .activation_id = 2, .cursor = null, .barrier_id = 1 } });
-    try testing.expectEqual(Reason.too_soon, r.cap.last_return);
-    try testing.expectEqual(@as(u32, 2), r.fb.calls[r.fb.n - 2].release.id);
-    // Capturing rests (disabled) until the cooldown is over: no activation storm.
-    try testing.expectEqual(FakeBackend.Call.disable, r.fb.last());
-    // The daemon's link updates do not end the rest early.
-    r.cap.setLink(500, true, true);
-    try testing.expect(!r.cap.barriers_pending);
-    try testing.expectEqual(State.idle, r.cap.state);
-    _ = r.cap.tick(1009);
-    try testing.expectEqual(State.idle, r.cap.state);
-    try r.rearm(1011);
-    try r.crossRight(1100, 3);
-}
 
 test "capture: the default hotkey RShift+RAlt returns; nothing of it reaches the peer" {
     var r = Rig{};
@@ -1441,6 +1485,12 @@ test "capture: the compositor's escape (Disabled) ends forwarding, off until ena
     try r.arm(.{});
     try r.crossRight(1, 1);
     r.cap.onEvent(2, .{ .disabled = {} });
+    // Forwarding ends at once; "off (escaped)" follows when no screen change comes within 1 s.
+    try testing.expectEqual(@as(usize, 1), r.fs.detaches);
+    try testing.expectEqual(State.idle, r.cap.state);
+    _ = r.cap.tick(1001);
+    try testing.expectEqual(State.idle, r.cap.state);
+    _ = r.cap.tick(1002);
     try testing.expectEqual(State.off, r.cap.state);
     try testing.expectEqual(Reason.escaped, r.cap.reason);
     try testing.expectEqual(@as(usize, 1), r.fs.detaches);
@@ -1795,10 +1845,12 @@ test "capture (M4): the 0x50 fails or times out: the cursor comes back, nothing 
     r.cap.onEvent(9000, .{ .activated = .{ .activation_id = 3, .cursor = null, .barrier_id = 1 } });
     r.cap.onEvent(9001, .{ .motion = .{ .dx = 50, .dy = 0 } });
     try testing.expectEqual(State.armed, r.cap.state);
+    // Even with unlinked crossing on: never forward without the 0x50 while linked (gate X5).
     r.cap.cfg.unlinked = true;
     r.cap.onEvent(11000, .{ .activated = .{ .activation_id = 4, .cursor = null, .barrier_id = 1 } });
     r.cap.onEvent(11001, .{ .motion = .{ .dx = 50, .dy = 0 } });
-    try testing.expectEqual(State.forwarding, r.cap.state);
+    try testing.expectEqual(State.armed, r.cap.state);
+    try testing.expectEqual(@as(usize, 0), r.fs.attaches);
 }
 
 test "capture (M4): entry points for each edge; unlinked crossing sends no 0x50" {
@@ -1855,7 +1907,7 @@ test "capture (M4): the peer's 0x50 ends our forwarding and puts the cursor at t
     try testing.expectEqual(@as(f64, 540), rel.cursor.?.y); // 2048 * 1080 / 4096
     // The cursor came in at the edge: no instant bounce (quiet time).
     r.cap.onEvent(100, .{ .activated = .{ .activation_id = 2, .cursor = null, .barrier_id = 1 } });
-    try testing.expectEqual(State.idle, r.cap.state); // resting
+    try testing.expectEqual(State.pending, r.cap.state); // held: no crossing before the quiet time ends
     try testing.expectEqual(Reason.too_soon, r.cap.last_return);
 }
 
@@ -1878,7 +1930,7 @@ test "capture (M4): both crossed at once (0x50 while ours is on its way): both b
     try testing.expectEqual(@as(usize, 1), r.fb.count(.release));
     try testing.expectEqual(@as(u64, 2), r.cap.counters.peer_crosses);
     r.cap.onEvent(5100, .{ .activated = .{ .activation_id = 2, .cursor = null, .barrier_id = 1 } });
-    try testing.expectEqual(State.idle, r.cap.state); // resting
+    try testing.expectEqual(State.pending, r.cap.state); // held
     try testing.expectEqual(Reason.too_soon, r.cap.last_return);
 }
 
@@ -1989,4 +2041,164 @@ test "capture (M5): two screens of different height: the cursor never lands in t
     r.cap.onEvent(2000, .{ .activated = .{ .activation_id = 2, .cursor = .{ .x = 3200, .y = 900 }, .barrier_id = 2 } });
     r.cap.onEvent(2001, .{ .motion = .{ .dx = -5, .dy = 0 } });
     try testing.expectEqual(@as(f64, 719), r.fb.last().release.cursor.?.y);
+}
+
+test "capture: an activation inside the cooldown or the quiet time keeps the capture and crosses only after it" {
+    var r = Rig{};
+    try r.arm(.{});
+    try r.crossRight(10, 1);
+    // Return with the hotkey, then hit the edge again 100 ms later.
+    r.cap.onEvent(20, .{ .key = .{ .code = 54, .pressed = true } });
+    r.cap.onEvent(21, .{ .key = .{ .code = 100, .pressed = true } });
+    try testing.expectEqual(State.armed, r.cap.state);
+    const releases = r.fb.count(.release);
+    r.cap.onEvent(120, .{ .activated = .{ .activation_id = 2, .cursor = null, .barrier_id = 1 } });
+    try testing.expectEqual(Reason.too_soon, r.cap.last_return);
+    // No release and no Disable: the compositor would only activate again at the next motion
+    // (a notification each time on KDE), and Disable does not reach KWin (gate N1).
+    try testing.expectEqual(State.pending, r.cap.state);
+    try testing.expectEqual(releases, r.fb.count(.release));
+    try testing.expectEqual(@as(usize, 0), r.fb.count(.disable));
+    r.cap.onEvent(121, .{ .motion = .{ .dx = 50, .dy = 0 } });
+    try testing.expectEqual(State.pending, r.cap.state); // the push is through, but not yet
+    try testing.expect(r.cap.tick(500) <= 1010);
+    try testing.expectEqual(State.pending, r.cap.state);
+    _ = r.cap.tick(1010);
+    try testing.expectEqual(State.forwarding, r.cap.state);
+    // Moving back during the hold gives the cursor back as usual.
+    r.cap.onEvent(1011, .{ .key = .{ .code = 54, .pressed = true } });
+    r.cap.onEvent(1012, .{ .key = .{ .code = 100, .pressed = true } });
+    r.cap.onEvent(1100, .{ .activated = .{ .activation_id = 3, .cursor = null, .barrier_id = 1 } });
+    r.cap.onEvent(1101, .{ .motion = .{ .dx = -5, .dy = 0 } });
+    try testing.expectEqual(State.armed, r.cap.state);
+    try testing.expectEqual(Reason.moved_back, r.cap.last_return);
+}
+
+// ---- gate M4 findings ------------------------------------------------------------------------
+
+test "capture (gate N1): input arriving while we think nothing is captured is released at once (rate limited)" {
+    var r = Rig{};
+    try r.arm(.{});
+    const before = r.fb.count(.release);
+    r.cap.onEvent(100, .{ .motion = .{ .dx = 1, .dy = 0 } });
+    try testing.expectEqual(before + 1, r.fb.count(.release));
+    try testing.expectEqual(@as(f64, 1917), r.fb.last().release.cursor.?.x); // 2 px inside
+    r.cap.onEvent(120, .{ .motion = .{ .dx = 1, .dy = 0 } });
+    try testing.expectEqual(before + 1, r.fb.count(.release)); // within 50 ms: no second one
+    r.cap.onEvent(151, .{ .motion = .{ .dx = 1, .dy = 0 } });
+    try testing.expectEqual(before + 2, r.fb.count(.release));
+}
+
+test "capture (gate X1): an edge change while forwarding moves the barriers once forwarding ends" {
+    var r = Rig{};
+    try r.arm(.{});
+    try r.crossRight(1, 1);
+    r.cap.setEdge(2, .top);
+    try testing.expectEqual(@as(i32, 1920), r.fb.last_barriers[0].x1); // not yet
+    r.cap.onEvent(3, .{ .key = .{ .code = 54, .pressed = true } });
+    r.cap.onEvent(4, .{ .key = .{ .code = 100, .pressed = true } });
+    try testing.expectEqual(State.armed, r.cap.state);
+    _ = r.cap.tick(5);
+    try testing.expect(r.cap.barriers_pending);
+    try testing.expectEqual(@as(i32, 0), r.fb.last_barriers[0].y1); // the top edge
+    try testing.expectEqual(@as(i32, 0), r.fb.last_barriers[0].y2);
+}
+
+test "capture (gate X2, X3, X4, X6): Deactivated, a zone change or the hotkey during crossing end it and cancel the 0x50" {
+    var r = Rig{};
+    try r.arm(.{});
+    r.fs.auto_cross = false;
+    r.cap.onEvent(10, .{ .activated = .{ .activation_id = 1, .cursor = null, .barrier_id = 1 } });
+    r.cap.onEvent(11, .{ .motion = .{ .dx = 50, .dy = 0 } });
+    try testing.expectEqual(State.crossing, r.cap.state);
+    r.cap.onEvent(12, .{ .deactivated = .{ .activation_id = 1 } });
+    try testing.expect(r.cap.state != .crossing);
+    try testing.expectEqual(@as(usize, 1), r.fs.cancels);
+    r.cap.crossResult(13, true); // too late: nothing starts
+    try testing.expect(r.cap.state != .forwarding);
+    // A zone change during crossing: Release and cancel.
+    const rel = r.fb.count(.release);
+    r.cap.onEvent(2000, .{ .activated = .{ .activation_id = 2, .cursor = null, .barrier_id = 1 } });
+    r.cap.onEvent(2001, .{ .motion = .{ .dx = 50, .dy = 0 } });
+    try testing.expectEqual(State.crossing, r.cap.state);
+    r.cap.onEvent(2002, .{ .zones = &screen });
+    try testing.expectEqual(rel + 1, r.fb.count(.release));
+    try testing.expectEqual(@as(usize, 2), r.fs.cancels);
+    r.cap.onEvent(2003, .{ .barriers_set = .{ .failed = 0 } });
+    // The hotkey during crossing.
+    r.cap.onEvent(4000, .{ .activated = .{ .activation_id = 3, .cursor = null, .barrier_id = 1 } });
+    r.cap.onEvent(4001, .{ .motion = .{ .dx = 50, .dy = 0 } });
+    try testing.expectEqual(State.crossing, r.cap.state);
+    r.cap.onEvent(4002, .{ .key = .{ .code = 54, .pressed = true } });
+    r.cap.onEvent(4003, .{ .key = .{ .code = 100, .pressed = true } });
+    try testing.expectEqual(State.armed, r.cap.state);
+    try testing.expectEqual(Reason.hotkey, r.cap.last_return);
+    try testing.expectEqual(@as(usize, 3), r.fs.cancels);
+    // The crossing timeout cancels too.
+    r.cap.onEvent(6000, .{ .activated = .{ .activation_id = 4, .cursor = null, .barrier_id = 1 } });
+    r.cap.onEvent(6001, .{ .motion = .{ .dx = 50, .dy = 0 } });
+    _ = r.cap.tick(11_002);
+    try testing.expectEqual(@as(usize, 4), r.fs.cancels);
+}
+
+test "capture (gate X5): a crossing made with a 0x50 ends when the link drops, even with unlinked crossing on" {
+    var r = Rig{};
+    try r.arm(.{ .unlinked = true });
+    try r.crossRight(1, 1);
+    r.cap.setLink(2, true, false);
+    try testing.expect(r.cap.state != .forwarding);
+    try testing.expectEqual(Reason.link_lost, r.cap.last_return);
+}
+
+test "capture (gate E1): the slam covers the peer screen even with a low PeerPointerGain" {
+    var r = Rig{};
+    try unlinkedRig(&r, .{ .peer_w = 1920, .peer_h = 1080, .peer_gain = 0.5 });
+    r.cap.onEvent(1, .{ .activated = .{ .activation_id = 1, .cursor = null, .barrier_id = 1 } });
+    r.cap.onEvent(2, .{ .motion = .{ .dx = 40, .dy = 0 } });
+    r.fs.drain();
+    try testing.expectEqual(@as(i64, -(1920 + 254) * 2), sumDx(&r.fs, 0));
+}
+
+test "capture (gate N6): Disabled followed by a screen change sets capturing up again; alone it is the escape" {
+    var r = Rig{};
+    try r.arm(.{});
+    r.cap.onEvent(10, .{ .disabled = {} });
+    const two = [_]Zone{ screen[0], .{ .width = 1280, .height = 1024, .x = 1920, .y = 0 } };
+    r.cap.onEvent(20, .{ .zones = &two });
+    try testing.expect(r.cap.barriers_pending);
+    r.cap.onEvent(21, .{ .barriers_set = .{ .failed = 0 } });
+    try testing.expectEqual(State.armed, r.cap.state);
+    _ = r.cap.tick(5000);
+    try testing.expectEqual(State.armed, r.cap.state);
+    try testing.expect(r.cap.wanted);
+    // The zone change first, then Disabled: also a screen change.
+    r.cap.onEvent(6000, .{ .zones = &screen });
+    r.cap.onEvent(6001, .{ .barriers_set = .{ .failed = 0 } });
+    r.cap.onEvent(6010, .{ .disabled = {} });
+    try testing.expect(r.cap.barriers_pending);
+    _ = r.cap.tick(9000);
+    try testing.expect(r.cap.state != .off);
+}
+
+test "capture (gate E2): user motion during the slam goes out after it and is tracked exactly" {
+    var r = Rig{};
+    try unlinkedRig(&r, .{ .peer_w = 1920, .peer_h = 1080 });
+    r.cap.onEvent(1, .{ .activated = .{ .activation_id = 1, .cursor = null, .barrier_id = 1 } });
+    r.cap.onEvent(2, .{ .motion = .{ .dx = 40, .dy = 0 } });
+    // Three slam reports went out, then the user moves right by 100.
+    for (0..3) |_| _ = r.fs.src.?.next().?;
+    r.cap.onEvent(3, .{ .motion = .{ .dx = 100, .dy = 0 } });
+    r.fs.drain();
+    // Every slam report is a full -127 until the slam is done, then the user's +100.
+    var slam: i64 = -3 * 127;
+    var user: i64 = 0;
+    var seen_user = false;
+    for (r.fs.sent[0..r.fs.n_sent]) |rep| {
+        const dx: i64 = @as(i8, @bitCast(rep[3]));
+        if (dx > 0) seen_user = true;
+        if (seen_user) user += dx else slam += dx;
+    }
+    try testing.expectEqual(@as(i64, -(1920 + 254)), slam);
+    try testing.expectEqual(@as(i64, 100), user);
+    try testing.expectEqual(@as(f64, 100), r.cap.virt.?);
 }

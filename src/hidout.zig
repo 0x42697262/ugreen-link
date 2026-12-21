@@ -61,6 +61,9 @@ pub const HidOut = struct {
 
     acc_x: f64 = 0,
     acc_y: f64 = 0,
+    /// `motionRaw`, drained first.
+    slam_x: f64 = 0,
+    slam_y: f64 = 0,
     /// Wheel clicks waiting to go out (HID sign: positive = up).
     wheel: i32 = 0,
     /// Discrete scroll remainder in 1/120 units (ei sign: positive = down).
@@ -97,7 +100,7 @@ pub const HidOut = struct {
 
     /// Something is waiting to go out.
     pub fn pending(self: *const HidOut) bool {
-        return self.q_len > 0 or self.wheel != 0 or @abs(self.acc_x) >= 1 or @abs(self.acc_y) >= 1;
+        return self.q_len > 0 or self.wheel != 0 or @abs(self.acc_x) >= 1 or @abs(self.acc_y) >= 1 or @abs(self.slam_x) >= 1 or @abs(self.slam_y) >= 1;
     }
 
     // ---- input -----------------------------------------------------------------------------
@@ -109,11 +112,13 @@ pub const HidOut = struct {
         self.acc_y = std.math.clamp(self.acc_y + dy * self.pointer_scale, -1e6, 1e6);
     }
 
-    /// Motion in report units, without `pointer_scale` (the unlinked "slam" to the peer's edge).
+    /// Motion in report units, without `pointer_scale`, on its own queue that goes out before
+    /// anything else (the unlinked "slam" to the peer's edge; user motion must not cancel it,
+    /// gate E2).
     pub fn motionRaw(self: *HidOut, dx: f64, dy: f64) void {
         if (!std.math.isFinite(dx) or !std.math.isFinite(dy)) return;
-        self.acc_x = std.math.clamp(self.acc_x + dx, -1e6, 1e6);
-        self.acc_y = std.math.clamp(self.acc_y + dy, -1e6, 1e6);
+        self.slam_x = std.math.clamp(self.slam_x + dx, -1e6, 1e6);
+        self.slam_y = std.math.clamp(self.slam_y + dy, -1e6, 1e6);
     }
 
     pub fn scrollDiscrete(self: *HidOut, v120: i32) void {
@@ -215,6 +220,12 @@ pub const HidOut = struct {
 
     /// The next report to send (one per slot), or null if nothing is waiting.
     pub fn next(self: *HidOut) ?HidReport {
+        if (@abs(self.slam_x) >= 1 or @abs(self.slam_y) >= 1) {
+            const sx = takeStep(&self.slam_x);
+            const sy = takeStep(&self.slam_y);
+            self.counters.reports += 1;
+            return protocol.mouseReport(0, 0, sx, sy);
+        }
         if (self.q_len > 0) {
             const it = self.q[self.q_head];
             self.q_head = (self.q_head + 1) % queue_len;
