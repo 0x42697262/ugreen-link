@@ -47,13 +47,12 @@ pub const Io = struct {
 /// Bulk-Only state machine. `Bus` provides:
 ///   fn bulk(*Bus, ep: u8, buf: []u8, timeout_ms: u32) usbfs.Error!usbfs.BulkResult
 ///   fn clearHalt(*Bus, ep: u8) usbfs.Error!void
-///   fn massStorageReset(*Bus, iface: u8) usbfs.Error!void
+///   fn massStorageReset(*Bus) usbfs.Error!void      (interface 0)
 pub fn Transport(comptime Bus: type) type {
     return struct {
         const Self = @This();
 
         bus: Bus,
-        interface: u8,
         ep_in: u8,
         ep_out: u8,
         tag: u32 = 0,
@@ -151,7 +150,7 @@ pub fn Transport(comptime Bus: type) type {
         /// the original error. A lost device is reported as is.
         fn recoverAfter(self: *Self, e: usbfs.Error) Error {
             switch (e) {
-                error.DeviceLost, error.PermissionDenied, error.Busy => return e,
+                error.DeviceLost, error.PermissionDenied, error.Busy, error.Poisoned => return e,
                 else => {
                     self.resetRecovery() catch |re| if (re == error.DeviceLost) return re;
                     return e;
@@ -160,7 +159,7 @@ pub fn Transport(comptime Bus: type) type {
         }
 
         pub fn resetRecovery(self: *Self) usbfs.Error!void {
-            try self.bus.massStorageReset(self.interface);
+            try self.bus.massStorageReset();
             try self.bus.clearHalt(self.ep_in);
             try self.bus.clearHalt(self.ep_out);
         }
@@ -213,25 +212,6 @@ pub fn Transport(comptime Bus: type) type {
 // usbfs-backed device
 // ---------------------------------------------------------------------------------------------
 
-pub const UsbfsBus = struct {
-    fd: posix.fd_t,
-
-    pub fn bulk(self: *UsbfsBus, ep: u8, buf: []u8, timeout_ms: u32) usbfs.Error!usbfs.BulkResult {
-        return usbfs.bulk(self.fd, ep, buf, timeout_ms);
-    }
-    pub fn clearHalt(self: *UsbfsBus, ep: u8) usbfs.Error!void {
-        return usbfs.clearHalt(self.fd, ep);
-    }
-    pub fn massStorageReset(self: *UsbfsBus, iface: u8) usbfs.Error!void {
-        // Class request, interface recipient: bmRequestType 0x21, bRequest 0xFF, no data.
-        _ = try usbfs.control(self.fd, .{
-            .request_type = 0x21,
-            .request = bot.request_mass_storage_reset,
-            .index = iface,
-        }, &.{}, 5000);
-    }
-};
-
 pub const OpenError = device.FindError || device.DescriptorError || usbfs.Error || error{
     /// Another process (another ugreen-link, or anything using usbfs) owns interface 0.
     InterfaceBusy,
@@ -239,18 +219,20 @@ pub const OpenError = device.FindError || device.DescriptorError || usbfs.Error 
 };
 
 pub const Device = struct {
-    transport: Transport(UsbfsBus),
+    transport: Transport(usbfs.Port),
     location: device.Location,
     endpoints: device.StorageEndpoints,
     /// The kernel driver that was bound to interface 0 before we took it ("usb-storage").
     detached_driver_buf: [usbfs.max_driver_name + 1]u8 = undefined,
     detached_driver_len: usize = 0,
 
-    const iface = device.storage_interface;
-
     pub fn detachedDriver(self: *const Device) ?[]const u8 {
         if (self.detached_driver_len == 0) return null;
         return self.detached_driver_buf[0..self.detached_driver_len];
+    }
+
+    fn port(self: *Device) *usbfs.Port {
+        return &self.transport.bus;
     }
 
     /// Find 05e3:0627 by sysfs, open its usbfs node, read its descriptors, unbind the kernel
@@ -265,7 +247,8 @@ pub const Device = struct {
             error.FileNotFound, error.NoDevice => error.DeviceLost,
             else => error.OpenFailed,
         };
-        errdefer posix.close(fd);
+        var p = usbfs.Port.init(fd, path, &usbfs.real_sys);
+        errdefer p.close();
 
         // usbfs read() returns the device descriptor plus all configuration descriptors.
         var blob: [4096]u8 = undefined;
@@ -281,25 +264,32 @@ pub const Device = struct {
             if (rc == 0) break;
             n += rc;
         }
-        const eps = try device.parseStorageEndpoints(blob[0..n], device.vendor_id, device.product_id, loc.configuration, iface);
+        const eps = try device.parseStorageEndpoints(blob[0..n], device.vendor_id, device.product_id, loc.configuration, device.storage_interface);
+        return attach(p, loc, eps);
+    }
 
+    /// Take interface 0 on an open port: detach its kernel driver, claim it. On failure the
+    /// driver is re-attached and the port closed.
+    pub fn attach(p: usbfs.Port, loc: device.Location, eps: device.StorageEndpoints) OpenError!Device {
         var dev = Device{
-            .transport = .{ .bus = .{ .fd = fd }, .interface = iface, .ep_in = eps.bulk_in, .ep_out = eps.bulk_out },
+            .transport = .{ .bus = p, .ep_in = eps.bulk_in, .ep_out = eps.bulk_out },
             .location = loc,
             .endpoints = eps,
         };
+        const pt = dev.port();
+        errdefer pt.close();
 
         var gd: usbfs.GetDriver = undefined;
-        if (try usbfs.getDriver(fd, iface, &gd)) |name| {
+        if (try pt.getDriver(&gd)) |name| {
             if (std.mem.eql(u8, name, "usbfs")) return error.InterfaceBusy;
-            if (try usbfs.disconnectDriver(fd, iface)) {
+            if (try pt.disconnectDriver()) {
                 @memcpy(dev.detached_driver_buf[0..name.len], name);
                 dev.detached_driver_len = name.len;
             }
         }
-        errdefer if (dev.detached_driver_len != 0) usbfs.connectDriver(fd, iface) catch {};
+        errdefer if (dev.detached_driver_len != 0) pt.connectDriver() catch {};
 
-        usbfs.claimInterface(fd, iface) catch |e| return switch (e) {
+        pt.claim() catch |e| return switch (e) {
             error.Busy => error.InterfaceBusy,
             else => e,
         };
@@ -309,15 +299,32 @@ pub const Device = struct {
     /// Release interface 0 and give it back to the kernel driver we detached (usb-storage).
     /// Returns the re-attach error, if any; the fd is closed either way. A lost device is not
     /// an error: the re-enumerated device gets its drivers from the kernel anyway.
+    /// A poisoned port (fd already closed) is reopened just to re-attach the driver.
     pub fn close(self: *Device) usbfs.Error!void {
-        const fd = self.transport.bus.fd;
-        defer posix.close(fd);
-        usbfs.releaseInterface(fd, iface) catch {};
-        if (self.detached_driver_len != 0) {
-            usbfs.connectDriver(fd, iface) catch |e| if (e != error.DeviceLost) return e;
-        }
+        const pt = self.port();
+        defer pt.close();
+        pt.release() catch {};
+        if (self.detached_driver_len != 0) try reattach(pt);
     }
 };
+
+/// CONNECT on interface 0. Uses a fresh fd when the port was poisoned.
+fn reattach(pt: *usbfs.Port) usbfs.Error!void {
+    var target = pt;
+    var fresh: usbfs.Port = undefined;
+    if (pt.poisoned) {
+        const rc = pt.sys.open(pt.sys.ctx, pt.path().ptr);
+        switch (std.os.linux.E.init(rc)) {
+            .SUCCESS => {},
+            .NOENT, .NODEV, .NXIO => return, // re-enumerated: the new device gets its drivers
+            else => return error.Unexpected,
+        }
+        fresh = usbfs.Port.init(@intCast(rc), pt.path(), pt.sys);
+        target = &fresh;
+    }
+    defer if (target != pt) target.close();
+    target.connectDriver() catch |e| if (e != error.DeviceLost) return e;
+}
 
 // ---------------------------------------------------------------------------------------------
 // Tests: scripted fake bus
@@ -392,14 +399,13 @@ const FakeBus = struct {
         self.halts[self.n_halt] = ep;
         self.n_halt += 1;
     }
-    pub fn massStorageReset(self: *FakeBus, iface: u8) usbfs.Error!void {
-        if (iface != 0) @panic("fake bus: reset on the wrong interface");
+    pub fn massStorageReset(self: *FakeBus) usbfs.Error!void {
         self.resets += 1;
     }
 };
 
 fn fake(script: []const FakeBus.Step) Transport(FakeBus) {
-    return .{ .bus = .{ .script = script }, .interface = 0, .ep_in = 0x81, .ep_out = 0x02 };
+    return .{ .bus = .{ .script = script }, .ep_in = 0x81, .ep_out = 0x02 };
 }
 
 const inquiry_55 = [_]u8{ 0x05, 0x80, 0x00, 0x21, 0x32, 0, 0, 0 } ++ "Virtual CD-ROM DEVICE   0000".* ++
