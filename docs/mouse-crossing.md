@@ -1,0 +1,447 @@
+# Mouse and keyboard crossing (phase 3b): design
+
+Status: **design, waiting for the go-ahead.** Nothing in this file is implemented yet.
+Goal: one keyboard and mouse for two laptops on KDE Plasma 6 Wayland, through the CM691 bridge.
+The hardware switch command (SwitchUFP 0x80) does not move the KM, even with both laptops linked
+(phase 2 test b). Crossing is how one KM drives both laptops.
+
+Read with: `protocol.md` (sections 8.7, 9, 10), `safety.md` ("HID reports"), `cli-spec.md` (3.12),
+`ui-inventory.md` (section 7). The firmware evidence below comes from `fw.asm` (x86_64
+`Host_bridge_Framework`). Tags are the same as in protocol.md: **OBSERVED**, **INFERRED**, **UNKNOWN**.
+KWin and portal facts come from the sources of the installed versions (KWin 6.8.2,
+xdg-desktop-portal-kde 6.8.2, xdg-desktop-portal 1.22.1, libei 1.6.0). They are tagged **SOURCE**, with a
+file name.
+
+## 1. Facts this design rests on
+
+### 1.1 Hardware (runtime tests by the user)
+
+| Fact | Tag |
+|---|---|
+| A type-2 report from host A shows up as input on host B. This works from **either role**: from NixOS as H, the CachyOS cursor moved; from CachyOS as S, the NixOS cursor moved (re-test 20:43). | OBSERVED |
+| Injection works with no daemon on the other side (ForceConnected). | OBSERVED |
+| Injection never re-enumerates the bridge or moves the KM. A hardware button press swaps the roles and re-enumerates. | OBSERVED |
+| Bridge HID interface 1 (sysfs `report_descriptor`). Report 1: 5 button bits, 3 padding bits, then int8 wheel, int8 X and int8 Y (5 bytes with the ID). Report 2: 8 modifier bits, then **6 key slots**, logical max 0x65 (8 bytes with the ID, no reserved byte). Output report 2: 5 LEDs. | OBSERVED (descriptor read on NixOS) |
+
+What the descriptor means for us:
+- The app's 8-byte mouse report has 3 trailing zero bytes that the HID parser ignores.
+- The keyboard usage goes into key slot 1.
+- Usages above 0x65 (0x66.., and E0..E7 in a slot) are out of the logical range, so the receiving OS
+  ignores them. Modifiers therefore only work through the modifier byte. INFERRED from the HID spec.
+
+### 1.2 What the macOS app does (fw.asm)
+
+Details and addresses are in section 13. The behaviors that shape this design:
+
+| Behavior | Evidence |
+|---|---|
+| Crossing model: there is one cursor. The PC whose cursor crosses its exit edge sends **0x50 MouseCross** and becomes the *forwarder*: its own input devices now drive the peer. The receiver of 0x50 becomes the owner and warps to the entry point. The return is the same thing in the other direction: the controlled PC's event tap sees the bridge's HID mouse as local input, hits its own (mirrored) exit edge, and sends 0x50 back. There is no other "take it back" packet; 0x51 is unused. | OBSERVED `checkMouseState` @0xfd98, `ReceiveDpMouseCross` @0x174ef, `s_mousePos` writers |
+| ForceConnected (no link): at the edge, `GlCursorJumpToOtherPC` @0x16d47 starts forwarding and sends no packet. Only the hotkey, device removal, sleep or quit bring the cursor back. | OBSERVED |
+| Return hotkey LShift + LOption (index 0 of the table @0x10d0c; `GlSetHotKey` has no callers). After it, the app sends `01 00…` (if a button was held) and `02 00…`, then warps the cursor to the center of the main display. | OBSERVED @0x10cad |
+| The receiver of 0x50 sends `01 00…` / `02 00…` through **its own** bridge, into the PC that just lost control. This only makes sense because injection works from both roles. | OBSERVED @0x175fb |
+| Mouse: CGEvent integer deltas (already accelerated), truncated to int8. One button value at a time (1, 2, 4). Button 3 and higher all become 4. Any button-up sends `01 00…`. Vertical wheel only. | OBSERVED `MyCGEventCallback` @0xf926, `SlaveMouseButtonCommand` @0x10760 |
+| Keyboard: one key slot. A key-up always sends usage 0. Modifier-only press: `02 <bit> <E0..E7>`. RCtrl / ROption are mapped to wrong usages (they become Ctrl+M and Alt+F7 on the peer). | OBSERVED `SendKeyboardCommand` @0x10b57 |
+| Pacing: 7-report ring; the newest report is dropped when the ring is full; a 1 ms sleep after each report. Each report is offered for 10 ms to piggyback on the next GetState, otherwise it is sent alone as type 2. While reports are pending, the poll loop skips its wait. | OBSERVED `AddHidCmd` @0x17f2d, `HidCmdProc` @0x17d34, `IssueHidCmd` @0x8e07, `ReceiveCmdProc` @0x18501 |
+| Edge resistance: the PC crosses on the 21st consecutive event at the edge. 1 s cooldown; 0.3 s with no edge logic after becoming owner. | OBSERVED |
+| Entry point in 0x50: 0..4095 along the edge, 3 or 0xFFC on the crossing axis. The receiver maps it to its edge ±5 px. | OBSERVED `SetPositonForOutOfMonitorForDefault` @0xe778, `CursorGoToSideForDefault` @0xde1d |
+
+### 1.3 KWin 6.8.2 InputCapture (what we rely on for local-input safety)
+
+| Fact | Tag |
+|---|---|
+| The portal is present: `org.freedesktop.portal.InputCapture` **version 2** (CreateSession2, Start, GetZones, SetPointerBarriers, Enable, Disable, Release, ConnectToEIS; signals Activated, Deactivated, Disabled, ZonesChanged). SupportedCapabilities = 7 (keyboard, pointer, touch). The KDE backend lists `org.freedesktop.impl.portal.InputCapture`. | OBSERVED (`busctl --user introspect`, `kde.portal`) |
+| **The compositor ends the capture by itself** when the client's D-Bus name disappears (crash, kill, exit) and when the EIS client disconnects. | SOURCE `eisinputcapturemanager.cpp` (`serviceUnregistered` → `deactivate`), `eisinputcapture.cpp` (`EIS_EVENT_CLIENT_DISCONNECT` → `removeInputCapture`) |
+| **Meta+Shift+Esc always ends an active capture.** It is a global shortcut (`disableInputCapture`). If the user removes the binding, the hard-coded default still works. It calls `disable()`, which deactivates and clears the barriers, and the portal emits **Disabled**. | SOURCE `eisinputcapturemanager.cpp` `BarrierSpy::keyboardKey`; user's `kglobalshortcutsrc` has `disableInputCapture=Meta+Shift+Esc` |
+| On every activation the portal shows a persistent notification ("Input Capture Started … Press Meta+Shift+Esc to stop this."). It closes on deactivate. | SOURCE `inputcapture.cpp` (kde) |
+| A barrier activates when the previous and current pointer positions are both on the barrier line and the motion has a component across it. The `cursor_position` reported is position + delta. While active, the cursor is hidden. Release with `cursor_position` warps the cursor there. | SOURCE `BarrierSpy::pointerMotion`, `barrierHit`, `deactivate` |
+| A barrier must cover the **whole** edge of one screen, on the outer boundary of the screen union. Right and bottom edges use `x + width` / `y + height`; the portal subtracts 1. | SOURCE `inputcapturebarrier.cpp` |
+| The EIS side offers one aggregated "capture pointer" (relative motion, buttons, scroll) and one "capture keyboard" (keymap fd, modifiers) for **all** local devices. This includes the bridge's own HID interface on that host. Pointer motion is KWin's **accelerated** delta, as a float. Keys are evdev keycodes (`nativeScanCode`). Wheels arrive as `scroll_discrete` (v120), touchpads as `scroll` (float) plus `scroll_stop`. Gestures are swallowed and not sent. | SOURCE `eisinputcapture.cpp`, `eisinputcapturefilter.cpp` |
+| There is **no way to activate capture immediately** (only barriers). | SOURCE portal XML ("There is currently no way for an application to activate immediate input capture") |
+| Start supports `persist_mode` / `restore_token` (KDE stores `restore_data`; the dialog has an "allow restore" option). | SOURCE `inputcapture.cpp` (kde) |
+| Host apps get their app id from their cgroup, or from `org.freedesktop.host.portal.Registry.Register` (v1, present). Register checks for a matching `.desktop` file. | OBSERVED (busctl), strings in xdg-desktop-portal 1.22.1 ("Desktop file %s does not exist") |
+
+## 2. Model: one cursor, two symmetric hosts
+
+Injection works in both directions, and each laptop has its own built-in keyboard and touchpad, so the
+design copies the app's model and does not tie anything to the KM role:
+
+- At any moment, at most one host is the **forwarder**. Its compositor has captured all of its local input
+  (the USB KM if it is attached here, the built-in keyboard and touchpad, and the bridge HID interface),
+  and the daemon sends that input as HID reports through its own bridge side into the other host.
+- The other host is the **owner**: its cursor is visible and moves. Every device on either laptop moves
+  this one cursor.
+- When neither host forwards (startup, after a return), both are owners with their own cursors. That is
+  the same as the app's start state (`bIsMaster = 1` on both).
+- The role ('H'/'S') only decides where the USB KM is physically attached. It does not decide who sends.
+
+Per-host crossing states (the daemon's `capture` module):
+
+```
+            mouse enable + portal ok                   barrier Activated
+ Off ──────────────────────────────► Armed ─────────────────────────────► Pending
+  ▲        mouse disable / Meta+Shift+Esc   ▲   ▲                         │ │
+  └──────────────────────────────────────── │   │ Release (moved back,    │ │ pushed ≥ EdgeResistance
+                                            │   │ 0x50 send failed)       │ │ and (linked) 0x50 sent ok
+                                            │   └─────────────────────────┘ ▼
+                                            │                           Forwarding
+                                            └─── return: hotkey, 0x50 received, link lost,
+                                                 device lost, stop, watchdog, idle timeout
+                                                 (always: releases first, then Release)
+```
+
+- **Off**: no portal session, or the session is disabled.
+- **Armed**: barriers set and capture enabled. The cursor is local.
+- **Pending**: KWin has activated the capture (the cursor is hidden), but nothing has gone to the peer yet.
+  This is where edge resistance and the 0x50 handshake happen.
+- **Forwarding**: input goes to the peer as HID reports.
+
+## 3. Input source: InputCapture portal plus an EIS receiver
+
+### 3.1 Portal flow (D-Bus, session bus)
+
+1. `org.freedesktop.host.portal.Registry.Register(app_id, {})` as the first portal call on the connection.
+   If it fails, we go on without it: the dialog then shows the terminal's or service's name. This needs a
+   `.desktop` file (decision D6).
+2. `CreateSession2({session_handle_token})` → `session_handle`.
+3. `Start(session, "", {handle_token, capabilities: 3 (keyboard|pointer), persist_mode: 2, restore_token?})`
+   → Request; the `Response` signal brings `capabilities` and `restore_token`. The token is stored in
+   `$XDG_STATE_HOME/ugreen-link/inputcapture.token` (0600; the directory is created 0700 the way F3 does it).
+   The first time, KDE shows the "Input Capture Requested" dialog. After that the token restores the
+   session without a dialog.
+4. `ConnectToEIS(session, {})` → a unix fd (passed with SCM_RIGHTS; the connection negotiates `NEGOTIATE_UNIX_FD`).
+5. `GetZones` → `zones a(uuii)`, `zone_set`.
+6. `SetPointerBarriers(session, {}, barriers, zone_set)`: one barrier per screen whose edge lies on the outer
+   boundary of the zone union, on the exit edge for `BoundaryMode` (0 Left → right edge, 1 Right → left
+   edge, 2 Top → bottom edge, 3 Down → top edge; the same reading as `OutOfMonitorForDefault` @0xe6fb).
+   `failed_barriers` is checked. If none is left, the state becomes Off with a reason in `status`.
+7. `Enable(session, {})`.
+
+Signals: Activated (`activation_id`, `cursor_position`, `barrier_id`), Deactivated, Disabled,
+ZonesChanged (→ steps 5..7 again), `org.freedesktop.portal.Session.Closed` (→ Off). Requests are
+asynchronous: the daemon never blocks on a D-Bus reply. Each call has a serial, and replies and
+`Response` signals are matched to it. The match rules are added before each call, as the Request
+documentation requires.
+
+An arrangement change (`arrangement …`, a peer's DpConnect / 0x53) leads to new barriers (steps 5..7).
+
+### 3.2 EIS receiver (libei wire protocol, done in Zig)
+
+Wire format (SOURCE libei `doc/protocol/doc/overview.md`, `types.md`): a 16-byte header (u64 object id,
+u32 length, u32 opcode), native byte order, 4-byte aligned arguments, strings length-prefixed and
+NUL-padded, fds through SCM_RIGHTS.
+
+- Handshake: `handshake_version(1)`, `context_type(receiver = 1)`, `name("ugreen-link")`,
+  `interface_version` for each interface we use (ei_connection 1, ei_callback 1, ei_pingpong 1, ei_seat 1,
+  ei_device 1, ei_pointer 1, ei_button 1, ei_scroll 1, ei_keyboard 1), then `finish`. Then the server's
+  `connection` event.
+- `ei_connection.seat` → `ei_seat.capability` (name → mask) → `done` → `bind(pointer|button|scroll|keyboard)`.
+  Absolute pointer and touch are not bound, so KWin does not create its absolute device.
+- `ei_seat.device` → `ei_device.interface` (pointer, button, scroll, keyboard objects), `resumed`.
+- Events used: `ei_device.start_emulating(serial, sequence)` (the sequence equals the portal's
+  `activation_id`), `stop_emulating`, `frame`; `ei_pointer.motion_relative(f32,f32)`;
+  `ei_button.button(u32 evdev button, u32 state)`; `ei_scroll.scroll(f32,f32)`, `scroll_discrete(i32,i32)`,
+  `scroll_stop`; `ei_keyboard.key(u32 evdev key, u32 state)`, `keymap` (we close the fd at once:
+  keycodes are physical positions, and the peer applies its own layout), `modifiers` (ignored; we track
+  modifiers from the key events).
+- `ei_connection.ping` → `ei_pingpong.done`. `disconnected` / EOF → Off and a release (section 6).
+- Events are applied only between a `start_emulating` whose sequence matches the current `activation_id`
+  and the matching `stop_emulating`. Anything else is counted and dropped.
+
+### 3.3 Why not EVIOCGRAB or uinput
+
+The compositor-managed capture gives back local input by itself when the daemon dies (1.3). A grab on
+evdev devices would need the `input` group, would not include the compositor's escape, and would survive a
+hung daemon. Not used.
+
+## 4. From captured events to HID reports (`hidout`, a pure module)
+
+### 4.1 Pointer
+- Motion: `dx, dy` (float) × `PointerScale` (default 1.0) go into an accumulator with the fractional
+  remainder kept. One report per slot carries `clamp(acc, ±127)`, and the rest carries over to the next
+  slot. The app truncates; we never truncate.
+- Double acceleration: KWin sends accelerated deltas, and the peer accelerates the bridge mouse again,
+  just as with the app. Recommendation in the setup guide: give the bridge mouse device on each laptop a
+  flat acceleration profile (System Settings → Mouse, select the bridge device).
+- Buttons: the evdev button → the app's single value. BTN_LEFT → 1, BTN_RIGHT → 2, BTN_MIDDLE → 4.
+  BTN_SIDE, BTN_EXTRA and others are **dropped**, not sent as 4: the app's "any other button = 4" would
+  turn Back into a middle-click paste on Linux. When a second button is pressed, its value replaces the
+  first (the peer sees the first released; this is the app's behavior and the only allowed shape). A
+  release sends `01 00…` only if the released button is the one currently reported.
+- A button change first flushes pending motion in the same report (`01 b w dx dy`), so a click lands
+  where the pointer is.
+- Wheel: `scroll_discrete` v120 → clicks (accumulated, 120 = one click). `scroll` (touchpad) →
+  accumulated, `ScrollStep` units (default 15, which is KWin's delta for one wheel click) = one click.
+  `scroll_stop` clears the remainder. The sign is flipped (ei: positive = down; HID: positive = up).
+  Horizontal scroll is dropped: the report has no pan field, and bytes 5..7 must stay zero.
+
+### 4.2 Keyboard
+- `keymap.zig`: evdev keycode → HID usage (the standard USB HID usage table, as in Linux
+  `hid-input.c`), **limited to the 106 usages in `protocol.key_usages`**. Keys outside it are dropped
+  and logged once per key: KEY_102ND (0x64, ISO key; the user's laptops are US pc104), KEY_RO /
+  KEY_YEN-type keys, F13..F24, KP-equal, Power, and media keys (consumer page, not part of a boot keyboard).
+- Modifiers (LCtrl 29, LShift 42, LAlt 56, LMeta 125, RCtrl 97, RShift 54, RAlt 100, RMeta 126) only
+  go into the **modifier byte**, always with usage 0 in the slot. This fixes the app's RCtrl / ROption bug,
+  and E0..E7 in a slot are out of the descriptor's range anyway.
+- **Lazy modifiers**: a modifier press is not sent on its own. It goes out with the next non-modifier key,
+  button or wheel report. If it is released with nothing in between, the press and release go out then,
+  so a Meta tap still opens the peer's launcher. As a result, the return hotkey (LShift + LAlt) and
+  KWin's escape (Meta+Shift+Esc) never reach the peer half-pressed. (The app forwards the first hotkey
+  key and clears it afterwards, 4.)
+- One key slot (the app's shape): a key press sends `02 m u`. If another key was in the slot, the
+  peer sees it released (this is how rollover typing works). A release sends `02 m 00` only if the
+  released key is the one in the slot; otherwise nothing is sent (it was already released by being
+  replaced). We do not re-send an older held key, because the peer would see a new press.
+- Repeats: ei sends no repeat events (KWin filters physical key events only). The peer repeats on its own
+  while the key is held in the report state. Caps Lock is an ordinary key (0x39); LED sync (GetState bits
+  0..2) is out of scope for now.
+- Keys and buttons that were already held when the capture started never had their press forwarded, so
+  their releases are dropped (they are not in the ledger).
+
+### 4.3 Pacing
+- One report per slot. The slot is `HidIntervalMs`, default **10** (the current `hid_gap_ms`, about
+  100 reports/s, at most 12,700 px/s of motion before carry-over). The app paces at about 1 ms plus the
+  USB round trip. The option may go down to 2 ms after the hardware test measures the real round trip
+  (decision D8).
+- Priority in each slot: releases first, then key and button events in order (each with the motion
+  accumulated so far), then motion only. Key and button events go into a bounded FIFO (64). If it
+  overflows, the capture is released (section 6): a press must never be lost after it was sent, and a
+  release must never be dropped.
+- Reports are always type 2, never piggybacked (the gate allows only the DpConnect piggyback). They go
+  between GetState polls and do not wait for a transmit grant (the existing `sendHid` behavior,
+  @0x8e07 takes no lock).
+
+## 5. Crossing protocol
+
+### 5.1 Unlinked (peer without ugreen-link: ForceConnected)
+- Armed → barrier → Pending → (resistance met) → Forwarding. No packet (`GlCursorJumpToOtherPC`).
+- Return: the hotkey, Meta+Shift+Esc, `mouse disable`, device loss or stop.
+- **Opt-in only** (`MouseCrossingUnlinked=1`, decision D4). If the peer *does* run a daemon that is not
+  linked and also captures, the two forward into each other. Each host's capture swallows the bridge
+  device's injected input and sends it back: a feedback loop. It is escapable (the hotkey or
+  Meta+Shift+Esc on either side), but it must not happen by default. When both daemons run, they link
+  within seconds, so the linked path covers the user's normal setup.
+- Edge return, later step (M5): virtual position tracking. At the crossing, the daemon first "slams"
+  the peer cursor onto the entry edge with ⌈peer size / 127⌉ reports of ±127 on the crossing axis.
+  Clamping makes this exact whatever the peer's acceleration. It is safe here because the peer has no
+  capture. Then it tracks `x_virtual` along that axis with `PeerScreen=WxH` and `PeerPointerGain` (default
+  1.0; exact only with a flat profile on the peer), clamped to the peer screen. A push past the entry
+  edge of more than `EdgeResistance` returns. Drift is bounded: clamping at both edges re-syncs the
+  position.
+
+### 5.2 Linked (both daemons Connected): 0x50 both ways, the app's protocol
+- Owner A, barrier hit → Pending → resistance met → A sends **0x50** (entry point from `cursor_position`,
+  normalized like @0xe778) → only after the transmit succeeds: Forwarding. If the send fails: Release
+  (cursor back at the edge) and stay Armed. The app also crosses only after a successful send.
+- B receives 0x50 → B becomes owner. If B was Forwarding (the normal case for the return), B ends its
+  forwarding (releases first, section 6) and calls **Release with `cursor_position`** = the entry point
+  mapped onto its own edge (±5 px, value·size/4096 + min, like `CursorGoToSideForDefault` @0xde1d). That
+  warp works because B holds the active capture. If B was only Armed (startup case), its cursor stays
+  where it is; Wayland gives us no warp without a capture.
+- Like the app, B then sends `01 00…` (if needed) / `02 00…` into A. Our own ledger makes this a
+  no-op in the normal case, but it covers an A that crashed.
+- Return in practice: the user moves back toward A, B's cursor (driven by A's reports through B's bridge
+  HID) hits **B's barrier** → B's capture activates → B sends 0x50 to A → A releases its capture with the
+  entry point → A is the owner and B is the forwarder. B's built-in keyboard and touchpad now drive A's
+  cursor, which is the "one cursor" model. Nothing reaches B's capture from the bridge, because A no
+  longer forwards.
+- Grace after a crossing (`CrossGraceMs`, default 50): the new forwarder drops captured events for this
+  long after its 0x50 succeeded, before anything is pressed. This covers the time until the old
+  forwarder reads the 0x50 (its next GetState, ≤ 20 ms, plus processing). Without the grace, the old
+  forwarder's last reports would echo back for a few milliseconds. The app has a similar 200 ms window
+  (@0xfa36) and a ping-pong guard that is meant to be 100..300 ms (in fact µs, section 13).
+- If both send 0x50 at once, each sees "0x50 received while Pending/Forwarding" → each stops forwarding
+  and becomes owner. The result is the start state: both owners, no loop.
+- Hotkey return while linked: A releases and becomes owner. B was already owner, so both are owners. No
+  packet, as in the app.
+- Link lost (13 s alive timeout, 0xC2, transmit failure): forwarding ends with releases (the app's
+  `CursorResume`, which sends no releases; we do).
+
+**Gate widening this needs (M4 only):** a type-0 transmit of the 0x50 packet, exactly
+`SendDpMouseCross` @0x17372..0x17406: Length 0x800, type 0x50, flags 0x01, [0x10] X ≤ 0xFFF,
+[0x12] Y ≤ 0xFFF, [0x14] drag = 0 (file drag is not supported), all other bytes zero. It is checked in
+`packet.checkOutbound` like 0xC1..0xC3. Receiving it needs no widening (type 1 reads are already
+allowed). It will be documented in `safety.md` with the evidence.
+
+### 5.3 Edge resistance
+- KWin activates on the first push. The app crosses on the 21st edge event.
+- In Pending, the daemon sums the motion across the edge. When it reaches `EdgeResistance` px
+  (default 40, decision D10), the host crosses. If the user moves back inward first, the daemon calls
+  Release with `cursor_position` = barrier point minus the inward motion, so the cursor reappears and
+  nothing was sent to the peer.
+- The 1 s cooldown after a crossing attempt and the 0.3 s quiet period after becoming owner are kept
+  (@0xff17, @0xfe31): an activation inside them is released at once.
+
+## 6. Every press gets its release
+
+This builds on phase 2's `HidHeld` ledger (5bc052c, `protocol.HidHeld`, `Session.hid_held`). The rule:
+**whenever Forwarding ends, for any reason, the queue is replaced by the releases for what is held, and
+the releases go out before anything else.** This is the session's existing `abortHid` path, extended
+from a single `debug hid` batch to the crossing stream.
+
+| Exit | Order of actions |
+|---|---|
+| Return hotkey, our `mouse disable`, idle timeout | 1 drop pending motion and FIFO; 2 releases queued (lazy modifiers that were never sent need nothing); 3 portal Release (local input back at once, without waiting for USB) |
+| Meta+Shift+Esc / Deactivated / Disabled from KWin | the capture is already gone; 1, 2 as above |
+| 0x50 received (linked return) | 1, 2, then Release with the entry point |
+| Link lost (alive timeout, 0xC2, tx failure) | 1, 2, 3 |
+| HID send error | the session's existing path: releases, one retry after BOT recovery; then 3 |
+| Device lost / re-enumeration (button press) | 3 at once (the device is gone; the forwarder must not keep the user's input). `hid_held` survives the loss and the releases go out first after the reopen (existing phase 2 behavior) |
+| Role change seen at reopen | same as device lost (the new instance starts Armed) |
+| Daemon stop (stop, SIGTERM/INT/HUP/QUIT) | 3 first (local input back), then the session's stop waits for the releases (`stop_deadline`), then 0xC2, close |
+| Watchdog: nothing has drained from the HID stream for 1 s while there is input to send | 1, 2, 3; logged |
+| FIFO overflow | 1, 2, 3; logged |
+| Daemon crash / SIGKILL | KWin ends the capture (1.3). The peer may keep a held key until the next daemon start: **the first thing the daemon sends after every open, when crossing is enabled, is `02 00…` and `01 00…`** ("startup all-up"). These are harmless: an evdev device that is already all-up emits no events. A button press or a replug also clears it (the device re-enumerates). This window remains as a known residual risk. |
+| Daemon hang (stuck USB command, up to the 6 s SCSI timeout) | local input: Meta+Shift+Esc, always available. Peer: releases after the command fails |
+
+## 7. Safety summary
+
+- **Local input is never lost permanently:** the compositor owns the capture. Death of the D-Bus name
+  ends it, closing the EIS fd ends it, and Meta+Shift+Esc ends it even if the shortcut was unbound
+  (SOURCE, 1.3). The design adds the hotkey, the watchdog and the device-loss release. The hardware
+  tests in section 10 check each of these, including `kill -9` of the daemon while forwarding.
+- No EVIOCGRAB, no uinput, no access to `/dev/input`.
+- **No HID shape widening.** The crossing sends only shapes the allowlist already accepts: mouse
+  `01 b w dx dy 00 00 00` with b ∈ {0,1,2,4}, keyboard `02 m u 00…` with u = 0 or a `KeyCodeTable` usage.
+  The descriptor has 6 key slots and 5 buttons, but the app never uses them, so we do not either
+  (decision D9). The gate stays the single choke point.
+- The 0x50 transmit (M4) is the only widening, and it has exact evidence (5.2).
+- Opt-ins:
+  - **Crossing as a whole:** `MouseCrossing` (decision D3).
+  - **Unlinked crossing:** `MouseCrossingUnlinked` (D4).
+  - **The socket `hid` command:** `AllowSocketHid` stays separate. While crossing is Forwarding, the
+    command is refused with `busy`.
+- Anyone who can use the daemon or the usbfs node can type on the other PC (phase 2 G2). Crossing does
+  not change that boundary.
+
+## 8. Daemon integration
+
+- New modules, all pure Zig with no libc (the `transport.zig` lint stays satisfied, since none of them
+  touch usbfs):
+  - `dbus.zig`: a minimal client. Unix socket `$DBUS_SESSION_BUS_ADDRESS` (`unix:path=` only, with
+    `abstract=` refused or supported as found), SASL EXTERNAL (hex uid), `NEGOTIATE_UNIX_FD`, Hello,
+    marshalling for the types we need (y b u i d s o g h v a{sv} aa{sv} a(uuii) au (iiii) (dd)), method
+    calls, replies, errors, signals, AddMatch, and fds in and out.
+  - `eis.zig`: the receiver protocol of 3.2.
+  - `portal.zig`: the InputCapture flow of 3.1 as an event-driven state machine over `dbus.zig`.
+  - `keymap.zig`: evdev → usage, modifier bits, button map.
+  - `hidout.zig`: accumulators, lazy modifiers, slot policy, FIFO, priorities (4.x). It feeds the session.
+  - `capture.zig`: the state machine of sections 2, 5 and 6. It is **pure**: inputs are events and time,
+    outputs are actions (portal calls, HID stream ops, 0x50 send). That makes it fully unit-testable.
+- Session: a streaming HID source next to the existing batch `requestHid`. Each slot calls
+  `hidout.next(now)`, and `hid_held` and `abortHid` cover both. While a crossing stream is active, the
+  batch path answers `Busy`.
+- Main loop: stays single-threaded. The D-Bus and EIS fds get `who[]` tags -4 / -5 in `pollIo`, and
+  `capture.nextWake` is folded into the poll timeout. Every D-Bus call is asynchronous. Trade-off: a
+  USB command that hangs for up to 6 s stalls the capture handling too. The compositor escape covers the
+  local side, and the error path then releases. If the hardware shows such stalls in practice, the
+  capture can move to its own thread later without changing the pure modules.
+- Status (`status`, `mouse status`, JSON): state, the reason for Off, the edge, the barrier count,
+  the linked/unlinked mode, the activation id, counters (reports sent, motion carried over, keys
+  dropped), and whether the permission was restored or prompted.
+
+## 9. Config and CLI
+
+`[ugreen-link]` keys (new or now used):
+
+| Key | Default | Meaning |
+|---|---|---|
+| `MouseCrossing` | 0 (D3) | enable crossing (portal session at daemon start) |
+| `MouseCrossingUnlinked` | 0 (D4) | allow crossing into a peer without ugreen-link |
+| `ReturnHotkey` | empty | an extra chord, e.g. `RCTRL+RSHIFT`. LSHIFT+LALT is always active (the app's index 0) |
+| `EdgeResistance` | 40 | px pushed past the edge before crossing (0 = immediate) |
+| `HidIntervalMs` | 10 | report slot (2..50) |
+| `PointerScale` | 1.0 | multiplier on captured motion |
+| `ScrollStep` | 15 | smooth-scroll units per wheel click |
+| `IdleReleaseS` | 0 | return after N s without input while forwarding (0 = off) |
+| `PeerScreen`, `PeerPointerGain` | empty, 1.0 | unlinked edge return (M5) |
+
+CLI (cli-spec 3.12, updated with the implementation):
+- `ugreen-link mouse status` shows `mouse crossing: forwarding (edge: right, link: Connected, peer: owner)`.
+- `ugreen-link mouse enable|disable` writes `MouseCrossing` and applies it live. The first `enable` shows
+  KDE's permission dialog. Exit codes: 5 = permission denied or portal missing, 6 = linked mode
+  required but not linked (when `MouseCrossingUnlinked=0`), 3 = no daemon.
+- `ugreen-link mouse hotkey [CHORD|none]` reads or sets `ReturnHotkey`.
+- `arrangement left|right|top|down` already exists. It now also re-sets the barriers.
+- `mouse jump`: **not possible** with InputCapture (no immediate activation, 1.3). Decision D7.
+
+## 10. Testing
+
+Unit tests (each new test is shown to fail without its code, by mutation, like phase 2):
+- `keymap`: the full evdev → usage table against the allowlist (every mapped usage is in `key_usages`;
+  the dropped keys are pinned), modifier bits, buttons.
+- `hidout`:
+  - splitting and carry-over;
+  - the fractional remainder;
+  - button-change ordering (motion is flushed with the click);
+  - one-slot key policy;
+  - lazy modifiers (hotkey and escape leave nothing on the peer; a Meta tap sends press and release);
+  - wheel sign and v120 and smooth accumulation;
+  - pacing per slot;
+  - FIFO overflow → release;
+  - priorities.
+- `dbus`: marshalling round trips (golden byte vectors for each signature we use, including
+  alignment), SASL lines, fd passing over a socketpair, error replies.
+- `eis`: handshake bytes, event parsing (golden messages), keymap fd closed, ping answered,
+  `start_emulating` sequence matching.
+- `capture`: every transition and every row of the section 6 table, driven with fake time. Releases always
+  come before Release. There is no Forwarding before a successful 0x50 (linked). Grace, cooldown and
+  resistance. Collision. The unlinked opt-in.
+- Fakes: **FakePortal** (a D-Bus peer on a socketpair that answers the portal calls, emits signals and
+  passes an EIS fd) and **FakeEis** (writes ei events). They are pumped in the daemon `TestRig` with the
+  bridge simulator: a full crossing on the simulator from activation to reports to release. This
+  includes a two-daemon linked test with 0x50 in both directions.
+
+Real desktop (nothing in this phase creates a session): the agent only reads portal properties. The
+user runs the steps in `docs/hardware-test-mouse.md` (written with M3):
+1. Permission dialog; then the restore token (no dialog on the second start).
+2. Cross, type, click, scroll, hotkey return.
+3. Meta+Shift+Esc.
+4. `kill -9` of the daemon while forwarding: local input comes back at once, and the next start clears
+   the peer.
+5. Hardware button press while forwarding.
+6. Measure the report round trip (decides D8).
+7. Linked edge return in both directions (M4).
+8. Built-in touchpad of the S laptop driving the other laptop.
+
+## 11. Packaging decision (D1)
+
+| Option | Binary | Work | Risk |
+|---|---|---|---|
+| **A. Pure Zig D-Bus client + EIS receiver (recommended)** | one static musl binary, unchanged, copied to CachyOS as today | ~1,000 lines `dbus.zig` + ~700 `eis.zig` (plus tests); both protocols are small and fully specified, and we use only a subset | Our own parser on two local sockets: bounded lengths, fuzzed by unit tests. No new runtime dependency. |
+| B. Static libei (C, `zig cc` / `pkgsStatic`) + pure Zig D-Bus | static, but links C (libc) for the first time | still needs `dbus.zig`; saves only ~500 lines of `eis.zig`; adds a C toolchain and pkg-config to the flake | breaks "no libc"; little gain |
+| C. Dynamic helper `ugreen-link-input` (libei + libportal/GLib), one build per distro | second binary; needs libei, libportal and glib on CachyOS, and a Nix derivation | least protocol code | two builds, version skew; IPC between helper and daemon is new attack surface |
+
+## 12. Plan and order of work (after the go-ahead)
+
+| Milestone | Content | Agent time | User test |
+|---|---|---|---|
+| M1 | `keymap`, `hidout`, session streaming source, tests | ~3 h | none |
+| M2 | `dbus`, `eis`, `portal`, FakePortal / FakeEis | ~5 h | read-only portal check |
+| M3 | `capture` (unlinked opt-in + hotkey + all of section 6), CLI, config, docs, hardware-test-mouse.md | ~4 h | ~30 min: tests 1..6, enabled on one laptop only |
+| M4 | 0x50 widening, linked crossing both ways, entry warp, grace, collision | ~3 h | ~20 min: tests 7..8 |
+| M5 | unlinked edge return (slam + virtual tracking), multi-monitor polish, optional idle timeout | ~2 h | ~15 min |
+
+Until M4 lands, crossing must be enabled on **one** laptop only. Without 0x50, two armed daemons would
+each treat the other's injected motion at their barrier as a local crossing (the loop of 5.1). No packet
+carries the peer's crossing setting, so M3 cannot check this itself. The M3 test steps enable crossing on
+NixOS only and keep `MouseCrossing=0` on CachyOS. M4 removes the restriction.
+
+## 13. Firmware details (fw.asm) used above, and corrections to protocol.md
+
+Summary of the RE pass done for this design; full notes with addresses: `docs/mouse-fw-notes.md`.
+1. Ping-pong guard in `ReceiveDpMouseCross`: `usleep(300/200/100)` is **microseconds**
+   (@0x17587..0x175ab), so in practice there is no guard. protocol.md 8.7 said ms.
+2. `SlaveMouseMoveCommand` @0xe626 is dead code (only caller `SendMousePosition` @0xc4f1 has no
+   callers). The live mouse path is `MyCGEventCallback` @0xf926..0xf9df. Button number ≥ 2 → 4. A move whose
+   truncated bytes are all zero is not sent.
+3. The crossing happens on the 21st consecutive edge event. There is a 0.3 s suppression after becoming
+   owner. `ReleaseALLKey` (117 local key-ups) runs on every edge event when linked.
+4. ForceConnected: besides the hotkey, device removal, sleep and quit also return the cursor.
+5. Only the hotkey and 0x50 send release reports. 0xC2, timeouts and device loss send none.
+6. `DoDisConnectDevice` @0x9738 is a no-op.
+7. Return hotkey table @0x10d0c: 0 LShift+LOption (active), 1 RShift+ROption, 2 both Shifts, 3 both Cmds,
+   4 both Options. On return the cursor goes to the center of the main display, and no packet is sent.
+8. HID ring: 7 usable slots, newest dropped when full, 1 ms sleep after each report. The poll loop
+   skips its wait while reports are pending.
+9. The bridge's keyboard report has 6 key slots and no reserved byte (descriptor), so the app's single
+   usage sits in slot 1.
