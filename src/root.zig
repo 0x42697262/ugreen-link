@@ -1,0 +1,5 @@
+//! ugreen-link library: talks to the UGREEN CM691 host bridge (05e3:0627) over Linux usbfs.
+
+test {
+    @import("std").testing.refAllDecls(@This());
+}

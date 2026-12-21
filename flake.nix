@@ -1,0 +1,53 @@
+{
+  description = "ugreen-link: Linux implementation of the UGREEN Data Link app (CM691 host bridge, 05e3:0627)";
+
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+
+  outputs =
+    { self, nixpkgs }:
+    let
+      system = "x86_64-linux";
+      pkgs = nixpkgs.legacyPackages.${system};
+      # Pinned toolchain: Zig 0.15.2.
+      zig = pkgs.zig_0_15;
+    in
+    {
+      packages.${system} = {
+        default = self.packages.${system}.ugreen-link;
+
+        # Static x86_64-linux-musl binary: copy bin/ugreen-link to any x86_64 Linux machine.
+        ugreen-link = pkgs.stdenvNoCC.mkDerivation {
+          pname = "ugreen-link";
+          version = "0.1.0";
+          src = pkgs.lib.fileset.toSource {
+            root = ./.;
+            fileset = pkgs.lib.fileset.unions [
+              ./build.zig
+              ./build.zig.zon
+              ./src
+              ./tests
+              ./packaging
+            ];
+          };
+          nativeBuildInputs = [ zig.hook ];
+          # zig.hook adds -Dcpu=baseline and -Doptimize=ReleaseSafe.
+          zigBuildFlags = [ "-Dtarget=x86_64-linux-musl" ];
+          zigCheckFlags = [ "-Dtarget=x86_64-linux-musl" ];
+          doCheck = true;
+          postInstall = ''
+            install -Dm444 packaging/udev/70-ugreen-link.rules \
+              $out/lib/udev/rules.d/70-ugreen-link.rules
+          '';
+          meta = {
+            description = "Linux driver/CLI for the UGREEN CM691 USB-C sharing switch host bridge";
+            platforms = [ "x86_64-linux" ];
+            mainProgram = "ugreen-link";
+          };
+        };
+      };
+
+      devShells.${system}.default = pkgs.mkShellNoCC {
+        packages = [ zig ];
+      };
+    };
+}

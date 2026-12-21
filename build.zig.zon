@@ -1,0 +1,14 @@
+.{
+    .name = .ugreen_link,
+    .version = "0.1.0",
+    .fingerprint = 0xd74c06471f6c2e55,
+    .minimum_zig_version = "0.15.2",
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "tests",
+        "packaging",
+    },
+}
