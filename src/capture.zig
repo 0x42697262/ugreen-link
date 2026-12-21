@@ -1,0 +1,1231 @@
+//! The mouse-crossing state machine (docs/mouse-crossing.md sections 2, 5, 6).
+//!
+//! Pure: it talks to a `CaptureBackend` (the compositor) and to a `Sink` (the session's HID
+//! stream), and takes the time as an argument. No I/O of its own, so every transition is
+//! unit-tested with fakes.
+//!
+//! States:
+//! - off: crossing disabled, the backend is denied or unavailable, or the compositor's escape
+//!   switched it off (until `mouse enable`).
+//! - starting: waiting for the backend's session, zones and barriers.
+//! - idle: barriers set, but capturing is not enabled (no device, or the link policy forbids it).
+//! - armed: capturing is enabled; the cursor is local.
+//! - pending: the compositor activated the capture at the barrier (the cursor is hidden);
+//!   nothing went to the peer yet. Edge resistance is counted here.
+//! - forwarding: captured input goes to the peer as HID reports.
+//!
+//! The release guarantee (section 6): whenever forwarding ends, for any reason, the session's
+//! stream is detached (the session sends the releases for what the wire holds) and the capture
+//! is released, so local input comes back.
+
+const std = @import("std");
+const backend_mod = @import("capture_backend.zig");
+const hidout = @import("hidout.zig");
+const protocol = @import("protocol.zig");
+
+const CaptureBackend = backend_mod.CaptureBackend;
+pub const Edge = backend_mod.Edge;
+const Zone = backend_mod.Zone;
+const Barrier = backend_mod.Barrier;
+const Point = backend_mod.Point;
+
+pub const State = enum {
+    off,
+    starting,
+    idle,
+    armed,
+    pending,
+    forwarding,
+
+    pub fn name(self: State) []const u8 {
+        return @tagName(self);
+    }
+};
+
+/// Why the state is off, or why the last forwarding ended.
+pub const Reason = enum {
+    none,
+    disabled,
+    unavailable,
+    denied,
+    session_closed,
+    io_error,
+    no_barrier,
+    escaped,
+    hotkey,
+    extra_hotkey,
+    compositor,
+    link_lost,
+    no_device,
+    stream_error,
+    device_lost,
+    stopped,
+    overflow,
+    watchdog,
+    idle_timeout,
+    moved_back,
+    pending_input,
+    pending_timeout,
+    too_soon,
+
+    pub fn name(self: Reason) []const u8 {
+        return @tagName(self);
+    }
+};
+
+/// A chord of up to 4 keys (evdev codes); all must be down, the last one pressed completes it.
+pub const Chord = struct {
+    codes: [4]u32 = .{ 0, 0, 0, 0 },
+    len: u8 = 0,
+
+    pub fn slice(self: *const Chord) []const u32 {
+        return self.codes[0..self.len];
+    }
+
+    /// "LSHIFT+LALT", "RCTRL+RSHIFT", "LCTRL+F12" (case-insensitive). Names: L/R CTRL, SHIFT,
+    /// ALT, META (or SUPER), ESC, F1..F12, SCROLLLOCK, PAUSE.
+    pub fn parse(text: []const u8) ?Chord {
+        var c = Chord{};
+        var it = std.mem.splitScalar(u8, text, '+');
+        while (it.next()) |raw| {
+            const part = std.mem.trim(u8, raw, " \t");
+            const code = keyCode(part) orelse return null;
+            if (c.len == c.codes.len) return null;
+            for (c.slice()) |x| if (x == code) return null;
+            c.codes[c.len] = code;
+            c.len += 1;
+        }
+        if (c.len < 2) return null;
+        return c;
+    }
+
+    fn keyCode(n: []const u8) ?u32 {
+        const names = [_]struct { []const u8, u32 }{
+            .{ "LCTRL", 29 },   .{ "LSHIFT", 42 },      .{ "LALT", 56 },   .{ "LMETA", 125 }, .{ "LSUPER", 125 },
+            .{ "RCTRL", 97 },   .{ "RSHIFT", 54 },      .{ "RALT", 100 },  .{ "RMETA", 126 }, .{ "RSUPER", 126 },
+            .{ "ESC", 1 },      .{ "SCROLLLOCK", 70 },  .{ "PAUSE", 119 },
+        };
+        for (names) |e| if (std.ascii.eqlIgnoreCase(n, e[0])) return e[1];
+        if (n.len >= 2 and (n[0] == 'F' or n[0] == 'f')) {
+            const f = std.fmt.parseInt(u32, n[1..], 10) catch return null;
+            if (f >= 1 and f <= 10) return 58 + f; // F1 = 59 .. F10 = 68
+            if (f == 11) return 87;
+            if (f == 12) return 88;
+        }
+        return null;
+    }
+};
+
+/// The app's fixed return hotkey: Left Shift + Left Option, here Left Shift + Left Alt
+/// (hotkey index 0 of the table @0x10d0c).
+pub const app_hotkey = Chord{ .codes = .{ 42, 56, 0, 0 }, .len = 2 };
+
+pub const Config = struct {
+    /// Where the cursor leaves this PC (from BoundaryMode).
+    edge: Edge = .right,
+    /// Pixels pushed past the edge before crossing (0 = at once).
+    edge_resistance: f64 = 40,
+    /// Cross into a peer that is not linked (ForceConnected), `MouseCrossingUnlinked`.
+    unlinked: bool = false,
+    extra_hotkey: ?Chord = null,
+    /// Return after this long without input while forwarding (0 = never).
+    idle_release_ms: u64 = 0,
+    /// No new crossing for this long after a crossing attempt (@0xff17: 1 s).
+    cooldown_ms: u64 = 1000,
+    /// No edge logic for this long after becoming the owner again (@0xfe31: 0.3 s).
+    quiet_ms: u64 = 300,
+    /// Pending without motion for this long: give the cursor back.
+    pending_timeout_ms: u64 = 1000,
+    /// Forwarding but nothing drained for this long while input waits: give up.
+    watchdog_ms: u64 = 1000,
+};
+
+/// The session side: where the reports go.
+pub const Sink = struct {
+    ctx: *anyopaque,
+    attach: *const fn (ctx: *anyopaque, src: SourceRef) anyerror!void,
+    /// Stop pulling; the session sends the releases for what the wire holds.
+    detach: *const fn (ctx: *anyopaque, why: anyerror) void,
+};
+
+/// What the sink pulls from (the session wraps it in its `HidSource`).
+pub const SourceRef = struct {
+    cap: *Capture,
+
+    pub fn next(self: SourceRef) ?protocol.HidReport {
+        const r = self.cap.out.next() orelse return null;
+        self.cap.drained +%= 1;
+        return r;
+    }
+    pub fn pending(self: SourceRef) bool {
+        return self.cap.state == .forwarding and self.cap.out.pending();
+    }
+    /// The session ended the stream (send error, device lost, stop).
+    pub fn ended(self: SourceRef, why: anyerror) void {
+        self.cap.streamEnded(why);
+    }
+};
+
+pub const Counters = struct {
+    activations: u64 = 0,
+    crossings: u64 = 0,
+    returns: u64 = 0,
+    starts: u64 = 0,
+};
+
+pub const Capture = struct {
+    backend: CaptureBackend,
+    sink: Sink,
+    cfg: Config = .{},
+    out: hidout.HidOut = .{},
+
+    state: State = .off,
+    reason: Reason = .disabled,
+    /// The last reason forwarding ended.
+    last_return: Reason = .none,
+    /// The user wants crossing (config or `mouse enable`).
+    wanted: bool = false,
+    /// From the daemon: a device is open, and the link status.
+    has_device: bool = false,
+    linked: bool = false,
+
+    zones: [backend_mod.max_zones]Zone = undefined,
+    n_zones: usize = 0,
+    barriers: [backend_mod.max_zones]Barrier = undefined,
+    n_barriers: usize = 0,
+    /// `setBarriers` was sent; `enable` follows its answer.
+    barriers_pending: bool = false,
+    /// Capturing is enabled at the backend.
+    enabled: bool = false,
+
+    activation_id: u32 = 0,
+    activation_at: ?Point = null,
+    /// Pending: motion pushed past the edge (outward positive).
+    pushed: f64 = 0,
+    pending_since: u64 = 0,
+    last_motion: u64 = 0,
+    last_input: u64 = 0,
+    cooldown_until: u64 = 0,
+    quiet_until: u64 = 0,
+    /// Retry a closed / broken backend session at this time.
+    retry_at: ?u64 = null,
+    /// Keys down in the current activation (for the hotkeys), as a small set.
+    down: [8]u32 = .{0} ** 8,
+    n_down: usize = 0,
+    /// Reports pulled by the session (watchdog).
+    drained: u32 = 0,
+    watch_mark: u32 = 0,
+    watch_since: u64 = 0,
+    now: u64 = 0,
+
+    counters: Counters = .{},
+    log_ctx: ?*anyopaque = null,
+    log_fn: ?*const fn (ctx: ?*anyopaque, msg: []const u8) void = null,
+
+    pub fn init(backend: CaptureBackend, sink: Sink, cfg: Config) Capture {
+        return .{ .backend = backend, .sink = sink, .cfg = cfg };
+    }
+
+    fn log(self: *Capture, comptime fmt: []const u8, args: anytype) void {
+        const f = self.log_fn orelse return;
+        var buf: [256]u8 = undefined;
+        const msg = std.fmt.bufPrint(&buf, "mouse: " ++ fmt, args) catch return;
+        f(self.log_ctx, msg);
+    }
+
+    // ---- control -------------------------------------------------------------------------
+
+    /// `mouse enable` / MouseCrossing=1: open a capture session.
+    pub fn enable(self: *Capture, now: u64) void {
+        self.now = now;
+        self.wanted = true;
+        if (self.state != .off) return;
+        self.startBackend();
+    }
+
+    /// `mouse disable`, MouseCrossing=0 or the daemon stops: end everything.
+    pub fn disable(self: *Capture, now: u64, why: Reason) void {
+        self.now = now;
+        self.wanted = false;
+        self.retry_at = null;
+        if (self.state == .off) {
+            self.reason = why;
+            return;
+        }
+        self.endForwarding(why, true);
+        self.backend.stop();
+        self.goOff(why);
+    }
+
+    /// The daemon's view of the device and the link changed.
+    pub fn setLink(self: *Capture, now: u64, has_device: bool, linked: bool) void {
+        self.now = now;
+        self.has_device = has_device;
+        self.linked = linked;
+        self.applyPolicy();
+    }
+
+    /// The arrangement changed: new barriers (after a crossing ends, if one is active).
+    pub fn setEdge(self: *Capture, now: u64, edge: Edge) void {
+        self.now = now;
+        if (edge == self.cfg.edge) return;
+        self.cfg.edge = edge;
+        if (self.state == .idle or self.state == .armed) self.setBarriers();
+    }
+
+    fn allowed(self: *const Capture) bool {
+        return self.has_device and (self.linked or self.cfg.unlinked);
+    }
+
+    fn applyPolicy(self: *Capture) void {
+        switch (self.state) {
+            .idle => if (self.allowed() and !self.barriers_pending) self.enableBackend(),
+            .armed => if (!self.allowed()) self.disableBackend(),
+            .pending, .forwarding => if (!self.allowed()) {
+                self.endForwarding(if (self.has_device) .link_lost else .no_device, true);
+                self.disableBackend();
+            },
+            .off, .starting => {},
+        }
+    }
+
+    fn startBackend(self: *Capture) void {
+        self.counters.starts += 1;
+        self.state = .starting;
+        self.reason = .none;
+        self.n_zones = 0;
+        self.barriers_pending = false;
+        self.enabled = false;
+        self.backend.start() catch |e| {
+            self.log("capture backend {s} failed to start: {s}", .{ self.backend.name(), @errorName(e) });
+            self.goOff(.unavailable);
+            return;
+        };
+    }
+
+    fn goOff(self: *Capture, why: Reason) void {
+        self.state = .off;
+        self.reason = why;
+        self.enabled = false;
+        self.barriers_pending = false;
+        self.log("off ({s})", .{why.name()});
+    }
+
+    fn setBarriers(self: *Capture) void {
+        const b = backend_mod.barriersFor(self.zones[0..self.n_zones], self.cfg.edge, &self.barriers);
+        self.n_barriers = b.len;
+        if (b.len == 0) {
+            self.log("no screen edge on the {s} side can take a barrier", .{@tagName(self.cfg.edge)});
+            self.backend.stop();
+            self.goOff(.no_barrier);
+            return;
+        }
+        self.enabled = false;
+        self.backend.setBarriers(b) catch |e| {
+            self.log("setting barriers failed: {s}", .{@errorName(e)});
+            self.backend.stop();
+            self.goOff(.io_error);
+            return;
+        };
+        self.barriers_pending = true;
+        self.state = .idle;
+    }
+
+    fn enableBackend(self: *Capture) void {
+        self.backend.enable() catch |e| {
+            self.log("enabling capture failed: {s}", .{@errorName(e)});
+            return;
+        };
+        self.enabled = true;
+        self.state = .armed;
+    }
+
+    fn disableBackend(self: *Capture) void {
+        if (self.enabled) self.backend.disable() catch {};
+        self.enabled = false;
+        if (self.state != .off and self.state != .starting) self.state = .idle;
+    }
+
+    // ---- events from the backend -----------------------------------------------------------
+
+    pub fn onEvent(self: *Capture, now: u64, ev: backend_mod.Event) void {
+        self.now = now;
+        switch (ev) {
+            .ready => |r| self.log("capture session ready ({s}{s})", .{ self.backend.name(), if (r.restored) ", restored" else "" }),
+            .zones => |zs| {
+                const n = @min(zs.len, self.zones.len);
+                @memcpy(self.zones[0..n], zs[0..n]);
+                self.n_zones = n;
+                if (self.state == .pending or self.state == .forwarding) {
+                    // The compositor suspends capturing on a zone change.
+                    self.endForwarding(.compositor, false);
+                }
+                if (self.state != .off) self.setBarriers();
+            },
+            .barriers_set => |b| {
+                if (!self.barriers_pending) return;
+                self.barriers_pending = false;
+                if (b.failed >= self.n_barriers) {
+                    self.log("the compositor refused all {d} barriers", .{self.n_barriers});
+                    self.backend.stop();
+                    self.goOff(.no_barrier);
+                    return;
+                }
+                if (self.allowed()) self.enableBackend();
+            },
+            .activated => |a| self.onActivated(now, a.activation_id, a.cursor),
+            .deactivated => |d| {
+                if (d.activation_id != self.activation_id) return;
+                if (self.state == .pending or self.state == .forwarding) {
+                    self.endForwarding(.compositor, false);
+                    self.state = if (self.enabled) .armed else .idle;
+                }
+            },
+            .disabled => {
+                // The compositor's escape (KWin Meta+Shift+Esc, Hyprland release_input_capture):
+                // off until `mouse enable` (D5).
+                self.endForwarding(.escaped, false);
+                self.wanted = false;
+                self.backend.stop();
+                self.goOff(.escaped);
+            },
+            .closed => |why| {
+                self.endForwarding(.session_closed, false);
+                self.backend.stop();
+                const r: Reason = switch (why) {
+                    .unavailable => .unavailable,
+                    .denied => .denied,
+                    .closed => .session_closed,
+                    .io_error => .io_error,
+                };
+                self.goOff(r);
+                // A session that broke is reopened after a pause; a refusal is final.
+                if (self.wanted and (r == .session_closed or r == .io_error)) self.retry_at = now + 5000;
+                if (r == .denied or r == .unavailable) self.wanted = false;
+            },
+            .motion => |m| self.onMotion(now, m.dx, m.dy),
+            .button => |b| self.onInput(now, .{ .button = .{ .code = b.code, .pressed = b.pressed } }),
+            .key => |k| self.onInput(now, .{ .key = .{ .code = k.code, .pressed = k.pressed } }),
+            .scroll_discrete => |s| self.onInput(now, .{ .scroll_discrete = s.dy }),
+            .scroll => |s| self.onInput(now, .{ .scroll = s.dy }),
+            .scroll_stop => self.onInput(now, .scroll_stop),
+            .frame => {},
+        }
+    }
+
+    fn onActivated(self: *Capture, now: u64, id: u32, cursor: ?Point) void {
+        self.counters.activations += 1;
+        self.activation_id = id;
+        self.activation_at = self.sanePoint(cursor);
+        if (self.state != .armed or !self.allowed()) {
+            self.backend.release(id, self.releasePoint(0));
+            return;
+        }
+        if (now < self.quiet_until or now < self.cooldown_until) {
+            self.backend.release(id, self.releasePoint(0));
+            self.last_return = .too_soon;
+            return;
+        }
+        self.state = .pending;
+        self.pushed = 0;
+        self.pending_since = now;
+        self.last_motion = now;
+        self.n_down = 0;
+        if (self.cfg.edge_resistance <= 0) self.cross(now);
+    }
+
+    const Input = union(enum) {
+        button: struct { code: u32, pressed: bool },
+        key: struct { code: u32, pressed: bool },
+        scroll_discrete: i32,
+        scroll: f64,
+        scroll_stop,
+    };
+
+    fn onMotion(self: *Capture, now: u64, dx: f64, dy: f64) void {
+        switch (self.state) {
+            .pending => {
+                const outward: f64 = switch (self.cfg.edge) {
+                    .right => dx,
+                    .left => -dx,
+                    .bottom => dy,
+                    .top => -dy,
+                };
+                if (!std.math.isFinite(outward)) return;
+                self.pushed += outward;
+                self.last_motion = now;
+                if (self.pushed <= -2) {
+                    // Moved back inside: give the cursor back where it left.
+                    self.releaseTo(.moved_back, 2);
+                    return;
+                }
+                if (self.pushed >= self.cfg.edge_resistance) self.cross(now);
+            },
+            .forwarding => {
+                self.last_input = now;
+                self.out.motion(dx, dy);
+            },
+            else => {},
+        }
+    }
+
+    fn onInput(self: *Capture, now: u64, in: Input) void {
+        switch (self.state) {
+            .pending => {
+                // Typing or clicking at the edge: not a crossing. The event itself was captured
+                // and is lost locally; the cursor comes back at once.
+                const is_press = switch (in) {
+                    .key => |k| k.pressed,
+                    .button => |b| b.pressed,
+                    else => false,
+                };
+                if (is_press) self.releaseTo(.pending_input, 1);
+            },
+            .forwarding => {
+                self.last_input = now;
+                switch (in) {
+                    .key => |k| {
+                        if (k.pressed) {
+                            self.noteDown(k.code);
+                            if (self.chordDone(app_hotkey, k.code)) return self.returnHome(.hotkey);
+                            if (self.cfg.extra_hotkey) |c| if (self.chordDone(c, k.code)) return self.returnHome(.extra_hotkey);
+                        } else self.noteUp(k.code);
+                        self.out.keyEvent(k.code, k.pressed);
+                    },
+                    .button => |b| self.out.buttonEvent(b.code, b.pressed),
+                    .scroll_discrete => |v| self.out.scrollDiscrete(v),
+                    .scroll => |v| self.out.scrollSmooth(v),
+                    .scroll_stop => self.out.scrollStop(),
+                }
+                if (self.out.overflowed) self.returnHome(.overflow);
+            },
+            else => {},
+        }
+    }
+
+    fn noteDown(self: *Capture, code: u32) void {
+        for (self.down[0..self.n_down]) |c| if (c == code) return;
+        if (self.n_down < self.down.len) {
+            self.down[self.n_down] = code;
+            self.n_down += 1;
+        }
+    }
+
+    fn noteUp(self: *Capture, code: u32) void {
+        for (self.down[0..self.n_down], 0..) |c, i| if (c == code) {
+            self.down[i] = self.down[self.n_down - 1];
+            self.n_down -= 1;
+            return;
+        };
+    }
+
+    /// All keys of `c` are down and `last` (just pressed) is one of them.
+    fn chordDone(self: *const Capture, c: Chord, last: u32) bool {
+        var has_last = false;
+        for (c.slice()) |code| {
+            if (code == last) has_last = true;
+            var found = false;
+            for (self.down[0..self.n_down]) |d| found = found or d == code;
+            if (!found) return false;
+        }
+        return has_last;
+    }
+
+    fn cross(self: *Capture, now: u64) void {
+        self.sink.attach(self.sink.ctx, .{ .cap = self }) catch |e| {
+            self.log("cannot forward: {s}", .{@errorName(e)});
+            self.releaseTo(.no_device, 1);
+            return;
+        };
+        self.state = .forwarding;
+        self.counters.crossings += 1;
+        self.cooldown_until = now + self.cfg.cooldown_ms;
+        self.last_input = now;
+        self.watch_mark = self.drained;
+        self.watch_since = now;
+        self.out.reset();
+        // The push beyond the resistance is the first motion on the peer.
+        const extra = self.pushed - self.cfg.edge_resistance;
+        if (extra > 0) switch (self.cfg.edge) {
+            .right => self.out.motion(extra, 0),
+            .left => self.out.motion(-extra, 0),
+            .bottom => self.out.motion(0, extra),
+            .top => self.out.motion(0, -extra),
+        };
+        self.log("forwarding to the other PC (activation {d})", .{self.activation_id});
+    }
+
+    /// The user comes back (hotkey, overflow, watchdog, idle): releases, then local input.
+    fn returnHome(self: *Capture, why: Reason) void {
+        self.endForwarding(why, true);
+        self.state = if (self.enabled) .armed else .idle;
+    }
+
+    /// Pending -> armed: the cursor reappears `inset` pixels inside the edge.
+    fn releaseTo(self: *Capture, why: Reason, inset: f64) void {
+        self.backend.release(self.activation_id, self.releasePoint(inset));
+        self.last_return = why;
+        self.cooldown_until = self.now + self.cfg.cooldown_ms;
+        self.state = if (self.enabled) .armed else .idle;
+    }
+
+    /// End forwarding (if any): detach the stream (the session sends the releases), forget the
+    /// input state, and give the cursor back (`release_capture`; false when the compositor
+    /// already ended it).
+    fn endForwarding(self: *Capture, why: Reason, release_capture: bool) void {
+        const was = self.state;
+        if (was != .pending and was != .forwarding) return;
+        if (was == .forwarding) {
+            self.sink.detach(self.sink.ctx, reasonError(why));
+            self.counters.returns += 1;
+            self.log("back on this PC ({s})", .{why.name()});
+        }
+        self.out.reset();
+        self.n_down = 0;
+        self.last_return = why;
+        self.quiet_until = self.now + self.cfg.quiet_ms;
+        if (release_capture) self.backend.release(self.activation_id, self.releasePoint(1));
+        self.state = if (self.enabled) .armed else .idle;
+    }
+
+    /// The session ended the stream (send error, device lost, stop): the releases are its job;
+    /// local input comes back now.
+    pub fn streamEnded(self: *Capture, why: anyerror) void {
+        if (self.state != .forwarding) return;
+        const r: Reason = switch (why) {
+            error.DeviceLost => .device_lost,
+            error.Canceled => .stopped,
+            else => .stream_error,
+        };
+        self.log("the session ended forwarding: {s}", .{@errorName(why)});
+        self.counters.returns += 1;
+        self.out.reset();
+        self.n_down = 0;
+        self.last_return = r;
+        self.quiet_until = self.now + self.cfg.quiet_ms;
+        self.backend.release(self.activation_id, self.releasePoint(1));
+        self.state = if (self.enabled) .armed else .idle;
+        if (r == .device_lost) {
+            self.has_device = false;
+            self.disableBackend();
+        }
+    }
+
+    // ---- time ------------------------------------------------------------------------------
+
+    /// Timers: pending timeout, watchdog, idle release, session retry. Returns the next time
+    /// this wants to run.
+    pub fn tick(self: *Capture, now: u64) u64 {
+        self.now = now;
+        var wake: u64 = now + 1000;
+        switch (self.state) {
+            .pending => {
+                const due = self.last_motion + self.cfg.pending_timeout_ms;
+                if (now >= due) self.releaseTo(.pending_timeout, 1) else wake = @min(wake, due);
+            },
+            .forwarding => {
+                if (self.drained != self.watch_mark or !self.out.pending()) {
+                    self.watch_mark = self.drained;
+                    self.watch_since = now;
+                } else if (now -| self.watch_since >= self.cfg.watchdog_ms) {
+                    self.log("watchdog: no report went out for {d} ms", .{now - self.watch_since});
+                    self.returnHome(.watchdog);
+                    return now + 1000;
+                }
+                wake = @min(wake, self.watch_since + self.cfg.watchdog_ms);
+                if (self.cfg.idle_release_ms > 0) {
+                    const due = self.last_input + self.cfg.idle_release_ms;
+                    if (now >= due) {
+                        self.returnHome(.idle_timeout);
+                        return now + 1000;
+                    }
+                    wake = @min(wake, due);
+                }
+            },
+            .off => if (self.retry_at) |r| {
+                if (now >= r) {
+                    self.retry_at = null;
+                    if (self.wanted) self.startBackend();
+                } else wake = @min(wake, r);
+            },
+            else => {},
+        }
+        return @max(wake, now);
+    }
+
+    // ---- positions -------------------------------------------------------------------------
+
+    const Bounds = struct { x0: f64, y0: f64, x1: f64, y1: f64 };
+
+    fn unionBounds(self: *const Capture) ?Bounds {
+        if (self.n_zones == 0) return null;
+        var b = Bounds{ .x0 = std.math.inf(f64), .y0 = std.math.inf(f64), .x1 = -std.math.inf(f64), .y1 = -std.math.inf(f64) };
+        for (self.zones[0..self.n_zones]) |z| {
+            const x: f64 = @floatFromInt(z.x);
+            const y: f64 = @floatFromInt(z.y);
+            b.x0 = @min(b.x0, x);
+            b.y0 = @min(b.y0, y);
+            b.x1 = @max(b.x1, x + @as(f64, @floatFromInt(z.width)));
+            b.y1 = @max(b.y1, y + @as(f64, @floatFromInt(z.height)));
+        }
+        return b;
+    }
+
+    /// The activation position, or null if it is not plausible (missing, non-finite, or more
+    /// than one screen away from the zones: xdph may report it scaled, docs 3a.3).
+    fn sanePoint(self: *const Capture, p: ?Point) ?Point {
+        const q = p orelse return null;
+        if (!std.math.isFinite(q.x) or !std.math.isFinite(q.y)) return null;
+        const b = self.unionBounds() orelse return null;
+        const w = b.x1 - b.x0;
+        const h = b.y1 - b.y0;
+        if (q.x < b.x0 - w or q.x > b.x1 + w or q.y < b.y0 - h or q.y > b.y1 + h) return null;
+        return q;
+    }
+
+    /// Where the local cursor reappears: the activation point (or the middle of the first
+    /// barrier), `inset` pixels inside the exit edge.
+    fn releasePoint(self: *const Capture, inset: f64) ?Point {
+        const b = self.unionBounds() orelse return null;
+        var p: Point = self.activation_at orelse blk: {
+            if (self.n_barriers == 0) return null;
+            const bar = self.barriers[0];
+            break :blk .{
+                .x = (@as(f64, @floatFromInt(bar.x1)) + @as(f64, @floatFromInt(bar.x2))) / 2,
+                .y = (@as(f64, @floatFromInt(bar.y1)) + @as(f64, @floatFromInt(bar.y2))) / 2,
+            };
+        };
+        p.x = std.math.clamp(p.x, b.x0, b.x1 - 1);
+        p.y = std.math.clamp(p.y, b.y0, b.y1 - 1);
+        switch (self.cfg.edge) {
+            .right => p.x = b.x1 - 1 - inset,
+            .left => p.x = b.x0 + inset,
+            .bottom => p.y = b.y1 - 1 - inset,
+            .top => p.y = b.y0 + inset,
+        }
+        return p;
+    }
+
+    pub fn status(self: *const Capture) struct { state: State, reason: Reason, last_return: Reason } {
+        return .{ .state = self.state, .reason = self.reason, .last_return = self.last_return };
+    }
+};
+
+fn reasonError(r: Reason) anyerror {
+    return switch (r) {
+        .hotkey, .extra_hotkey => error.ReturnHotkey,
+        .compositor, .escaped => error.CompositorReleased,
+        .link_lost => error.LinkLost,
+        .no_device, .device_lost => error.DeviceLost,
+        .overflow => error.QueueOverflow,
+        .watchdog => error.Watchdog,
+        .idle_timeout => error.IdleTimeout,
+        .stopped, .disabled => error.Canceled,
+        else => error.CaptureEnded,
+    };
+}
+
+// ---- tests ----------------------------------------------------------------------------------
+
+const testing = std.testing;
+
+/// A backend that records calls; tests push events through `Capture.onEvent`.
+pub const FakeBackend = struct {
+    calls: [64]Call = undefined,
+    n: usize = 0,
+    fail_start: bool = false,
+    last_barriers: [backend_mod.max_zones]Barrier = undefined,
+    n_last_barriers: usize = 0,
+
+    pub const Call = union(enum) {
+        start,
+        stop,
+        set_barriers: usize,
+        enable,
+        disable,
+        release: struct { id: u32, cursor: ?Point },
+    };
+
+    fn rec(self: *FakeBackend, c: Call) void {
+        if (self.n < self.calls.len) {
+            self.calls[self.n] = c;
+            self.n += 1;
+        }
+    }
+    fn cast(p: *anyopaque) *FakeBackend {
+        return @ptrCast(@alignCast(p));
+    }
+    fn start(p: *anyopaque) anyerror!void {
+        const s = cast(p);
+        s.rec(.start);
+        if (s.fail_start) return error.NoPortal;
+    }
+    fn stop(p: *anyopaque) void {
+        cast(p).rec(.stop);
+    }
+    fn setBarriersFn(p: *anyopaque, b: []const Barrier) anyerror!void {
+        const s = cast(p);
+        @memcpy(s.last_barriers[0..b.len], b);
+        s.n_last_barriers = b.len;
+        s.rec(.{ .set_barriers = b.len });
+    }
+    fn enableFn(p: *anyopaque) anyerror!void {
+        cast(p).rec(.enable);
+    }
+    fn disableFn(p: *anyopaque) anyerror!void {
+        cast(p).rec(.disable);
+    }
+    fn releaseFn(p: *anyopaque, id: u32, cursor: ?Point) void {
+        cast(p).rec(.{ .release = .{ .id = id, .cursor = cursor } });
+    }
+    fn pollFds(_: *anyopaque, _: []std.posix.pollfd) usize {
+        return 0;
+    }
+    fn dispatch(_: *anyopaque) void {}
+    fn nextEvent(_: *anyopaque) ?backend_mod.Event {
+        return null;
+    }
+    fn nameFn(_: *anyopaque) []const u8 {
+        return "fake";
+    }
+    const vtable = backend_mod.VTable{
+        .start = start,
+        .stop = stop,
+        .set_barriers = setBarriersFn,
+        .enable = enableFn,
+        .disable = disableFn,
+        .release = releaseFn,
+        .poll_fds = pollFds,
+        .dispatch = dispatch,
+        .next_event = nextEvent,
+        .name = nameFn,
+    };
+    pub fn backend(self: *FakeBackend) CaptureBackend {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+    pub fn last(self: *const FakeBackend) Call {
+        return self.calls[self.n - 1];
+    }
+    pub fn count(self: *const FakeBackend, tag: std.meta.Tag(Call)) usize {
+        var c: usize = 0;
+        for (self.calls[0..self.n]) |x| {
+            if (x == tag) c += 1;
+        }
+        return c;
+    }
+};
+
+/// A sink that records attach / detach and drains reports like the session.
+const FakeSink = struct {
+    src: ?SourceRef = null,
+    attaches: usize = 0,
+    detaches: usize = 0,
+    detach_why: ?anyerror = null,
+    fail_attach: bool = false,
+    sent: [128]protocol.HidReport = undefined,
+    n_sent: usize = 0,
+
+    fn cast(p: *anyopaque) *FakeSink {
+        return @ptrCast(@alignCast(p));
+    }
+    fn attach(p: *anyopaque, src: SourceRef) anyerror!void {
+        const s = cast(p);
+        if (s.fail_attach) return error.NoDevice;
+        s.src = src;
+        s.attaches += 1;
+    }
+    fn detach(p: *anyopaque, why: anyerror) void {
+        const s = cast(p);
+        s.src = null;
+        s.detaches += 1;
+        s.detach_why = why;
+    }
+    fn sink(self: *FakeSink) Sink {
+        return .{ .ctx = self, .attach = attach, .detach = detach };
+    }
+    fn drain(self: *FakeSink) void {
+        const s = self.src orelse return;
+        while (s.next()) |r| {
+            self.sent[self.n_sent] = r;
+            self.n_sent += 1;
+        }
+    }
+};
+
+const screen = [_]Zone{.{ .width = 1920, .height = 1080, .x = 0, .y = 0 }};
+
+const Rig = struct {
+    fb: FakeBackend = .{},
+    fs: FakeSink = .{},
+    cap: Capture = undefined,
+
+    fn init(self: *Rig, cfg: Config) void {
+        self.cap = Capture.init(self.fb.backend(), self.fs.sink(), cfg);
+    }
+
+    /// Enable, ready, zones, barriers accepted, device + link: armed.
+    fn arm(self: *Rig, cfg: Config) !void {
+        self.init(cfg);
+        self.cap.setLink(0, true, true);
+        self.cap.enable(0);
+        try testing.expectEqual(State.starting, self.cap.state);
+        self.cap.onEvent(0, .{ .ready = .{ .restored = false } });
+        self.cap.onEvent(0, .{ .zones = &screen });
+        try testing.expectEqual(State.idle, self.cap.state);
+        self.cap.onEvent(0, .{ .barriers_set = .{ .failed = 0 } });
+        try testing.expectEqual(State.armed, self.cap.state);
+    }
+
+    /// Activate at the right edge and push through the resistance.
+    fn crossRight(self: *Rig, now: u64, id: u32) !void {
+        self.cap.onEvent(now, .{ .activated = .{ .activation_id = id, .cursor = .{ .x = 1920, .y = 500 }, .barrier_id = 1 } });
+        try testing.expectEqual(State.pending, self.cap.state);
+        self.cap.onEvent(now, .{ .motion = .{ .dx = 25, .dy = 0 } });
+        self.cap.onEvent(now, .{ .motion = .{ .dx = 25, .dy = 3 } });
+        try testing.expectEqual(State.forwarding, self.cap.state);
+    }
+};
+
+test "capture: start, zones, barriers on the exit edge, enable: armed" {
+    var r = Rig{};
+    try r.arm(.{ .edge = .right });
+    try testing.expectEqual(@as(usize, 1), r.fb.n_last_barriers);
+    try testing.expectEqual(@as(i32, 1920), r.fb.last_barriers[0].x1);
+    try testing.expectEqual(FakeBackend.Call.enable, r.fb.last());
+}
+
+test "capture: crossing after the edge resistance; the push beyond it is the first motion" {
+    var r = Rig{};
+    try r.arm(.{ .edge = .right, .edge_resistance = 40 });
+    r.cap.onEvent(10, .{ .activated = .{ .activation_id = 7, .cursor = .{ .x = 1920, .y = 500 }, .barrier_id = 1 } });
+    r.cap.onEvent(11, .{ .motion = .{ .dx = 30, .dy = 0 } });
+    try testing.expectEqual(State.pending, r.cap.state);
+    try testing.expectEqual(@as(usize, 0), r.fs.attaches);
+    r.cap.onEvent(12, .{ .motion = .{ .dx = 15, .dy = 0 } });
+    try testing.expectEqual(State.forwarding, r.cap.state);
+    try testing.expectEqual(@as(usize, 1), r.fs.attaches);
+    r.cap.onEvent(13, .{ .motion = .{ .dx = 1, .dy = 2 } });
+    r.fs.drain();
+    try testing.expectEqualSlices(protocol.HidReport, &.{protocol.mouseReport(0, 0, 6, 2)}, r.fs.sent[0..r.fs.n_sent]);
+}
+
+test "capture: the resistance counts outward motion for each edge" {
+    for ([_]struct { Edge, f64, f64 }{ .{ .left, -50, 0 }, .{ .bottom, 0, 50 }, .{ .top, 0, -50 } }) |c| {
+        var r = Rig{};
+        try r.arm(.{ .edge = c[0], .edge_resistance = 40 });
+        r.cap.onEvent(1, .{ .activated = .{ .activation_id = 1, .cursor = null, .barrier_id = 1 } });
+        r.cap.onEvent(2, .{ .motion = .{ .dx = c[1], .dy = c[2] } });
+        try testing.expectEqual(State.forwarding, r.cap.state);
+    }
+}
+
+test "capture: moving back inside while pending gives the cursor back, nothing forwarded" {
+    var r = Rig{};
+    try r.arm(.{ .edge = .right });
+    r.cap.onEvent(1, .{ .activated = .{ .activation_id = 3, .cursor = .{ .x = 1925, .y = 400 }, .barrier_id = 1 } });
+    r.cap.onEvent(2, .{ .motion = .{ .dx = 5, .dy = 0 } });
+    r.cap.onEvent(3, .{ .motion = .{ .dx = -8, .dy = 0 } });
+    try testing.expectEqual(State.armed, r.cap.state);
+    try testing.expectEqual(@as(usize, 0), r.fs.attaches);
+    const rel = r.fb.last().release;
+    try testing.expectEqual(@as(u32, 3), rel.id);
+    try testing.expectEqual(@as(f64, 1917), rel.cursor.?.x); // 2 px inside the right edge
+    try testing.expectEqual(@as(f64, 400), rel.cursor.?.y);
+    try testing.expectEqual(Reason.moved_back, r.cap.last_return);
+}
+
+test "capture: a key or click while pending releases at once; pending times out without motion" {
+    var r = Rig{};
+    try r.arm(.{});
+    r.cap.onEvent(1, .{ .activated = .{ .activation_id = 1, .cursor = null, .barrier_id = 1 } });
+    r.cap.onEvent(2, .{ .key = .{ .code = 30, .pressed = true } });
+    try testing.expectEqual(State.armed, r.cap.state);
+    try testing.expectEqual(Reason.pending_input, r.cap.last_return);
+    r.cap.onEvent(2000, .{ .activated = .{ .activation_id = 2, .cursor = null, .barrier_id = 1 } });
+    try testing.expectEqual(State.pending, r.cap.state);
+    _ = r.cap.tick(2500);
+    try testing.expectEqual(State.pending, r.cap.state);
+    _ = r.cap.tick(3000);
+    try testing.expectEqual(State.armed, r.cap.state);
+    try testing.expectEqual(Reason.pending_timeout, r.cap.last_return);
+    try testing.expectEqual(@as(usize, 0), r.fs.attaches);
+}
+
+test "capture: an activation inside the cooldown or the quiet time is released at once" {
+    var r = Rig{};
+    try r.arm(.{});
+    try r.crossRight(10, 1);
+    // Return with the hotkey, then hit the edge again 100 ms later.
+    r.cap.onEvent(20, .{ .key = .{ .code = 42, .pressed = true } });
+    r.cap.onEvent(21, .{ .key = .{ .code = 56, .pressed = true } });
+    try testing.expectEqual(State.armed, r.cap.state);
+    r.cap.onEvent(120, .{ .activated = .{ .activation_id = 2, .cursor = null, .barrier_id = 1 } });
+    try testing.expectEqual(State.armed, r.cap.state);
+    try testing.expectEqual(Reason.too_soon, r.cap.last_return);
+    try testing.expectEqual(@as(u32, 2), r.fb.last().release.id);
+    // After the cooldown (1 s after the crossing) it works again.
+    try r.crossRight(1100, 3);
+}
+
+test "capture: the app's hotkey LShift+LAlt returns; nothing of it reaches the peer" {
+    var r = Rig{};
+    try r.arm(.{});
+    try r.crossRight(1, 1);
+    r.cap.onEvent(2, .{ .key = .{ .code = 30, .pressed = true } });
+    r.cap.onEvent(3, .{ .key = .{ .code = 30, .pressed = false } });
+    r.fs.drain();
+    try testing.expectEqual(@as(usize, 3), r.fs.n_sent); // the push motion, A down, A up
+    r.cap.onEvent(4, .{ .key = .{ .code = 42, .pressed = true } });
+    r.cap.onEvent(5, .{ .key = .{ .code = 56, .pressed = true } });
+    try testing.expectEqual(State.armed, r.cap.state);
+    try testing.expectEqual(Reason.hotkey, r.cap.last_return);
+    try testing.expectEqual(@as(usize, 1), r.fs.detaches);
+    try testing.expectEqual(@as(?anyerror, error.ReturnHotkey), r.fs.detach_why);
+    try testing.expectEqual(@as(usize, 3), r.fs.n_sent); // the modifiers were never sent
+    const rel = r.fb.last().release;
+    try testing.expectEqual(@as(f64, 1918), rel.cursor.?.x);
+    try testing.expectEqual(@as(f64, 500), rel.cursor.?.y);
+    // Either order of the chord.
+    try r.crossRight(2000, 2);
+    r.cap.onEvent(2001, .{ .key = .{ .code = 56, .pressed = true } });
+    r.cap.onEvent(2002, .{ .key = .{ .code = 42, .pressed = true } });
+    try testing.expectEqual(State.armed, r.cap.state);
+}
+
+test "capture: a chord key pressed before the crossing does not count" {
+    var r = Rig{};
+    try r.arm(.{});
+    try r.crossRight(1, 1);
+    // LShift was held before the activation: its press was never seen; LAlt alone returns not.
+    r.cap.onEvent(2, .{ .key = .{ .code = 56, .pressed = true } });
+    try testing.expectEqual(State.forwarding, r.cap.state);
+    // Released and pressed again: counts only once both are down in this activation.
+    r.cap.onEvent(3, .{ .key = .{ .code = 56, .pressed = false } });
+    r.cap.onEvent(4, .{ .key = .{ .code = 42, .pressed = true } });
+    try testing.expectEqual(State.forwarding, r.cap.state);
+    r.cap.onEvent(5, .{ .key = .{ .code = 56, .pressed = true } });
+    try testing.expectEqual(State.armed, r.cap.state);
+}
+
+test "capture: an extra hotkey from the config" {
+    var r = Rig{};
+    try r.arm(.{ .extra_hotkey = Chord.parse("RCtrl+RShift").? });
+    try r.crossRight(1, 1);
+    r.cap.onEvent(2, .{ .key = .{ .code = 97, .pressed = true } });
+    r.cap.onEvent(3, .{ .key = .{ .code = 54, .pressed = true } });
+    try testing.expectEqual(State.armed, r.cap.state);
+    try testing.expectEqual(Reason.extra_hotkey, r.cap.last_return);
+}
+
+test "capture: Chord.parse" {
+    const c = Chord.parse("lctrl + F12").?;
+    try testing.expectEqualSlices(u32, &.{ 29, 88 }, c.slice());
+    try testing.expectEqualSlices(u32, &.{ 1, 59, 68, 87 }, Chord.parse("ESC+F1+F10+F11").?.slice());
+    try testing.expect(Chord.parse("LCTRL") == null); // one key is not a chord
+    try testing.expect(Chord.parse("LCTRL+LCTRL") == null);
+    try testing.expect(Chord.parse("LCTRL+X") == null);
+    try testing.expect(Chord.parse("A+B+C+D+E") == null);
+    try testing.expect(Chord.parse("") == null);
+    try testing.expect(Chord.parse("LCTRL+F13") == null);
+}
+
+test "capture: the compositor's escape (Disabled) ends forwarding, off until enable" {
+    var r = Rig{};
+    try r.arm(.{});
+    try r.crossRight(1, 1);
+    r.cap.onEvent(2, .{ .disabled = {} });
+    try testing.expectEqual(State.off, r.cap.state);
+    try testing.expectEqual(Reason.escaped, r.cap.reason);
+    try testing.expectEqual(@as(usize, 1), r.fs.detaches);
+    try testing.expect(!r.cap.wanted);
+    try testing.expectEqual(FakeBackend.Call.stop, r.fb.last());
+    // The compositor ended the capture itself: no Release call.
+    try testing.expectEqual(@as(usize, 0), r.fb.count(.release));
+    _ = r.cap.tick(100_000);
+    try testing.expectEqual(State.off, r.cap.state); // no retry
+    r.cap.enable(100_001);
+    try testing.expectEqual(State.starting, r.cap.state);
+}
+
+test "capture: Deactivated from the compositor ends forwarding with releases, stays armed" {
+    var r = Rig{};
+    try r.arm(.{});
+    try r.crossRight(1, 4);
+    r.cap.onEvent(2, .{ .deactivated = .{ .activation_id = 3 } }); // an older activation: ignored
+    try testing.expectEqual(State.forwarding, r.cap.state);
+    r.cap.onEvent(3, .{ .deactivated = .{ .activation_id = 4 } });
+    try testing.expectEqual(State.armed, r.cap.state);
+    try testing.expectEqual(@as(usize, 1), r.fs.detaches);
+    try testing.expectEqual(@as(usize, 0), r.fb.count(.release));
+}
+
+test "capture: link lost or device gone while forwarding: releases, capture released, disabled" {
+    var r = Rig{};
+    try r.arm(.{});
+    try r.crossRight(1, 1);
+    r.cap.setLink(2, true, false); // unlinked, MouseCrossingUnlinked off
+    try testing.expectEqual(State.idle, r.cap.state);
+    try testing.expectEqual(@as(usize, 1), r.fs.detaches);
+    try testing.expectEqual(@as(?anyerror, error.LinkLost), r.fs.detach_why);
+    try testing.expectEqual(@as(usize, 1), r.fb.count(.release));
+    try testing.expectEqual(FakeBackend.Call.disable, r.fb.last());
+    // Linked again: armed again.
+    r.cap.setLink(3, true, true);
+    try testing.expectEqual(State.armed, r.cap.state);
+    try r.crossRight(2000, 2);
+    r.cap.setLink(2001, false, false);
+    try testing.expectEqual(@as(?anyerror, error.DeviceLost), r.fs.detach_why);
+    try testing.expectEqual(State.idle, r.cap.state);
+}
+
+test "capture: unlinked crossing only with the opt-in" {
+    var r = Rig{};
+    r.init(.{});
+    r.cap.setLink(0, true, false);
+    r.cap.enable(0);
+    r.cap.onEvent(0, .{ .zones = &screen });
+    r.cap.onEvent(0, .{ .barriers_set = .{ .failed = 0 } });
+    try testing.expectEqual(State.idle, r.cap.state);
+    try testing.expectEqual(@as(usize, 0), r.fb.count(.enable));
+    var u = Rig{};
+    u.init(.{ .unlinked = true });
+    u.cap.setLink(0, true, false);
+    u.cap.enable(0);
+    u.cap.onEvent(0, .{ .zones = &screen });
+    u.cap.onEvent(0, .{ .barriers_set = .{ .failed = 0 } });
+    try testing.expectEqual(State.armed, u.cap.state);
+}
+
+test "capture: the session ends the stream (device lost, stop, error): capture released" {
+    var r = Rig{};
+    try r.arm(.{});
+    try r.crossRight(1, 1);
+    r.fs.src.?.ended(error.DeviceLost);
+    try testing.expectEqual(Reason.device_lost, r.cap.last_return);
+    try testing.expectEqual(@as(usize, 1), r.fb.count(.release));
+    try testing.expectEqual(State.idle, r.cap.state);
+    try testing.expectEqual(@as(usize, 0), r.fs.detaches); // the session did it itself
+    r.cap.setLink(5, true, true);
+    try r.crossRight(2000, 2);
+    r.fs.src.?.ended(error.Timeout);
+    try testing.expectEqual(Reason.stream_error, r.cap.last_return);
+    try testing.expectEqual(State.armed, r.cap.state);
+}
+
+test "capture: disable while forwarding: releases, capture released, session stopped" {
+    var r = Rig{};
+    try r.arm(.{});
+    try r.crossRight(1, 1);
+    r.cap.disable(2, .stopped);
+    try testing.expectEqual(State.off, r.cap.state);
+    try testing.expectEqual(@as(usize, 1), r.fs.detaches);
+    try testing.expectEqual(@as(usize, 1), r.fb.count(.release));
+    try testing.expectEqual(FakeBackend.Call.stop, r.fb.last());
+}
+
+test "capture: watchdog when nothing drains, idle release, queue overflow" {
+    var r = Rig{};
+    try r.arm(.{});
+    try r.crossRight(1, 1);
+    r.fs.drain();
+    r.cap.onEvent(2, .{ .key = .{ .code = 30, .pressed = true } });
+    _ = r.cap.tick(500); // the drain above counts: the watchdog starts over here
+    _ = r.cap.tick(1400);
+    try testing.expectEqual(State.forwarding, r.cap.state);
+    _ = r.cap.tick(1501);
+    try testing.expectEqual(State.armed, r.cap.state);
+    try testing.expectEqual(Reason.watchdog, r.cap.last_return);
+    // Draining keeps it alive.
+    try r.crossRight(3000, 2);
+    for (0..10) |i| {
+        r.cap.onEvent(3000 + i * 500, .{ .motion = .{ .dx = 1, .dy = 0 } });
+        _ = r.cap.tick(3000 + i * 500);
+        r.fs.drain();
+    }
+    try testing.expectEqual(State.forwarding, r.cap.state);
+    // Idle release.
+    var q = Rig{};
+    try q.arm(.{ .idle_release_ms = 60_000 });
+    try q.crossRight(1, 1);
+    q.fs.drain();
+    _ = q.cap.tick(60_000);
+    try testing.expectEqual(State.forwarding, q.cap.state);
+    _ = q.cap.tick(60_002);
+    try testing.expectEqual(Reason.idle_timeout, q.cap.last_return);
+    // Overflow.
+    var o = Rig{};
+    try o.arm(.{});
+    try o.crossRight(1, 1);
+    for (0..hidout.queue_len + 1) |i| o.cap.onEvent(2, .{ .key = .{ .code = if (i % 2 == 0) 30 else 48, .pressed = true } });
+    try testing.expectEqual(Reason.overflow, o.cap.last_return);
+    try testing.expectEqual(State.armed, o.cap.state);
+}
+
+test "capture: a closed session is retried after 5 s; a denial is final" {
+    var r = Rig{};
+    try r.arm(.{});
+    r.cap.onEvent(1, .{ .closed = .io_error });
+    try testing.expectEqual(State.off, r.cap.state);
+    _ = r.cap.tick(4000);
+    try testing.expectEqual(State.off, r.cap.state);
+    _ = r.cap.tick(5001);
+    try testing.expectEqual(State.starting, r.cap.state);
+    r.cap.onEvent(5002, .{ .closed = .denied });
+    try testing.expectEqual(Reason.denied, r.cap.reason);
+    _ = r.cap.tick(20_000);
+    try testing.expectEqual(State.off, r.cap.state);
+    try testing.expect(!r.cap.wanted);
+}
+
+test "capture: zones change: barriers again; all refused: off" {
+    var r = Rig{};
+    try r.arm(.{});
+    const two = [_]Zone{ screen[0], .{ .width = 1280, .height = 1024, .x = 1920, .y = 0 } };
+    r.cap.onEvent(1, .{ .zones = &two });
+    try testing.expectEqual(State.idle, r.cap.state);
+    try testing.expectEqual(@as(i32, 3200), r.fb.last_barriers[0].x1);
+    r.cap.onEvent(2, .{ .barriers_set = .{ .failed = 1 } });
+    try testing.expectEqual(State.off, r.cap.state);
+    try testing.expectEqual(Reason.no_barrier, r.cap.reason);
+}
+
+test "capture: a start failure is off(unavailable)" {
+    var r = Rig{};
+    r.fb.fail_start = true;
+    r.init(.{});
+    r.cap.enable(0);
+    try testing.expectEqual(State.off, r.cap.state);
+    try testing.expectEqual(Reason.unavailable, r.cap.reason);
+}
+
+test "capture: an implausible activation position is replaced by the barrier middle" {
+    var r = Rig{};
+    try r.arm(.{});
+    // xdph may report wl_fixed values (x256).
+    r.cap.onEvent(1, .{ .activated = .{ .activation_id = 1, .cursor = .{ .x = 1920 * 256, .y = 500 * 256 }, .barrier_id = 1 } });
+    r.cap.onEvent(2, .{ .motion = .{ .dx = -5, .dy = 0 } });
+    const rel = r.fb.last().release;
+    try testing.expectEqual(@as(f64, 1917), rel.cursor.?.x);
+    try testing.expectEqual(@as(f64, 539.5), rel.cursor.?.y);
+}
+
+test "capture: no device to forward to: the cursor comes back" {
+    var r = Rig{};
+    try r.arm(.{});
+    r.fs.fail_attach = true;
+    r.cap.onEvent(1, .{ .activated = .{ .activation_id = 1, .cursor = null, .barrier_id = 1 } });
+    r.cap.onEvent(2, .{ .motion = .{ .dx = 50, .dy = 0 } });
+    try testing.expectEqual(State.armed, r.cap.state);
+    try testing.expectEqual(@as(usize, 1), r.fb.count(.release));
+}
+
+test "capture: input outside forwarding is ignored; reports only while forwarding" {
+    var r = Rig{};
+    try r.arm(.{});
+    r.cap.onEvent(1, .{ .key = .{ .code = 30, .pressed = true } });
+    r.cap.onEvent(1, .{ .motion = .{ .dx = 30, .dy = 0 } });
+    try testing.expect(!r.cap.out.pending());
+    try r.crossRight(5, 1);
+    const src = r.fs.src.?;
+    try testing.expect(src.pending());
+}
