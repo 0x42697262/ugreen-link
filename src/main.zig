@@ -222,7 +222,8 @@ fn cmdDaemon(g: cli.Global, args: []const []const u8, err: *std.Io.Writer) error
     d.listen() catch |e| {
         switch (e) {
             error.AlreadyRunning => try err.print("daemon: another daemon is running ({s})\n", .{opts.socket_path}),
-            error.DirectoryInsecure => try err.print("daemon: the directory of {s} is not private to this user\n", .{opts.socket_path}),
+            error.DirectoryInsecure => try err.print("daemon: the directory of {s} must be yours, mode 0700 and not a symlink (an existing directory is never chmod-ed; use a new one)\n", .{opts.socket_path}),
+            error.NotASocket => try err.print("daemon: {s} exists and is not a socket; not touching it\n", .{opts.socket_path}),
             else => try err.print("daemon: cannot listen on {s} ({s})\n", .{ opts.socket_path, @errorName(e) }),
         }
         return @intFromEnum(if (e == error.AlreadyRunning) ExitCode.busy else ExitCode.failed);

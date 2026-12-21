@@ -29,6 +29,10 @@ delivers it:
 
 - Path: `$XDG_RUNTIME_DIR/ugreen-link/control.sock`; fallback `/tmp/ugreen-link-$UID/control.sock`.
   Directory mode 0700, socket mode 0600. Override with `--socket PATH` or `UGREEN_LINK_SOCKET`.
+  The directory is opened without following a symlink. A missing directory is created 0700; an
+  existing one must already be owned by the user and private (it is never chmod-ed, so
+  `--socket ~/x.sock` is refused when $HOME is not 0700). Binding goes through the directory fd
+  under umask 077; an existing non-socket at the path is never removed.
 - Wire format: one JSON object per line (UTF-8, `\n`-terminated), request then reply:
   `{"id":1,"cmd":"switch","args":{}}` → `{"id":1,"ok":true,"result":{…}}` or
   `{"id":1,"ok":false,"error":{"code":"not_linked","message":"…"}}`.

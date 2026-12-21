@@ -43,7 +43,8 @@ STAMP="$(date +%Y%m%d-%H%M%S)"
 HOST="$(hostname -s 2>/dev/null || hostname)"
 DIR="$HOME/ugreen-link-hwtest-$HOST-$STAMP"
 mkdir -p "$DIR"
-SOCK="$DIR/control.sock"
+# The daemon creates this subdirectory 0700 (it refuses a socket in a non-private directory).
+SOCK="$DIR/run/control.sock"
 UL=("$BIN" --socket "$SOCK")
 log() { echo "[$(date +%T)] $*" | tee -a "$DIR/steps.log"; }
 

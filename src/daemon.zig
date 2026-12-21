@@ -1353,7 +1353,7 @@ test "a missing device at start: --wait keeps running and opens it when it appea
     var pbuf: [std.fs.max_path_bytes]u8 = undefined;
     const root = try tmp.dir.realpath(".", &pbuf);
     var sbuf: [std.fs.max_path_bytes]u8 = undefined;
-    const sock = try std.fmt.bufPrint(&sbuf, "{s}/control.sock", .{root});
+    const sock = try std.fmt.bufPrint(&sbuf, "{s}/run/control.sock", .{root});
     const d = try Daemon(SimProvider).create(testing.allocator, &prov, .{ .socket_path = sock, .quiet = true }, .{});
     defer d.destroy();
     d.clock = .{ .ctx = &bridge, .func = TestRig.clockFn };
@@ -1408,7 +1408,7 @@ test "a bridge that fails the INQUIRY check: released, status MisMatch 0x10, not
     var pbuf: [std.fs.max_path_bytes]u8 = undefined;
     const root = try tmp.dir.realpath(".", &pbuf);
     var sbuf: [std.fs.max_path_bytes]u8 = undefined;
-    const sock = try std.fmt.bufPrint(&sbuf, "{s}/control.sock", .{root});
+    const sock = try std.fmt.bufPrint(&sbuf, "{s}/run/control.sock", .{root});
     const d = try Daemon(SimProvider).create(testing.allocator, &prov, .{ .socket_path = sock, .quiet = true }, .{});
     defer d.destroy();
     d.clock = .{ .ctx = bridge, .func = TestRig.clockFn };

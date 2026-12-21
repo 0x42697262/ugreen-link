@@ -64,38 +64,90 @@ pub fn connect(path: []const u8) ConnectError!posix.fd_t {
     return fd;
 }
 
-pub const ListenError = error{ AlreadyRunning, NameTooLong, DirectoryInsecure, Unexpected };
+pub const ListenError = error{ AlreadyRunning, NameTooLong, DirectoryInsecure, NotASocket, Unexpected };
 
-/// Create the directory (0700), refuse if another daemon answers on the socket, remove a stale
-/// socket, bind (0600) and listen. Non-blocking, close-on-exec.
-pub fn listen(path: []const u8) ListenError!posix.fd_t {
-    const addr = try sockaddr(path);
-    if (std.fs.path.dirname(path)) |dir| {
-        std.fs.cwd().makePath(dir) catch return error.Unexpected;
-        var st: linux.Stat = undefined;
-        var zbuf: [std.fs.max_path_bytes]u8 = undefined;
-        const z = std.fmt.bufPrintZ(&zbuf, "{s}", .{dir}) catch return error.NameTooLong;
-        if (linux.E.init(linux.stat(z, &st)) != .SUCCESS) return error.Unexpected;
-        if (st.uid != linux.getuid()) return error.DirectoryInsecure;
-        if (st.mode & 0o077 != 0) {
-            if (linux.E.init(linux.chmod(z, 0o700)) != .SUCCESS) return error.DirectoryInsecure;
-        }
-    }
-    // Single instance: a live daemon answers connect().
-    if (connect(path)) |fd| {
-        posix.close(fd);
-        return error.AlreadyRunning;
-    } else |e| switch (e) {
-        error.NoDaemon => {},
+/// Open the socket's directory without following a symlink, creating it (0700) when missing.
+/// An existing directory must belong to this user and be private already: it is never chmod'ed
+/// (`--socket ~/x.sock` must not change $HOME). Returns an O_DIRECTORY fd.
+fn openPrivateDir(dir: []const u8) ListenError!posix.fd_t {
+    var zbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const z = std.fmt.bufPrintZ(&zbuf, "{s}", .{dir}) catch return error.NameTooLong;
+    var created = false;
+    switch (linux.E.init(linux.mkdir(z, 0o700))) {
+        .SUCCESS => created = true,
+        .EXIST => {},
+        .NOENT => {
+            // Missing parents get default permissions; only the last component is ours.
+            if (std.fs.path.dirname(dir)) |parent| std.fs.cwd().makePath(parent) catch return error.Unexpected;
+            switch (linux.E.init(linux.mkdir(z, 0o700))) {
+                .SUCCESS => created = true,
+                .EXIST => {},
+                else => return error.Unexpected,
+            }
+        },
         else => return error.Unexpected,
     }
-    std.fs.cwd().deleteFile(path) catch {};
+    const rc = linux.open(z, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0);
+    switch (linux.E.init(rc)) {
+        .SUCCESS => {},
+        // A symlink (ELOOP) or a non-directory where the directory should be.
+        .LOOP, .NOTDIR => return error.DirectoryInsecure,
+        else => return error.Unexpected,
+    }
+    const fd: posix.fd_t = @intCast(rc);
+    errdefer posix.close(fd);
+    var st: linux.Stat = undefined;
+    if (linux.E.init(linux.fstat(fd, &st)) != .SUCCESS) return error.Unexpected;
+    if (st.uid != linux.getuid()) return error.DirectoryInsecure;
+    if (st.mode & 0o077 != 0) {
+        // Only a directory this call created may be fixed up (mkdir is subject to umask).
+        if (!created) return error.DirectoryInsecure;
+        if (linux.E.init(linux.fchmod(fd, 0o700)) != .SUCCESS) return error.DirectoryInsecure;
+    }
+    return fd;
+}
+
+/// Create the directory (0700) or check it is private, refuse if another daemon answers on the
+/// socket, remove a stale socket, bind (0600, under umask 077) and listen. Non-blocking,
+/// close-on-exec. Everything after the directory check goes through the directory fd
+/// (`/proc/self/fd/N/name` for bind/connect), so a swapped symlink cannot redirect it.
+pub fn listen(path: []const u8) ListenError!posix.fd_t {
+    _ = try sockaddr(path);
+    const dir = std.fs.path.dirname(path) orelse ".";
+    const name = std.fs.path.basename(path);
+    if (name.len == 0 or name.len > 64) return error.NameTooLong;
+    const dfd = try openPrivateDir(dir);
+    defer posix.close(dfd);
+    var pbuf: [108]u8 = undefined;
+    const via = std.fmt.bufPrint(&pbuf, "/proc/self/fd/{d}/{s}", .{ dfd, name }) catch return error.NameTooLong;
+    const addr = try sockaddr(via);
+    var nbuf: [65]u8 = undefined;
+    const zname = std.fmt.bufPrintZ(&nbuf, "{s}", .{name}) catch return error.NameTooLong;
+
+    // An existing entry must be a socket (stale or live), never a file or a symlink.
+    var st: linux.Stat = undefined;
+    switch (linux.E.init(linux.fstatat(dfd, zname, &st, linux.AT.SYMLINK_NOFOLLOW))) {
+        .SUCCESS => {
+            if (st.mode & linux.S.IFMT != linux.S.IFSOCK) return error.NotASocket;
+            // Single instance: a live daemon answers connect().
+            if (connect(via)) |fd| {
+                posix.close(fd);
+                return error.AlreadyRunning;
+            } else |e| switch (e) {
+                error.NoDaemon => {},
+                else => return error.Unexpected,
+            }
+            _ = linux.unlinkat(dfd, zname, 0);
+        },
+        .NOENT => {},
+        else => return error.Unexpected,
+    }
     const fd = posix.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK, 0) catch return error.Unexpected;
     errdefer posix.close(fd);
-    posix.bind(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.un)) catch return error.Unexpected;
-    var zbuf: [std.fs.max_path_bytes]u8 = undefined;
-    const z = std.fmt.bufPrintZ(&zbuf, "{s}", .{path}) catch return error.NameTooLong;
-    _ = linux.chmod(z, 0o600);
+    const old_umask = linux.syscall1(.umask, 0o177);
+    const bound = posix.bind(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.un));
+    _ = linux.syscall1(.umask, old_umask);
+    bound catch return error.Unexpected; // the node is 0600 from the first instant
     posix.listen(fd, 8) catch return error.Unexpected;
     return fd;
 }
@@ -177,4 +229,43 @@ test "error codes map to the CLI exit codes" {
     try testing.expectEqual(@as(u8, 4), ErrorCode.parse("no_device").exitCode());
     try testing.expectEqual(@as(u8, 9), ErrorCode.parse("refused").exitCode());
     try testing.expectEqual(@as(u8, 1), ErrorCode.parse("whatever").exitCode());
+}
+
+test "socket directory: never follows a symlink, never chmods a directory it did not create" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmp.dir.realpath(".", &pbuf);
+    var sb: [std.fs.max_path_bytes]u8 = undefined;
+    var zb: [std.fs.max_path_bytes]u8 = undefined;
+    var st: linux.Stat = undefined;
+    // An existing group/world-readable directory (like $HOME or a project dir): refused, unchanged.
+    try tmp.dir.makeDir("open");
+    _ = linux.chmod(try std.fmt.bufPrintZ(&zb, "{s}/open", .{root}), 0o755);
+    try testing.expectError(error.DirectoryInsecure, listen(try std.fmt.bufPrint(&sb, "{s}/open/x.sock", .{root})));
+    _ = linux.stat(try std.fmt.bufPrintZ(&zb, "{s}/open", .{root}), &st);
+    try testing.expectEqual(@as(u32, 0o755), st.mode & 0o777);
+    // A symlink to a private directory: refused (O_NOFOLLOW), nothing created behind it.
+    try tmp.dir.makeDir("priv");
+    _ = linux.chmod(try std.fmt.bufPrintZ(&zb, "{s}/priv", .{root}), 0o700);
+    try tmp.dir.symLink("priv", "link", .{ .is_directory = true });
+    try testing.expectError(error.DirectoryInsecure, listen(try std.fmt.bufPrint(&sb, "{s}/link/x.sock", .{root})));
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile("priv/x.sock"));
+    // The existing private directory itself is fine; the socket is 0600 whatever the umask.
+    const old = linux.syscall1(.umask, 0);
+    defer _ = linux.syscall1(.umask, old);
+    const fd = try listen(try std.fmt.bufPrint(&sb, "{s}/priv/x.sock", .{root}));
+    posix.close(fd);
+    _ = linux.stat(try std.fmt.bufPrintZ(&zb, "{s}/priv/x.sock", .{root}), &st);
+    try testing.expectEqual(@as(u32, 0o600), st.mode & 0o777);
+    // A missing directory is created 0700 even with umask 0.
+    const fd2 = try listen(try std.fmt.bufPrint(&sb, "{s}/new/x.sock", .{root}));
+    posix.close(fd2);
+    _ = linux.stat(try std.fmt.bufPrintZ(&zb, "{s}/new", .{root}), &st);
+    try testing.expectEqual(@as(u32, 0o700), st.mode & 0o777);
+    // A regular file where the socket goes is never deleted.
+    try tmp.dir.writeFile(.{ .sub_path = "priv/f.sock", .data = "keep" });
+    try testing.expectError(error.NotASocket, listen(try std.fmt.bufPrint(&sb, "{s}/priv/f.sock", .{root})));
+    var rb: [8]u8 = undefined;
+    try testing.expectEqualStrings("keep", try tmp.dir.readFile("priv/f.sock", &rb));
 }
