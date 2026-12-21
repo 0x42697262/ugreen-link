@@ -734,6 +734,11 @@ pub const FakeBackend = struct {
     calls: [64]Call = undefined,
     n: usize = 0,
     fail_start: bool = false,
+    /// Events handed out by `nextEvent` (daemon tests push them).
+    events: [64]backend_mod.Event = undefined,
+    ev_head: usize = 0,
+    ev_len: usize = 0,
+    zone_buf: [backend_mod.max_zones]Zone = undefined,
     last_barriers: [backend_mod.max_zones]Barrier = undefined,
     n_last_barriers: usize = 0,
 
@@ -782,8 +787,25 @@ pub const FakeBackend = struct {
         return 0;
     }
     fn dispatch(_: *anyopaque) void {}
-    fn nextEvent(_: *anyopaque) ?backend_mod.Event {
-        return null;
+    fn nextEvent(p: *anyopaque) ?backend_mod.Event {
+        const s = cast(p);
+        if (s.ev_len == 0) return null;
+        const e = s.events[s.ev_head];
+        s.ev_head = (s.ev_head + 1) % s.events.len;
+        s.ev_len -= 1;
+        return e;
+    }
+    /// Queue an event for `nextEvent`; a `zones` slice is copied.
+    pub fn push(self: *FakeBackend, ev: backend_mod.Event) void {
+        var e = ev;
+        if (e == .zones) {
+            const n = @min(e.zones.len, self.zone_buf.len);
+            @memcpy(self.zone_buf[0..n], e.zones[0..n]);
+            e = .{ .zones = self.zone_buf[0..n] };
+        }
+        if (self.ev_len == self.events.len) return;
+        self.events[(self.ev_head + self.ev_len) % self.events.len] = e;
+        self.ev_len += 1;
     }
     fn nameFn(_: *anyopaque) []const u8 {
         return "fake";

@@ -17,6 +17,8 @@ const device = @import("device.zig");
 const config = @import("config.zig");
 const ipc = @import("ipc.zig");
 const bot = @import("bot.zig");
+const capture = @import("capture.zig");
+const capture_backend = @import("capture_backend.zig");
 
 pub const version = "0.2.0";
 pub const app_version = "1.0.001 (\"1.0.005\")";
@@ -32,6 +34,8 @@ pub const Options = struct {
     json_log: bool = false,
     trace_path: ?[]const u8 = null,
     quiet: bool = false,
+    /// Input capture for mouse crossing (the portal backend); null = no crossing in this run.
+    mouse_backend: ?capture_backend.CaptureBackend = null,
 };
 
 pub const Clock = struct {
@@ -259,6 +263,9 @@ pub fn Daemon(comptime Provider: type) type {
         done: bool = false,
         log_out: ?*std.Io.Writer = null,
         tracer: ?*Tracer = null,
+        /// Mouse crossing (docs/mouse-crossing.md); null without a capture backend.
+        mouse: ?capture.Capture = null,
+        mouse_started: bool = false,
 
         pub fn create(alloc: std.mem.Allocator, provider: *Provider, opts: Options, cfg: config.Config) !*Self {
             const self = try alloc.create(Self);
@@ -273,6 +280,12 @@ pub fn Daemon(comptime Provider: type) type {
                 .sess = Sess.init(settingsFrom(cfg), rx),
             };
             self.sess.logger = .{ .ctx = self, .func = sessLog };
+            if (opts.mouse_backend) |b| {
+                self.mouse = capture.Capture.init(b, .{ .ctx = self, .attach = mouseAttach, .detach = mouseDetach }, mouseConfig(cfg, edgeFor(cfg.boundary_mode)));
+                self.mouse.?.log_ctx = self;
+                self.mouse.?.log_fn = sessLog;
+                applyMouseOut(&self.mouse.?, cfg);
+            }
             return self;
         }
 
@@ -290,6 +303,7 @@ pub fn Daemon(comptime Provider: type) type {
                 .clipboard = cfg.clipboard_mode,
                 .km_key = cfg.km_key,
                 .extended_km_keys = cfg.allow_extended_km_keys,
+                .hid_all_up_on_open = cfg.mouse_crossing,
             };
         }
 
@@ -387,6 +401,15 @@ pub fn Daemon(comptime Provider: type) type {
             }
             self.drainEvents();
             self.servicePending(now);
+            if (self.mouse) |*m| {
+                if (!self.mouse_started) {
+                    self.mouse_started = true;
+                    if (self.cfg.mouse_crossing and !self.stopping) m.enable(now);
+                }
+                m.setEdge(now, edgeFor(self.sess.arrangement));
+                m.setLink(now, self.sess.hasDevice() and self.sess.phase == .running, self.sess.status() == .connected);
+                wake = @min(wake, m.tick(now));
+            }
             if (!self.sess.hasDevice()) wake = @min(wake, @max(self.next_open, now));
             // Done once the session is: never with HID releases still queued, unless the device is
             // gone or the 5 s stop limit passed.
@@ -401,6 +424,8 @@ pub fn Daemon(comptime Provider: type) type {
             if (self.stopping) return;
             self.log("stopping ({s})", .{why});
             self.stopping = true;
+            // Local input first: end forwarding (the session sends the releases) and the capture.
+            if (self.mouse) |*m| m.disable(self.clock.now(), .stopped);
             self.stop_deadline = self.clock.now() + stop_timeout_ms;
             self.sess.beginStop();
         }
@@ -425,8 +450,8 @@ pub fn Daemon(comptime Provider: type) type {
         }
 
         fn pollIo(self: *Self, timeout: i32) void {
-            var fds: [max_clients + 3]posix.pollfd = undefined;
-            var who: [max_clients + 3]isize = undefined; // -1 listen, -2 signal, -3 uevent, else client index
+            var fds: [max_clients + 3 + max_mouse_fds]posix.pollfd = undefined;
+            var who: [max_clients + 3 + max_mouse_fds]isize = undefined; // -1 listen, -2 signal, -3 uevent, -4 capture backend, else client index
             var n: usize = 0;
             if (self.listen_fd >= 0 and !self.stopping) {
                 fds[n] = .{ .fd = self.listen_fd, .events = posix.POLL.IN, .revents = 0 };
@@ -450,14 +475,24 @@ pub fn Daemon(comptime Provider: type) type {
                 who[n] = @intCast(i);
                 n += 1;
             };
+            if (self.mouse) |*m| {
+                const k = m.backend.pollFds(fds[n .. n + max_mouse_fds]);
+                for (who[n .. n + k]) |*x| x.* = -4;
+                n += k;
+            }
             const ready = posix.poll(fds[0..n], timeout) catch 0;
-            if (ready == 0) return;
+            if (ready == 0) {
+                self.pumpMouse(false);
+                return;
+            }
+            var mouse_ready = false;
             for (fds[0..n], who[0..n]) |p, w| {
                 if (p.revents == 0) continue;
                 switch (w) {
                     -1 => self.acceptClients(),
                     -2 => self.readSignal(),
                     -3 => self.readUevents(),
+                    -4 => mouse_ready = true,
                     else => {
                         const idx: usize = @intCast(w);
                         const cl = self.clients[idx] orelse continue;
@@ -466,9 +501,17 @@ pub fn Daemon(comptime Provider: type) type {
                     },
                 }
             }
+            self.pumpMouse(mouse_ready);
             for (&self.clients) |*c| if (c.*) |cl| {
                 if (cl.closing and cl.out.items.len == 0) self.dropClient(c, cl);
             };
+        }
+
+        /// Let the capture backend read what arrived, then feed its events to the state machine.
+        fn pumpMouse(self: *Self, readable: bool) void {
+            const m = if (self.mouse) |*x| x else return;
+            if (readable) m.backend.dispatch();
+            while (m.backend.nextEvent()) |ev| m.onEvent(self.clock.now(), ev);
         }
 
         fn readSignal(self: *Self) void {
@@ -622,6 +665,7 @@ pub fn Daemon(comptime Provider: type) type {
             if (std.mem.eql(u8, cmd, "switch")) return self.cmdSwitch(cl, id, args);
             if (std.mem.eql(u8, cmd, "hotkey_set")) return self.cmdHotkeySet(cl, id, args);
             if (std.mem.eql(u8, cmd, "hid")) return self.cmdHid(cl, id, args);
+            if (std.mem.eql(u8, cmd, "mouse")) return self.cmdMouse(cl, id, args);
             if (std.mem.eql(u8, cmd, "config_reload")) return self.cmdReload(cl, id);
             if (std.mem.eql(u8, cmd, "watch")) return self.cmdWatch(cl, id, args);
             if (std.mem.eql(u8, cmd, "stop")) {
@@ -721,8 +765,10 @@ pub fn Daemon(comptime Provider: type) type {
             var buf: [64 * 1024]u8 = undefined;
             const p = config.loadFrom(self.opts.config_path, &buf);
             if (p.warning) |w| self.log("config line {d}: {s}", .{ w.line, w.message });
+            const old = self.cfg;
             self.cfg = p.config;
             self.sess.applySettings(settingsFrom(p.config));
+            self.applyMouseConfig(old);
             self.replyOk(cl, id, "{\"reloaded\":true}");
             self.broadcastConfig();
         }
@@ -1058,8 +1104,102 @@ pub fn Daemon(comptime Provider: type) type {
                 try s.write(@field(ss.counters, f.name));
             }
             try s.endObject();
+            try s.objectField("mouse");
+            try self.writeMouseFields(s);
             try s.objectField("trace");
             try s.write(self.opts.trace_path);
+            try s.endObject();
+        }
+
+        // ---- mouse crossing --------------------------------------------------------------
+
+        fn mouseAttach(ctx: *anyopaque, src: capture.SourceRef) anyerror!void {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            try self.sess.attachStream(.{ .ctx = src.cap, .next = srcNext, .pending = srcPending, .ended = srcEnded });
+        }
+
+        fn mouseDetach(ctx: *anyopaque, why: anyerror) void {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            self.sess.detachStream(why);
+        }
+
+        fn srcNext(ctx: *anyopaque) ?protocol.HidReport {
+            return (capture.SourceRef{ .cap = @ptrCast(@alignCast(ctx)) }).next();
+        }
+
+        fn srcPending(ctx: *anyopaque) bool {
+            return (capture.SourceRef{ .cap = @ptrCast(@alignCast(ctx)) }).pending();
+        }
+
+        fn srcEnded(ctx: *anyopaque, why: anyerror) void {
+            (capture.SourceRef{ .cap = @ptrCast(@alignCast(ctx)) }).ended(why);
+        }
+
+        /// A reloaded config: new crossing settings, and MouseCrossing switched on or off.
+        fn applyMouseConfig(self: *Self, old: config.Config) void {
+            const m = if (self.mouse) |*x| x else return;
+            const edge = m.cfg.edge;
+            m.cfg = mouseConfig(self.cfg, edge);
+            applyMouseOut(m, self.cfg);
+            const now = self.clock.now();
+            if (self.cfg.mouse_crossing and !old.mouse_crossing) m.enable(now);
+            if (!self.cfg.mouse_crossing and old.mouse_crossing) m.disable(now, .disabled);
+        }
+
+        /// {"action":"status"|"enable"|"disable"}
+        fn cmdMouse(self: *Self, cl: *Client, id: i64, args: ?std.json.ObjectMap) void {
+            const action: []const u8 = blk: {
+                const a = args orelse break :blk "status";
+                const v = a.get("action") orelse break :blk "status";
+                break :blk if (v == .string) v.string else "";
+            };
+            const m = if (self.mouse) |*x| x else return self.replyErr(cl, id, .refused, "mouse crossing is not available in this daemon (no input-capture backend)");
+            const now = self.clock.now();
+            if (std.mem.eql(u8, action, "enable")) {
+                if (self.stopping) return self.replyErr(cl, id, .busy, "the daemon is stopping");
+                m.enable(now);
+            } else if (std.mem.eql(u8, action, "disable")) {
+                m.disable(now, .disabled);
+            } else if (!std.mem.eql(u8, action, "status")) {
+                return self.replyErr(cl, id, .usage, "mouse: action status, enable or disable");
+            }
+            self.replyJson(cl, id, writeMouse);
+        }
+
+        fn writeMouse(self: *Self, s: *std.json.Stringify) std.Io.Writer.Error!void {
+            try self.writeMouseFields(s);
+        }
+
+        fn writeMouseFields(self: *Self, s: *std.json.Stringify) std.Io.Writer.Error!void {
+            const m = if (self.mouse) |*x| x else return s.write(null);
+            try s.beginObject();
+            try s.objectField("state");
+            try s.write(m.state.name());
+            try s.objectField("reason");
+            try s.write(m.reason.name());
+            try s.objectField("last_return");
+            try s.write(m.last_return.name());
+            try s.objectField("backend");
+            try s.write(m.backend.name());
+            try s.objectField("edge");
+            try s.write(@tagName(m.cfg.edge));
+            try s.objectField("unlinked_allowed");
+            try s.write(m.cfg.unlinked);
+            try s.objectField("barriers");
+            try s.write(m.n_barriers);
+            try s.objectField("activation_id");
+            try s.write(m.activation_id);
+            try s.objectField("counters");
+            try s.beginObject();
+            inline for (@typeInfo(capture.Counters).@"struct".fields) |f| {
+                try s.objectField(f.name);
+                try s.write(@field(m.counters, f.name));
+            }
+            inline for (@typeInfo(@TypeOf(m.out.counters)).@"struct".fields) |f| {
+                try s.objectField(f.name);
+                try s.write(@field(m.out.counters, f.name));
+            }
+            try s.endObject();
             try s.endObject();
         }
 
@@ -1104,6 +1244,35 @@ pub fn Daemon(comptime Provider: type) type {
             if (self.log_out) |o| o.flush() catch {};
         }
     };
+}
+
+/// Descriptors a capture backend may poll (D-Bus + EIS, with room to spare).
+pub const max_mouse_fds = 4;
+
+/// BoundaryMode -> the edge where the cursor leaves this PC (`OutOfMonitorForDefault` @0xe6fb:
+/// 0 Left -> right edge, 1 Right -> left edge, 2 Top -> bottom edge, 3 Down -> top edge).
+pub fn edgeFor(boundary_mode: u32) capture.Edge {
+    return switch (boundary_mode) {
+        1 => .left,
+        2 => .bottom,
+        3 => .top,
+        else => .right,
+    };
+}
+
+pub fn mouseConfig(cfg: config.Config, edge: capture.Edge) capture.Config {
+    return .{
+        .edge = edge,
+        .edge_resistance = @floatFromInt(cfg.edge_resistance),
+        .unlinked = cfg.mouse_crossing_unlinked,
+        .extra_hotkey = cfg.return_hotkey,
+        .idle_release_ms = @as(u64, cfg.idle_release_s) * 1000,
+    };
+}
+
+fn applyMouseOut(m: *capture.Capture, cfg: config.Config) void {
+    m.out.pointer_scale = @as(f64, @floatFromInt(cfg.pointer_scale_pct)) / 100.0;
+    m.out.scroll_step = @floatFromInt(cfg.scroll_step);
 }
 
 fn argInt(args: ?std.json.ObjectMap, name: []const u8, min: i64, max: i64, default: ?i64) ?i64 {
@@ -1788,4 +1957,180 @@ test "I2: status --json reports what may still be held on the other PC" {
     r.d[0].sess.hid_held = .{ .key = true };
     const b = try r.request(0, "{\"id\":2,\"cmd\":\"status\"}", 100, &buf);
     try testing.expect(has(b, "\"hid_held\":{\"key\":true,\"button\":false}"));
+}
+
+// ---- mouse crossing (fake capture backend) --------------------------------------------------
+
+fn withMouse(r: *TestRig, i: usize, fb: *capture.FakeBackend, cfg: capture.Config) *capture.Capture {
+    const D = Daemon(SimProvider);
+    const d = r.d[i];
+    d.mouse = capture.Capture.init(fb.backend(), .{ .ctx = d, .attach = D.mouseAttach, .detach = D.mouseDetach }, cfg);
+    d.cfg.mouse_crossing = true;
+    d.mouse_started = false;
+    return &d.mouse.?;
+}
+
+const mouse_screen = [_]capture_backend.Zone{.{ .width = 1920, .height = 1080, .x = 0, .y = 0 }};
+
+/// Link up, then let the fake backend answer the session start: armed.
+fn armMouse(r: *TestRig, fb: *capture.FakeBackend, m: *capture.Capture) !void {
+    r.runUntil(3_000);
+    try testing.expectEqual(@as(usize, 1), fb.count(.start));
+    fb.push(.{ .ready = .{ .restored = false } });
+    fb.push(.{ .zones = &mouse_screen });
+    r.runUntil(r.bridge.now + 5);
+    fb.push(.{ .barriers_set = .{ .failed = 0 } });
+    r.runUntil(r.bridge.now + 5);
+    try testing.expectEqual(capture.State.armed, m.state);
+}
+
+fn crossMouse(r: *TestRig, fb: *capture.FakeBackend, m: *capture.Capture, id: u32) !void {
+    fb.push(.{ .activated = .{ .activation_id = id, .cursor = .{ .x = 1920, .y = 500 }, .barrier_id = 1 } });
+    fb.push(.{ .motion = .{ .dx = 50, .dy = 0 } });
+    r.runUntil(r.bridge.now + 5);
+    try testing.expectEqual(capture.State.forwarding, m.state);
+}
+
+test "mouse: crossing forwards motion and keys as type-2 reports; LShift+LAlt brings input back" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    var fb = capture.FakeBackend{};
+    const m = withMouse(r, 0, &fb, .{});
+    try armMouse(r, &fb, m);
+    const s = &r.bridge.sides[0];
+    const before = s.n_hid;
+    try crossMouse(r, &fb, m, 1);
+    fb.push(.{ .key = .{ .code = 30, .pressed = true } });
+    fb.push(.{ .key = .{ .code = 30, .pressed = false } });
+    r.runUntil(r.bridge.now + 60);
+    try testing.expectEqual(before + 3, s.n_hid);
+    try testing.expectEqualSlices(u8, &.{ 1, 0, 0, 10, 0, 0, 0, 0 }, &s.hid_reports[before]);
+    try testing.expectEqualSlices(u8, &.{ 2, 0, 4, 0, 0, 0, 0, 0 }, &s.hid_reports[before + 1]);
+    try testing.expectEqualSlices(u8, &.{ 2, 0, 0, 0, 0, 0, 0, 0 }, &s.hid_reports[before + 2]);
+    fb.push(.{ .key = .{ .code = 42, .pressed = true } });
+    fb.push(.{ .key = .{ .code = 56, .pressed = true } });
+    r.runUntil(r.bridge.now + 60);
+    try testing.expectEqual(capture.State.armed, m.state);
+    try testing.expectEqual(capture.Reason.hotkey, m.last_return);
+    try testing.expectEqual(@as(u32, 1), fb.last().release.id);
+    try testing.expectEqual(before + 3, s.n_hid); // the chord never reached the peer
+    try testing.expect(r.d[0].sess.stream == null);
+}
+
+test "mouse: the bridge re-enumerates while forwarding: capture released at once, the key released after the reopen" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    var fb = capture.FakeBackend{};
+    const m = withMouse(r, 0, &fb, .{});
+    try armMouse(r, &fb, m);
+    try crossMouse(r, &fb, m, 1);
+    fb.push(.{ .key = .{ .code = 30, .pressed = true } });
+    const s = &r.bridge.sides[0];
+    const before = s.n_hid;
+    while (s.n_hid < before + 1) r.runUntil(r.bridge.now + 1);
+    r.bridge.reenumerate();
+    r.runUntil(r.bridge.now + 50);
+    try testing.expectEqual(@as(usize, 1), fb.count(.release));
+    try testing.expect(m.state != .forwarding);
+    try testing.expectEqual(capture.Reason.device_lost, m.last_return);
+    r.runUntil(r.bridge.now + 3_000);
+    try testing.expect(r.d[0].sess.hasDevice());
+    try testing.expectEqualSlices(u8, &.{ 2, 0, 0, 0, 0, 0, 0, 0 }, &s.hid_reports[s.n_hid - 1]);
+    try testing.expect(!r.d[0].sess.hid_held.any());
+    // Back to armed once the device and the link are up again.
+    try testing.expectEqual(capture.State.armed, m.state);
+}
+
+test "mouse: a stop while forwarding gives local input back first and releases before it exits" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    var fb = capture.FakeBackend{};
+    const m = withMouse(r, 0, &fb, .{});
+    try armMouse(r, &fb, m);
+    try crossMouse(r, &fb, m, 1);
+    fb.push(.{ .button = .{ .code = 0x110, .pressed = true } });
+    const s = &r.bridge.sides[0];
+    const before = s.n_hid;
+    while (s.n_hid < before + 1) r.runUntil(r.bridge.now + 1);
+    r.d[0].beginStop("test");
+    try testing.expectEqual(capture.State.off, m.state);
+    // Release of the capture, then the backend session stopped.
+    try testing.expectEqual(capture.FakeBackend.Call.stop, fb.last());
+    try testing.expectEqual(@as(usize, 1), fb.count(.release));
+    r.runUntil(r.bridge.now + 500);
+    try testing.expect(r.d[0].done);
+    try testing.expectEqualSlices(u8, &.{ 1, 0, 0, 0, 0, 0, 0, 0 }, &s.hid_reports[s.n_hid - 1]);
+}
+
+test "mouse: unlinked (ForceConnected) stays idle unless MouseCrossingUnlinked" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    r.running[1] = false;
+    var fb = capture.FakeBackend{};
+    const m = withMouse(r, 0, &fb, .{});
+    r.runUntil(3_000);
+    fb.push(.{ .zones = &mouse_screen });
+    r.runUntil(r.bridge.now + 5);
+    fb.push(.{ .barriers_set = .{ .failed = 0 } });
+    r.runUntil(r.bridge.now + 5);
+    try testing.expectEqual(capture.State.idle, m.state);
+    try testing.expectEqual(@as(usize, 0), fb.count(.enable));
+    m.cfg.unlinked = true;
+    r.runUntil(r.bridge.now + 5);
+    try testing.expectEqual(capture.State.armed, m.state);
+}
+
+test "mouse over the socket: status, disable, enable; refused without a backend" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    var fb = capture.FakeBackend{};
+    const m = withMouse(r, 0, &fb, .{});
+    try armMouse(r, &fb, m);
+    var buf: [4096]u8 = undefined;
+    var a = try r.request(0, "{\"id\":1,\"cmd\":\"mouse\"}", 100, &buf);
+    try testing.expect(has(a, "\"state\":\"armed\""));
+    try testing.expect(has(a, "\"backend\":\"fake\""));
+    try testing.expect(has(a, "\"edge\":\"right\""));
+    a = try r.request(0, "{\"id\":2,\"cmd\":\"status\"}", 100, &buf);
+    try testing.expect(has(a, "\"mouse\":{\"state\":\"armed\""));
+    a = try r.request(0, "{\"id\":3,\"cmd\":\"mouse\",\"args\":{\"action\":\"disable\"}}", 100, &buf);
+    try testing.expect(has(a, "\"state\":\"off\",\"reason\":\"disabled\""));
+    try testing.expectEqual(capture.FakeBackend.Call.stop, fb.last());
+    a = try r.request(0, "{\"id\":4,\"cmd\":\"mouse\",\"args\":{\"action\":\"enable\"}}", 100, &buf);
+    try testing.expect(has(a, "\"state\":\"starting\""));
+    try testing.expectEqual(@as(usize, 2), fb.count(.start));
+    a = try r.request(0, "{\"id\":5,\"cmd\":\"mouse\",\"args\":{\"action\":\"jump\"}}", 100, &buf);
+    try testing.expect(has(a, "\"ok\":false"));
+    a = try r.request(1, "{\"id\":6,\"cmd\":\"mouse\"}", 100, &buf);
+    try testing.expect(has(a, "\"code\":\"refused\""));
+    a = try r.request(1, "{\"id\":7,\"cmd\":\"status\"}", 100, &buf);
+    try testing.expect(has(a, "\"mouse\":null"));
+}
+
+test "mouse: a config reload switches crossing off and on, and applies the settings" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    var fb = capture.FakeBackend{};
+    const m = withMouse(r, 0, &fb, .{});
+    try armMouse(r, &fb, m);
+    const d = r.d[0];
+    var old = d.cfg;
+    d.cfg.mouse_crossing = false;
+    d.cfg.edge_resistance = 0;
+    d.cfg.pointer_scale_pct = 50;
+    d.applyMouseConfig(old);
+    try testing.expectEqual(capture.State.off, m.state);
+    try testing.expectEqual(@as(f64, 0), m.cfg.edge_resistance);
+    try testing.expectEqual(@as(f64, 0.5), m.out.pointer_scale);
+    old = d.cfg;
+    d.cfg.mouse_crossing = true;
+    d.applyMouseConfig(old);
+    try testing.expectEqual(capture.State.starting, m.state);
+    // All keys and buttons up after each open only with crossing on.
+    try testing.expect(Daemon(SimProvider).settingsFrom(d.cfg).hid_all_up_on_open);
+    try testing.expect(!Daemon(SimProvider).settingsFrom(.{}).hid_all_up_on_open);
+    try testing.expectEqual(capture.Edge.left, edgeFor(1));
+    try testing.expectEqual(capture.Edge.bottom, edgeFor(2));
+    try testing.expectEqual(capture.Edge.top, edgeFor(3));
+    try testing.expectEqual(capture.Edge.right, edgeFor(0));
 }

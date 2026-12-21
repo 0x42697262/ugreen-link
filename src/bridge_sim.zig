@@ -213,6 +213,11 @@ pub const Bridge = struct {
                 } else {
                     s.granted = false;
                     s.request = false;
+                    // Long runs keep the latest 128 packet types.
+                    if (s.n_sent == s.sent_types.len) {
+                        std.mem.copyForwards(u8, s.sent_types[0 .. s.sent_types.len - 128], s.sent_types[128..]);
+                        s.n_sent -= 128;
+                    }
                     s.sent_types[s.n_sent] = out[0x0C];
                     s.n_sent += 1;
                     if (out[0x0C] == 0xC1) @memcpy(&s.last_connect, out[0..packet.min_len]);
