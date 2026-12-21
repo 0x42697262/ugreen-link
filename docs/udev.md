@@ -23,17 +23,25 @@ Optional second rule for SSH-only or headless use (no logind session, so no `uac
 [`packaging/udev/71-ugreen-link-group.rules`](../packaging/udev/71-ugreen-link-group.rules),
 `MODE="0660", GROUP="ugreen-link"`. Create the group **before** installing it. It is a separate
 file, so a missing group can never cancel the `uaccess` rule. **It makes every group member a remote
-keyboard on the other PC**; add only users you would let type there.
+keyboard on the other PC, and lets them read or block the input this PC gets on the shared
+keyboard** (interface 1, see below); add only users you would trust with both.
 
 **What write access means:** whoever can write this node can send keyboard and mouse input to the
 **other** PC through the bridge (type-2 reports; hardware confirmed this from both roles). The
 `uaccess` rule gives that to the user at this seat only. The optional group rule gives it to every
 member of the `ugreen-link` group, SSH sessions included: each of them can type into whatever
-session is active on the other PC. See safety.md, "Write access to the bridge".
+session is active on the other PC.
+It also works in the other direction. usbfs write access lets a process detach `usbhid` from
+interface 1 and claim it, with no extra capability (the same way ugreen-link detaches
+`usb-storage` from interface 0). Interface 1 carries the keyboard and mouse input that reaches
+**this** PC through the bridge, so such a process can read everything typed into this PC on the
+shared keyboard, sudo passwords included, or cut that input off. It can also send SwitchUFP. See
+safety.md, "Write access to the bridge".
 
 The rules only open the usbfs node. ugreen-link itself detaches `usb-storage` from interface 0
 while it runs and re-attaches it on exit. Interface 1 (the HID keyboard/mouse that carries the
-other PC's input) is never touched.
+other PC's input) is never touched by ugreen-link. Other programs with write access to
+the node are not held to that.
 
 ## NixOS
 
