@@ -69,6 +69,8 @@ pub const Reason = enum {
     pending_input,
     pending_timeout,
     too_soon,
+    /// Input kept arriving after we released the capture: the session was closed.
+    capture_stuck,
 
     pub fn name(self: Reason) []const u8 {
         return @tagName(self);
@@ -149,6 +151,9 @@ pub const Config = struct {
     pending_timeout_ms: u64 = 1000,
     /// Forwarding but nothing drained for this long while input waits: give up.
     watchdog_ms: u64 = 1000,
+    /// Input arriving continuously for this long while we do not capture: the compositor still
+    /// captures (a Release that did not work). Close the session, which always releases.
+    stuck_ms: u64 = 300,
 };
 
 /// The session side: where the reports go.
@@ -227,6 +232,10 @@ pub const Capture = struct {
     drained: u32 = 0,
     watch_mark: u32 = 0,
     watch_since: u64 = 0,
+    /// Stray input (arriving while not pending or forwarding): start of the current run, and the
+    /// last one. Gaps over `stray_gap_ms` start a new run.
+    stray_since: ?u64 = null,
+    last_stray: u64 = 0,
     now: u64 = 0,
 
     counters: Counters = .{},
@@ -368,8 +377,9 @@ pub const Capture = struct {
                 @memcpy(self.zones[0..n], zs[0..n]);
                 self.n_zones = n;
                 if (self.state == .pending or self.state == .forwarding) {
-                    // The compositor suspends capturing on a zone change.
-                    self.endForwarding(.compositor, false);
+                    // The compositor suspends capturing on a zone change. Release too: harmless if
+                    // the capture is already gone, and it ends one that is not.
+                    self.endForwarding(.compositor, true);
                 }
                 if (self.state != .off) self.setBarriers();
             },
@@ -388,7 +398,9 @@ pub const Capture = struct {
             .deactivated => |d| {
                 if (d.activation_id != self.activation_id) return;
                 if (self.state == .pending or self.state == .forwarding) {
-                    self.endForwarding(.compositor, false);
+                    // Release as well (idempotent): a Deactivated that is not the compositor's
+                    // own must not leave the capture on.
+                    self.endForwarding(.compositor, true);
                     self.state = if (self.enabled) .armed else .idle;
                 }
             },
@@ -427,17 +439,22 @@ pub const Capture = struct {
     fn onActivated(self: *Capture, now: u64, id: u32, cursor: ?Point) void {
         self.counters.activations += 1;
         if (cursor) |c| self.log("activated {d} at ({d:.1}, {d:.1})", .{ id, c.x, c.y }) else self.log("activated {d} (no position)", .{id});
-        self.activation_id = id;
-        self.activation_at = self.sanePoint(cursor);
+        // A rejected activation is released by its own id and does not replace the current one
+        // (else the real Deactivated would no longer match).
         if (self.state != .armed or !self.allowed()) {
             self.backend.release(id, self.releasePoint(0));
+            self.noteReleased(now);
             return;
         }
         if (now < self.quiet_until or now < self.cooldown_until) {
             self.backend.release(id, self.releasePoint(0));
+            self.noteReleased(now);
             self.last_return = .too_soon;
             return;
         }
+        self.activation_id = id;
+        self.activation_at = self.sanePoint(cursor);
+        self.stray_since = null;
         self.state = .pending;
         self.pushed = 0;
         self.pending_since = now;
@@ -477,7 +494,7 @@ pub const Capture = struct {
                 self.last_input = now;
                 self.out.motion(dx, dy);
             },
-            else => {},
+            else => self.strayInput(now),
         }
     }
 
@@ -512,8 +529,29 @@ pub const Capture = struct {
                 }
                 if (self.out.overflowed) self.returnHome(.overflow);
             },
-            else => {},
+            else => self.strayInput(now),
         }
+    }
+
+    const stray_gap_ms: u64 = 100;
+
+    fn noteReleased(self: *Capture, now: u64) void {
+        _ = now;
+        self.stray_since = null;
+    }
+
+    /// Input while we do not capture. A few events in flight right after a release, or just
+    /// before an Activated signal, are normal; a continuous stream for `stuck_ms` is not.
+    fn strayInput(self: *Capture, now: u64) void {
+        if (self.state == .off or self.state == .starting) return;
+        if (self.stray_since == null or now -| self.last_stray > stray_gap_ms) self.stray_since = now;
+        self.last_stray = now;
+        if (now -| self.stray_since.? < self.cfg.stuck_ms) return;
+        self.log("input still arrives {d} ms after the capture was released: closing the session", .{now -| self.stray_since.?});
+        self.stray_since = null;
+        self.backend.stop();
+        self.goOff(.capture_stuck);
+        if (self.wanted) self.retry_at = now + 5000;
     }
 
     fn noteDown(self: *Capture, code: u32) void {
@@ -1120,7 +1158,7 @@ test "capture: Deactivated from the compositor ends forwarding with releases, st
     r.cap.onEvent(3, .{ .deactivated = .{ .activation_id = 4 } });
     try testing.expectEqual(State.armed, r.cap.state);
     try testing.expectEqual(@as(usize, 1), r.fs.detaches);
-    try testing.expectEqual(@as(usize, 0), r.fb.count(.release));
+    try testing.expectEqual(@as(usize, 1), r.fb.count(.release)); // idempotent Release (gate L2)
 }
 
 test "capture: link lost or device gone while forwarding: releases, capture released, disabled" {
@@ -1306,4 +1344,71 @@ test "capture: a fast double letter while forwarding stays two letters (repeat f
     r.cap.onEvent(1090, .{ .key = .{ .code = 38, .pressed = false } });
     r.fs.drain();
     try testing.expectEqual(before + 4, r.fs.n_sent);
+}
+
+test "capture: Deactivated and a zone change while forwarding also send Release (idempotent)" {
+    var r = Rig{};
+    try r.arm(.{});
+    try r.crossRight(1, 4);
+    r.cap.onEvent(2, .{ .deactivated = .{ .activation_id = 4 } });
+    try testing.expectEqual(@as(usize, 1), r.fs.detaches);
+    try testing.expectEqual(@as(u32, 4), r.fb.last().release.id);
+    try r.crossRight(2000, 5);
+    r.cap.onEvent(2001, .{ .zones = &screen });
+    try testing.expectEqual(@as(usize, 2), r.fs.detaches);
+    try testing.expectEqual(@as(usize, 2), r.fb.count(.release));
+}
+
+test "capture: a session closed while forwarding detaches the stream (releases) at once" {
+    var r = Rig{};
+    try r.arm(.{});
+    try r.crossRight(1, 1);
+    r.cap.onEvent(2, .{ .key = .{ .code = 30, .pressed = true } });
+    r.cap.onEvent(3, .{ .closed = .io_error });
+    try testing.expectEqual(@as(usize, 1), r.fs.detaches);
+    try testing.expectEqual(State.off, r.cap.state);
+}
+
+test "capture: an activation that is not accepted is released and does not replace the current id" {
+    var r = Rig{};
+    try r.arm(.{});
+    try r.crossRight(1, 4);
+    // A second Activated while forwarding (spoofed or a quirk): released by its own id.
+    r.cap.onEvent(2, .{ .activated = .{ .activation_id = 9, .cursor = null, .barrier_id = 1 } });
+    try testing.expectEqual(@as(u32, 9), r.fb.last().release.id);
+    try testing.expectEqual(State.forwarding, r.cap.state);
+    // The real Deactivated still matches.
+    r.cap.onEvent(3, .{ .deactivated = .{ .activation_id = 4 } });
+    try testing.expectEqual(State.armed, r.cap.state);
+    // Activated while idle (the link policy forbids crossing): released.
+    r.cap.setLink(4, true, false);
+    try testing.expectEqual(State.idle, r.cap.state);
+    const n = r.fb.count(.release);
+    r.cap.onEvent(5, .{ .activated = .{ .activation_id = 11, .cursor = null, .barrier_id = 1 } });
+    try testing.expectEqual(n + 1, r.fb.count(.release));
+    try testing.expectEqual(@as(u32, 11), r.fb.last().release.id);
+}
+
+test "capture: input that keeps arriving after a release closes the session; short bursts do not" {
+    var r = Rig{};
+    try r.arm(.{});
+    try r.crossRight(1, 1);
+    r.cap.onEvent(2, .{ .key = .{ .code = 54, .pressed = true } });
+    r.cap.onEvent(3, .{ .key = .{ .code = 100, .pressed = true } });
+    try testing.expectEqual(State.armed, r.cap.state);
+    // A few events in flight: fine.
+    for (0..5) |i| r.cap.onEvent(4 + i, .{ .motion = .{ .dx = 1, .dy = 0 } });
+    try testing.expectEqual(State.armed, r.cap.state);
+    // Much later, a short burst (the next activation's early EIS events): still fine.
+    for (0..5) |i| r.cap.onEvent(5000 + i, .{ .motion = .{ .dx = 1, .dy = 0 } });
+    try testing.expectEqual(State.armed, r.cap.state);
+    // A continuous stream for 300 ms: the Release did not work.
+    var t: u64 = 9000;
+    while (t < 9400) : (t += 20) r.cap.onEvent(t, .{ .motion = .{ .dx = 1, .dy = 0 } });
+    try testing.expectEqual(State.off, r.cap.state);
+    try testing.expectEqual(Reason.capture_stuck, r.cap.reason);
+    try testing.expectEqual(FakeBackend.Call.stop, r.fb.last());
+    // Reopened later.
+    _ = r.cap.tick(t + 5000);
+    try testing.expectEqual(State.starting, r.cap.state);
 }
