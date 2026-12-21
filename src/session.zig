@@ -695,7 +695,11 @@ pub fn Session(comptime Bus: type) type {
                 }
                 self.counters.packets_in += 1;
                 const h = packet.parseHeader(buf).?;
+                const was_linked = self.connected;
                 if (self.handlePacket(buf[0..n], h, now)) data_received = true;
+                // While unlinked everything but 0xC1 is dropped and ReceiveData leaves its loop
+                // (@0x190af -> @0x1960a): the rest of that stream is not read here.
+                if (!was_linked and h.ty != .dp_connect) return data_received;
                 if (self.lost) return data_received;
                 // Inside a stream, read exactly [0x04] next (@0x191ed..0x19210).
                 if (h.next_size == 0 or h.last() or !packet.validReadLength(h.next_size)) return data_received;

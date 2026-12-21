@@ -888,3 +888,30 @@ test "linked: a peer stream is read packet after packet without a GetState in be
     try testing.expectEqual(@as(usize, 0), s.inbox_len);
     try testing.expect(bothConnected(h));
 }
+
+test "unlinked: a dropped stream packet is not followed (ReceiveData leaves at @0x190af)" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    h.hosts[0].running = false;
+    h.runUntil(1_000);
+    const s = h.side(1);
+    var data = packet.dpAlive(7);
+    data[0x0C] = 0x88;
+    data[0x0E] = packet.flag_sequenced | packet.flag_last;
+    const hdr = streamHeader(0x800);
+    @memcpy(&s.inbox[s.inbox_head], &hdr);
+    @memcpy(&s.inbox[(s.inbox_head + 1) % s.inbox.len], &data);
+    s.inbox_len = 2;
+    const n = s.n_log;
+    h.runUntil(h.bridge.now + 200);
+    const cmds = s.commands()[n..];
+    // Each packet is read after its own GetState (bit 4), never two reads in a row.
+    var reads: usize = 0;
+    for (cmds, 0..) |c, i| if (c.op == 1) {
+        reads += 1;
+        try testing.expectEqual(@as(u8, 4), cmds[i - 1].op);
+    };
+    try testing.expectEqual(@as(usize, 2), reads);
+    try testing.expectEqual(@as(u64, 2), h.sess(1).counters.dropped);
+    try testing.expectEqual(@as(u8, 0), h.sess(1).statusCode());
+}
