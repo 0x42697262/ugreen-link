@@ -1,7 +1,8 @@
 # Mouse and keyboard crossing (phase 3b): design
 
-Status: **design, waiting for the go-ahead.** Nothing in this file is implemented yet.
-Goal: one keyboard and mouse for two laptops on KDE Plasma 6 Wayland, through the CM691 bridge.
+Status: **approved (D1..D10), implementation in progress (M1..M3).**
+Goal: one keyboard and mouse for two laptops (NixOS with KDE Plasma 6, CachyOS with Hyprland 0.57 or
+KDE) on Wayland, through the CM691 bridge.
 The hardware switch command (SwitchUFP 0x80) does not move the KM, even with both laptops linked
 (phase 2 test b). Crossing is how one KM drives both laptops.
 
@@ -9,7 +10,8 @@ Read with: `protocol.md` (sections 8.7, 9, 10), `safety.md` ("HID reports"), `cl
 `ui-inventory.md` (section 7). The firmware evidence below comes from `fw.asm` (x86_64
 `Host_bridge_Framework`). Tags are the same as in protocol.md: **OBSERVED**, **INFERRED**, **UNKNOWN**.
 KWin and portal facts come from the sources of the installed versions (KWin 6.8.2,
-xdg-desktop-portal-kde 6.8.2, xdg-desktop-portal 1.22.1, libei 1.6.0). They are tagged **SOURCE**, with a
+xdg-desktop-portal-kde 6.8.2, xdg-desktop-portal 1.22.1 and 1.22.2, libei 1.6.0, Hyprland 0.57.2,
+xdg-desktop-portal-hyprland 1.5.0). They are tagged **SOURCE**, with a
 file name.
 
 ## 1. Facts this design rests on
@@ -167,6 +169,92 @@ The compositor-managed capture gives back local input by itself when the daemon 
 evdev devices would need the `input` group, would not include the compositor's escape, and would survive a
 hung daemon. Not used.
 
+## 3a. Backends and desktop support
+
+### 3a.1 The `CaptureBackend` interface
+
+The crossing state machine (`capture.zig`) talks only to `src/capture_backend.zig`:
+`start`, `stop`, `setBarriers`, `enable`, `disable`, `release(activation_id, cursor)`, `pollFds`,
+`dispatch`, `nextEvent`. Events: `ready`, `zones`, `barriers_set`, `activated`, `deactivated`, `disabled`,
+`closed(reason)`, and input (`motion`, `button`, `scroll_discrete`, `scroll`, `scroll_stop`, `key`, `frame`,
+evdev codes). Input is delivered only while a capture is active. Another backend can be added without
+touching `capture.zig`. Only the portal backend (`portal.zig` + `dbus.zig` + `eis.zig`) is built.
+
+### 3a.2 Who implements the InputCapture portal today
+
+| Desktop | Portal backend | InputCapture | Permission flow | Compositor escape | Tag |
+|---|---|---|---|---|---|
+| KDE Plasma 6.8 (NixOS laptop) | xdg-desktop-portal-kde 6.8.2 | yes, impl **version 2** (`Start`, `persist_mode`, restore data) | dialog "Input Capture Requested" on `Start`; restore token afterwards | **Meta+Shift+Esc**, built in, works even if unbound | SOURCE (1.3), OBSERVED busctl |
+| Hyprland 0.57.2 (CachyOS laptop) | xdg-desktop-portal-hyprland 1.5.0 | yes, impl **version 1** (only `CreateSession`; the 1.22 frontend maps our `CreateSession2` + `Start` onto it, input-capture.c `impl_version < 2`) | **no dialog** in the portal. Hyprland checks its own permission `input-capture` for the portal's Wayland client, and only when `ecosystem:enforce_permissions` is on (default **off**) | **none by default.** The user must bind the dispatcher `release_input_capture` with `allow_input_capture = true` (section 3a.3) | SOURCE xdph `src/portals/InputCapture.cpp`, Hyprland `src/protocols/InputCapture.cpp`, `src/config/values/ConfigValues.cpp`, `src/keybinds/Manager.cpp` |
+| GNOME 45+ | xdg-desktop-portal-gnome + mutter | yes (from memory: added in GNOME 45, the reference implementation by the libei authors) | dialog | UNKNOWN | not checked here |
+| wlroots compositors (Sway, ...) | xdg-desktop-portal-wlr | no (from memory) | — | — | not checked here |
+| COSMIC, Niri, others | — | UNKNOWN | — | — | not checked here |
+| X11 sessions | none | no portal input capture | — | — | sketch 3a.4 |
+
+### 3a.3 Hyprland: what differs from KDE (from the 0.57.2 / xdph 1.5.0 sources)
+
+- **Barrier trigger:** Hyprland tests the segment from the old to the new, unclamped pointer position
+  against each barrier (`CPointerManager::move` → `CInputCaptureProtocol::motion`, `isLineIntersect`).
+  The first motion across the edge activates; there is no "two events on the line" rule as in KWin.
+  Edge resistance (5.3) works the same, since it is counted by us after activation.
+- **Barrier validation:** xdph checks that every segment of the barrier has a screen on exactly one
+  side (`isBarrierValid`); Hyprland checks again and, with `input-capture:enforce_barriers` (default on),
+  answers an invalid barrier with a **Wayland protocol error**, which kills the xdph connection. Our
+  barriers are whole outer edges (`barriersFor`), which pass both checks. Right/bottom edges use
+  `x + width` / `y + height`, as on KDE.
+- **Key repeat:** Hyprland **synthesizes repeats** while a key is held: release + press of the same key
+  at the keyboard's repeat rate (`CInputCaptureResource::startKeyRepeat`). KWin sends none. `hidout`
+  therefore folds "release K, then press K within the same report slot" into nothing (4.2), so the peer
+  sees one held key and repeats it itself.
+- **Keybinds while captured:** Hyprland binds do not run while captured unless the bind has
+  `allow_input_capture = true` (`keybinds/Manager.cpp` :929). The key events still reach us.
+- **Escape (required on Hyprland, documented in the test steps):** add to the Hyprland config (0.57 uses
+  Lua):
+  `hl.bind("SUPER + SHIFT + Escape", hl.dsp.release_input_capture(), { allow_input_capture = true })`.
+  `release_input_capture` calls `forceRelease` (deactivate + disable), like KWin's Meta+Shift+Esc. The
+  daemon sees `Disabled` and treats it like D5. Without this bind, the only local escapes are our hotkey
+  (needs a working daemon) and the daemon dying.
+- **Daemon death:** the xdg-desktop-portal frontend closes the sessions of a peer that leaves the bus
+  (`xdp-session.c` `on_peer_disconnect`) → xdph `Session.Close` → `whandle->sendDisable()` and the
+  Wayland object is destroyed → Hyprland `destroyResource` → `forceRelease`. INFERRED from the source
+  chain; the `kill -9` hardware test checks it. Closing the EIS socket alone does **not** release on
+  Hyprland (`Eis.cpp` only drops its devices), unlike KWin.
+- **cursor_position in Activated:** xdph passes Hyprland's `wl_fixed_t` values into a `double` parameter
+  without `wl_fixed_to_double` (`setActivated` lambda → `activate`). The reported position may be 256 times
+  too large. UNKNOWN until the hardware test logs it. The daemon only uses it as a hint: a position outside
+  the zones (more than one screen away) is replaced by the barrier's midpoint.
+- **Release with cursor_position:** honored (`Pointer::mgr()->warpTo`). Without it xdph sends (-1, -1),
+  which means "no warp".
+- **Zones:** logical (scaled) output sizes from xdg-output. A monitor layout change clears all barriers,
+  disables the session and emits `ZonesChanged`; the daemon re-reads the zones, sets the barriers and
+  calls `Enable` again.
+- **Seat:** Hyprland's EIS seat offers pointer, button, scroll and keyboard; it creates the pointer device
+  only if all three pointer capabilities are bound. We bind exactly pointer, button, scroll, keyboard.
+- **Activation ids** grow by 5 per activation (any value is fine for us; only equality is used).
+- **Restore token:** xdph does not persist; the frontend may still return a token. There is no dialog to
+  skip on Hyprland anyway.
+
+### 3a.4 Fallback sketches (not built)
+
+**(1) evdev grab, hotkey-only.** For a desktop without InputCapture. A small mode where a global hotkey
+(read from the keyboard's evdev node) starts forwarding: the daemon `EVIOCGRAB`s the keyboards and
+pointers, forwards their evdev events through `hidout`, and ungrabs on the return hotkey. No edge
+detection (there is no cursor position). Requirements and safety:
+- needs read access to `/dev/input/event*` (the `input` group: every member can keylog; an explicit opt-in);
+- a **watchdog**: a second process (or a kernel-side timer via `prctl(PR_SET_PDEATHSIG)` + a supervisor)
+  that ungrabs when the daemon stops answering for 2 s; grabs are released by the kernel when the fd
+  closes, so a crash releases, but a hang does not;
+- a hard escape that does not depend on the main loop: a dedicated thread reading the grabbed keyboard
+  for a fixed chord (e.g. both Shifts + Esc) that ungrabs directly;
+- a maximum grab time (e.g. 30 min without input → ungrab).
+
+**(2) X11.** XInput2 + XFixes pointer barriers (`XFixesCreatePointerBarrier` on the outer edge, XI2
+`XI_BarrierHit` events with the delta) give edge detection; `XIGrabDevice` / `XGrabPointer` +
+`XGrabKeyboard` capture input while forwarding, with raw motion from `XI_RawMotion`. X11 releases grabs
+when the client disconnects. Needs an X11 client in Zig (the X protocol over the `DISPLAY` socket, with
+MIT-MAGIC-COOKIE auth), similar in size to `dbus.zig`. Escape: the grab ends when the daemon's
+connection closes; X servers have no built-in escape key.
+
 ## 4. From captured events to HID reports (`hidout`, a pure module)
 
 ### 4.1 Pointer
@@ -205,8 +293,9 @@ hung daemon. Not used.
   peer sees it released (this is how rollover typing works). A release sends `02 m 00` only if the
   released key is the one in the slot; otherwise nothing is sent (it was already released by being
   replaced). We do not re-send an older held key, because the peer would see a new press.
-- Repeats: ei sends no repeat events (KWin filters physical key events only). The peer repeats on its own
-  while the key is held in the report state. Caps Lock is an ordinary key (0x39); LED sync (GetState bits
+- Repeats: KWin sends no repeat events; Hyprland synthesizes release + press pairs at the repeat rate
+  (3a.3). A release of the slot key is held back until the end of its report slot; a press of the same
+  key in that slot cancels both, so the peer sees one held key and repeats it itself. Caps Lock is an ordinary key (0x39); LED sync (GetState bits
   0..2) is out of scope for now.
 - Keys and buttons that were already held when the capture started never had their press forwarded, so
   their releases are dropped (they are not in the ledger).
@@ -310,8 +399,9 @@ from a single `debug hid` batch to the crossing stream.
 ## 7. Safety summary
 
 - **Local input is never lost permanently:** the compositor owns the capture. Death of the D-Bus name
-  ends it, closing the EIS fd ends it, and Meta+Shift+Esc ends it even if the shortcut was unbound
-  (SOURCE, 1.3). The design adds the hotkey, the watchdog and the device-loss release. The hardware
+  ends it on both KDE and Hyprland. On KDE, closing the EIS fd ends it too, and Meta+Shift+Esc ends it
+  even if the shortcut was unbound (SOURCE, 1.3). Hyprland has no default escape key: the setup steps add a
+  `release_input_capture` bind (3a.3). The design adds the hotkey, the watchdog and the device-loss release. The hardware
   tests in section 10 check each of these, including `kill -9` of the daemon while forwarding.
 - No EVIOCGRAB, no uinput, no access to `/dev/input`.
 - **No HID shape widening.** The crossing sends only shapes the allowlist already accepts: mouse
