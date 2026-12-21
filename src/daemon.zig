@@ -1476,3 +1476,64 @@ test "switch wait from a raw client: huge values are clamped to 3600 s, inf and 
     };
     try testing.expectEqual(@as(?u64, 3_600_000), wait_ms);
 }
+
+const usbfs_test = @import("usbfs.zig");
+
+test "UsbProvider.close: release + CONNECT (usb-storage back); --no-reattach: release only" {
+    for ([_]bool{ true, false }) |reattach| {
+        var f = usbfs_test.FakeSys{};
+        var s: usbfs_test.Sys = undefined;
+        var p = UsbProvider{ .reattach = reattach };
+        p.dev = try transport.attachFake(&f, &s);
+        p.close();
+        try testing.expect(p.dev == null);
+        try testing.expectEqual(@as(usize, 1), f.count(.release));
+        try testing.expectEqual(@as(usize, @intFromBool(reattach)), f.count(.connect));
+        try testing.expectEqual(@as(usize, 1), f.count(.close));
+        if (reattach) try testing.expectEqualStrings("usb-storage", f.driver.?) else try testing.expect(f.driver == null);
+    }
+    // reject() remembers the instance and releases it the same way.
+    var f = usbfs_test.FakeSys{};
+    var s: usbfs_test.Sys = undefined;
+    var p = UsbProvider{};
+    p.dev = try transport.attachFake(&f, &s);
+    p.reject();
+    try testing.expectEqual(@as(u16, 41), p.rejected.?.devnum);
+    try testing.expectEqual(@as(usize, 1), f.count(.connect));
+}
+
+test "a stop signal read from the signalfd starts the clean stop (DpDisconnect when linked)" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    r.runUntil(2_000);
+    const fds = try posix.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    defer posix.close(fds[0]);
+    defer posix.close(fds[1]);
+    r.d[1].signal_fd = fds[0];
+    var info = std.mem.zeroes(linux.signalfd_siginfo);
+    info.signo = linux.SIG.TERM;
+    _ = try posix.write(fds[1], std.mem.asBytes(&info));
+    r.runUntil(r.bridge.now + 500);
+    try testing.expect(r.d[1].stopping);
+    try testing.expect(r.d[1].done);
+    try testing.expectEqual(@as(u8, 0xC2), r.bridge.sides[1].sent()[r.bridge.sides[1].n_sent - 1]);
+    r.d[1].signal_fd = null;
+}
+
+test "switch while the daemon is stopping is refused (busy)" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    r.runUntil(2_000);
+    const a = try ipc.connect(r.path(1));
+    defer posix.close(a);
+    const b = try ipc.connect(r.path(1));
+    defer posix.close(b);
+    r.runUntil(r.bridge.now + 5); // both accepted
+    try ipc.writeAll(a, "{\"id\":1,\"cmd\":\"stop\"}\n");
+    r.runUntil(r.bridge.now + 5);
+    try ipc.writeAll(b, "{\"id\":2,\"cmd\":\"switch\"}\n");
+    var buf: [4096]u8 = undefined;
+    const line = try r.readLine(b, 200, &buf);
+    try testing.expect(has(line, "\"id\":2,\"ok\":false,\"error\":{\"code\":\"busy\""));
+    try testing.expectEqual(@as(usize, 0), r.bridge.sides[1].count(7, 0x80));
+}

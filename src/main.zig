@@ -163,6 +163,12 @@ fn runAll(args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer, en
 
 /// `ugreen-link daemon` (cli-spec.md 3.1).
 fn cmdDaemon(g: cli.Global, args: []const []const u8, err: *std.Io.Writer) error{WriteFailed}!u8 {
+    var provider = daemon_mod.UsbProvider{};
+    return runDaemon(daemon_mod.UsbProvider, &provider, g, args, err);
+}
+
+/// The daemon command on any device provider (tests run it on the bridge simulator).
+fn runDaemon(comptime P: type, provider: *P, g: cli.Global, args: []const []const u8, err: *std.Io.Writer) error{WriteFailed}!u8 {
     var opts = daemon_mod.Options{ .socket_path = "", .config_path = g.config_path, .json_log = g.json, .quiet = g.quiet };
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -210,9 +216,9 @@ fn cmdDaemon(g: cli.Global, args: []const []const u8, err: *std.Io.Writer) error
     };
     defer std.posix.close(sfd);
 
-    var provider = daemon_mod.UsbProvider{ .reattach = opts.reattach };
-    const D = daemon_mod.Daemon(daemon_mod.UsbProvider);
-    const d = D.create(std.heap.page_allocator, &provider, opts, parsed.config) catch {
+    if (@hasField(P, "reattach")) provider.reattach = opts.reattach;
+    const D = daemon_mod.Daemon(P);
+    const d = D.create(std.heap.page_allocator, provider, opts, parsed.config) catch {
         try err.writeAll("daemon: out of memory\n");
         return @intFromEnum(ExitCode.failed);
     };
@@ -1327,4 +1333,64 @@ test "top-level dispatch: usage, --version, unknown command, daemon argument err
     try std.testing.expectEqual(@as(u8, 2), try runAll(&.{ "daemon", "--bogus" }, &o, &e, .{ .config = .{} }));
     // Global options before the command still reach `debug`.
     try std.testing.expectEqual(@as(u8, 0), try runAll(&.{ "--json", "debug", "keys" }, &o, &e, .{ .config = .{} }));
+}
+
+/// Child: `ugreen-link daemon --wait` on a simulated bridge with no device present.
+fn daemonChild(sock: []const u8, cfg: []const u8) noreturn {
+    _ = linux.prctl(@intFromEnum(linux.PR.SET_DUMPABLE), 0, 0, 0, 0);
+    _ = linux.syscall1(.alarm, 10); // a hung child dies instead of hanging the test (if SIGALRM is not blocked)
+    const bridge = std.heap.page_allocator.create(ugreen.bridge_sim.Bridge) catch linux.exit_group(20);
+    bridge.* = .{};
+    bridge.sides[0].present = false;
+    var prov = daemon_mod.SimProvider{ .bridge = bridge, .side = 0 };
+    var w = std.Io.Writer.Discarding.init(&.{});
+    const code = runDaemon(daemon_mod.SimProvider, &prov, .{ .socket = sock, .config_path = cfg, .quiet = true }, &.{"--wait"}, &w.writer) catch 30;
+    linux.exit_group(code);
+}
+
+test "daemon command: SIGTERM and SIGINT stop it cleanly (exit 0, socket removed), they never kill it" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmp.dir.realpath(".", &pb);
+    for ([_]u6{ linux.SIG.TERM, linux.SIG.INT, linux.SIG.HUP }, 0..) |sig, k| {
+        var sb: [std.fs.max_path_bytes]u8 = undefined;
+        const sock = try std.fmt.bufPrint(&sb, "{s}/run{d}/control.sock", .{ root, k });
+        var cb: [std.fs.max_path_bytes]u8 = undefined;
+        const cfg = try std.fmt.bufPrint(&cb, "{s}/config.ini", .{root});
+        const pid = linux.fork();
+        if (pid == 0) daemonChild(sock, cfg);
+        // Wait until it listens.
+        var up = false;
+        for (0..300) |_| {
+            if (ipc.connect(sock)) |fd| {
+                std.posix.close(fd);
+                up = true;
+                break;
+            } else |_| std.Thread.sleep(10 * std.time.ns_per_ms);
+        }
+        errdefer _ = linux.kill(@intCast(pid), linux.SIG.KILL);
+        try std.testing.expect(up);
+        _ = linux.kill(@intCast(pid), sig);
+        var status: u32 = 0;
+        var done = false;
+        for (0..300) |_| {
+            const rc = linux.waitpid(@intCast(pid), &status, linux.W.NOHANG);
+            if (rc == pid) {
+                done = true;
+                break;
+            }
+            std.Thread.sleep(10 * std.time.ns_per_ms);
+        }
+        if (!done) {
+            _ = linux.kill(@intCast(pid), linux.SIG.KILL);
+            _ = linux.waitpid(@intCast(pid), &status, 0);
+            std.debug.print("signal {d}: the daemon did not stop within 3 s\n", .{sig});
+            return error.TestUnexpectedResult;
+        }
+        errdefer std.debug.print("signal {d}: status 0x{x}\n", .{ sig, status });
+        try std.testing.expect(linux.W.IFEXITED(status));
+        try std.testing.expectEqual(@as(u32, 0), linux.W.EXITSTATUS(status));
+        try std.testing.expectError(error.FileNotFound, std.fs.cwd().statFile(sock));
+    }
 }

@@ -80,6 +80,8 @@ pub const Side = struct {
     n_sent: usize = 0,
     last_connect: packet.Packet = undefined,
     resets: usize = 0,
+    /// The next bulk transfer on this side fails with this error (fault injection).
+    fail_next: ?usbfs.Error = null,
 
     fn record(self: *Side, c: Cmd) void {
         if (self.n_log < self.log.len) {
@@ -264,6 +266,10 @@ pub const SimBus = struct {
 
     pub fn bulk(self: *SimBus, ep: u8, buf: []u8, _: u32) usbfs.Error!usbfs.BulkResult {
         const s = try self.state();
+        if (s.fail_next) |e| {
+            s.fail_next = null;
+            return e;
+        }
         const in = ep & 0x80 != 0;
         switch (s.stage) {
             .cbw => {
@@ -818,4 +824,67 @@ test "peer data while waiting for a grant: a dropped packet re-issues SendCmd; a
     h.runUntil(1_100);
     try testing.expect(h.sess(0).tx == null);
     try testing.expectEqual(flushes + 1, h.side(0).count(6, null));
+}
+
+test "a poisoned port counts as a lost device: released, reopened, startup again" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    h.hosts[1].running = false;
+    h.runUntil(1_000);
+    h.side(0).fail_next = error.Poisoned;
+    h.runUntil(2_000);
+    try testing.expectEqual(@as(u64, 2), h.sess(0).counters.device_opens);
+    try testing.expectEqual(@as(usize, 2), h.side(0).count(0x12, null));
+    try testing.expectEqual(@as(u8, 4), h.sess(0).statusCode());
+}
+
+test "stop while not linked sends nothing (the app sends 0xC2 on quit only when linked)" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    h.hosts[1].running = false;
+    h.runUntil(1_000);
+    const sends = h.side(0).count(3, null);
+    const n = h.side(0).n_log;
+    h.sess(0).beginStop();
+    try testing.expect(h.sess(0).stop_done);
+    h.runUntil(1_200);
+    try testing.expectEqual(sends, h.side(0).count(3, null));
+    try testing.expectEqual(@as(usize, 0), h.side(0).count(0, null));
+    // Only GetState polls after the stop request (the owner closes the device next).
+    for (h.side(0).commands()[n..]) |c| try testing.expectEqual(@as(u8, 4), c.op);
+}
+
+fn streamHeader(next: u32) packet.Packet {
+    var p = packet.dpAlive(7);
+    p[0x0C] = 0x41; // Clipboard header, sequenced stream
+    p[0x0E] = packet.flag_sequenced;
+    p[0x0F] = 1;
+    std.mem.writeInt(u32, p[4..8], next, .little);
+    return p;
+}
+
+test "linked: a peer stream is read packet after packet without a GetState in between ([0x04])" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    try testing.expect(h.runFor(3_000, bothConnected));
+    const s = h.side(1);
+    var data = packet.dpAlive(7);
+    data[0x0C] = 0x88;
+    data[0x0E] = packet.flag_sequenced | packet.flag_last;
+    const hdr = streamHeader(0x800);
+    @memcpy(&s.inbox[(s.inbox_head + s.inbox_len) % s.inbox.len], &hdr);
+    @memcpy(&s.inbox[(s.inbox_head + s.inbox_len + 1) % s.inbox.len], &data);
+    s.inbox_len += 2;
+    const n = s.n_log;
+    h.runUntil(h.bridge.now + 100);
+    const cmds = s.commands()[n..];
+    var first: ?usize = null;
+    for (cmds, 0..) |c, i| if (c.op == 1) {
+        first = i;
+        break;
+    };
+    try testing.expect(first != null);
+    try testing.expectEqual(@as(u8, 1), cmds[first.? + 1].op);
+    try testing.expectEqual(@as(usize, 0), s.inbox_len);
+    try testing.expect(bothConnected(h));
 }
