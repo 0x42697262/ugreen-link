@@ -182,11 +182,12 @@ pub fn mouseMove(dx: i32, dy: i32, buttons: u8, wheel: i8, out: []HidReport) Mou
 }
 
 /// Command types the app has but no phase uses yet. The allowlist rejects them
-/// (error.CommandNotEnabled) until a phase needs them: abort (5), file transfer (9).
+/// (error.CommandNotEnabled) until a phase needs them: file transfer (9). Abort (5) is enabled in
+/// phase 3c (`GlAbortTransfer` @0x19689: cancel of a received file job).
 /// Phase 2 enables packet transmit (0) and receive (1), each restricted further below.
 pub fn typeEnabled(ty: CommandType) bool {
     return switch (ty) {
-        .abort_transfer, .cmd_file_transfer => false,
+        .cmd_file_transfer => false,
         else => true,
     };
 }
@@ -343,6 +344,8 @@ pub const Command = union(enum) {
     transmit_long: u32,
     /// Type 1: read `len` bytes of peer packet data (0x800, or a stream's announced size).
     receive_data: u32,
+    /// Type 5: GlAbortTransfer (@0x19689), no data (`F2 09 05 00..`, @0x1973f..0x19760).
+    abort_transfer,
     /// Type 6.
     flush_cmd_req,
     /// Type 7.
@@ -424,6 +427,7 @@ pub fn encode(cmd: Command) EncodeError!Request {
         .transmit_long => |len| return simple(.transmit_packet, 0, .out, len, &.{}),
         .receive_data => |len| return simple(.receive_data, 0, .in, len, &.{}),
         .flush_cmd_req => return simple(.flush_cmd_req, 0, .none, 0, &.{}),
+        .abort_transfer => return simple(.abort_transfer, 0, .none, 0, &.{}),
         .switch_ufp => |arg| return simple(.switch_ufp, @intFromEnum(arg), .none, 0, &.{}),
         .switch_km_key => |key| return simple(.switch_km_key, 0, .out, km_key_payload_len, &key.payload()),
     }
@@ -522,7 +526,8 @@ pub fn checkAllowedWith(policy: Policy, cdb: []const u8, direction: Direction, d
     } else if (arg != 0 and !piggyback) return error.ArgumentNotAllowed;
 
     const want: struct { dir: Direction, len_ok: bool } = switch (ty) {
-        .abort_transfer, .cmd_file_transfer => unreachable, // typeEnabled
+        .cmd_file_transfer => unreachable, // typeEnabled
+        .abort_transfer => .{ .dir = .none, .len_ok = len == 0 },
         // 0x800-byte link packets; longer ones only as clipboard data (checkOutbound decides).
         .transmit_packet => .{ .dir = .out, .len_ok = packet.validReadLength(len) },
         .receive_data => .{ .dir = .in, .len_ok = packet.validReadLength(len) },
@@ -660,8 +665,12 @@ test "every encodable command passes the allowlist" {
 }
 
 test "disabled command types are rejected even with app-valid arguments" {
-    // protocol.md section 2: abort, file transfer(0). Types 0 and 1 are enabled in phase 2.
-    try testing.expectError(error.CommandNotEnabled, checkAllowed(&cdbWith(5, 0, 0), .none, 0, null));
+    // protocol.md section 2: file transfer (9). Types 0 and 1 are enabled in phase 2, abort (5) in
+    // 3c, exactly as the app sends it.
+    try checkAllowed(&cdbWith(5, 0, 0), .none, 0, null);
+    try testing.expectError(error.LengthNotAllowed, checkAllowed(&cdbWith(5, 0, 1), .none, 1, null));
+    try testing.expectError(error.ArgumentNotAllowed, checkAllowed(&cdbWith(5, 1, 0), .none, 0, null));
+    try testing.expectError(error.TransferMismatch, checkAllowed(&cdbWith(5, 0, 0), .in, 0, null));
     try testing.expectError(error.CommandNotEnabled, checkAllowed(&cdbWith(9, 0, 1), .out, 1, &.{0x10}));
 }
 
@@ -812,7 +821,7 @@ test "allowlist rejects disallowed CDBs" {
         // Packet-layer read with a length the app never uses.
         .{ .cdb = &cdbWith(1, 0, 0x100), .dir = .in, .len = 0x100, .out = null, .err = error.LengthNotAllowed },
         // Disabled types.
-        .{ .cdb = &cdbWith(5, 0, 0), .dir = .none, .len = 0, .out = null, .err = error.CommandNotEnabled },
+        .{ .cdb = &cdbWith(9, 0, 0), .dir = .none, .len = 0, .out = null, .err = error.CommandNotEnabled },
         // Right direction, but the transfer length differs from the CDB length field.
         .{ .cdb = &cdbWith(4, 0, 1), .dir = .in, .len = 8, .out = null, .err = error.TransferMismatch },
         .{ .cdb = &cdbWith(8, 0, 11), .dir = .out, .len = 12, .out = &([_]u8{0x02} ++ [_]u8{0} ** 11), .err = error.TransferMismatch },

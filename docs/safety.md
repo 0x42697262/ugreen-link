@@ -341,3 +341,28 @@ byte, usage 0x4C Delete is one of the app's key usages). The app's own reports w
 key slot and its stray Ctrl+Alt+A (`ReceiveCtrlAltDel` @0x17c0c, @0x17c81) are not sent. Effect:
 only the PC that asked gets Ctrl+Alt+Delete; this PC's input is untouched. The press is released
 by the sequence itself or, on an error, by the ledger's all-up. Sending 0x52 stays refused.
+
+### Phase 3c widening: the file job, PasteFiles, the format-1 announcement, abort
+
+Evidence: `/tmp/files-re.md` (copied to `docs/files-re.md`), all from fw.asm. Every packet below
+is checked byte for byte by `packet.checkOutbound`; anything else stays refused.
+
+| Packet | Shape allowed | Builder in the app |
+|---|---|---|
+| 0x41 format 1 | 0x800, [0x04] 0, flags 0x01, TxSeq 0, total 0, [0x18] 1, rest zero | `SendDpClipboard` @0x176aa..0x176bd via `SendClipboardDataWithFiles` @0x662c |
+| 0x42 PasteFiles | 0x800, [0x04] 0, flags 0x01, [0x10] 0 (clipboard paste; drag 1 refused), rest zero | `SendDpPasteFiles` @0x17992..0x17a46 |
+| 0x44 SendFiles | 0x800, [0x04] 0x800, flags 0x02, TxSeq 1, [0x10] total, [0x18] file count, [0x1C] 1, rest zero | `MAC_sendFilesPacket` @0x15853 |
+| 0x87 FolderInfo | 0x800, flags 0x02 with [0x04] 0x800, or 0x03 (cancelled) with 0; TxSeq ≠ 0; [0x10..0x33] zero; name `\…\` (UTF-16LE, ≥ 2 units, no NUL, fits the packet); rest zero | `MAC_sendFolderInfoPacket` @0x15a0e |
+| 0x86 FileInfo | as 0x87 but name `\…` (no trailing `\`); [0x04] 0x800 for an empty file, else at most the first data packet's length; three whole-second FILETIMEs; [0x30] 0x20 | `MAC_sendFileInfoPacket` @0x15bd1 |
+| 0x88 data | as for the clipboard, TxSeq ≥ 1 (a job's TxSeq wraps 255 → 1, @0x573e) | `MAC_sendFileDataPacket` @0x15dbd |
+| 0x07 FileEnd | 0x800, [0x04] 0, flags 0x03, TxSeq ≠ 0, [0x10] status 0..2, rest zero | `MAC_sendFileEndPacket` @0x1592f |
+| 0x84 StreamAnnounce | 0x800, [0x04] a longer valid read length, StreamId ≠ 0, flags 0x02, TxSeq 0, rest zero | `GlTransmitPacket` @0x18986..0x1899f |
+| 0x85 code 2 | as the code-4 ack, RespCode 2 (cancel a job we receive); codes 0, 1, 3 stay refused | `SendRespPacket` @0x4e25, `SendDpResponse` @0x172e2 |
+| type 5 abort | CDB `F2 09 05 00…`, no data | `GlAbortTransfer` @0x19689 (@0x1973f..0x19760) |
+
+What a peer can make us do: nothing new on the wire. A received 0x44 is accepted only after our
+own 0x42 (the app accepts any); a refused or cancelled job gets type 5 + 0x85 code 2. Received
+names are sanitized before any file is created (the app's receiver has a path traversal: it joins
+`..` and absolute parts as they come, files-re 4.2): `..`, `.`, `/`, NUL and control characters
+cancel the job, and every directory below the target is opened with O_NOFOLLOW, so a symlink
+there is never followed. The 4 GiB limit on FAT targets and the free-space check are the app's.

@@ -64,6 +64,7 @@ fn commandFromName(name: []const u8) !?protocol.Command {
     }
     if (std.mem.eql(u8, base, "receive_data")) return .{ .receive_data = try parseNum(arg) };
     if (std.mem.eql(u8, base, "flush_cmd_req")) return .flush_cmd_req;
+    if (std.mem.eql(u8, base, "abort_transfer")) return .abort_transfer;
     if (std.mem.eql(u8, base, "switch_ufp")) {
         const a = protocol.SwitchUfpArg.fromByte(@intCast(try parseNum(arg))) orelse return error.BadFixture;
         return .{ .switch_ufp = a };
@@ -194,9 +195,9 @@ test "golden vectors from the real-app capture" {
 
 test "golden vectors from protocol.md" {
     const n = try checkVectors(protocol_md);
-    // 8 phase-1 CDBs + transmit 0x800, receive 0x800, GetState with piggyback.
-    try testing.expectEqual(@as(usize, 11), n.cdb);
-    try testing.expectEqual(@as(usize, 3), n.off);
+    // 8 phase-1 CDBs + transmit 0x800, receive 0x800, GetState with piggyback, abort (3c).
+    try testing.expectEqual(@as(usize, 12), n.cdb);
+    try testing.expectEqual(@as(usize, 2), n.off);
     try testing.expectEqual(@as(usize, 1), n.pkt);
     // SendCmd + HID report + all 27 KmKey payloads.
     try testing.expectEqual(@as(usize, 2 + 27), n.out);

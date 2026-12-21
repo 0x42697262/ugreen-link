@@ -3,7 +3,7 @@
 #
 # Format: "<kind> <name> <hex bytes...>", '#' starts a comment.
 #   cdb <command>  16-byte CDB the encoder must produce
-#   off <command>  app CDB for a type that is disabled until a phase needs it (5, 9):
+#   off <command>  app CDB for a type that is disabled until a phase needs it (9; 5 since 3c):
 #                  the checksum must be valid and the allowlist must refuse it
 #   out <command>  data-out payload the encoder must produce
 
@@ -12,7 +12,7 @@ cdb receive_data:0x800    f2 05 01 00 00 00 08 00 00 00 00 00 00 00 00 00
 cdb hid_cmd               f2 04 02 00 00 00 00 08 00 00 00 00 00 00 00 00
 cdb send_cmd              f2 0a 03 00 00 00 00 01 00 00 00 00 00 00 00 00
 cdb get_state             f2 09 04 00 00 00 00 01 00 00 00 00 00 00 00 00
-off abort_transfer        f2 09 05 00 00 00 00 00 00 00 00 00 00 00 00 00
+cdb abort_transfer        f2 09 05 00 00 00 00 00 00 00 00 00 00 00 00 00
 cdb flush_cmd_req         f2 08 06 00 00 00 00 00 00 00 00 00 00 00 00 00
 cdb switch_ufp:0x01       f2 06 07 01 00 00 00 00 00 00 00 00 00 00 00 00
 cdb switch_ufp:0x80       f2 87 07 80 00 00 00 00 00 00 00 00 00 00 00 00

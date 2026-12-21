@@ -239,8 +239,13 @@ pub const OutboundError = error{PacketNotAllowed};
 pub fn checkOutbound(data: []const u8) OutboundError!void {
     if (data.len < min_len) return error.PacketNotAllowed;
     const h = parseHeader(data).?;
-    // Phase 3b: the clipboard stream (text, format 7) in the shapes of `SendDpClipboard`.
-    if (h.ty == .clipboard or h.ty == .data) return checkClipboardOutbound(data, h);
+    // Phase 3b: the clipboard stream (text, format 7) in the shapes of `SendDpClipboard`; phase 3c:
+    // the format-1 announcement and the file job (`SendfilesProcess` @0x132d7).
+    switch (h.ty) {
+        .clipboard, .data => return checkClipboardOutbound(data, h),
+        .send_files, .folder_info, .file_info, .file_end, .stream_announce => return checkJobOutbound(data, h),
+        else => {},
+    }
     if (data.len != min_len) return error.PacketNotAllowed;
     if (h.length != min_len or h.next_size != 0 or h.stream_id == 0) return error.PacketNotAllowed;
     // RespCode only in a 0x85 (checked below).
@@ -261,8 +266,14 @@ pub fn checkOutbound(data: []const u8) OutboundError!void {
             if (data[0x11] > 1) return error.PacketNotAllowed;
             break :blk 0x12;
         },
+        // Phase 3c: 0x42 PasteFiles, clipboard paste only (`SendDpPasteFiles` @0x17992, drag 0).
+        .paste_files => blk: {
+            if (data[0x10] != 0) return error.PacketNotAllowed;
+            break :blk 0x11;
+        },
         .response => blk: {
-            if (h.resp != resp_end_of_stream) return error.PacketNotAllowed;
+            // Code 4 end-of-stream ack (3a); code 2 cancel of a file job (3c, `SendRespPacket`).
+            if (h.resp != resp_end_of_stream and h.resp != resp_cancel) return error.PacketNotAllowed;
             if (std.mem.readInt(u32, data[0x10..0x14], .little) == 0) return error.PacketNotAllowed;
             break :blk 0x14;
         },
@@ -321,6 +332,14 @@ fn checkClipboardOutbound(data: []const u8, h: Header) OutboundError!void {
     if (h.stream_id == 0 or h.resp != 0) return error.PacketNotAllowed;
     switch (h.ty) {
         .clipboard => {
+            // Format 1, "I have files" (`SendClipboardDataWithFiles` @0x662c): flags 0x01, no TxSeq,
+            // [0x04] 0, total 0, [0x18] 1.
+            if (h.flags == flag_last) {
+                if (data.len != min_len or h.tx_seq != 0 or h.next_size != 0) return error.PacketNotAllowed;
+                if (std.mem.readInt(u64, data[0x10..0x18], .little) != 0 or data[0x18] != clip_format_files) return error.PacketNotAllowed;
+                for (data[0x19..]) |b| if (b != 0) return error.PacketNotAllowed;
+                return;
+            }
             if (data.len != min_len or h.flags != flag_sequenced or h.tx_seq != 1) return error.PacketNotAllowed;
             if (!validReadLength(h.next_size)) return error.PacketNotAllowed;
             const total = std.mem.readInt(u64, data[0x10..0x18], .little);
@@ -331,7 +350,8 @@ fn checkClipboardOutbound(data: []const u8, h: Header) OutboundError!void {
         .data => {
             const last = h.flags == flag_sequenced | flag_last;
             if (!last and h.flags != flag_sequenced) return error.PacketNotAllowed;
-            if (h.tx_seq < 2) return error.PacketNotAllowed;
+            // Clipboard data starts at TxSeq 2; file data runs on, 255 wraps to 1 (@0x573e).
+            if (h.tx_seq == 0) return error.PacketNotAllowed;
             if (last != (h.next_size == 0)) return error.PacketNotAllowed;
             if (!last and !validReadLength(h.next_size)) return error.PacketNotAllowed;
             const size = std.mem.readInt(u32, data[0x10..0x14], .little);
@@ -355,6 +375,237 @@ pub fn dataPayload(buf: []const u8) ?[]const u8 {
     const size = std.mem.readInt(u32, buf[0x10..0x14], .little);
     if (size > buf.len - data_offset) return null;
     return buf[data_offset..][0..size];
+}
+
+// ---- phase 3c: file transfer (protocol.md 8.10, 8.11; docs/files-re.md) ------------------------
+
+/// 0x41 format 1: "I have files on my clipboard" (no payload).
+pub const clip_format_files: u8 = 1;
+/// 0x85 code 2: cancel the job (`RespCancel` @0x16e8c).
+pub const resp_cancel: u8 = 2;
+/// [0x1C] of 0x44: UTF-16 units to skip at the start of every name (the leading `\`, @0x158b9).
+pub const name_skip: u16 = 1;
+/// [0x30] of 0x86: FILE_ATTRIBUTE_ARCHIVE (@0x15c96).
+pub const file_attributes: u32 = 0x20;
+/// Name field: UTF-16LE from 0x38, length in units at [0x34]; it must fit the 0x800 packet.
+pub const name_offset: usize = 0x38;
+pub const max_name_units: u32 = (min_len - name_offset) / 2;
+/// FILETIME of the Unix epoch (@0x15c64): seconds * 10^7 + this.
+pub const filetime_epoch: u64 = 116444736000000000;
+
+/// FILETIME of a Unix time in whole seconds (the app drops tv_nsec); times before 1970 become the
+/// epoch.
+pub fn filetime(secs: i64) u64 {
+    if (secs <= 0) return filetime_epoch;
+    return @as(u64, @intCast(secs)) * 10_000_000 + filetime_epoch;
+}
+
+/// Unix seconds of a received FILETIME (`MAC_getFileName` @0x1389b: 0 if not after the epoch).
+pub fn unixTime(ft: u64) i64 {
+    if (ft <= filetime_epoch) return 0;
+    return @intCast((ft - filetime_epoch) / 10_000_000);
+}
+
+/// 0x41 format 1 (`SendDpClipboard` @0x176aa..0x176bd with format 1): flags 0x01, [0x04] 0.
+pub fn clipFiles(stream_id: u32) Packet {
+    var p = header(.clipboard, stream_id);
+    p[0x18] = clip_format_files;
+    return p;
+}
+
+/// 0x42 PasteFiles, "send me your copied files" (`SendDpPasteFiles` @0x17992, drag 0).
+pub fn pasteFiles(stream_id: u32) Packet {
+    return header(.paste_files, stream_id);
+}
+
+/// 0x85 with a code for a job stream (`SendRespPacket` @0x4e25 / `SendDpResponse` @0x172e2).
+pub fn response(stream_id: u32, code: u8, target: u32) Packet {
+    var p = header(.response, stream_id);
+    p[0x0D] = code;
+    std.mem.writeInt(u32, p[0x10..0x14], target, .little);
+    return p;
+}
+
+fn jobHeader(ty: Type, stream_id: u32, seq: u8, next_len: u32, cancel: bool) Packet {
+    var p = header(ty, stream_id);
+    std.mem.writeInt(u32, p[4..8], if (cancel) 0 else next_len, .little);
+    p[0x0E] = flag_sequenced | (if (cancel) flag_last else 0);
+    p[0x0F] = seq;
+    return p;
+}
+
+/// 0x44 SendFiles (`MAC_sendFilesPacket` @0x15853): total bytes, number of files (folders not
+/// counted), the name prefix to skip. The job's stream; TxSeq 1.
+pub fn sendFiles(stream_id: u32, total: u64, files: u32) Packet {
+    var p = jobHeader(.send_files, stream_id, 1, min_len, false);
+    std.mem.writeInt(u64, p[0x10..0x18], total, .little);
+    std.mem.writeInt(u32, p[0x18..0x1C], files, .little);
+    std.mem.writeInt(u16, p[0x1C..0x1E], name_skip, .little);
+    return p;
+}
+
+fn putName(p: *Packet, name: []const u16) void {
+    std.debug.assert(name.len <= max_name_units);
+    std.mem.writeInt(u32, p[0x34..0x38], @intCast(name.len), .little);
+    for (name, 0..) |u, i| std.mem.writeInt(u16, p[name_offset + 2 * i ..][0..2], u, .little);
+}
+
+/// 0x87 FolderInfo (`MAC_sendFolderInfoPacket` @0x15a0e): `\Top\Sub\` (leading and trailing `\`),
+/// [0x04] 0x800; when the job is cancelled: flags 0x03, [0x04] 0.
+pub fn folderInfo(stream_id: u32, seq: u8, name: []const u16, cancel: bool) Packet {
+    var p = jobHeader(.folder_info, stream_id, seq, min_len, cancel);
+    putName(&p, name);
+    return p;
+}
+
+pub const FileTimes = struct { birth: u64, access: u64, change: u64 };
+
+/// 0x86 FileInfo (`MAC_sendFileInfoPacket` @0x15bd1): size, three FILETIMEs ([0x28] is the status
+/// change time, applied as mtime by the receiver), attributes 0x20, `\Top\file`. `next_len`: the
+/// first data packet's length, or 0x800 for an empty file.
+pub fn fileInfo(stream_id: u32, seq: u8, size: u64, times: FileTimes, name: []const u16, next_len: u32, cancel: bool) Packet {
+    var p = jobHeader(.file_info, stream_id, seq, next_len, cancel);
+    std.mem.writeInt(u64, p[0x10..0x18], size, .little);
+    std.mem.writeInt(u64, p[0x18..0x20], times.birth, .little);
+    std.mem.writeInt(u64, p[0x20..0x28], times.access, .little);
+    std.mem.writeInt(u64, p[0x28..0x30], times.change, .little);
+    std.mem.writeInt(u32, p[0x30..0x34], file_attributes, .little);
+    putName(&p, name);
+    return p;
+}
+
+/// One 0x88 of a file (`MAC_sendFileDataPacket` @0x15dbd): as the clipboard's, but [0x04] is the
+/// next packet's length (0x800 after a file's last chunk); cancelled: flags 0x03, [0x04] 0.
+pub fn fileData(buf: []u8, stream_id: u32, seq: u8, chunk: []const u8, next_len: u32, cancel: bool) []u8 {
+    const len = roundUp(@intCast(chunk.len + data_offset));
+    const p = buf[0..len];
+    @memset(p, 0);
+    std.mem.writeInt(u32, p[0..4], len, .little);
+    std.mem.writeInt(u32, p[4..8], if (cancel) 0 else next_len, .little);
+    std.mem.writeInt(u32, p[8..12], stream_id, .little);
+    p[0x0C] = @intFromEnum(Type.data);
+    p[0x0E] = flag_sequenced | (if (cancel) flag_last else 0);
+    p[0x0F] = seq;
+    std.mem.writeInt(u32, p[0x10..0x14], @intCast(chunk.len), .little);
+    @memcpy(p[data_offset..][0..chunk.len], chunk);
+    return p;
+}
+
+/// 0x07 FileEnd (`MAC_sendFileEndPacket` @0x1592f): flags 0x03, [0x10] status (0 OK, 1 nothing to
+/// send, 2 read error).
+pub const FileEndStatus = enum(u8) { ok = 0, not_found = 1, read_error = 2 };
+
+pub fn fileEnd(stream_id: u32, seq: u8, status: FileEndStatus) Packet {
+    var p = jobHeader(.file_end, stream_id, seq, 0, false);
+    p[0x0E] = flag_sequenced | flag_last;
+    p[0x10] = @intFromEnum(status);
+    return p;
+}
+
+/// 0x84 StreamAnnounce (`GlTransmitPacket` @0x18986..0x1899f): before a longer packet of a stream
+/// that is no longer active; [0x04] its length, flags 0x02, no TxSeq.
+pub fn streamAnnounce(stream_id: u32, next_len: u32) Packet {
+    var p = header(.stream_announce, stream_id);
+    std.mem.writeInt(u32, p[4..8], next_len, .little);
+    p[0x0E] = flag_sequenced;
+    return p;
+}
+
+pub const JobInfo = struct { total: u64, files: u32, skip: u16 };
+
+/// A received 0x44.
+pub fn parseSendFiles(buf: []const u8) ?JobInfo {
+    if (buf.len < 0x1E) return null;
+    return .{
+        .total = std.mem.readInt(u64, buf[0x10..0x18], .little),
+        .files = std.mem.readInt(u32, buf[0x18..0x1C], .little),
+        .skip = std.mem.readInt(u16, buf[0x1C..0x1E], .little),
+    };
+}
+
+pub const EntryInfo = struct {
+    size: u64,
+    times: FileTimes,
+    /// UTF-16LE bytes of the name (bounded by the packet).
+    name: []const u8,
+};
+
+/// A received 0x86 / 0x87: null when the name does not fit the packet.
+pub fn parseEntry(buf: []const u8) ?EntryInfo {
+    if (buf.len < name_offset) return null;
+    const n = std.mem.readInt(u32, buf[0x34..0x38], .little);
+    if (n > (buf.len - name_offset) / 2) return null;
+    return .{
+        .size = std.mem.readInt(u64, buf[0x10..0x18], .little),
+        .times = .{
+            .birth = std.mem.readInt(u64, buf[0x18..0x20], .little),
+            .access = std.mem.readInt(u64, buf[0x20..0x28], .little),
+            .change = std.mem.readInt(u64, buf[0x28..0x30], .little),
+        },
+        .name = buf[name_offset..][0 .. 2 * n],
+    };
+}
+
+fn validFiletime(ft: u64) bool {
+    return ft >= filetime_epoch and (ft - filetime_epoch) % 10_000_000 == 0;
+}
+
+fn checkJobName(data: []const u8, folder: bool) OutboundError!usize {
+    const n = std.mem.readInt(u32, data[0x34..0x38], .little);
+    if (n < 2 or n > max_name_units) return error.PacketNotAllowed;
+    const units = data[name_offset..][0 .. 2 * n];
+    for (0..n) |i| if (std.mem.readInt(u16, units[2 * i ..][0..2], .little) == 0) return error.PacketNotAllowed;
+    const first = std.mem.readInt(u16, units[0..2], .little);
+    const last = std.mem.readInt(u16, units[2 * n - 2 ..][0..2], .little);
+    if (first != '\\' or (last == '\\') != folder) return error.PacketNotAllowed;
+    return name_offset + 2 * n;
+}
+
+/// The file job in the shapes of `SendfilesProcess` (docs/safety.md "Phase 3c"): all 0x800 bytes,
+/// sequenced (flags 0x02; 0x03 on a cancelled last packet), TxSeq set, the evidenced fields only.
+fn checkJobOutbound(data: []const u8, h: Header) OutboundError!void {
+    if (data.len != min_len or h.length != min_len or h.stream_id == 0 or h.resp != 0) return error.PacketNotAllowed;
+    const cancel = h.flags == flag_sequenced | flag_last;
+    if (!cancel and h.flags != flag_sequenced) return error.PacketNotAllowed;
+    const end: usize = switch (h.ty) {
+        .send_files => blk: {
+            if (cancel or h.tx_seq != 1 or h.next_size != min_len) return error.PacketNotAllowed;
+            if (std.mem.readInt(u16, data[0x1C..0x1E], .little) != name_skip) return error.PacketNotAllowed;
+            break :blk 0x1E;
+        },
+        .stream_announce => blk: {
+            if (cancel or h.tx_seq != 0) return error.PacketNotAllowed;
+            if (!validReadLength(h.next_size) or h.next_size == min_len) return error.PacketNotAllowed;
+            break :blk header_len;
+        },
+        .file_end => blk: {
+            if (!cancel or h.tx_seq == 0 or h.next_size != 0) return error.PacketNotAllowed;
+            if (data[0x10] > @intFromEnum(FileEndStatus.read_error)) return error.PacketNotAllowed;
+            break :blk 0x11;
+        },
+        .folder_info => blk: {
+            if (h.tx_seq == 0 or h.next_size != (if (cancel) @as(u32, 0) else min_len)) return error.PacketNotAllowed;
+            for (data[0x10..0x34]) |b| if (b != 0) return error.PacketNotAllowed;
+            break :blk try checkJobName(data, true);
+        },
+        .file_info => blk: {
+            if (h.tx_seq == 0) return error.PacketNotAllowed;
+            const size = std.mem.readInt(u64, data[0x10..0x18], .little);
+            if (cancel) {
+                if (h.next_size != 0) return error.PacketNotAllowed;
+            } else if (size == 0) {
+                if (h.next_size != min_len) return error.PacketNotAllowed;
+            } else {
+                if (!validReadLength(h.next_size)) return error.PacketNotAllowed;
+                if (size < max_len and h.next_size > roundUp(@as(u32, @intCast(size)) + data_offset)) return error.PacketNotAllowed;
+            }
+            for ([_]usize{ 0x18, 0x20, 0x28 }) |o| if (!validFiletime(std.mem.readInt(u64, data[o..][0..8], .little))) return error.PacketNotAllowed;
+            if (std.mem.readInt(u32, data[0x30..0x34], .little) != file_attributes) return error.PacketNotAllowed;
+            break :blk try checkJobName(data, false);
+        },
+        else => unreachable,
+    };
+    for (data[end..]) |b| if (b != 0) return error.PacketNotAllowed;
 }
 
 /// Round a length up to a multiple of 0x800 (`GlTransmitPacket` @0x1892a..0x18956).
@@ -578,9 +829,9 @@ test "0x85 end-of-stream ack: ReceiveData @0x1918a layout; only code 4 with a ta
     for (p[0x14..]) |b| try testing.expectEqual(@as(u8, 0), b);
     try checkOutbound(&p);
     const E = error.PacketNotAllowed;
-    for ([_]u8{ 0, 1, 2, 3, 5 }) |code| {
+    for ([_]u8{ 0, 1, 3, 5 }) |code| {
         var q = p;
-        q[0x0D] = code; // resume / skip / cancel are not enabled
+        q[0x0D] = code; // resume, skip, error are not enabled (cancel: phase 3c)
         try testing.expectError(E, checkOutbound(&q));
     }
     var z = p;
@@ -645,7 +896,7 @@ test "clipboard 0x41 + 0x88: SendDpClipboard @0x17631 shapes; the allowlist take
     try testing.expectError(E, checkOutbound(&nx));
     // Data mutations.
     var dd: [0x800]u8 = undefined;
-    for ([_][2]usize{ .{ 0x0E, 1 }, .{ 0x0F, 1 }, .{ 0x14, 1 }, .{ 0x1E, 1 } }) |mu| {
+    for ([_][2]usize{ .{ 0x0E, 1 }, .{ 0x0F, 0 }, .{ 0x14, 1 }, .{ 0x1E, 1 } }) |mu| {
         @memcpy(&dd, d);
         dd[mu[0]] = @intCast(mu[1]);
         try testing.expectError(E, checkOutbound(&dd));
@@ -673,4 +924,158 @@ test "clipboard 0x41 + 0x88: SendDpClipboard @0x17631 shapes; the allowlist take
     var bad = [_]u8{0} ** 0x20;
     std.mem.writeInt(u32, bad[0x10..0x14], 100, .little);
     try testing.expect(dataPayload(&bad) == null);
+}
+
+fn utf16(comptime s: []const u8) [s.len]u16 {
+    var out: [s.len]u16 = undefined;
+    for (s, 0..) |c, i| out[i] = c;
+    return out;
+}
+
+test "file job (SendfilesProcess @0x132d7): builders in the app's shapes; the allowlist takes exactly these" {
+    const E = error.PacketNotAllowed;
+    // 0x41 format 1 and 0x42.
+    const a = clipFiles(9);
+    try testing.expectEqualSlices(u8, &.{ 0, 8, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0, 0x41, 0, 1, 0 }, a[0..16]);
+    try testing.expectEqual(@as(u8, 1), a[0x18]);
+    try checkOutbound(&a);
+    for ([_][2]usize{ .{ 0x18, 7 }, .{ 0x10, 1 }, .{ 0x0F, 1 }, .{ 0x04, 8 }, .{ 0x19, 1 } }) |mu| {
+        var q = a;
+        q[mu[0]] = @intCast(mu[1]);
+        try testing.expectError(E, checkOutbound(&q));
+    }
+    const pf = pasteFiles(3);
+    try testing.expectEqualSlices(u8, &.{ 0, 8, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0x42, 0, 1, 0 }, pf[0..16]);
+    try checkOutbound(&pf);
+    var drag = pf;
+    drag[0x10] = 1; // drag-and-drop paste: not used
+    try testing.expectError(E, checkOutbound(&drag));
+    // 0x85 cancel (code 2) for a target; never code 0, 1, 3.
+    const c = response(4, resp_cancel, 77);
+    try testing.expectEqual(@as(u8, 2), c[0x0D]);
+    try checkOutbound(&c);
+    var c0 = c;
+    std.mem.writeInt(u32, c0[0x10..0x14], 0, .little);
+    try testing.expectError(E, checkOutbound(&c0));
+    // 0x44.
+    const s = sendFiles(5, 1234, 3);
+    try testing.expectEqualSlices(u8, &.{ 0, 8, 0, 0, 0, 8, 0, 0, 5, 0, 0, 0, 0x44, 0, 2, 1 }, s[0..16]);
+    try testing.expectEqual(@as(u32, 3), std.mem.readInt(u32, s[0x18..0x1C], .little));
+    try testing.expectEqual(@as(u16, 1), std.mem.readInt(u16, s[0x1C..0x1E], .little));
+    try checkOutbound(&s);
+    for ([_][2]usize{ .{ 0x0F, 2 }, .{ 0x0E, 3 }, .{ 0x1C, 2 }, .{ 0x1E, 1 }, .{ 0x05, 0x10 }, .{ 0x0D, 1 } }) |mu| {
+        var q = s;
+        q[mu[0]] = @intCast(mu[1]);
+        try testing.expectError(E, checkOutbound(&q));
+    }
+    // 0x87: `\Top\Sub\`.
+    const fname = utf16("\\Top\\Sub\\");
+    const fo = folderInfo(5, 2, &fname, false);
+    try testing.expectEqual(@as(u32, 9), std.mem.readInt(u32, fo[0x34..0x38], .little));
+    try testing.expectEqual(@as(u8, '\\'), fo[0x38]);
+    try checkOutbound(&fo);
+    const foc = folderInfo(5, 2, &fname, true);
+    try testing.expectEqual(@as(u8, 3), foc[0x0E]);
+    try testing.expectEqual(@as(u32, 0), std.mem.readInt(u32, foc[4..8], .little));
+    try checkOutbound(&foc);
+    const nodir = utf16("\\Top");
+    const nolead = utf16("Top\\Sub\\");
+    try testing.expectError(E, checkOutbound(&folderInfo(5, 2, &nolead, false)));
+    const nolead_file = utf16("a.txt");
+    try testing.expectError(E, checkOutbound(&fileInfo(5, 3, 0, .{ .birth = filetime(1), .access = filetime(1), .change = filetime(1) }, &nolead_file, min_len, false)));
+    try testing.expectError(E, checkOutbound(&folderInfo(5, 2, &nodir, false)));
+    for ([_][2]usize{ .{ 0x0F, 0 }, .{ 0x10, 1 }, .{ 0x30, 0x20 }, .{ 0x38 + 18, 1 }, .{ 0x05, 0 } }) |mu| {
+        var q = fo;
+        q[mu[0]] = @intCast(mu[1]);
+        try testing.expectError(E, checkOutbound(&q));
+    }
+    var nul = fo;
+    nul[0x38 + 2] = 0; // a NUL unit in the name
+    nul[0x38 + 3] = 0;
+    try testing.expectError(E, checkOutbound(&nul));
+    var long = fo;
+    std.mem.writeInt(u32, long[0x34..0x38], max_name_units + 1, .little);
+    try testing.expectError(E, checkOutbound(&long));
+    // 0x86.
+    const t = FileTimes{ .birth = filetime(1_700_000_000), .access = filetime(1_700_000_100), .change = filetime(1_700_000_200) };
+    const name = utf16("\\Top\\a.txt");
+    const fi = fileInfo(5, 3, 100, t, &name, roundUp(100 + data_offset), false);
+    try testing.expectEqual(@as(u32, 0x800), std.mem.readInt(u32, fi[4..8], .little));
+    try testing.expectEqual(@as(u32, 0x20), std.mem.readInt(u32, fi[0x30..0x34], .little));
+    try checkOutbound(&fi);
+    try checkOutbound(&fileInfo(5, 3, 0, t, &name, min_len, false));
+    try checkOutbound(&fileInfo(5, 3, 100, t, &name, 0, true));
+    var fic = fileInfo(5, 3, 100, t, &name, 0, true);
+    std.mem.writeInt(u32, fic[4..8], 0x800, .little); // cancelled, but announces a next packet
+    try testing.expectError(E, checkOutbound(&fic));
+    for ([_]u8{ 0x00, 0x01, 0x06 }) |fl| { // neither sequenced nor sequenced + last
+        var q = fo;
+        q[0x0E] = fl;
+        try testing.expectError(E, checkOutbound(&q));
+    }
+    try checkOutbound(&fileInfo(5, 3, 1 << 33, t, &name, max_len, false));
+    try testing.expectError(E, checkOutbound(&fileInfo(5, 3, 100, t, &name, 0x1000, false))); // longer than the data
+    try testing.expectError(E, checkOutbound(&fileInfo(5, 3, 0, t, &name, 0x1000, false)));
+    try testing.expectError(E, checkOutbound(&fileInfo(5, 3, 100, t, &name, 0, false)));
+    const dirname = utf16("\\Top\\");
+    try testing.expectError(E, checkOutbound(&fileInfo(5, 3, 0, t, &dirname, min_len, false)));
+    for ([_][2]usize{ .{ 0x18, 1 }, .{ 0x20, 1 }, .{ 0x28, 1 }, .{ 0x31, 1 }, .{ 0x0F, 0 }, .{ 0x38 + 20, 1 } }) |mu| {
+        var q = fi;
+        q[mu[0]] +%= @intCast(mu[1]);
+        if (mu[0] == 0x0F) q[0x0F] = 0;
+        try testing.expectError(E, checkOutbound(&q));
+    }
+    // 0x88 file data: [0x04] is 0x800 after a file's last chunk; TxSeq may wrap to 1.
+    var buf: [0x1000]u8 = undefined;
+    const d = fileData(&buf, 5, 1, "hello", min_len, false);
+    try testing.expectEqual(@as(u8, 0x02), d[0x0E]);
+    try checkOutbound(d);
+    const dc = fileData(&buf, 5, 1, "hello", min_len, true);
+    try testing.expectEqual(@as(u8, 0x03), dc[0x0E]);
+    try testing.expectEqual(@as(u32, 0), std.mem.readInt(u32, dc[4..8], .little));
+    try checkOutbound(dc);
+    // 0x07.
+    const fe = fileEnd(5, 9, .ok);
+    try testing.expectEqualSlices(u8, &.{ 0, 8, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0x07, 0, 3, 9 }, fe[0..16]);
+    try checkOutbound(&fe);
+    try checkOutbound(&fileEnd(5, 9, .read_error));
+    for ([_][2]usize{ .{ 0x10, 3 }, .{ 0x0E, 2 }, .{ 0x0F, 0 }, .{ 0x11, 1 }, .{ 0x05, 8 } }) |mu| {
+        var q = fe;
+        q[mu[0]] = @intCast(mu[1]);
+        try testing.expectError(E, checkOutbound(&q));
+    }
+    // 0x84.
+    const an = streamAnnounce(5, 0x2000);
+    try testing.expectEqualSlices(u8, &.{ 0, 8, 0, 0, 0, 0x20, 0, 0, 5, 0, 0, 0, 0x84, 0, 2, 0 }, an[0..16]);
+    try checkOutbound(&an);
+    try testing.expectError(E, checkOutbound(&streamAnnounce(5, 0x800)));
+    try testing.expectError(E, checkOutbound(&streamAnnounce(5, 0x2001)));
+    try testing.expectError(E, checkOutbound(&streamAnnounce(0, 0x2000)));
+    var an1 = an;
+    an1[0x0F] = 1;
+    try testing.expectError(E, checkOutbound(&an1));
+    var an2 = an;
+    an2[0x10] = 1;
+    try testing.expectError(E, checkOutbound(&an2));
+    // FILETIME round trip, seconds only.
+    try testing.expectEqual(@as(i64, 1_700_000_000), unixTime(filetime(1_700_000_000)));
+    try testing.expectEqual(filetime_epoch, filetime(-5));
+    try testing.expectEqual(@as(i64, 0), unixTime(5));
+}
+
+test "received job packets: parse bounded by the packet" {
+    const t = FileTimes{ .birth = filetime(10), .access = filetime(20), .change = filetime(30) };
+    const name = utf16("\\x\\y");
+    const fi = fileInfo(5, 3, 42, t, &name, min_len, false);
+    const e = parseEntry(&fi).?;
+    try testing.expectEqual(@as(u64, 42), e.size);
+    try testing.expectEqual(@as(usize, 8), e.name.len);
+    try testing.expectEqual(t.change, e.times.change);
+    var bad = fi;
+    std.mem.writeInt(u32, bad[0x34..0x38], 0x3E5, .little);
+    try testing.expect(parseEntry(&bad) == null);
+    const j = parseSendFiles(&sendFiles(5, 99, 2)).?;
+    try testing.expectEqual(@as(u64, 99), j.total);
+    try testing.expectEqual(@as(u32, 2), j.files);
+    try testing.expectEqual(@as(u16, 1), j.skip);
 }

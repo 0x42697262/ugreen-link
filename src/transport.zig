@@ -244,6 +244,12 @@ pub fn Transport(comptime Bus: type) type {
             _ = try self.execute(.flush_cmd_req, .{});
         }
 
+        /// Type 5 GlAbortTransfer (@0x19689): the peer's packet now on its way fails, so it
+        /// waits for our 0x85 (cancel of a received file job).
+        pub fn abortTransfer(self: *Self) Error!void {
+            _ = try self.execute(.abort_transfer, .{});
+        }
+
         pub fn switchUfp(self: *Self, arg: protocol.SwitchUfpArg) Error!void {
             _ = try self.execute(.{ .switch_ufp = arg }, .{});
         }
