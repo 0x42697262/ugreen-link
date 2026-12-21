@@ -271,7 +271,7 @@ fn cmdSwitch(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out:
         if (!std.mem.eql(u8, link, "Connected"))
             try err.writeAll("warning: not linked with the peer; captures show the firmware ignores the switch without a session\n");
         if (moved) |m| if (m == .bool) {
-            if (m.bool) try out.writeAll("KM moved to the other PC\n") else try out.print("no switch observed within {d} s\n", .{wait});
+            if (m.bool) try out.writeAll("the bridge re-enumerated on this side (the KM probably moved; check the keyboard and mouse)\n") else try out.print("no re-enumeration on this side within {d} s (check the keyboard and mouse)\n", .{wait});
         };
     }
     if (moved) |m| if (m == .bool and !m.bool) return Exit.timeout;

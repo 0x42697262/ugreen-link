@@ -18,6 +18,18 @@ ssh cachyos mkdir -p ugreen-link-p2
 scp result/bin/ugreen-link packaging/udev/70-ugreen-link.rules packaging/hwtest/phase2-hwtest.sh cachyos:ugreen-link-p2/
 ```
 
+## How to judge a switch
+
+The verdict is the physical keyboard and mouse plus the trace, not the `moved` field:
+- **Moved:** the external keyboard and mouse now work on the other laptop. In `trace.log` the
+  SwitchUFP CDB `f2870780…` has `CSW status=0`, and soon after, the next command ends in
+  `ERR DeviceLost` (this side's bridge re-enumerated).
+- **Not moved:** the KM still works on the same laptop, and polling goes on after the CSW with no
+  `ERR DeviceLost`.
+- `moved` in the reply (and exit 0 / 8) is only a hint. It means "this side lost its device within
+  the wait". An unplug or a USB error reads as `true`. A KM move that does not re-enumerate this
+  side reads as `false`. Write down what the KM did.
+
 ## (a) NixOS alone (CachyOS not running ugreen-link)
 
 ```sh
@@ -28,8 +40,10 @@ Expected (no regressions against phase 1 and the macOS capture):
 - KM on NixOS: `role "Master", link ForceConnected (4)`; `timeouts` grows by 1 every ~4.1 s;
   `grants 0`; `last GetState "0x00"`.
 - KM on CachyOS: `role "Slave", link Disconnected (0)`; no SendCmd at all.
-- After 90 s the script stops waiting. Press `s`: `"moved":false`, exit code 8 (the firmware
-  ignores the switch without a session, as with the macOS app). Press `q`.
+- After 90 s the script stops waiting. Press `s`. Expected: the KM stays on NixOS (the firmware
+  ignored the switch without a session with the macOS app too); the hint is `"moved":false`,
+  exit code 8. If the KM does move to CachyOS, nothing there runs ugreen-link: press the
+  hardware button on the UGREEN switch to bring it back, and note it. Press `q`.
 - The last line before the tarball: `interface 0 driver after stop: usb-storage`.
 
 ## (b) Both laptops
@@ -49,9 +63,10 @@ cd ~/Projects/ugreen-link-phase2 && bash packaging/hwtest/phase2-hwtest.sh
 Start them within a minute of each other. Expected:
 1. Within about a second of both running: `link Connected (3)` on the laptop that has the KM,
    `link Connected (1)` on the other; `grants` > 0 and `packets out`/`in` > 0 on both.
-2. Press `s` on the Master (code 3) laptop. Expected if switching needs the session:
-   `"moved":true` (exit 0), the external keyboard and mouse now work on the other laptop, and
-   within ~2 s both show Connected again with the codes swapped.
+2. Press `s` on the Master (code 3) laptop. Judge it by the KM (see "How to judge a switch").
+   Expected if switching needs the session: the external keyboard and mouse now work on the
+   other laptop, and within ~2 s both show Connected again with the codes swapped. The hint is
+   `"moved":true` (exit 0).
 3. Press `s` on the other laptop: the KM comes back.
 4. Press `q` on both. Send both tarballs.
 
@@ -74,6 +89,6 @@ packet was granted but not delivered.
 ugreen-link daemon --trace /tmp/p2.trace        # terminal 1 (Ctrl-C stops it cleanly)
 ugreen-link status                              # terminal 2
 ugreen-link watch                               # stream link/device events
-ugreen-link switch --require-link --wait 10     # exit 0 = moved, 8 = sent but no move, 6 = not linked
+ugreen-link switch --require-link --wait 10     # hint: exit 0 = device re-enumerated, 8 = it did not; 6 = not linked
 ugreen-link stop
 ```

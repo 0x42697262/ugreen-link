@@ -107,7 +107,7 @@ while true; do
       snap before-switch
       log "switch --wait 10 ..."
       "${UL[@]}" --json switch --wait 10 | tee -a "$DIR/steps.log"
-      log "switch exit code: ${PIPESTATUS[0]} (0 = KM moved, 8 = sent but no re-enumeration seen)"
+      log "switch exit code: ${PIPESTATUS[0]} (hint only: 0 = this side re-enumerated, 8 = it did not). Write down where the keyboard and mouse are now."
       sleep 3
       snap after-switch
       log "$(linkline)"

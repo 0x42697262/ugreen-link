@@ -176,8 +176,11 @@ Maps to: menu item **"Invoke Port-Switching"** → `-[AppDelegate SwitchUFP:]` a
 - `--wait N`: after sending, wait up to N seconds for the device to disappear (the KM moved and the
   bridge re-enumerated) and report whether that happened. Default 0 (do not wait).
 
-Output: `switch sent (link: Connected)`, then with `--wait`: `KM moved to the other PC` or
-`no switch observed within N s`. JSON: `{"sent":true,"link":"Connected","moved":true|false|null}`.
+Output: `switch sent (link: Connected)`, then with `--wait`: `the bridge re-enumerated on this
+side (the KM probably moved; check the keyboard and mouse)` or `no re-enumeration on this side
+within N s`. JSON: `{"sent":true,"link":"Connected","moved":true|false|null}`. `moved` only
+means "this side lost its device within the wait" (an unplug reads as true; a KM move that does
+not re-enumerate this side reads as false): a hint, not proof.
 Exit codes: 0 sent (and moved, when `--wait`), 6, 8 (with `--wait`: sent but no move observed), 3, 4.
 
 ### 3.4 `hotkey` (phase 2; phase 1: `debug kmkey`)
