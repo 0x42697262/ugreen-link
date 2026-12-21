@@ -39,22 +39,32 @@ Without Nix, download Zig 0.15.2 from <https://ziglang.org/download/> and run th
 | Path | Contents |
 |---|---|
 | `src/protocol.zig` | vendor CDB encoder (checksum), command allowlist and opt-in `Policy`, KM key table, INQUIRY/GetState decoding |
+| `src/packet.zig` | Data Link packets: header, DpConnect / DpDisconnect / DpAlive builders, `checkOutbound` (the type-0 payload rule of the allowlist) |
 | `src/gate.zig` | final gate on the exact CBW bytes and data-out slice before the wire |
-| `src/config.zig` | `~/.config/ugreen-link/config.ini` (`[ugreen-link] AllowExtendedKmKeys`) |
+| `src/config.zig` | `~/.config/ugreen-link/config.ini`: the app keys (BoundaryMode, ClipboardMode, FileMode, KmKey) and `[ugreen-link]` keys; line-preserving edits |
 | `src/bot.zig` | Bulk-Only CBW/CSW encode/decode |
 | `src/usbfs.zig` | usbfs ioctls behind a narrow interface-0-only `Port`; URB bulk transfers (never returned while in flight); `FakeSys` for tests |
 | `src/device.zig` | sysfs lookup by 05e3:0627, descriptor parsing (endpoints are read, not hard-coded) |
-| `src/transport.zig` | Bulk-Only state machine (stall, reset recovery), `Device` open/attach/close, panic re-attach |
-| `src/main.zig` | `ugreen-link debug ...` CLI |
+| `src/transport.zig` | Bulk-Only state machine (stall, reset recovery), `Device` open/attach/close, panic re-attach, trace hook |
+| `src/session.zig` | Data Link session: startup sequence, GetState polling, transmit request / grant / transmit, receive, DpConnect / DpAlive / DpDisconnect, link status, KmKey re-send (virtual-clock state machine) |
+| `src/bridge_sim.zig` | bridge simulator (two host sides, firmware model) and the two-session test harness |
+| `src/ipc.zig` | control socket path, listen / connect, error codes |
+| `src/daemon.zig` | `ugreen-link daemon`: poll loop, device reopen after re-enumeration, JSON-lines requests, watch events, `--trace` |
+| `src/cli.zig` | client commands: status, switch, hotkey, config, arrangement, watch, stop, version |
+| `src/main.zig` | entry point, global options, `daemon` and `debug ...` commands, signals |
+| `packaging/hwtest/phase2-hwtest.sh` | the phase 2 hardware test (one command per laptop) |
 | `tests/golden_test.zig` | golden-vector tests over `tests/fixtures/*.hex` |
 | `tests/fixtures/` | hex text extracted from the real-app capture, protocol.md and the device descriptors |
 
 ## Tests
 
 `zig build test` runs three test binaries: the library unit tests (`src/`), the CLI tests
-(`src/main.zig`) and the golden-vector tests (`tests/`). None of them touches hardware; the
-Bulk-Only error paths run against a scripted fake bus in `src/transport.zig`, and the usbfs
-layer, driver detach/re-attach and the CLI run against a scripted kernel (`usbfs.FakeSys`).
+(`src/main.zig`, `src/cli.zig`) and the golden-vector tests (`tests/`). None of them touches
+hardware; the Bulk-Only error paths run against a scripted fake bus in `src/transport.zig`, and
+the usbfs layer, driver detach/re-attach and the CLI run against a scripted kernel
+(`usbfs.FakeSys`). The session and the daemon run against the bridge simulator
+(`src/bridge_sim.zig`): two hosts link up, keep alive, time out, switch and re-enumerate under
+a virtual clock, and the daemon tests talk to it over real unix sockets.
 Safety rules and the non-app traffic are described in [safety.md](safety.md).
 
 The fixtures are plain text, one vector per line: `<kind> <name> <hex bytes...>`. The capture

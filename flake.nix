@@ -18,7 +18,7 @@
         # Static x86_64-linux-musl binary: copy bin/ugreen-link to any x86_64 Linux machine.
         ugreen-link = pkgs.stdenvNoCC.mkDerivation {
           pname = "ugreen-link";
-          version = "0.1.0";
+          version = "0.2.0";
           src = pkgs.lib.fileset.toSource {
             root = ./.;
             fileset = pkgs.lib.fileset.unions [
@@ -37,6 +37,7 @@
           postInstall = ''
             install -Dm444 packaging/udev/70-ugreen-link.rules \
               $out/lib/udev/rules.d/70-ugreen-link.rules
+            install -Dm755 packaging/hwtest/phase2-hwtest.sh $out/share/ugreen-link/phase2-hwtest.sh
           '';
           meta = {
             description = "Linux driver/CLI for the UGREEN CM691 USB-C sharing switch host bridge";

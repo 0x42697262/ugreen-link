@@ -4,7 +4,9 @@
 the UGREEN CM691 USB-C Sharing Switch (Genesys host bridge 05e3:0627). It mirrors the app's
 user-facing features (see `docs/ui-inventory.md`) as commands. Protocol details: `docs/protocol.md`.
 
-Status: specification. Each command names the build phase that delivers it:
+Status: phases 1 and 2 are implemented (see "Phase 2 implementation notes" at the end for
+where the phase-2 code differs from this text). Each command names the build phase that
+delivers it:
 
 | Phase | Delivers |
 |---|---|
@@ -421,3 +423,30 @@ any line is missing or out of order; ugreen-link only fills in missing keys.
 | Ctrl-Alt-Del forwarding | `cad` | 3 |
 | Mouse crossing at the screen edge, boundary window | daemon + `mouse …` | 3b |
 | Local FIFO control (`/tmp/PIPE_HOSTBRIDGE_CTOS`) | unix socket | 2 |
+
+## 6. Phase 2 implementation notes
+
+What the phase-2 code does where this spec left room or differs:
+
+- `daemon --device` accepts only `auto` (one bridge per PC, found by 05e3:0627; a fixed
+  BUS:DEV would be wrong after the first switch anyway). `--foreground` is the only mode.
+- `daemon --trace FILE`: every CDB, data phase and CSW in hex with a monotonic timestamp, plus the
+  session log (safety.md "Trace").
+- `status --json` has three more objects for diagnostics: `session` (`phase`, `last_state` =
+  the last GetState byte, `poll_interval_ms`, `tx` = the transmit request waiting for a grant,
+  `alive_age_ms`, effective `arrangement` / `clipboard`), `counters` (`get_state`, `send_cmds`,
+  `grants`, `timeouts`, `packets_out`, `packets_in`, `dropped`, `flushes`, `errors`, `refused`,
+  `km_keys`, `switches`, `device_opens`) and `trace` (path or null). `peer` carries the peer's
+  DpConnect fields (`clipboard`, `arrangement_byte`, `connect_type`, `max_transfer`).
+- `switch` waits, like the app, until no transmit request holds the device (`GlSwitchUFP` waits
+  on the same lock): while the Master retries DpConnect without a peer, that can take up to 4 s.
+- `hotkey` (show) reads the daemon's key, or the config file when no daemon runs.
+  `hotkey set` needs the daemon (exit 3 without it) and writes `KmKey=` after the send.
+- `watch` event kinds: `device`, `link`, `leds`, `config`, plus `switch` (SwitchUFP 0x80 sent)
+  and `hotkey` (SwitchKmKey sent). `transfer` and `clipboard` are accepted and stay silent until
+  phase 3. A new watcher first gets the current `device` and `link` state.
+- `stop` has no `--force` yet (there are no transfers in phase 2).
+- `config set BoundaryMode|ClipboardMode` while linked does not send 0x53 ChgOrien (not in the
+  phase-2 allowlist); the peer learns the value at the next DpConnect.
+- The link state is reset when the device disappears; after a switch both sides handshake
+  again (the macOS app keeps `s_bConnected` across a re-enumeration).

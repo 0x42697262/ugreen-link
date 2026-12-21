@@ -81,6 +81,15 @@ Tests assert the interface number of every recorded ioctl.
 - Every error path after the detach re-attaches.
 - A URB that cannot be reaped poisons the port: the fd is closed (killing the URB), and close
   reopens the node only to re-attach usb-storage.
+- The daemon (phase 2) keeps interface 0 claimed for its whole life. When the bridge
+  re-enumerates (every hardware switch), the old node is gone: close sends RELEASE and CONNECT
+  on it, both fail with ENODEV, which counts as success (the new device gets its drivers from
+  the kernel). The daemon then opens the new node, detaches usb-storage there and claims it.
+- On exit (`stop`, SIGTERM/SIGINT/SIGHUP/SIGQUIT) the daemon sends DpDisconnect if linked
+  (at most 5 s), then releases interface 0 and re-attaches usb-storage.
+- `daemon --no-reattach` (cli-spec.md 3.1) is the one opt-out: on a clean exit it releases
+  interface 0 and closes the fd without CONNECT (`Device.closeKeepDetached`). Crash paths
+  (panic, fault signals) still re-attach.
 
 ## Signals and panics
 
@@ -120,6 +129,18 @@ Tests assert the interface number of every recorded ioctl.
   or button switch (re-enumeration), or until any `debug` command runs (its close always
   re-attaches).
 - `debug` commands close the device on every path out, including a failed write to stdout.
+- The daemon blocks every blockable signal for its whole run (the same `blockSignals`), and
+  reads SIGTERM, SIGINT, SIGHUP and SIGQUIT from a signalfd in its poll loop: they start the
+  clean stop above instead of ending the process. The fault handlers stay as described.
+
+## Trace (`daemon --trace FILE`)
+
+The trace hook in `Transport.run` is called only after the gate passed (CBW, data-out) or with
+bytes the device returned (data-in, CSW). It observes; it cannot change or add a transfer. The
+file holds every CDB and packet in hex (trailing zero bytes of a packet are elided as
+`(+N zero)`), with a monotonic millisecond timestamp, plus the session's log lines as `# ...`.
+It contains no user data in phase 2 (link packets only; peer packets of other types are
+logged as dropped with their type and size).
 
 ## KM hotkeys: 6 by default, 27 only on opt-in
 
