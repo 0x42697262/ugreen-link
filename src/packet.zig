@@ -344,6 +344,9 @@ fn checkClipboardOutbound(data: []const u8, h: Header) OutboundError!void {
             if (!validReadLength(h.next_size)) return error.PacketNotAllowed;
             const total = std.mem.readInt(u64, data[0x10..0x18], .little);
             if (total == 0 or total > max_clip_bytes) return error.PacketNotAllowed;
+            // [0x04] is the first data packet: never longer than the data needs (@0x176df..0x17708,
+            // gate P3 W-4).
+            if (h.next_size > roundUp(@intCast(@min(total, max_len - data_offset) + data_offset))) return error.PacketNotAllowed;
             if (data[0x18] != clip_format_text) return error.PacketNotAllowed;
             for (data[0x19..]) |b| if (b != 0) return error.PacketNotAllowed;
         },
@@ -355,7 +358,7 @@ fn checkClipboardOutbound(data: []const u8, h: Header) OutboundError!void {
             if (last != (h.next_size == 0)) return error.PacketNotAllowed;
             if (!last and !validReadLength(h.next_size)) return error.PacketNotAllowed;
             const size = std.mem.readInt(u32, data[0x10..0x14], .little);
-            if (size == 0 or roundUp(size + data_offset) != data.len) return error.PacketNotAllowed;
+            if (size == 0 or size > max_len or roundUp(size + data_offset) != data.len) return error.PacketNotAllowed;
             for (data[0x14..data_offset]) |b| if (b != 0) return error.PacketNotAllowed;
             for (data[data_offset + size ..]) |b| if (b != 0) return error.PacketNotAllowed;
         },
@@ -550,14 +553,49 @@ fn validFiletime(ft: u64) bool {
     return ft >= filetime_epoch and (ft - filetime_epoch) % 10_000_000 == 0;
 }
 
+/// A job name both the Mac and the Windows receivers take as a plain relative path (gate P3 W-2;
+/// the app's receiver joins `..` as it comes, files-re 4.2): `\A\B\` (folder) or `\A\b` (file),
+/// non-empty components, none `.` or `..`, no `/`, no control unit (< 0x20, 0x7F..0x9F), no
+/// unpaired surrogate.
 fn checkJobName(data: []const u8, folder: bool) OutboundError!usize {
     const n = std.mem.readInt(u32, data[0x34..0x38], .little);
-    if (n < 2 or n > max_name_units) return error.PacketNotAllowed;
+    if (n < (if (folder) @as(u32, 3) else 2) or n > max_name_units) return error.PacketNotAllowed;
     const units = data[name_offset..][0 .. 2 * n];
-    for (0..n) |i| if (std.mem.readInt(u16, units[2 * i ..][0..2], .little) == 0) return error.PacketNotAllowed;
-    const first = std.mem.readInt(u16, units[0..2], .little);
-    const last = std.mem.readInt(u16, units[2 * n - 2 ..][0..2], .little);
-    if (first != '\\' or (last == '\\') != folder) return error.PacketNotAllowed;
+    const unit = struct {
+        fn at(u: []const u8, i: usize) u16 {
+            return std.mem.readInt(u16, u[2 * i ..][0..2], .little);
+        }
+    }.at;
+    if (unit(units, 0) != '\\' or (unit(units, n - 1) == '\\') != folder) return error.PacketNotAllowed;
+    // Components between the separators.
+    var start: usize = 1;
+    var i: usize = 1;
+    while (i <= n) : (i += 1) {
+        const end_here = i == n or unit(units, i) == '\\';
+        if (!end_here) {
+            const u = unit(units, i);
+            if (u < 0x20 or (u >= 0x7F and u <= 0x9F) or u == '/') return error.PacketNotAllowed;
+            if (u >= 0xD800 and u <= 0xDBFF) {
+                if (i + 1 >= n) return error.PacketNotAllowed;
+                const lo = unit(units, i + 1);
+                if (lo < 0xDC00 or lo > 0xDFFF) return error.PacketNotAllowed;
+                i += 1;
+            } else if (u >= 0xDC00 and u <= 0xDFFF) return error.PacketNotAllowed;
+            continue;
+        }
+        // A folder's trailing separator ends the last component; nothing follows it.
+        if (i == n and folder) break;
+        const len = i - start;
+        if (len == 0) return error.PacketNotAllowed;
+        if (len <= 2) {
+            var dots = true;
+            for (start..i) |k| {
+                if (unit(units, k) != '.') dots = false;
+            }
+            if (dots) return error.PacketNotAllowed;
+        }
+        start = i + 1;
+    }
     return name_offset + 2 * n;
 }
 
@@ -1078,4 +1116,108 @@ test "received job packets: parse bounded by the packet" {
     try testing.expectEqual(@as(u64, 99), j.total);
     try testing.expectEqual(@as(u32, 2), j.files);
     try testing.expectEqual(@as(u16, 1), j.skip);
+}
+
+test "gate P3 W-2: job names are plain relative paths for both receivers" {
+    const E = error.PacketNotAllowed;
+    const t = FileTimes{ .birth = filetime(1), .access = filetime(1), .change = filetime(1) };
+    const ok_dirs = [_][]const u8{ "\\A\\", "\\Top\\Sub\\", "\\.hidden\\", "\\a..b\\", "\\...\\" };
+    const bad_dirs = [_][]const u8{ "\\\\", "\\..\\", "\\.\\", "\\A\\..\\", "\\A\\\\", "\\A/B\\", "\\..\\..\\", "\\A\\.\\" };
+    const ok_files = [_][]const u8{ "\\a", "\\Top\\a.txt", "\\.bashrc", "\\x..y" };
+    const bad_files = [_][]const u8{ "\\..", "\\.", "\\A\\..", "\\A\\\\b", "\\a/b", "\\\\b", "\\A\\.\\b" };
+    var buf: [64]u16 = undefined;
+    for (ok_dirs) |s| {
+        for (s, 0..) |c, i| buf[i] = c;
+        try checkOutbound(&folderInfo(5, 2, buf[0..s.len], false));
+    }
+    for (bad_dirs) |s| {
+        for (s, 0..) |c, i| buf[i] = c;
+        checkOutbound(&folderInfo(5, 2, buf[0..s.len], false)) catch continue;
+        std.debug.print("accepted folder {s}\n", .{s});
+        return error.TestExpectedError;
+    }
+    for (ok_files) |s| {
+        for (s, 0..) |c, i| buf[i] = c;
+        try checkOutbound(&fileInfo(5, 3, 0, t, buf[0..s.len], min_len, false));
+    }
+    for (bad_files) |s| {
+        for (s, 0..) |c, i| buf[i] = c;
+        checkOutbound(&fileInfo(5, 3, 0, t, buf[0..s.len], min_len, false)) catch continue;
+        std.debug.print("accepted file {s}\n", .{s});
+        return error.TestExpectedError;
+    }
+    // Control units, DEL / C1, lone surrogates; a valid pair passes.
+    for ([_]u16{ 0x01, 0x1F, 0x7F, 0x85, 0xD800, 0xDC00 }) |u| {
+        const name = [_]u16{ '\\', 'a', u, 'b' };
+        try testing.expectError(E, checkOutbound(&fileInfo(5, 3, 0, t, &name, min_len, false)));
+    }
+    const pair = [_]u16{ '\\', 0xD83D, 0xDE00 };
+    try checkOutbound(&fileInfo(5, 3, 0, t, &pair, min_len, false));
+    const high_last = [_]u16{ '\\', 'a', 0xD83D };
+    try testing.expectError(E, checkOutbound(&fileInfo(5, 3, 0, t, &high_last, min_len, false)));
+    const high_then_sep = [_]u16{ '\\', 0xD83D, '\\' };
+    try testing.expectError(E, checkOutbound(&folderInfo(5, 2, &high_then_sep, false)));
+}
+
+test "gate P3 W-4, W-8 and the test gaps of section 4: clipboard and data shapes are pinned" {
+    const E = error.PacketNotAllowed;
+    // W-4: the clipboard header announces at most what the data needs.
+    const h = clipHeader(5, 10, 10);
+    try checkOutbound(&h);
+    var big = h;
+    std.mem.writeInt(u32, big[4..8], 0x1000, .little);
+    try testing.expectError(E, checkOutbound(&big));
+    // M03: StreamId 0; M12: total 0; M10/M66: a header longer than 0x800.
+    var s0 = h;
+    @memset(s0[8..12], 0);
+    try testing.expectError(E, checkOutbound(&s0));
+    var t0 = h;
+    @memset(t0[0x10..0x18], 0);
+    try testing.expectError(E, checkOutbound(&t0));
+    var long_hdr: [0x1000]u8 = [_]u8{0} ** 0x1000;
+    @memcpy(long_hdr[0..0x800], &h);
+    std.mem.writeInt(u32, long_hdr[0..4], 0x1000, .little);
+    try testing.expectError(E, checkOutbound(&long_hdr));
+    // Data packets.
+    var buf: [0x2000]u8 = undefined;
+    var chunk: [0x1000]u8 = undefined;
+    @memset(&chunk, 0x41);
+    const mid = clipData(&buf, 5, 2, &chunk, 0x10);
+    try checkOutbound(mid);
+    var m = [_]u8{0} ** 0x2000;
+    // M18: a non-last packet must announce a valid read length.
+    @memcpy(m[0..mid.len], mid);
+    std.mem.writeInt(u32, m[4..8], 0x801, .little);
+    try testing.expectError(E, checkOutbound(m[0..mid.len]));
+    // M19: DataSize 0.
+    @memcpy(m[0..mid.len], mid);
+    std.mem.writeInt(u32, m[0x10..0x14], 0, .little);
+    try testing.expectError(E, checkOutbound(m[0..mid.len]));
+    // M20: an under-filled long packet (DataSize fits a shorter one).
+    @memcpy(m[0..mid.len], mid);
+    std.mem.writeInt(u32, m[0x10..0x14], 0x10, .little);
+    @memset(m[0x18 + 0x10 .. mid.len], 0);
+    try testing.expectError(E, checkOutbound(m[0..mid.len]));
+    // M23: flags other than 0x02 / 0x03.
+    for ([_]u8{ 0x00, 0x01, 0x06 }) |fl| {
+        @memcpy(m[0..mid.len], mid);
+        m[0x0E] = fl;
+        try testing.expectError(E, checkOutbound(m[0..mid.len]));
+    }
+    // W-8: a DataSize near 2^32 is refused, not an overflow.
+    @memcpy(m[0..mid.len], mid);
+    std.mem.writeInt(u32, m[0x10..0x14], 0xFFFF_FFF0, .little);
+    try testing.expectError(E, checkOutbound(m[0..mid.len]));
+    // M26/M67: job packets with Length or size other than 0x800.
+    const sf = sendFiles(5, 1, 1);
+    var sf2 = sf;
+    std.mem.writeInt(u32, sf2[0..4], 0x1000, .little);
+    try testing.expectError(E, checkOutbound(&sf2));
+    var sf_long: [0x1000]u8 = [_]u8{0} ** 0x1000;
+    @memcpy(sf_long[0..0x800], &sf);
+    try testing.expectError(E, checkOutbound(&sf_long));
+    // M64: a link packet whose Length differs from its size.
+    var al = dpAlive(5);
+    std.mem.writeInt(u32, al[0..4], 0x1000, .little);
+    try testing.expectError(E, checkOutbound(&al));
 }
