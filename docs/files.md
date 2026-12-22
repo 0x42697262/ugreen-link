@@ -70,7 +70,11 @@ ugreen-link files policy rename                       # = config set FileMode (i
    acks. After one of them the job continues with a new grant, and a 0x84 StreamAnnounce comes
    before a long packet (`GlTransmitPacket` @0x18959).
 5. **Pause and resume.** If the other PC does not take a packet (the app's receiver pauses about
-   every 0.4 s), the same packet goes out again every second, with the same TxSeq, for up to 40 s.
+   every 0.4 s), the same packet goes out again with the same TxSeq: 3 times 1 s apart, then every
+   5 s, for up to 40 s in all.
+   - **Pending change (user decision P1):** once the file hardware test passes, this becomes the
+     app's behavior: no resends of our own, only a wait of up to 40 s for the peer's 0x85
+     (`GlTransmitPacketEnd` @0x18ca8..0x18dde). Not built yet.
    - 0x85 code 0 resends it at once.
    - Code 1 skips the file.
    - Code 2 cancels the job.

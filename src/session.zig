@@ -55,6 +55,7 @@ pub const Timing = struct {
     /// to 40 rounds for it). Our own resends without an 0x85 are not the app's (it retries at most
     /// 3 times, `TransmitDataWithResp` @0x16dc5, gate P3 W-6): 3 at `job_retry`, then one every
     /// 5 x `job_retry`.
+    /// Pending (user decision P1, docs/files.md): after the file hardware test, no own resends.
     job_retry: u64 = 1000,
     job_tries: u32 = 40,
     /// Packets one receive call reads at most before polling again (a stream goes on at its
