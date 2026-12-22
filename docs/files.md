@@ -119,3 +119,10 @@ ugreen-link files policy rename                       # = config set FileMode (i
 - **File manager integration.** There is none yet. The app's receiver detects a paste in Finder of
   a placeholder file (`~/genelink/sharelink.txt`, FSEvents on `/`). Here the paste is the
   `files paste` command or `AutoPasteDir`.
+
+## Known limits
+
+- A temporary `.name.ugreen-part-N` file left by a crash (power loss, `kill -9`) is not cleaned up;
+  delete it by hand.
+- Each file is synced before it is published; on a slow disk this holds the daemon's loop for a
+  moment at the end of a very large file.
