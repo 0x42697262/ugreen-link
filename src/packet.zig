@@ -291,6 +291,11 @@ pub fn checkOutbound(data: []const u8) OutboundError!void {
 
 /// Clipboard text in the app's format 7: UTF-16LE plus a 2-byte NUL (protocol.md 8.9).
 pub const clip_format_text: u8 = 7;
+/// Clipboard image in the app's format 2: a BMP file without its 14-byte file header (a DIB),
+/// `SendClipboardDataWithImage` @0x6a62 (protocol.md 8.9; docs/clip-img-re.md).
+pub const clip_format_dib: u8 = 2;
+/// The largest image we send or accept: 64 MiB of pixels plus the header (the app has no cap).
+pub const max_clip_image: u64 = 64 * 1024 * 1024 + 64;
 /// The longest clipboard text we send or accept: 4 MiB of UTF-16 (2 Mi code units), plus the NUL.
 pub const max_clip_bytes: u64 = 4 * 1024 * 1024 + 2;
 /// Payload bytes per data packet: [0x10] u32 DataSize, data from 0x18.
@@ -300,12 +305,17 @@ pub const data_offset: u32 = 0x18;
 /// first data packet's length (@0x17703; rounded by `GlTransmitPacket` @0x1893f), [0x10] u64
 /// total size (@0x1770b), [0x18] format (@0x1770f); TxSeq 1 (`GlTransmitPacket` @0x18acd).
 pub fn clipHeader(stream_id: u32, total: u64, first_chunk: u32) Packet {
+    return clipHeaderFormat(stream_id, total, first_chunk, clip_format_text);
+}
+
+/// The same for another format: 2 (an image as a DIB) is the only other one we send.
+pub fn clipHeaderFormat(stream_id: u32, total: u64, first_chunk: u32, format: u8) Packet {
     var p = header(.clipboard, stream_id);
     p[0x0E] = flag_sequenced;
     p[0x0F] = 1;
     std.mem.writeInt(u32, p[4..8], roundUp(first_chunk + data_offset), .little);
     std.mem.writeInt(u64, p[0x10..0x18], total, .little);
-    p[0x18] = clip_format_text;
+    p[0x18] = format;
     return p;
 }
 
@@ -343,11 +353,17 @@ fn checkClipboardOutbound(data: []const u8, h: Header) OutboundError!void {
             if (data.len != min_len or h.flags != flag_sequenced or h.tx_seq != 1) return error.PacketNotAllowed;
             if (!validReadLength(h.next_size)) return error.PacketNotAllowed;
             const total = std.mem.readInt(u64, data[0x10..0x18], .little);
-            if (total == 0 or total > max_clip_bytes) return error.PacketNotAllowed;
+            // Text (format 7) up to 4 MiB of UTF-16; an image (format 2, the DIB of
+            // `SendClipboardDataWithImage` @0x6a62) up to `max_clip_image`.
+            const cap: u64 = switch (data[0x18]) {
+                clip_format_text => max_clip_bytes,
+                clip_format_dib => max_clip_image,
+                else => return error.PacketNotAllowed,
+            };
+            if (total == 0 or total > cap) return error.PacketNotAllowed;
             // [0x04] is the first data packet: never longer than the data needs (@0x176df..0x17708,
             // gate P3 W-4).
             if (h.next_size > roundUp(@intCast(@min(total, max_len - data_offset) + data_offset))) return error.PacketNotAllowed;
-            if (data[0x18] != clip_format_text) return error.PacketNotAllowed;
             for (data[0x19..]) |b| if (b != 0) return error.PacketNotAllowed;
         },
         .data => {
@@ -921,7 +937,7 @@ test "clipboard 0x41 + 0x88: SendDpClipboard @0x17631 shapes; the allowlist take
     try checkOutbound(m);
     const E = error.PacketNotAllowed;
     // Header mutations.
-    for ([_][2]usize{ .{ 0x0E, 3 }, .{ 0x0F, 2 }, .{ 0x18, 2 }, .{ 0x19, 1 }, .{ 0x0D, 1 } }) |mu| {
+    for ([_][2]usize{ .{ 0x0E, 3 }, .{ 0x0F, 2 }, .{ 0x18, 5 }, .{ 0x19, 1 }, .{ 0x0D, 1 } }) |mu| {
         var q = h;
         q[mu[0]] = @intCast(mu[1]);
         try testing.expectError(E, checkOutbound(&q));
@@ -1220,4 +1236,18 @@ test "gate P3 W-4, W-8 and the test gaps of section 4: clipboard and data shapes
     var al = dpAlive(5);
     std.mem.writeInt(u32, al[0..4], 0x1000, .little);
     try testing.expectError(E, checkOutbound(&al));
+}
+
+test "clipboard image (format 2, SendClipboardDataWithImage @0x6a62): header shape and caps; format 5 and others refused" {
+    const E = error.PacketNotAllowed;
+    const h = clipHeaderFormat(5, 1000, 1000, clip_format_dib);
+    try testing.expectEqual(@as(u8, 2), h[0x18]);
+    try checkOutbound(&h);
+    const big = clipHeaderFormat(5, max_clip_image, @intCast(max_len - data_offset), clip_format_dib);
+    try checkOutbound(&big);
+    try testing.expectError(E, checkOutbound(&clipHeaderFormat(5, max_clip_image + 1, 1000, clip_format_dib)));
+    // Text keeps its own, smaller cap.
+    try testing.expectError(E, checkOutbound(&clipHeaderFormat(5, max_clip_bytes + 1, 1000, clip_format_text)));
+    // Formats the app never sends: 5 (receive only), 3, 4, 6, 8.
+    for ([_]u8{ 0, 3, 4, 5, 6, 8, 0xFF }) |f| try testing.expectError(E, checkOutbound(&clipHeaderFormat(5, 1000, 1000, f)));
 }
