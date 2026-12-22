@@ -1,4 +1,5 @@
-//! Clipboard sharing, text only (docs/clipboard.md; protocol.md 8.9).
+//! Clipboard sharing: text, and images as the app's format 2 (a DIB) (docs/clipboard.md;
+//! protocol.md 8.9; docs/clip-img-re.md).
 //!
 //! Pure: no I/O. The daemon feeds it the local clipboard (from `wayland_clip.zig`) and the peer's
 //! clipboard streams (from the session's `ClipSink`), and does what it returns.
@@ -15,6 +16,10 @@
 const std = @import("std");
 const packet = @import("packet.zig");
 
+/// Format 5: image file bytes (PNG, JPEG, ..). The app receives it (`SetClipboard` @0x73db) but
+/// never sends it; we accept it, and send format 2.
+pub const clip_format_image_file: u8 = 5;
+
 pub const Counters = struct {
     sent: u64 = 0,
     received: u64 = 0,
@@ -23,6 +28,16 @@ pub const Counters = struct {
     skipped_other_format: u64 = 0,
     skipped_too_big: u64 = 0,
     skipped_bad_text: u64 = 0,
+    images_sent: u64 = 0,
+    images_received: u64 = 0,
+};
+
+/// A completed stream from the peer.
+pub const Received = union(enum) {
+    /// UTF-8.
+    text: []const u8,
+    /// Format 2 (a DIB) or 5 (image file bytes), still to be converted by the caller.
+    image: struct { format: u8, bytes: []const u8 },
 };
 
 pub const Clipboard = struct {
@@ -33,6 +48,7 @@ pub const Clipboard = struct {
     in_stream: u32 = 0,
     in_active: bool = false,
     in_total: u64 = 0,
+    in_format: u8 = 0,
     in_buf: std.ArrayList(u8) = .empty,
     /// The text for the session to send (owned here until the send is over).
     out: []u8 = &.{},
@@ -118,22 +134,28 @@ pub const Clipboard = struct {
     pub fn peerBegin(self: *Clipboard, stream: u32, format: u8, total: u64) void {
         self.in_buf.clearRetainingCapacity();
         self.in_active = false;
-        if (format != packet.clip_format_text) {
-            self.counters.skipped_other_format += 1;
-            return;
-        }
-        if (total == 0 or total > packet.max_clip_bytes) {
+        const cap: u64 = switch (format) {
+            packet.clip_format_text => packet.max_clip_bytes,
+            // An image: the app's DIB, or (another build) image file bytes.
+            packet.clip_format_dib, clip_format_image_file => packet.max_clip_image,
+            else => {
+                self.counters.skipped_other_format += 1;
+                return;
+            },
+        };
+        if (total == 0 or total > cap) {
             self.counters.skipped_too_big += 1;
             return;
         }
         self.in_stream = stream;
         self.in_total = total;
+        self.in_format = format;
         self.in_active = true;
     }
 
     /// A data packet of the stream. When the stream is complete and `sharing` is on, returns the
-    /// text (UTF-8, valid until the next call) to put on the local clipboard.
-    pub fn peerData(self: *Clipboard, stream: u32, bytes: []const u8, last: bool, sharing: bool) ?[]const u8 {
+    /// text (UTF-8) or the image bytes, valid until the next call, for the local clipboard.
+    pub fn peerData(self: *Clipboard, stream: u32, bytes: []const u8, last: bool, sharing: bool) ?Received {
         if (!self.in_active or stream != self.in_stream) return null;
         if (self.in_buf.items.len + bytes.len > self.in_total) {
             self.counters.skipped_too_big += 1;
@@ -144,9 +166,16 @@ pub const Clipboard = struct {
             self.in_active = false;
             return null;
         };
+        // The app's receiver ends at exactly TotalSize (@0x1790e); the last flag must agree.
         if (!last) return null;
         self.in_active = false;
         if (!sharing) return null;
+        if (self.in_buf.items.len != self.in_total and self.in_format != packet.clip_format_text) return null;
+        if (self.in_format != packet.clip_format_text) {
+            self.last_hash = hash(self.in_buf.items);
+            self.counters.images_received += 1;
+            return .{ .image = .{ .format = self.in_format, .bytes = self.in_buf.items } };
+        }
         const text = utf16LeToUtf8(self.gpa, self.in_buf.items) catch {
             self.counters.skipped_bad_text += 1;
             return null;
@@ -155,7 +184,33 @@ pub const Clipboard = struct {
         self.applied = text;
         self.last_hash = hash(text);
         self.counters.received += 1;
-        return text;
+        return .{ .text = text };
+    }
+
+    /// The local clipboard has a new image, already converted to the app's DIB (`dib`, allocated
+    /// with `gpa`; owned here from now on). Returns the bytes to send, or null (sharing off, an
+    /// echo of what came from the peer, too large).
+    pub fn localImage(self: *Clipboard, dib: []u8, sharing: bool) ?[]const u8 {
+        if (!sharing or dib.len == 0) {
+            self.gpa.free(dib);
+            return null;
+        }
+        if (dib.len > packet.max_clip_image) {
+            self.counters.skipped_too_big += 1;
+            self.gpa.free(dib);
+            return null;
+        }
+        const h = hash(dib);
+        if (self.last_hash == h) {
+            self.counters.skipped_echo += 1;
+            self.gpa.free(dib);
+            return null;
+        }
+        self.gpa.free(self.out);
+        self.out = dib;
+        self.last_hash = h;
+        self.counters.images_sent += 1;
+        return dib;
     }
 };
 
@@ -227,7 +282,7 @@ test "clipboard: a received stream becomes local UTF-8 text, and is then not sen
     c.peerBegin(9, packet.clip_format_text, wire.len);
     try testing.expect(c.peerData(9, wire[0..4], false, true) == null);
     try testing.expect(c.peerData(8, wire[4..6], false, true) == null); // another stream: ignored
-    const t = c.peerData(9, wire[4..], true, true).?;
+    const t = c.peerData(9, wire[4..], true, true).?.text;
     try testing.expectEqualStrings("hé😀", t);
     try testing.expect(c.localText("hé😀", false, true) == null); // our clipboard reports it back
     try testing.expectEqual(@as(u64, 1), c.counters.received);
@@ -260,4 +315,46 @@ test "clipboard: UTF-16LE decoding: trailing NULs, odd byte, lone surrogates" {
     const t3 = try utf16LeToUtf8(a, "\x00\xd8a\x00\x00\xdc");
     defer a.free(t3);
     try testing.expectEqualStrings("\u{FFFD}a\u{FFFD}", t3);
+}
+
+test "clipboard images: a DIB stream (format 2) and image bytes (format 5) come back whole; caps; echo; sharing" {
+    var c = Clipboard.init(testing.allocator);
+    defer c.deinit();
+    // Format 2, two packets, exactly TotalSize.
+    c.peerBegin(7, packet.clip_format_dib, 6);
+    try testing.expect(c.peerData(7, "ab", false, true) == null);
+    const r = c.peerData(7, "cdef", true, true).?;
+    try testing.expectEqual(packet.clip_format_dib, r.image.format);
+    try testing.expectEqualStrings("abcdef", r.image.bytes);
+    try testing.expectEqual(@as(u64, 1), c.counters.images_received);
+    // Format 5 too; others not.
+    c.peerBegin(8, clip_format_image_file, 3);
+    try testing.expectEqual(clip_format_image_file, c.peerData(8, "png", true, true).?.image.format);
+    c.peerBegin(9, 3, 3);
+    try testing.expect(c.peerData(9, "abc", true, true) == null);
+    // An image may be larger than text, up to max_clip_image.
+    c.peerBegin(10, packet.clip_format_dib, packet.max_clip_bytes + 10);
+    try testing.expect(c.in_active);
+    c.peerBegin(11, packet.clip_format_dib, packet.max_clip_image + 1);
+    try testing.expect(!c.in_active);
+    c.peerBegin(12, packet.clip_format_text, packet.max_clip_bytes + 10);
+    try testing.expect(!c.in_active);
+    // A short image stream (last flag before TotalSize) is not applied; sharing off: nothing.
+    c.peerBegin(13, packet.clip_format_dib, 10);
+    try testing.expect(c.peerData(13, "abc", true, true) == null);
+    c.peerBegin(14, packet.clip_format_dib, 3);
+    try testing.expect(c.peerData(14, "abc", true, false) == null);
+    // Local images: sent once; an echo of what came in is not sent back.
+    const dib = try testing.allocator.dupe(u8, "DIBDATA");
+    try testing.expectEqualStrings("DIBDATA", c.localImage(dib, true).?);
+    try testing.expectEqual(@as(u64, 1), c.counters.images_sent);
+    c.sendDone();
+    const again = try testing.allocator.dupe(u8, "DIBDATA");
+    try testing.expect(c.localImage(again, true) == null);
+    c.peerBegin(15, packet.clip_format_dib, 3);
+    _ = c.peerData(15, "xyz", true, true).?;
+    const echo = try testing.allocator.dupe(u8, "xyz");
+    try testing.expect(c.localImage(echo, true) == null);
+    const off = try testing.allocator.dupe(u8, "other");
+    try testing.expect(c.localImage(off, false) == null);
 }

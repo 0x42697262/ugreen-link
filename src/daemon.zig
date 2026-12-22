@@ -21,6 +21,7 @@ const capture = @import("capture.zig");
 const capture_backend = @import("capture_backend.zig");
 const clipboard = @import("clipboard.zig");
 const files = @import("files.zig");
+const image = @import("image.zig");
 const wayland_clip = @import("wayland_clip.zig");
 
 pub const version = "0.2.0";
@@ -1597,7 +1598,11 @@ pub fn Daemon(comptime Provider: type) type {
 
         fn clipData(ctx: *anyopaque, stream: u32, bytes: []const u8, last: bool) void {
             const self = clipSelf(ctx);
-            const text = self.clip.peerData(stream, bytes, last, self.sess.clipboard) orelse return;
+            const got = self.clip.peerData(stream, bytes, last, self.sess.clipboard) orelse return;
+            const text = switch (got) {
+                .text => |t| t,
+                .image => |im| return self.applyImage(im.format, im.bytes),
+            };
             const w = if (self.wl) |*x| x else {
                 self.log("clipboard: received {d} bytes of text, but there is no clipboard connection", .{text.len});
                 return;
@@ -1607,6 +1612,65 @@ pub fn Daemon(comptime Provider: type) type {
                 return;
             };
             self.log("clipboard: received text ({d} bytes) from the other PC", .{text.len});
+        }
+
+        /// A received image: format 2 (the app's DIB) becomes a PNG; format 5 is used as it is when it
+        /// is a PNG (other image types are not converted). Set as image/png.
+        fn applyImage(self: *Self, format: u8, bytes: []const u8) void {
+            const w = if (self.wl) |*x| x else return;
+            var owned: ?[]u8 = null;
+            defer if (owned) |o| self.alloc.free(o);
+            const png: []const u8 = if (format == packet.clip_format_dib) blk: {
+                var img = image.decodeDib(self.alloc, bytes) catch |e| {
+                    self.log("clipboard: received an image this PC cannot read ({s})", .{@errorName(e)});
+                    return;
+                };
+                defer img.deinit(self.alloc);
+                owned = image.encodePng(self.alloc, img) catch |e| {
+                    self.log("clipboard: cannot convert the received image: {s}", .{@errorName(e)});
+                    return;
+                };
+                break :blk owned.?;
+            } else blk: {
+                const mime = image.sniffMime(bytes) orelse "unknown";
+                if (!std.mem.eql(u8, mime, "image/png")) {
+                    self.log("clipboard: received an image of type {s}; only PNG is taken as it is", .{mime});
+                    return;
+                }
+                break :blk bytes;
+            };
+            w.setImage(png) catch |e| {
+                self.log("clipboard: cannot set the received image: {s}", .{@errorName(e)});
+                return;
+            };
+            self.log("clipboard: received an image ({d} bytes) from the other PC", .{bytes.len});
+        }
+
+        /// A local image (image/png or image/bmp from another app): converted to the app's DIB and
+        /// sent like text, under the same rules, unless the peer takes no images (ConnectType 4).
+        fn localImageClip(self: *Self, bytes: []const u8, mime: []const u8) void {
+            if (!self.sess.clipboard or self.sess.status() != .connected or !self.clipOwner()) return;
+            if (self.sess.peer) |p| if (p.connect_type == 4) return;
+            if (self.sess.clip_req == .pending) {
+                self.log("clipboard: an image was copied while a send was running; not sent", .{});
+                return;
+            }
+            var img = (if (std.mem.eql(u8, mime, "image/png")) image.decodePng(self.alloc, bytes) else if (bytes.len > 14) image.decodeDib(self.alloc, bytes[14..]) else error.BadImage) catch |e| {
+                self.log("clipboard: cannot read the copied image ({s}); not sent", .{@errorName(e)});
+                return;
+            };
+            defer img.deinit(self.alloc);
+            const dib = image.encodeDib(self.alloc, img) catch |e| {
+                self.log("clipboard: cannot convert the copied image: {s}", .{@errorName(e)});
+                return;
+            };
+            const wire = self.clip.localImage(dib, true) orelse return;
+            self.sess.requestClipboardFormat(wire, packet.clip_format_dib) catch |e| {
+                self.log("clipboard: cannot send the image: {s}", .{@errorName(e)});
+                self.clip.sendDone();
+                return;
+            };
+            self.log("clipboard: sending an image ({d} x {d}) to the other PC", .{ img.w, img.h });
         }
 
         /// This PC owns the cursor (it is not forwarding input to the other PC).
@@ -1627,7 +1691,12 @@ pub fn Daemon(comptime Provider: type) type {
                 .ready => self.log("clipboard: connected to the compositor", .{}),
                 .selection => |s| {
                     self.clip_sel = s.id;
-                    if (!s.has_text) continue;
+                    // Text first, as the app (`GetClipboardData` @0x6f9d..0x702d); an image only when
+                    // there is no text.
+                    if (!s.has_text) {
+                        if (s.has_image and !s.secret_hint) w.readImage(s.id) catch |e| self.clipReadFailed(e);
+                        continue;
+                    }
                     // A password manager marks its items; read the mark first (decision C2).
                     const r = if (s.secret_hint) w.readHint(s.id) else w.readText(s.id);
                     r catch |e| self.clipReadFailed(e);
@@ -1640,6 +1709,9 @@ pub fn Daemon(comptime Provider: type) type {
                         _ = self.clip.localText("x", true, self.sess.clipboard);
                         self.log("clipboard: an item marked secret (or with an unreadable mark) was not shared", .{});
                     }
+                },
+                .image => |im| if (im.id == self.clip_sel) {
+                    if (im.data) |d| self.localImageClip(d, im.mime);
                 },
                 // Only the current selection's text (gate P3 C-3).
                 .text => |t| if (t.id == self.clip_sel) {
@@ -2996,9 +3068,13 @@ const ClipRig = struct {
         }
     }
 
-    /// Ask side `i`'s clipboard owner (our daemon) for its text, like a pasting app.
     fn paste(self: *ClipRig, i: usize, out: []u8) ![]const u8 {
-        const fd = try self.fc[i].requestSend("text/plain;charset=utf-8");
+        return self.pasteMime(i, "text/plain;charset=utf-8", out);
+    }
+
+    /// Ask side `i`'s clipboard owner (our daemon) for `mime`, like a pasting app.
+    fn pasteMime(self: *ClipRig, i: usize, mime: []const u8, out: []u8) ![]const u8 {
+        const fd = try self.fc[i].requestSend(mime);
         defer posix.close(fd);
         var n: usize = 0;
         var rounds: usize = 0;
@@ -3495,4 +3571,47 @@ test "files (gate P3 F-6): a job that stops coming is cancelled after 15 s" {
     try testing.expect(r.d[0].receiver == null);
     const a = try r.request(0, "{\"id\":2,\"cmd\":\"files\"}", 100, &buf);
     try testing.expect(has(a, "stopped sending"));
+}
+
+test "clipboard images: a PNG copied on one PC arrives as image/png on the other (sent as the app's DIB); text still wins; not to ConnectType 4" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    for (&r.d) |d| d.sess.timing.max_packet = bridge_sim.long_max;
+    var cr = ClipRig{ .r = r };
+    try cr.init();
+    defer cr.deinit();
+    try cr.run(3_000);
+    // A 40 x 30 picture with every pixel different.
+    var px: [40 * 30 * 4]u8 = undefined;
+    for (&px, 0..) |*b, i| b.* = @truncate(i * 7 + 1);
+    const src_img = image.Rgba{ .w = 40, .h = 30, .px = &px };
+    const png = try image.encodePng(testing.allocator, src_img);
+    defer testing.allocator.free(png);
+    try cr.fc[0].setSelection(&.{"image/png"}, &.{png});
+    try cr.run(800);
+    try testing.expectEqual(@as(u64, 1), r.d[0].clip.counters.images_sent);
+    try testing.expectEqual(@as(u64, 1), r.d[1].clip.counters.images_received);
+    // On the wire: format 2, a DIB of 40 + 40*30*4 bytes.
+    try testing.expectEqual(@as(u8, 2), r.d[1].clip.in_format);
+    try testing.expectEqual(@as(u64, 40 + 40 * 30 * 4), r.d[1].clip.in_total);
+    // The other PC offers it as image/png with the same pixels.
+    var out: [64 * 1024]u8 = undefined;
+    const got = try cr.pasteMime(1, "image/png", &out);
+    var back = try image.decodePng(testing.allocator, got);
+    defer back.deinit(testing.allocator);
+    try testing.expectEqual(@as(u32, 40), back.w);
+    try testing.expectEqualSlices(u8, &px, back.px);
+    // Text and an image together: the text goes (the app's priority).
+    try cr.fc[0].setSelection(&.{ "text/plain;charset=utf-8", "image/png" }, &.{ "caption", png });
+    try cr.run(500);
+    try testing.expectEqual(@as(u64, 1), r.d[0].clip.counters.images_sent);
+    try testing.expectEqual(@as(u64, 1), r.d[1].clip.counters.received);
+    // A peer that takes no images (ConnectType 4): nothing goes out.
+    r.d[0].sess.peer.?.connect_type = 4;
+    px[0] +%= 1;
+    const png2 = try image.encodePng(testing.allocator, src_img);
+    defer testing.allocator.free(png2);
+    try cr.fc[0].setSelection(&.{"image/png"}, &.{png2});
+    try cr.run(500);
+    try testing.expectEqual(@as(u64, 1), r.d[0].clip.counters.images_sent);
 }

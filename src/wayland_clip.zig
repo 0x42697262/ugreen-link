@@ -107,6 +107,10 @@ const server_id_start: u32 = 0xff00_0000;
 pub const text_mimes = [_][]const u8{ "text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "STRING", "TEXT" };
 /// Text mimes offered by `setText`, in this order (then the marker mime).
 pub const offer_mimes = [_][]const u8{ "text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "STRING", "TEXT" };
+/// Image mimes read from other apps, in order of preference (phase 3b images).
+pub const image_mimes = [_][]const u8{ "image/png", "image/bmp" };
+/// Longest image read or set (a 64 MiB RGBA picture as PNG or BMP, with room for headers).
+pub const max_image = 64 * 1024 * 1024 + 4096;
 /// KDE's password manager hint mime (value e.g. "secret").
 pub const hint_mime = "x-kde-passwordManagerHint";
 /// Prefix of the private mime that marks our own selections.
@@ -167,13 +171,15 @@ pub const Event = union(enum) {
     /// `id` identifies it for `readText`. `has_text`: a text mime is offered. `secret_hint`:
     /// the offer includes the mime `x-kde-passwordManagerHint` (the owner then decides; see
     /// readHint).
-    selection: struct { id: u32, has_text: bool, secret_hint: bool },
+    selection: struct { id: u32, has_text: bool, secret_hint: bool, has_image: bool = false },
     /// The clipboard was cleared.
     selection_cleared,
     /// Result of readText/readHint: the bytes (valid until the next dispatch) or null on
     /// failure/too big.
     text: struct { id: u32, data: ?[]const u8 },
     hint: struct { id: u32, data: ?[]const u8 },
+    /// Result of readImage: the bytes and their mime (`image_mimes`), or null.
+    image: struct { id: u32, data: ?[]const u8, mime: []const u8 },
     /// Our own selection (set with setText) was replaced by someone else.
     source_cancelled,
     /// The connection is gone (compositor exit, protocol error, missing globals). Last event.
@@ -485,6 +491,8 @@ const Object = struct {
     zombie: bool = false,
     /// Offers: bit i set = text_mimes[i] offered.
     text_mask: u8 = 0,
+    /// Offers: bit i set = image_mimes[i] offered.
+    image_mask: u8 = 0,
     hint: bool = false,
     marker: bool = false,
     /// Offers: creation order.
@@ -497,6 +505,7 @@ const Job = struct {
     // reading / done
     id: u32 = 0,
     hint: bool = false,
+    image: ?[]const u8 = null,
     limit: usize = 0,
     buf: std.ArrayList(u8) = .empty,
     /// The result event was returned by nextEvent; freed at the next dispatch.
@@ -509,7 +518,7 @@ const Job = struct {
     deadline: u64 = 0,
 };
 
-pub const Error = error{ Closed, NotReady, StaleSelection, NoText, NoHint, Busy, TooBig, TooManyObjects, OutOfMemory, PipeFailed };
+pub const Error = error{ Closed, NotReady, StaleSelection, NoText, NoHint, NoImage, Busy, TooBig, TooManyObjects, OutOfMemory, PipeFailed };
 
 const HandleError = error{ Protocol, Io, NoDataControl };
 
@@ -540,6 +549,9 @@ pub const Client = struct {
     /// Our live data source (0 = none) and its text.
     source: u32 = 0,
     source_text: ?*Shared = null,
+    /// Our source offers an image (`setImage`, image/png) instead of text.
+    source_image: bool = false,
+    pending_image: bool = false,
     /// set_selection sent, its echo not seen yet.
     echo_pending: bool = false,
     nonce: u64,
@@ -735,6 +747,18 @@ pub const Client = struct {
         return self.startRead(obj.id, id, hint_mime, true, max_hint);
     }
 
+    /// Asks for the current selection's image (image/png, else image/bmp; at most `max_image`
+    /// bytes). Answered by `.image`.
+    pub fn readImage(self: *Client, id: u32) Error!void {
+        const obj = try self.currentOffer(id);
+        if (obj.image_mask == 0) return error.NoImage;
+        const mime = image_mimes[@ctz(obj.image_mask)];
+        try self.startRead(obj.id, id, mime, false, max_image);
+        for (&self.jobs) |*j| if (j.state == .reading and j.id == id and j.image == null and j.limit == max_image) {
+            j.image = mime;
+        };
+    }
+
     fn currentOffer(self: *Client, id: u32) Error!*Object {
         if (self.dead) return error.Closed;
         if (id == 0 or id != self.sel_gen) return error.StaleSelection;
@@ -768,10 +792,23 @@ pub const Client = struct {
     /// Becomes the clipboard owner with this UTF-8 text (copied): create_data_source, offer
     /// the text mimes and the marker mime, set_selection; a previous source is destroyed.
     /// `send` requests are served from `dispatch`.
+    /// Becomes the clipboard owner with this PNG (copied), offered as image/png.
+    pub fn setImage(self: *Client, png: []const u8) Error!void {
+        if (png.len > max_image) return error.TooBig;
+        self.pending_image = true;
+        defer self.pending_image = false;
+        return self.setSource(png, max_image);
+    }
+
     pub fn setText(self: *Client, text: []const u8) Error!void {
+        if (text.len > max_text) return error.TooBig;
+        return self.setSource(text, max_text);
+    }
+
+    fn setSource(self: *Client, text: []const u8, limit: usize) Error!void {
         if (self.dead) return error.Closed;
         if (!self.ready) return error.NotReady;
-        if (text.len > max_text) return error.TooBig;
+        if (text.len > limit) return error.TooBig;
         const shared = try Shared.create(self.gpa, text);
         const id = self.newObject(.source) catch {
             shared.unref(self.gpa);
@@ -788,6 +825,7 @@ pub const Client = struct {
         if (self.source_text) |t| t.unref(self.gpa);
         self.source = id;
         self.source_text = shared;
+        self.source_image = self.pending_image;
         self.echo_pending = true;
         self.wire.flush() catch {
             self.fail(.io_error);
@@ -799,7 +837,8 @@ pub const Client = struct {
         var m = Msg.init(self.manager, op.manager.req_create_data_source);
         m.putU32(id);
         try self.send(&m, null);
-        for (offer_mimes) |mime| {
+        const mimes: []const []const u8 = if (self.pending_image) &.{"image/png"} else &offer_mimes;
+        for (mimes) |mime| {
             m = Msg.init(id, op.source.req_offer);
             m.putString(mime);
             try self.send(&m, null);
@@ -1006,6 +1045,9 @@ pub const Client = struct {
                     if (std.mem.eql(u8, mime, t)) obj.text_mask |= @as(u8, 1) << @intCast(b);
                 }
                 if (std.mem.eql(u8, mime, hint_mime)) obj.hint = true;
+                for (image_mimes, 0..) |t, b| {
+                    if (std.mem.eql(u8, mime, t)) obj.image_mask |= @as(u8, 1) << @intCast(b);
+                }
                 if (self.marker_len > 0 and std.mem.eql(u8, mime, self.marker_buf[0..self.marker_len])) obj.marker = true;
             },
         }
@@ -1142,7 +1184,7 @@ pub const Client = struct {
         if (self.gen_counter == 0) self.gen_counter = 1;
         self.sel_gen = self.gen_counter;
         self.dropStaleReads();
-        self.push(.{ .selection = .{ .id = self.sel_gen, .has_text = o.text_mask != 0, .secret_hint = o.hint } });
+        self.push(.{ .selection = .{ .id = self.sel_gen, .has_text = o.text_mask != 0, .secret_hint = o.hint, .has_image = o.image_mask != 0 } });
     }
 
     fn onSource(self: *Client, i: usize, opcode: u16, r: *Reader) (HandleError || error{Truncated})!void {
@@ -1155,7 +1197,7 @@ pub const Client = struct {
                     closeFd(fd);
                     return;
                 };
-                const is_text = for (offer_mimes) |t| {
+                const is_text = if (self.source_image) std.mem.eql(u8, mime, "image/png") else for (offer_mimes) |t| {
                     if (std.mem.eql(u8, mime, t)) break true;
                 } else false;
                 const j = self.freeSlot() orelse {
@@ -1213,6 +1255,7 @@ pub const Client = struct {
         j.fd = -1;
         const id = j.id;
         const hint = j.hint;
+        const j_image = j.image;
         var data: ?[]const u8 = null;
         if (ok and j.buf.items.len > 0) {
             j.state = .done;
@@ -1222,7 +1265,9 @@ pub const Client = struct {
             if (ok) data = "";
             self.freeJob(j);
         }
-        self.push(if (hint) .{ .hint = .{ .id = id, .data = data } } else .{ .text = .{ .id = id, .data = data } });
+        if (j_image) |mime| {
+            self.push(.{ .image = .{ .id = id, .data = data, .mime = mime } });
+        } else self.push(if (hint) .{ .hint = .{ .id = id, .data = data } } else .{ .text = .{ .id = id, .data = data } });
     }
 
     fn runWrite(self: *Client, j: *Job) void {
@@ -1872,7 +1917,7 @@ test "parse: data_offer + offer + selection -> .selection with has_text and secr
     try testing.expectEqual(Event{ .selection = .{ .id = 1, .has_text = true, .secret_hint = true } }, evs[0]);
     try p.feed(selectionBytes(offer_b, &.{"image/png"}));
     try testing.expectEqual(@as(usize, 1), p.events(&evs));
-    try testing.expectEqual(Event{ .selection = .{ .id = 2, .has_text = false, .secret_hint = false } }, evs[0]);
+    try testing.expectEqual(Event{ .selection = .{ .id = 2, .has_text = false, .secret_hint = false, .has_image = true } }, evs[0]);
     // The replaced offer was destroyed.
     try p.expectOutput(&(hdr(offer_a, 8, 1)));
     try testing.expectError(error.StaleSelection, p.c.readText(1));
@@ -2647,4 +2692,67 @@ test "transfers (gate P3 C-1): a source that never closes its pipe does not hold
     fl.c.fake_now = 1000 + text_deadline_ms + hint_deadline_ms;
     fl.c.expire();
     try testing.expect((try fl.waitFor(.hint)).hint.data == null);
+}
+
+test "images: an image offer is read as image/png first; setImage offers image/png and serves it" {
+    var fl: Flow = undefined;
+    try fl.init(.{});
+    defer fl.deinit();
+    _ = try fl.waitFor(.ready);
+    try fl.f.setSelection(&.{ "image/bmp", "image/png" }, &.{ "BMDATA", "PNGDATA" });
+    const sel = (try fl.waitFor(.selection)).selection;
+    try testing.expect(sel.has_image and !sel.has_text);
+    try testing.expectError(error.NoText, fl.c.readText(sel.id));
+    try fl.c.readImage(sel.id);
+    const im = (try fl.waitFor(.image)).image;
+    try testing.expectEqualStrings("PNGDATA", im.data.?);
+    try testing.expectEqualStrings("image/png", im.mime);
+    try testing.expectEqualStrings("image/png", fl.f.receivedMime());
+    // BMP only.
+    try fl.f.setSelection(&.{"image/bmp"}, &.{"BMDATA"});
+    const s2 = (try fl.waitFor(.selection)).selection;
+    try fl.c.readImage(s2.id);
+    const im2 = (try fl.waitFor(.image)).image;
+    try testing.expectEqualStrings("BMDATA", im2.data.?);
+    try testing.expectEqualStrings("image/bmp", im2.mime);
+    // Text only: no image.
+    try fl.f.setSelection(&.{"TEXT"}, &.{"x"});
+    const s3 = (try fl.waitFor(.selection)).selection;
+    try testing.expectError(error.NoImage, fl.c.readImage(s3.id));
+    // Our image: offered as image/png (+ the marker), served on request.
+    try fl.c.setImage("\x89PNGfake");
+    _ = try fl.settle();
+    const mimes = fl.f.clientMimes();
+    try testing.expectEqualStrings("image/png", mimes[0]);
+    try testing.expectEqual(@as(usize, 2), mimes.len);
+    const fd = try fl.f.requestSend("image/png");
+    defer posix.close(fd);
+    var buf: [32]u8 = undefined;
+    var n: usize = 0;
+    var tries: usize = 0;
+    while (tries < 100) : (tries += 1) {
+        _ = try fl.settle();
+        const k = posix.read(fd, buf[n..]) catch |e| switch (e) {
+            error.WouldBlock => continue,
+            else => return e,
+        };
+        if (k == 0) break;
+        n += k;
+    }
+    try testing.expectEqualStrings("\x89PNGfake", buf[0..n]);
+    // Text is not served from an image source: the pipe closes empty.
+    const fd2 = try fl.f.requestSend("text/plain");
+    defer posix.close(fd2);
+    var got: usize = 0;
+    var rounds: usize = 0;
+    while (rounds < 100) : (rounds += 1) {
+        _ = try fl.settle();
+        const k = posix.read(fd2, buf[0..]) catch |e| switch (e) {
+            error.WouldBlock => continue,
+            else => return e,
+        };
+        if (k == 0) break;
+        got += k;
+    }
+    try testing.expectEqual(@as(usize, 0), got);
 }
