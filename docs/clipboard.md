@@ -64,3 +64,21 @@ work).
   desktop clipboard.
 - **Echo protection** remembers only the last text: a clipboard tool that re-offers an older text
   can send it again once.
+
+## Images
+
+Copy a picture on one PC, paste it on the other.
+
+- **Sending:** when the local clipboard holds an image (`image/png`, else `image/bmp`) and **no
+  text** (the app's order: files, text, then image, `GetClipboardData` @0x6f9d..0x702d), it goes
+  out as the app's **format 2**: a BMP without its file header (a DIB): 40-byte header, 32 bits per
+  pixel, BI_RGB, rows bottom-up, the alpha in the 4th byte (`SendClipboardDataWithImage` @0x6a62;
+  docs/clip-img-re.md). The same rules as for text: sharing on, linked, this PC owns the cursor,
+  never an item marked secret. Not to a peer whose DpConnect says ConnectType 4 (the app sends no
+  images then).
+- **Receiving:** format 2 (from the Mac app or us) is decoded and offered as `image/png`; format 5
+  (image file bytes, which another build may send) is taken as it is when it is a PNG.
+- **Limits:** at most 16 Mi pixels (4096 x 4096, or a 5K screen), 64 MiB on the wire; larger
+  images are not sent. The decoders refuse anything malformed without crashing (fuzz-tested).
+- **Speed:** an image is sent one 512 KiB packet per loop step, so the mouse keeps moving during a
+  large one.

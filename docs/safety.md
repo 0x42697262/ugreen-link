@@ -383,3 +383,13 @@ there is never followed. The 4 GiB limit on FAT targets and the free-space check
   `files auto on` and into a new folder; atomic temp-file publishing; declared totals enforced.
 - **Ctrl+Alt+Delete (W-1, W-3):** typed only with `AllowPeerCtrlAltDel=1` (default 0), at most one
   sequence per 2 s, never while stopping; a stop mid-sequence releases what it holds first.
+
+### Clipboard images: format 2 (phase 3b images)
+
+The 0x41 header may now carry format 2 (a DIB) besides 7 (text): same shape (0x800, flags 0x02,
+TxSeq 1, [0x04] bounded by the first data packet, rest zero), TotalSize 1..`max_clip_image`
+(64 MiB + 64) instead of the text cap. Evidence: `SendDpClipboard` @0x1770b / @0x1770f with the
+format from `SendClipboardDataWithImage` @0x6c98..0x6caa (docs/clip-img-re.md 1.4). Format 5
+stays refused: the app receives it but never sends it (the format byte is written only at
+@0x176b9 and @0x1770f). The data packets are the existing 0x88 shape. Received images are decoded
+by `src/image.zig`, which bounds every size before allocating and is fuzz-tested.
