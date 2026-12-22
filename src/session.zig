@@ -50,9 +50,11 @@ pub const Timing = struct {
     /// File job: wait this long between two packets of an active job stream (0: back to back,
     /// as `SendfilesProcess` does; tests use 1 ms).
     job_gap: u64 = 0,
-    /// File job: after a failed packet, try it again this often (`GlTransmitPacketEnd`
-    /// @0x18ca8..0x18d61: 1 s per round), at most `job_tries` times, while waiting for the
-    /// peer's 0x85 (code 0 resend, 1 skip the file, 2 cancel).
+    /// File job: a failed packet waits for the peer's 0x85 (code 0 resend, 1 skip the file, 2
+    /// cancel) for `job_tries` x `job_retry` (40 s: `GlTransmitPacketEnd` @0x18ca8..0x18d61 waits up
+    /// to 40 rounds for it). Our own resends without an 0x85 are not the app's (it retries at most
+    /// 3 times, `TransmitDataWithResp` @0x16dc5, gate P3 W-6): 3 at `job_retry`, then one every
+    /// 5 x `job_retry`.
     job_retry: u64 = 1000,
     job_tries: u32 = 40,
     /// Packets one receive call reads at most before polling again (a stream goes on at its
@@ -76,6 +78,8 @@ pub const Settings = struct {
     /// Gap between the reports of a mouse stream (`MouseReportMs`); batches and Ctrl+Alt+Delete
     /// keep `hid_gap_ms`.
     stream_gap_ms: u64 = hid_gap_ms,
+    /// Type Ctrl+Alt+Delete when the peer sends 0x52 (`AllowPeerCtrlAltDel`; the app always does).
+    allow_peer_cad: bool = false,
 };
 
 /// `GlGetHbConnectionStatus` @0x16664.
@@ -204,6 +208,19 @@ pub const TxKind = enum {
     }
 };
 
+/// Wait before trying a refused job packet again: 3 times `job_retry`, then 5 x (gate P3 W-6).
+pub fn jobRetryDelay(t: Timing, tries: u32) u64 {
+    return t.job_retry * (if (tries < 3) @as(u64, 1) else 5);
+}
+
+test "jobRetryDelay: 3 quick tries, then slower (the app retries 3 times, then only waits)" {
+    const t = Timing{};
+    try std.testing.expectEqual(@as(u64, 1000), jobRetryDelay(t, 0));
+    try std.testing.expectEqual(@as(u64, 1000), jobRetryDelay(t, 2));
+    try std.testing.expectEqual(@as(u64, 5000), jobRetryDelay(t, 3));
+    try std.testing.expectEqual(@as(u64, 5000), jobRetryDelay(t, 39));
+}
+
 pub const Tx = struct {
     kind: TxKind,
     deadline: u64,
@@ -236,6 +253,9 @@ pub const hid_gap_ms: u64 = 10;
 /// reports put Ctrl and Alt also in the key slot (`02 01 E0`, `02 05 E2`; the bridge ignores
 /// E0..E7 in a slot) and its fifth report types Ctrl+Alt+A (`02 05 04`, @0x17c81, a slip): both
 /// left out.
+/// At most one Ctrl+Alt+Delete sequence per this many ms (a peer cannot hammer it).
+pub const cad_gap_ms: u64 = 2000;
+
 pub const cad_reports = [_]protocol.HidReport{
     protocol.keyReport(0x01, 0),
     protocol.keyReport(0x05, 0),
@@ -385,6 +405,8 @@ pub fn Session(comptime Bus: type) type {
         hid_req: RequestState = .idle,
         /// Next report of a Ctrl+Alt+Delete sequence (0x52), or null.
         cad_pos: ?usize = null,
+        /// When the last sequence started (one per `cad_gap_ms`).
+        cad_last: ?u64 = null,
         hid_err: ?anyerror = null,
         /// Keys / buttons held on the other PC by reports already sent (survives a device loss:
         /// the releases go out first after the reopen).
@@ -861,7 +883,7 @@ pub fn Session(comptime Bus: type) type {
                 if (now < j.retry_at) return;
                 j.pending = j.src.again(j.src.ctx, self.job_buf.?);
                 self.counters.job_resends += 1;
-                j.retry_at = now + self.timing.job_retry;
+                j.retry_at = now + jobRetryDelay(self.timing, j.tries);
             }
             if (now < self.job_next_at) return;
             if (j.pending == null and j.stream != 0) {
@@ -1007,8 +1029,13 @@ pub fn Session(comptime Bus: type) type {
         pub fn beginStop(self: *Self) void {
             if (self.stopping) return;
             self.stopping = true;
-            // A HID sequence in progress ends with its releases before the stop completes.
-            if (self.hid_req == .pending and !self.hid_aborting) self.abortHid(error.Canceled);
+            // A HID sequence in progress ends with its releases before the stop completes. A
+            // Ctrl+Alt+Delete sequence too: its rest is dropped, what it holds is released (gate P3
+            // W-1).
+            self.cad_pos = null;
+            if (self.hid_req == .pending and !self.hid_aborting) {
+                self.abortHid(error.Canceled);
+            } else if (self.hid_req != .pending and self.hid_held.any() and self.stream == null) self.abortHid(error.Canceled);
             self.endStream(error.Canceled);
             if (self.t == null or !self.connected) {
                 // Nothing to tell the peer; a pending DpConnect attempt is abandoned.
@@ -1598,7 +1625,15 @@ pub fn Session(comptime Bus: type) type {
                 .ctrl_alt_del => {
                     self.alive_time = now;
                     self.counters.cad_in += 1;
+                    // Off unless allowed (`AllowPeerCtrlAltDel`, gate P3 W-3), never while stopping,
+                    // and at most one sequence per `cad_gap_ms`.
+                    if (!self.settings.allow_peer_cad or self.stopping) {
+                        self.log("peer asked for Ctrl+Alt+Delete (0x52): ignored (AllowPeerCtrlAltDel=0)", .{});
+                        return false;
+                    }
+                    if (self.cad_last) |l| if (now -| l < cad_gap_ms) return false;
                     if (self.cad_pos == null) {
+                        self.cad_last = now;
                         self.cad_pos = 0;
                         self.log("peer asked for Ctrl+Alt+Delete (0x52): typing it to the peer through the bridge", .{});
                         self.push(.ctrl_alt_del);

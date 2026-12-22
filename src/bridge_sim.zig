@@ -1685,7 +1685,7 @@ test "0x85 acks and 0x53 (gate G1): nothing queued for a link survives its loss"
 }
 
 test "0x52 CtrlAltDel (ReceiveCtrlAltDel @0x17bde): Ctrl+Alt+Delete goes to the peer as HID reports, 10 ms apart; one at a time" {
-    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    const h = try Harness.create(testing.allocator, .{ .{}, .{ .allow_peer_cad = true } });
     defer h.destroy();
     try testing.expect(h.runFor(5_000, bothConnected));
     const before = h.side(1).n_hid;
@@ -1714,7 +1714,7 @@ test "0x52 CtrlAltDel (ReceiveCtrlAltDel @0x17bde): Ctrl+Alt+Delete goes to the 
 }
 
 test "0x52 CtrlAltDel: a failed report is followed by the all-up release" {
-    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    const h = try Harness.create(testing.allocator, .{ .{}, .{ .allow_peer_cad = true } });
     defer h.destroy();
     try testing.expect(h.runFor(5_000, bothConnected));
     const before = h.side(1).n_hid;
@@ -2023,8 +2023,10 @@ test "file job: packets the peer does not take are sent again with the same TxSe
     while (rec.n < 4) h.runUntil(h.bridge.now + 1);
     // The receiver stops reading for a while: its buffer fills, the sender's packets fail.
     h.hosts[0].running = false;
-    h.runUntil(h.bridge.now + 200);
+    h.runUntil(h.bridge.now + 500);
     try testing.expect(h.sess(1).job_out.?.paused_since != null);
+    // Without an 0x85 the packet is tried again 3 times quickly, then only every 5 rounds (gate P3 W-6).
+    try testing.expect(h.sess(1).counters.job_resends <= 10);
     h.hosts[0].running = true;
     h.runUntil(h.bridge.now + 2_000);
     try testing.expectEqual(session.RequestState.sent, h.sess(1).job_req);
@@ -2119,4 +2121,46 @@ test "hid stream: MouseReportMs sets the pace of the stream (5 ms here), never f
     for (t[1..], t[0 .. t.len - 1]) |b, a| try testing.expect(b - a >= 5);
     // Eight reports in well under 8 x 10 ms.
     try testing.expect(t[t.len - 1] - t[0] <= 7 * 5 + 7);
+}
+
+test "0x52 CtrlAltDel (gate P3 W-1, W-3): off by default; at most one per 2 s; a stop mid-sequence releases Ctrl+Alt first" {
+    {
+        const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+        defer h.destroy();
+        try testing.expect(h.runFor(5_000, bothConnected));
+        const before = h.side(1).n_hid;
+        h.side(1).deliver(packet.header(.ctrl_alt_del, 77));
+        h.runUntil(h.bridge.now + 300);
+        try testing.expectEqual(before, h.side(1).n_hid); // AllowPeerCtrlAltDel=0
+        try testing.expectEqual(@as(u64, 1), h.sess(1).counters.cad_in);
+    }
+    const h = try Harness.create(testing.allocator, .{ .{}, .{ .allow_peer_cad = true } });
+    defer h.destroy();
+    try testing.expect(h.runFor(5_000, bothConnected));
+    var before = h.side(1).n_hid;
+    h.side(1).deliver(packet.header(.ctrl_alt_del, 77));
+    h.runUntil(h.bridge.now + 300);
+    try testing.expectEqual(before + session.cad_reports.len, h.side(1).n_hid);
+    // Again within 2 s: ignored; after 2 s: typed.
+    before = h.side(1).n_hid;
+    h.side(1).deliver(packet.header(.ctrl_alt_del, 78));
+    h.runUntil(h.bridge.now + 300);
+    try testing.expectEqual(before, h.side(1).n_hid);
+    h.runUntil(h.bridge.now + 2_000);
+    h.side(1).deliver(packet.header(.ctrl_alt_del, 79));
+    // Stop after Ctrl, Ctrl+Alt, Ctrl+Alt+Del went out.
+    var i: usize = 0;
+    while (h.side(1).n_hid < before + 3 and i < 500) : (i += 1) h.runUntil(h.bridge.now + 1);
+    try testing.expectEqual(before + 3, h.side(1).n_hid);
+    h.sess(1).beginStop();
+    i = 0;
+    while (!h.sess(1).stop_done and i < 2000) : (i += 1) h.runUntil(h.bridge.now + 1);
+    try testing.expect(h.sess(1).stop_done);
+    const last = h.side(1).hid_reports[h.side(1).n_hid - 1];
+    try testing.expectEqualSlices(u8, &protocol.keyReport(0, 0), &last);
+    // Nothing of the sequence follows the release.
+    const n_after = h.side(1).n_hid;
+    h.runUntil(h.bridge.now + 200);
+    try testing.expectEqual(n_after, h.side(1).n_hid);
+    try testing.expect(!h.sess(1).hid_held.any());
 }

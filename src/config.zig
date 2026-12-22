@@ -25,6 +25,9 @@ pub const Config = struct {
     /// Default off: any process of this user could otherwise type on the other PC through a
     /// running daemon. Direct `debug hid` (no daemon) does not need it.
     allow_socket_hid: bool = false,
+    /// Type Ctrl+Alt+Delete to the other PC when it sends 0x52 (the app's Windows build does).
+    /// Default off (gate P3 W-3): a Linux peer never needs it.
+    allow_peer_cad: bool = false,
     /// ClipboardBackend: auto | wayland | x11 | none (x11 is not built; treated as none).
     clipboard_backend: enum { auto, wayland, x11, none } = .auto,
     /// Mouse crossing (docs/mouse-crossing.md). Default off (D3): `ugreen-link mouse enable`.
@@ -87,6 +90,7 @@ pub const Key = enum {
     KmKey,
     AllowExtendedKmKeys,
     AllowSocketHid,
+    AllowPeerCtrlAltDel,
     ClipboardBackend,
     AutoPasteDir,
     MouseCrossing,
@@ -125,6 +129,7 @@ pub const Key = enum {
             .KmKey => "1",
             .AllowExtendedKmKeys => "0",
             .AllowSocketHid => "0",
+            .AllowPeerCtrlAltDel => "0",
             .ClipboardBackend => "auto",
             .AutoPasteDir => "",
             .MouseCrossing => "0",
@@ -209,7 +214,7 @@ pub fn normalize(key: Key, v: []const u8) ?Value {
             out.len = s.len;
             out.static_name = @tagName(k);
         },
-        .AllowExtendedKmKeys, .AllowSocketHid, .MouseCrossing, .MouseCrossingUnlinked, .AppReturnHotkey => {
+        .AllowExtendedKmKeys, .AllowSocketHid, .AllowPeerCtrlAltDel, .MouseCrossing, .MouseCrossingUnlinked, .AppReturnHotkey => {
             const b = parseBool(t) orelse return null;
             out.set(if (b) "1" else "0", if (b) "on" else "off");
         },
@@ -261,7 +266,10 @@ pub fn normalize(key: Key, v: []const u8) ?Value {
             out.name_is_file = true;
         },
         .AutoPasteDir => {
-            if (t.len > out.buf.len or std.mem.indexOfAny(u8, t, "\r\n") != null) return null;
+            // Absolute and whole, or refused with a warning (gate P3 F-9): a cut value could name
+            // another folder.
+            if (t.len >= out.buf.len or std.mem.indexOfAny(u8, t, "\r\n") != null) return null;
+            if (t.len > 0 and t[0] != '/') return null;
             out.set(t, "");
             out.name_is_file = true;
         },
@@ -366,6 +374,7 @@ pub fn parse(text: []const u8) Parsed {
             .KmKey => out.config.km_key = if (std.mem.eql(u8, f, "8")) null else protocol.KmKey.parse(f),
             .AllowExtendedKmKeys => out.config.allow_extended_km_keys = f[0] == '1',
             .AllowSocketHid => out.config.allow_socket_hid = f[0] == '1',
+            .AllowPeerCtrlAltDel => out.config.allow_peer_cad = f[0] == '1',
             .ClipboardBackend => out.config.clipboard_backend = std.meta.stringToEnum(@TypeOf(out.config.clipboard_backend), f) orelse .auto,
             .MouseCrossing => out.config.mouse_crossing = f[0] == '1',
             .MouseCrossingUnlinked => out.config.mouse_crossing_unlinked = f[0] == '1',
@@ -695,6 +704,7 @@ test "Value: the display name survives the copy for every key (no slice into a d
         .{ .KmKey, "none", "none" },
         .{ .AllowExtendedKmKeys, "1", "on" },
         .{ .AllowSocketHid, "0", "off" },
+        .{ .AllowPeerCtrlAltDel, "1", "on" },
         .{ .ClipboardBackend, "wayland", "wayland" },
         .{ .AutoPasteDir, "/tmp/in", "/tmp/in" },
         .{ .MouseCrossing, "on", "on" },
@@ -759,4 +769,24 @@ test "MouseReportMs: 4..20, default 10" {
     try testing.expect(normalize(.MouseReportMs, "3") == null);
     try testing.expect(normalize(.MouseReportMs, "21") == null);
     try testing.expectEqualStrings("4", normalize(.MouseReportMs, "4").?.file());
+}
+
+test "AllowPeerCtrlAltDel: off by default" {
+    try testing.expectEqualStrings("0", Key.AllowPeerCtrlAltDel.default());
+    try testing.expect(!parse("").config.allow_peer_cad);
+    try testing.expect(parse("[ugreen-link]\nAllowPeerCtrlAltDel=1\n").config.allow_peer_cad);
+}
+
+test "AutoPasteDir must be absolute and fit (gate P3 F-9); MouseReportMs out of range is the default" {
+    const rel = parse("[ugreen-link]\nAutoPasteDir=Incoming\n");
+    try testing.expect(rel.config.autoPasteDir() == null);
+    try testing.expect(rel.warning != null);
+    var long: [300]u8 = undefined;
+    @memset(&long, 'a');
+    long[0] = '/';
+    var text: [400]u8 = undefined;
+    const t = try std.fmt.bufPrint(&text, "[ugreen-link]\nAutoPasteDir={s}\n", .{long});
+    try testing.expect(parse(t).config.autoPasteDir() == null);
+    try testing.expectEqual(@as(u32, 10), parse("[ugreen-link]\nMouseReportMs=1\n").config.mouse_report_ms);
+    try testing.expectEqual(@as(u32, 10), parse("[ugreen-link]\nMouseReportMs=50\n").config.mouse_report_ms);
 }
