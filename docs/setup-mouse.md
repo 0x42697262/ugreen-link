@@ -25,6 +25,14 @@ toward the other PC and your mouse, keyboard and touchpad drive that PC. Design 
      hl.device({ name = "590a01-usb-storage-mouse", accel_profile = "flat", sensitivity = 0 })
      ```
    - Then keep `PointerScale=1.0`; change it only to fine-tune.
+   - Needed on **both** PCs (each one receives the other's forwarded motion). Without it on
+     NixOS, crossing from CachyOS makes the NixOS cursor too fast (M4 hardware test): every
+     10 ms report carries the motion of 10 ms, and KDE's adaptive profile reads that as a fast
+     hand movement and speeds it up again. After the change, unplug-free: KWin applies it at
+     once; check with `qdbus org.kde.KWin /org/kde/KWin/InputDevice/event<N> pointerAccelerationProfileFlat`
+     or simply in System Settings.
+   - The remote cursor updates 100 times a second (`MouseReportMs=10`, the app's pace), which
+     looks less smooth than a local 1000 Hz mouse. `MouseReportMs=5` doubles it.
 4. **An escape key that does not depend on ugreen-link.**
    - KDE: **Meta+Shift+Esc** is built in.
    - Hyprland has none by default. Add it, then check that `hyprctl binds | grep -B8
@@ -88,6 +96,7 @@ In this order:
 | `PointerScale` | 1.0 | multiplier on forwarded motion |
 | `ScrollStep` | 15 | touchpad scroll pixels per wheel click |
 | `IdleReleaseS` | 0 | return after this many idle seconds (0 = never) |
+| `MouseReportMs` | 10 | one report to the other PC per this many ms while crossed (4..20); 10 is the app's pace (its poll interval); 5 gives a smoother remote cursor |
 | `PeerScreen` | off | unlinked: the other PC's screen, e.g. `1920x1080` (edge return) |
 | `PeerPointerGain` | 1.0 | unlinked: the other PC's pixels per forwarded pixel (1.0 with a flat profile) |
 

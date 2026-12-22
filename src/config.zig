@@ -43,6 +43,9 @@ pub const Config = struct {
     scroll_step: u32 = 15,
     /// Return after this many seconds without input while forwarding (0 = never).
     idle_release_s: u32 = 0,
+    /// Crossing: one mouse/keyboard report per this many ms (the app's pace is the poll interval,
+    /// about 10 ms; 4..20 allowed). Lower = smoother remote cursor, more USB commands.
+    mouse_report_ms: u32 = 10,
     /// Unlinked edge return: the other PC's screen size (0 x 0 = off).
     peer_w: u32 = 0,
     peer_h: u32 = 0,
@@ -94,6 +97,7 @@ pub const Key = enum {
     PointerScale,
     ScrollStep,
     IdleReleaseS,
+    MouseReportMs,
     PeerScreen,
     PeerPointerGain,
     LogLevel,
@@ -131,6 +135,7 @@ pub const Key = enum {
             .PointerScale => "1.0",
             .ScrollStep => "15",
             .IdleReleaseS => "0",
+            .MouseReportMs => "10",
             .PeerScreen => "",
             .PeerPointerGain => "1.0",
             .LogLevel => "info",
@@ -226,9 +231,10 @@ pub fn normalize(key: Key, v: []const u8) ?Value {
             out.set(t, "");
             out.name_is_file = true;
         },
-        .EdgeResistance, .ScrollStep, .IdleReleaseS => {
+        .EdgeResistance, .ScrollStep, .IdleReleaseS, .MouseReportMs => {
             const lim: struct { u32, u32 } = switch (key) {
                 .EdgeResistance => .{ 0, 2000 },
+                .MouseReportMs => .{ 4, 20 },
                 .ScrollStep => .{ 1, 1000 },
                 else => .{ 0, 86400 },
             };
@@ -368,6 +374,7 @@ pub fn parse(text: []const u8) Parsed {
             .EdgeResistance => out.config.edge_resistance = std.fmt.parseInt(u32, f, 10) catch 40,
             .ScrollStep => out.config.scroll_step = std.fmt.parseInt(u32, f, 10) catch 15,
             .IdleReleaseS => out.config.idle_release_s = std.fmt.parseInt(u32, f, 10) catch 0,
+            .MouseReportMs => out.config.mouse_report_ms = std.fmt.parseInt(u32, f, 10) catch 10,
             .PointerScale => out.config.pointer_scale_pct = parseScalePct(f) orelse 100,
             .PeerPointerGain => out.config.peer_gain_pct = parseScalePct(f) orelse 100,
             .PeerScreen => {
@@ -699,6 +706,7 @@ test "Value: the display name survives the copy for every key (no slice into a d
         .{ .PointerScale, "0.5", "0.50" },
         .{ .ScrollStep, "30", "30" },
         .{ .IdleReleaseS, "600", "600" },
+        .{ .MouseReportMs, "5", "5" },
         .{ .PeerScreen, "2560 x 1440", "2560x1440" },
         .{ .PeerScreen, "off", "off" },
         .{ .PeerPointerGain, "0.8", "0.80" },
@@ -743,4 +751,12 @@ test "AutoPasteDir and FileMode are stored" {
     try testing.expect(parse("").config.autoPasteDir() == null);
     try testing.expectEqual(@as(u8, 2), parse("FileMode=2\n").config.filePolicy());
     try testing.expectEqual(@as(u8, 1), parse("").config.filePolicy());
+}
+
+test "MouseReportMs: 4..20, default 10" {
+    try testing.expectEqual(@as(u32, 10), parse("").config.mouse_report_ms);
+    try testing.expectEqual(@as(u32, 5), parse("[ugreen-link]\nMouseReportMs=5\n").config.mouse_report_ms);
+    try testing.expect(normalize(.MouseReportMs, "3") == null);
+    try testing.expect(normalize(.MouseReportMs, "21") == null);
+    try testing.expectEqualStrings("4", normalize(.MouseReportMs, "4").?.file());
 }

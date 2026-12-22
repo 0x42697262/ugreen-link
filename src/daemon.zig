@@ -346,6 +346,7 @@ pub fn Daemon(comptime Provider: type) type {
                 .km_key = cfg.km_key,
                 .extended_km_keys = cfg.allow_extended_km_keys,
                 .hid_all_up_on_open = cfg.mouse_crossing,
+                .stream_gap_ms = @max(4, @min(20, cfg.mouse_report_ms)),
             };
         }
 
@@ -2746,6 +2747,11 @@ test "mouse: a config reload switches crossing off and on, and applies the setti
     // All keys and buttons up after each open only with crossing on.
     try testing.expect(Daemon(SimProvider).settingsFrom(d.cfg).hid_all_up_on_open);
     try testing.expect(!Daemon(SimProvider).settingsFrom(.{}).hid_all_up_on_open);
+    // MouseReportMs paces the stream (default 10 ms).
+    var mr = d.cfg;
+    mr.mouse_report_ms = 5;
+    try testing.expectEqual(@as(u64, 5), Daemon(SimProvider).settingsFrom(mr).stream_gap_ms);
+    try testing.expectEqual(@as(u64, 10), Daemon(SimProvider).settingsFrom(.{}).stream_gap_ms);
     try testing.expectEqual(capture.Edge.left, edgeFor(1));
     try testing.expectEqual(capture.Edge.bottom, edgeFor(2));
     try testing.expectEqual(capture.Edge.top, edgeFor(3));
@@ -3206,4 +3212,85 @@ test "files: the receiver refuses to follow a symlink in the target folder: the 
     try testing.expectEqual(@as(usize, 1), r.bridge.sides[0].aborts);
     try testing.expectError(error.FileNotFound, outside.dir.access("x.txt", .{}));
     try testing.expect(bothLinked(r));
+}
+
+// ---- M4 hardware: the switch button while crossed -------------------------------------------
+
+const PairRig = struct {
+    r: *TestRig,
+    fb: [2]capture.FakeBackend = .{ .{ .hypr = true }, .{ .hypr = true } },
+    m: [2]*capture.Capture = undefined,
+
+    fn init(self: *PairRig) !void {
+        // A consistent pair (like the user's): A says "the other PC is on my right" (Left = 0
+        // exits right), B says the mirror (Right = 1, exits left), whoever is the Master.
+        self.r.d[1].cfg.boundary_mode = 1;
+        self.r.d[1].sess.settings.arrangement = 1;
+        self.r.d[1].sess.arrangement = 1;
+        self.m[0] = withMouse(self.r, 0, &self.fb[0], .{ .cross_grace_ms = 0 });
+        self.m[1] = withMouse(self.r, 1, &self.fb[1], .{ .cross_grace_ms = 0, .edge = .left });
+        self.r.runUntil(3_000);
+        for (&self.fb) |*f| {
+            f.push(.{ .ready = .{ .restored = false } });
+            f.push(.{ .zones = &mouse_screen });
+        }
+        try self.run(50);
+        for (self.m) |m| try testing.expectEqual(capture.State.armed, m.state);
+    }
+
+    /// Run, answering barrier requests like the compositor does.
+    fn run(self: *PairRig, ms: u64) !void {
+        const end = self.r.bridge.now + ms;
+        while (self.r.bridge.now < end) {
+            for (self.m, &self.fb) |m, *f| if (m.barriers_pending and f.ev_len == 0) f.push(.{ .barriers_set = .{ .failed = 0 } });
+            self.r.runUntil(self.r.bridge.now + 1);
+        }
+    }
+
+    /// The user pushes at side `i`'s exit edge for `ms` (one motion per millisecond).
+    fn push(self: *PairRig, i: usize, ms: u64) !void {
+        const end = self.r.bridge.now + ms;
+        const out: f64 = if (i == 0) 2 else -2;
+        while (self.r.bridge.now < end) {
+            self.fb[i].hyprMove(out, .{ .x = if (i == 0) 1921 else -1, .y = 500 });
+            try self.run(1);
+        }
+    }
+};
+
+test "mouse (M4 hardware): the switch button while crossed, both directions: no activation storm, the new owner crosses normally" {
+    for ([_]usize{ 0, 1 }) |first| {
+        const r = try TestRig.create();
+        defer r.destroy();
+        var p = PairRig{ .r = r };
+        try p.init();
+        const other = 1 - first;
+        // `first` crosses into `other` and forwards.
+        try p.push(first, 200);
+        try testing.expectEqual(capture.State.forwarding, p.m[first].state);
+        try testing.expectEqual(@as(usize, 1), p.fb[first].hypr_activations);
+        // The switch button (KM to the other port): the bridge re-enumerates, roles swap.
+        try r.d[first].sess.requestSwitch();
+        try p.run(4_000);
+        try testing.expect(bothLinked(r));
+        try testing.expect(p.m[first].state != .forwarding);
+        try testing.expectEqual(capture.Reason.device_lost, p.m[first].last_return);
+        try testing.expect(r.d[first].sess.stream == null);
+        try testing.expectEqual(capture.State.armed, p.m[first].state);
+        try testing.expectEqual(capture.State.armed, p.m[other].state);
+        // The user keeps moving on both PCs for a second: each crossing takes one activation.
+        const a0 = p.fb[other].hypr_activations;
+        try p.push(other, 1_000);
+        try testing.expectEqual(capture.State.forwarding, p.m[other].state);
+        try testing.expectEqual(a0 + 1, p.fb[other].hypr_activations);
+        try testing.expectEqual(capture.State.armed, p.m[first].state);
+        try testing.expect(r.d[first].sess.stream == null);
+        // And back: `first` crosses again, `other` gives its cursor back.
+        const a1 = p.fb[first].hypr_activations;
+        try p.push(first, 300);
+        try testing.expectEqual(capture.State.forwarding, p.m[first].state);
+        try testing.expectEqual(a1 + 1, p.fb[first].hypr_activations);
+        try testing.expectEqual(capture.Reason.peer_took, p.m[other].last_return);
+        for (p.m) |m| try testing.expect(m.reason != .activation_loop);
+    }
 }

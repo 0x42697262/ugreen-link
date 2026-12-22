@@ -785,3 +785,24 @@ was buffered; rare); X7 (keys held while crossing back stay down in the peer's a
 it); G-F5 (we ack in a few more cases than the app); G-F7 (the gate does not know the link state;
 the session enforces "linked only"); E-F5/E-F6 (tracking after a link change or a zone change
 mid-forwarding).
+
+### 15.7 M4 hardware test findings (reports/mouse-m4-hwfix.md)
+
+- **Hyprland activation storm after the switch button.** Hyprland ends the current capture on any
+  Release, whatever its id (`CInputCaptureResource::onRelease`), and the portal frontend drops the
+  Deactivated that follows our own Release, and passes an Activated only when the previous capture
+  ended (`on_activated_cb`, state ENABLED). Two of our habits fed a loop at every motion at the edge
+  (about 1 per ms, 2490 activations in 12 s):
+  - a new Activated while we were pending / forwarding was released by its own id: that ended it,
+    Hyprland activated again at the next motion. Now the new activation continues ours (the old one
+    has ended, or the frontend would not have passed it);
+  - stray input (EIS events can arrive before the portal's Activated) was answered with a Release at
+    once, which ended the capture that had just begun. Now only after 100 ms of continuous stray
+    input (the KDE N1 case is a lasting state).
+  - Guard: more than 20 activations within a second close the session (`off (activation_loop)`),
+    reopened after 5 s.
+- **Remote cursor "faster and lower Hz"** (CachyOS into NixOS): double acceleration on NixOS (no
+  flat profile there yet), made worse by 10 ms batching (each report carries 10 ms of motion, which
+  an adaptive profile reads as a fast movement), and a 100 Hz report rate (the app's pace).
+  Flat profile on both PCs (setup-mouse.md step 3); `MouseReportMs` (default 10, 4..20) for a
+  higher rate.

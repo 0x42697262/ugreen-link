@@ -79,6 +79,9 @@ pub const Reason = enum {
     edge_return,
     /// Our 0x50 could not be sent.
     cross_failed,
+    /// The compositor activated the capture over and over (a release / activate loop): the
+    /// session was closed and is opened again after a pause.
+    activation_loop,
 
     pub fn name(self: Reason) []const u8 {
         return @tagName(self);
@@ -176,6 +179,12 @@ pub const Config = struct {
     /// Input arriving continuously for this long while we do not capture: the compositor still
     /// captures (a Release that did not work). Close the session, which always releases.
     stuck_ms: u64 = 300,
+    /// Stray input this long (continuous) before we send a Release for it. Not at once: input
+    /// can arrive on the EIS socket before the portal's Activated (Hyprland, M4 hardware test),
+    /// and on Hyprland a Release ends the current capture whatever its id.
+    stray_release_ms: u64 = 100,
+    /// More activations than this within one second: a loop; close the session.
+    max_activations_per_s: u32 = 20,
 };
 
 /// The session side: where the reports go.
@@ -265,6 +274,9 @@ pub const Capture = struct {
     /// Stray input (arriving while not pending or forwarding): start of the current run, and the
     /// last one. Gaps over `stray_gap_ms` start a new run.
     stray_since: ?u64 = null,
+    /// Activation loop guard: activations in the current one-second window.
+    loop_window_start: ?u64 = null,
+    loop_count: u32 = 0,
     /// Unlinked edge return: the peer cursor's distance from its entry edge (null = not tracked)
     /// and how far it was pushed back past that edge.
     virt: ?f64 = null,
@@ -535,8 +547,35 @@ pub const Capture = struct {
     fn onActivated(self: *Capture, now: u64, id: u32, cursor: ?Point) void {
         self.counters.activations += 1;
         if (cursor) |c| self.log("activated {d} at ({d:.1}, {d:.1})", .{ id, c.x, c.y }) else self.log("activated {d} (no position)", .{id});
-        // A rejected activation is released by its own id and does not replace the current one
-        // (else the real Deactivated would no longer match).
+        // A loop (activate, release, activate, .. at every motion at the edge): stop it.
+        if (self.loop_window_start == null or now -| self.loop_window_start.? >= 1000) {
+            self.loop_window_start = now;
+            self.loop_count = 0;
+        }
+        self.loop_count += 1;
+        if (self.loop_count > self.cfg.max_activations_per_s) {
+            self.log("{d} activations within a second: stopping the capture session (retry in 5 s)", .{self.loop_count});
+            self.loop_window_start = null;
+            self.endForwarding(.compositor, true);
+            self.backend.release(id, self.releasePoint(2));
+            self.backend.stop();
+            self.goOff(.activation_loop);
+            if (self.wanted) self.retry_at = now + 5000;
+            return;
+        }
+        // The portal passes an Activated only when the previous capture ended (frontend 1.22
+        // `on_activated_cb`: only in state ENABLED). While we are pending, crossing or forwarding
+        // that means our capture ended without a Deactivated reaching us (the frontend drops it
+        // after any Release of ours, and Hyprland ends the capture on a Release of any id): the
+        // new activation continues ours. Releasing it would end it again, and Hyprland would
+        // activate again at the next motion at the edge: the M4 hardware activation storm.
+        if (self.allowed() and (self.state == .pending or self.state == .crossing or self.state == .forwarding)) {
+            self.activation_id = id;
+            self.stray_since = null;
+            if (self.state == .pending) self.last_motion = now;
+            return;
+        }
+        // A rejected activation is released by its own id and does not replace the current one.
         if (self.state != .armed or !self.allowed()) {
             self.backend.release(id, self.releasePoint(0));
             self.noteReleased(now);
@@ -651,14 +690,17 @@ pub const Capture = struct {
     /// before an Activated signal, are normal; a continuous stream for `stuck_ms` is not.
     fn strayInput(self: *Capture, now: u64) void {
         if (self.state == .off or self.state == .starting) return;
+        if (self.stray_since == null or now -| self.last_stray > stray_gap_ms) self.stray_since = now;
+        self.last_stray = now;
         // The compositor captures although we think it does not (KDE: an Activated the portal
-        // frontend dropped after our Disable, gate N1): give the cursor back, at most every 50 ms.
-        if (self.stray_release_at == null or now -| self.stray_release_at.? >= 50) {
+        // frontend dropped after our Disable, gate N1): give the cursor back, at most every 50 ms,
+        // once the stray input lasts `stray_release_ms` (its Activated may just be on its way).
+        if (now -| self.stray_since.? >= self.cfg.stray_release_ms and
+            (self.stray_release_at == null or now -| self.stray_release_at.? >= 50))
+        {
             self.stray_release_at = now;
             self.backend.release(self.activation_id, self.releasePoint(2));
         }
-        if (self.stray_since == null or now -| self.last_stray > stray_gap_ms) self.stray_since = now;
-        self.last_stray = now;
         if (now -| self.stray_since.? < self.cfg.stuck_ms) return;
         self.log("input still arrives {d} ms after the capture was released: closing the session", .{now -| self.stray_since.?});
         self.stray_since = null;
@@ -1121,6 +1163,11 @@ pub const FakeBackend = struct {
     calls: [64]Call = undefined,
     n: usize = 0,
     fail_start: bool = false,
+    /// Model Hyprland's capture (see `hyprMove`).
+    hypr: bool = false,
+    hypr_active: ?u32 = null,
+    hypr_next: u32 = 0,
+    hypr_activations: usize = 0,
     /// What `detail` returns (the reason for the log).
     detail_text: []const u8 = "",
     /// Events handed out by `nextEvent` (daemon tests push them).
@@ -1170,7 +1217,11 @@ pub const FakeBackend = struct {
         cast(p).rec(.disable);
     }
     fn releaseFn(p: *anyopaque, id: u32, cursor: ?Point) void {
-        cast(p).rec(.{ .release = .{ .id = id, .cursor = cursor } });
+        const self = cast(p);
+        self.rec(.{ .release = .{ .id = id, .cursor = cursor } });
+        // Hyprland: a Release ends the current capture whatever its id (`onRelease`), and the
+        // portal frontend drops the Deactivated that follows our own Release.
+        if (self.hypr) self.hypr_active = null;
     }
     fn pollFds(_: *anyopaque, _: []std.posix.pollfd) usize {
         return 0;
@@ -1185,6 +1236,19 @@ pub const FakeBackend = struct {
         return e;
     }
     /// Queue an event for `nextEvent`; a `zones` slice is copied.
+    /// Hyprland 0.57 + xdph 1.5 + frontend 1.22 (M4 hardware test): the user moves the pointer
+    /// at the barrier. Not captured: the compositor activates (activation ids step by 5) and its
+    /// first EIS motion can arrive before the portal's Activated. Captured: motion only.
+    pub fn hyprMove(self: *FakeBackend, dx: f64, at: Point) void {
+        if (self.hypr_active == null) {
+            self.hypr_next += 5;
+            self.hypr_active = self.hypr_next;
+            self.hypr_activations += 1;
+            self.push(.{ .motion = .{ .dx = dx, .dy = 0 } });
+            self.push(.{ .activated = .{ .activation_id = self.hypr_next, .cursor = at, .barrier_id = 1 } });
+        } else self.push(.{ .motion = .{ .dx = dx, .dy = 0 } });
+    }
+
     pub fn push(self: *FakeBackend, ev: backend_mod.Event) void {
         var e = ev;
         if (e == .zones) {
@@ -1737,16 +1801,21 @@ test "capture: a session closed while forwarding detaches the stream (releases) 
     try testing.expectEqual(State.off, r.cap.state);
 }
 
-test "capture: an activation that is not accepted is released and does not replace the current id" {
+test "capture: a new activation while forwarding continues it (the portal passes one only after the old capture ended); one while idle is released" {
     var r = Rig{};
     try r.arm(.{});
     try r.crossRight(1, 4);
-    // A second Activated while forwarding (spoofed or a quirk): released by its own id.
+    const rel0 = r.fb.count(.release);
+    // The frontend passes Activated only after the previous capture ended (its Deactivated may
+    // have been dropped): forwarding goes on under the new id, nothing is released.
     r.cap.onEvent(2, .{ .activated = .{ .activation_id = 9, .cursor = null, .barrier_id = 1 } });
-    try testing.expectEqual(@as(u32, 9), r.fb.last().release.id);
+    try testing.expectEqual(rel0, r.fb.count(.release));
     try testing.expectEqual(State.forwarding, r.cap.state);
-    // The real Deactivated still matches.
+    try testing.expectEqual(@as(u32, 9), r.cap.activation_id);
+    // A Deactivated for the old one changes nothing; the current one's ends forwarding.
     r.cap.onEvent(3, .{ .deactivated = .{ .activation_id = 4 } });
+    try testing.expectEqual(State.forwarding, r.cap.state);
+    r.cap.onEvent(3, .{ .deactivated = .{ .activation_id = 9 } });
     try testing.expectEqual(State.armed, r.cap.state);
     // Activated while idle (the link policy forbids crossing): released.
     r.cap.setLink(4, true, false);
@@ -2086,17 +2155,30 @@ test "capture: an activation inside the cooldown or the quiet time keeps the cap
 
 // ---- gate M4 findings ------------------------------------------------------------------------
 
-test "capture (gate N1): input arriving while we think nothing is captured is released at once (rate limited)" {
+test "capture (gate N1, M4 hardware): input that keeps arriving while we think nothing is captured is released after 100 ms (rate limited)" {
     var r = Rig{};
     try r.arm(.{});
     const before = r.fb.count(.release);
+    // The first events: their Activated may be on its way (Hyprland). No Release yet.
     r.cap.onEvent(100, .{ .motion = .{ .dx = 1, .dy = 0 } });
+    r.cap.onEvent(150, .{ .motion = .{ .dx = 1, .dy = 0 } });
+    try testing.expectEqual(before, r.fb.count(.release));
+    r.cap.onEvent(200, .{ .motion = .{ .dx = 1, .dy = 0 } });
     try testing.expectEqual(before + 1, r.fb.count(.release));
     try testing.expectEqual(@as(f64, 1917), r.fb.last().release.cursor.?.x); // 2 px inside
-    r.cap.onEvent(120, .{ .motion = .{ .dx = 1, .dy = 0 } });
+    r.cap.onEvent(220, .{ .motion = .{ .dx = 1, .dy = 0 } });
     try testing.expectEqual(before + 1, r.fb.count(.release)); // within 50 ms: no second one
-    r.cap.onEvent(151, .{ .motion = .{ .dx = 1, .dy = 0 } });
+    r.cap.onEvent(251, .{ .motion = .{ .dx = 1, .dy = 0 } });
     try testing.expectEqual(before + 2, r.fb.count(.release));
+    // The Activated arrives late: accepted, the early events did not end it.
+    var q = Rig{};
+    try q.arm(.{});
+    const b2 = q.fb.count(.release);
+    q.cap.onEvent(100, .{ .motion = .{ .dx = 3, .dy = 0 } });
+    q.cap.onEvent(101, .{ .motion = .{ .dx = 3, .dy = 0 } });
+    q.cap.onEvent(102, .{ .activated = .{ .activation_id = 35, .cursor = null, .barrier_id = 1 } });
+    try testing.expectEqual(State.pending, q.cap.state);
+    try testing.expectEqual(b2, q.fb.count(.release));
 }
 
 test "capture (gate X1): an edge change while forwarding moves the barriers once forwarding ends" {
@@ -2237,4 +2319,97 @@ test "capture: 'off (unavailable)' is logged with the backend's exact reason" {
     try testing.expectEqual(State.off, r.cap.state);
     try testing.expect(std.mem.indexOf(u8, LogSink.text(), "mouse: why: " ++ why) != null);
     try testing.expect(std.mem.indexOf(u8, LogSink.text(), "offers no usable InputCapture") != null);
+}
+
+// ---- M4 hardware: Hyprland activation storm -----------------------------------------------
+
+/// Hand the fake backend's queued events to the capture, as the daemon's pump does.
+fn pumpFake(r: *Rig, now: u64) void {
+    while (r.fb.backend().nextEvent()) |e| r.cap.onEvent(now, e);
+    // The session takes the reports.
+    if (r.fs.src) |s| while (s.next()) |_| {};
+    _ = r.cap.tick(now);
+}
+
+test "capture (M4 hardware, Hyprland): early EIS input and later activations do not start a release/activate storm" {
+    var r = Rig{};
+    try r.arm(.{});
+    r.fb.hypr = true;
+    // The user pushes at the right edge for two seconds, one motion per millisecond.
+    var t: u64 = 1000;
+    while (t < 3000) : (t += 1) {
+        r.fb.hyprMove(2, .{ .x = 1921, .y = 500 });
+        pumpFake(&r, t);
+    }
+    // One activation, one crossing; the capture was never released.
+    try testing.expectEqual(@as(usize, 1), r.fb.hypr_activations);
+    try testing.expectEqual(State.forwarding, r.cap.state);
+    try testing.expectEqual(@as(usize, 0), r.fb.count(.release));
+}
+
+test "capture (M4 hardware, Hyprland): the capture ends without a Deactivated while pending or forwarding: the next activation continues it" {
+    var r = Rig{};
+    try r.arm(.{});
+    r.fb.hypr = true;
+    r.fb.hyprMove(2, .{ .x = 1921, .y = 500 });
+    pumpFake(&r, 1000);
+    try testing.expectEqual(State.pending, r.cap.state);
+    // The capture ends behind our back (another client's Release, a quirk): no Deactivated.
+    r.fb.hypr_active = null;
+    var t: u64 = 1001;
+    while (t < 1100) : (t += 1) {
+        r.fb.hyprMove(2, .{ .x = 1921, .y = 500 });
+        pumpFake(&r, t);
+    }
+    try testing.expectEqual(@as(usize, 2), r.fb.hypr_activations);
+    try testing.expectEqual(State.forwarding, r.cap.state);
+    try testing.expectEqual(@as(u32, 10), r.cap.activation_id);
+    // Again while forwarding.
+    r.fb.hypr_active = null;
+    while (t < 1200) : (t += 1) {
+        r.fb.hyprMove(2, .{ .x = 1921, .y = 500 });
+        pumpFake(&r, t);
+    }
+    try testing.expectEqual(@as(usize, 3), r.fb.hypr_activations);
+    try testing.expectEqual(State.forwarding, r.cap.state);
+    try testing.expectEqual(@as(usize, 0), r.fb.count(.release));
+    try testing.expectEqual(@as(usize, 1), r.fs.attaches);
+}
+
+test "capture (M4 hardware): an activation loop is stopped: session closed, reopened after 5 s" {
+    var r = Rig{};
+    try r.arm(.{});
+    r.fb.hypr = true;
+    // Not allowed to cross (link down): every activation is released, Hyprland activates again.
+    r.cap.setLink(999, true, false);
+    var t: u64 = 1000;
+    while (t < 1100) : (t += 1) {
+        r.fb.hyprMove(2, .{ .x = 1921, .y = 500 });
+        pumpFake(&r, t);
+        if (r.cap.state == .off) break;
+    }
+    try testing.expectEqual(State.off, r.cap.state);
+    try testing.expectEqual(Reason.activation_loop, r.cap.reason);
+    try testing.expect(r.fb.hypr_activations <= 21);
+    try testing.expectEqual(@as(usize, 1), r.fb.count(.stop));
+    try testing.expect(r.cap.wanted);
+    _ = r.cap.tick(t + 5001);
+    try testing.expectEqual(State.starting, r.cap.state);
+}
+
+test "capture (M4 hardware): many activations spread over time are not a loop" {
+    var r = Rig{};
+    try r.arm(.{});
+    var t: u64 = 1000;
+    var id: u32 = 5;
+    for (0..30) |_| {
+        r.cap.onEvent(t, .{ .activated = .{ .activation_id = id, .cursor = .{ .x = 1921, .y = 500 }, .barrier_id = 1 } });
+        try testing.expectEqual(State.pending, r.cap.state);
+        // No push: the pending capture is given back after a second.
+        _ = r.cap.tick(t + 1001);
+        try testing.expectEqual(State.armed, r.cap.state);
+        t += 1500;
+        id += 5;
+    }
+    try testing.expect(r.cap.reason != .activation_loop);
 }

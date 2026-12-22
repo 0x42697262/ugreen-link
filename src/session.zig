@@ -73,6 +73,9 @@ pub const Settings = struct {
     /// Mouse crossing is enabled: after every device open, send all keys and buttons up to the
     /// other PC first (covers a daemon that died while a key was held there).
     hid_all_up_on_open: bool = false,
+    /// Gap between the reports of a mouse stream (`MouseReportMs`); batches and Ctrl+Alt+Delete
+    /// keep `hid_gap_ms`.
+    stream_gap_ms: u64 = hid_gap_ms,
 };
 
 /// `GlGetHbConnectionStatus` @0x16664.
@@ -692,14 +695,14 @@ pub fn Session(comptime Bus: type) type {
                     self.hid_held.key = self.hid_held.key or maybe.key;
                     self.hid_held.button = self.hid_held.button or maybe.button;
                 }
-                self.hid_next_at = now + hid_gap_ms;
+                self.hid_next_at = now + self.settings.stream_gap_ms;
                 // Device gone: `hid_held` survives; the releases go out after the reopen.
                 self.endStream(e);
                 return;
             };
             self.hid_held.noteSent(r);
             self.counters.hid_stream += 1;
-            self.hid_next_at = now + hid_gap_ms;
+            self.hid_next_at = now + self.settings.stream_gap_ms;
         }
 
         /// Crossing is enabled: all keys and buttons up after a device open (unless a release

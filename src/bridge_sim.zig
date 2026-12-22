@@ -2101,3 +2101,22 @@ test "file job: TxSeq wraps 255 -> 1 (never 0); a 0x85 for another stream does n
     try testing.expectEqual(@as(u64, 304), h.sess(0).counters.job_packets_in + 1); // + the 0x44
     try testing.expectEqual(@as(usize, 300 * 16), rec.bytes);
 }
+
+test "hid stream: MouseReportMs sets the pace of the stream (5 ms here), never faster" {
+    const h = try Harness.create(testing.allocator, .{ .{ .stream_gap_ms = 5 }, .{} });
+    defer h.destroy();
+    h.hosts[1].running = false; // ForceConnected
+    h.runUntil(1_000);
+    var ts = TestStream{};
+    try h.sess(0).attachStream(ts.src());
+    ts.out.motion(127 * 8, 0);
+    const start = h.bridge.now;
+    h.runUntil(start + 100);
+    const s = h.side(0);
+    try testing.expectEqual(@as(usize, 8), s.n_hid);
+    var tb: [64]u64 = undefined;
+    const t = typeTwoTimes(s, &tb);
+    for (t[1..], t[0 .. t.len - 1]) |b, a| try testing.expect(b - a >= 5);
+    // Eight reports in well under 8 x 10 ms.
+    try testing.expect(t[t.len - 1] - t[0] <= 7 * 5 + 7);
+}
