@@ -24,8 +24,12 @@ ugreen-link files policy rename                       # = config set FileMode (i
 
 - **What gets offered:** `send` replaces the previous offer, which lasts until the daemon stops.
   The other PC can paste it any number of times.
-- **Automatic paste:** with `[ugreen-link] AutoPasteDir=/home/you/Incoming`, each new offer from the
-  other PC is pasted there at once.
+- **Automatic paste:** set `[ugreen-link] AutoPasteDir=/home/you/Incoming` (an absolute folder),
+  then run `ugreen-link files auto on` once the link is up. Until the link drops, each offer from
+  the other PC is pasted into a **new** folder `Incoming/YYYYMMDD-HHMMSS` (UTC), at most one per 2 s.
+  Nothing in `Incoming` or anywhere else is overwritten or merged: automatic pastes always use
+  `rename` inside their own new folder. Without `files auto on` an offer is only logged. (The app
+  has no automatic paste; this is ours, made safe after gate P3 F-1: any peer can make an offer.)
 - **Existing files** follow `FileMode`, as in the app:
   - `ignore` skips them.
   - `overwrite` replaces them. This is the app's default.
@@ -34,6 +38,8 @@ ugreen-link files policy rename                       # = config set FileMode (i
 - **What is sent:**
   - Regular files and folders, including hidden files (only `.DS_Store` is skipped, as in the app).
   - Symlinks, devices and FIFOs are skipped, as are unreadable entries.
+  - The paths you name on the command line are resolved (a symlink you name is followed); inside
+    them, symlinks are never followed, also not if one is swapped in after the offer.
   - Modification and access times are kept, to the second.
 - **Progress:** `paste` prints `N / M files copied, X MB of Y MB size copied, P%, R MB/sec` lines.
   With `--json` it prints status objects instead. `watch --events transfer` shows `offered`,
@@ -75,9 +81,19 @@ ugreen-link files policy rename                       # = config set FileMode (i
 
 ## Safety
 
+- **Files appear only when complete.** Each file is written to a hidden temporary file in its
+  folder (`.name.ugreen-part-N`), synced, then renamed to its name: atomically over the old one
+  with `overwrite`, never over anything otherwise. A cancel, a lost link or an error removes only
+  the temporary file, so the file you had stays as it was (gate P3 F-3). An overwritten file gets
+  mode 0644 and its hard links to other names are not written through.
+- **The job must keep its word.** More files, or more bytes, than its 0x44 announced cancel it, as
+  does running out of space (checked again before each file, with 1 MiB to spare). A job that sends
+  nothing for 15 s is cancelled. An early 0x07 with files missing is reported as a failure.
 - **Received names.** The app's receiver joins the received names as they come (files-re 4.2). Ours
   never writes outside the folder you paste into:
   - `..`, `.`, `/`, NUL or control characters in a name cancel the job.
+  - So do DEL, C1 controls and the bidi controls U+202A..U+202E, U+2066..U+2069 (names that would
+    look different in a file manager); the sender skips such names too.
   - Every folder below the target is opened with O_NOFOLLOW, so a symlink planted there is never
     followed.
   - Files are created with O_NOFOLLOW, and new ones with O_EXCL.

@@ -47,3 +47,20 @@ work).
 - The daemon logs only sizes, never clipboard contents. A `--trace` file does contain the text
   (as UTF-16 in the 0x88 packets); it is created 0600.
 - Gate widening: docs/safety.md "Phase 3b widening: the clipboard text stream".
+
+## Limits worth knowing (gate P3)
+
+- **Which password items are recognized:** only items marked with KDE's
+  `x-kde-passwordManagerHint` (KeePassXC, KDE apps). `pass -c` through `wl-copy`, KWallet and many
+  browser password managers do not set it: their passwords are shared like any text while sharing
+  is on. The mark fails closed: an empty, unreadable or differently cased `secret` value is not
+  shared either.
+- **The Master's setting wins** (as in the app): while linked, the other PC's 0x53 or DpConnect can
+  turn sharing on here even with `ClipboardMode=0`. The local hard off is
+  `[ugreen-link] ClipboardBackend=none` (no connection to the desktop clipboard at all).
+- **Hung sources:** reading an item gets 10 s (its mark 2 s); a new copy drops the reads of the old
+  one. `ugreen-link clipboard` counts read failures (`read_errors`).
+- **Command socket:** `clipboard send` / `recv` carry at most 6 KiB; larger texts go through the
+  desktop clipboard.
+- **Echo protection** remembers only the last text: a clipboard tool that re-offers an older text
+  can send it again once.

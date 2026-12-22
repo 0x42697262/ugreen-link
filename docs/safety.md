@@ -15,8 +15,9 @@ capture in `tests/fixtures/`):
   IssueHidCmd (type 2) with the one evidenced report `00 01 00 00 00 00 00 00`.
 - Phase 2: packet transmit (type 0) and receive (type 1), restricted as described in
   "Phase 2 widenings" below.
-- Types 5 and 9 (abort, file transfer) are disabled until a phase needs them; the allowlist
-  rejects them (`CommandNotEnabled`), and `Command` has no variant for them.
+- Type 9 (file transfer command) is disabled; the allowlist rejects it (`CommandNotEnabled`), and
+  `Command` has no variant for it. Type 5 (abort) is enabled in phase 3c, exactly as the app sends
+  it (below).
 - HID piggyback: CDB byte 3 and bytes 8..15 must be zero, except for the one evidenced
   piggyback on GetState (below).
 
@@ -34,7 +35,8 @@ slice (`gate.checkCbw`), the same single choke point as in phase 1. Nothing else
 Still refused in phase 2: every other packet type, transmit lengths other than 0x800, any other HID
 report (type 2 or piggyback), types 5 and 9. Later phases add, each below with its evidence: 0x50
 MouseCross (3b), 0x53 ChgOrien and the 0x85 code-4 ack (3a), the clipboard text stream 0x41 + 0x88
-(3b). File packets, other 0x85 codes and types 5 and 9 stay refused.
+(3b), and in phase 3c the file job, 0x42, the 0x41 format-1 announcement, the 0x85 code-2 cancel and
+type 5 (below). 0x85 codes 0, 1, 3, drag-and-drop 0x42 and type 9 stay refused.
 
 The gate (`src/gate.zig`) runs on the exact 31 CBW bytes handed to the bulk-out endpoint:
 signature, flags vs. direction, LUN 0, CB length 6 or 16 with zero padding,
@@ -219,7 +221,9 @@ Still refused:
 - a second key slot;
 - any piggyback other than the DpConnect report.
 
-Only an explicit user command sends these. `ugreen-link debug hid mouse|key` sends type-2
+Only an explicit user command sends these, or crossing (`MouseCrossing=1`), or the peer's 0x52
+with `AllowPeerCtrlAltDel=1` (off by default; at most one sequence per 2 s, typed to the peer only,
+phase 3d). `ugreen-link debug hid mouse|key` sends type-2
 commands, 10 ms apart. That is never faster than the app: `HidCmdProc` drains its queue with
 `RunHidCmd` @0x17e20 and usleep(1000) @0x17dfe, and `IssueHidCmd` waits up to 10 ms for a
 piggyback (@0x8eb0), so the app sends about 1..11 ms apart (its usleep(10000) @0x17df4 runs only
@@ -326,7 +330,7 @@ Receiving 0x53 and 0x85 needs no widening (type-1 reads). Both are accepted only
 |---|---|---|---|
 | Type 0 lengths above 0x800 | a multiple of 0x800 up to 0x80000, and the payload must be a clipboard data packet (below); every other packet type stays exactly 0x800 | `GlTransmitPacket` @0x1892a..0x1893d (Length rounded to 0x800) and @0x18aa5 (type-0 CDB with that Length); MaxPacketSize 0x80000 | text longer than 2 KiB |
 | 0x41 clipboard header | 0x800 bytes; flags exactly 0x02; TxSeq 1; RespCode 0; StreamId ≠ 0; [0x04] a valid read length (the first data packet's length); [0x10] u64 total 1..0x400002 (4 MiB + NUL); [0x18] format = 7 (text); every other byte zero | `SendDpClipboard` @0x17693 (type), @0x17697 (StreamId new), @0x17703..0x17708 ([0x04] = first chunk + 0x18, rounded by @0x1893f), @0x1770b (total), @0x1770f (format), @0x17713 (`orb $0x2`); TxSeq by `GlTransmitPacket` @0x18acd | announce the text |
-| 0x88 clipboard data | Length = [0x00] = roundUp(DataSize + 0x18) = the transfer size; flags 0x02, or 0x03 on the last packet; TxSeq ≥ 2; [0x04] = 0 exactly on the last packet, else a valid read length; [0x10] u32 DataSize ≥ 1; [0x14..0x18] zero; bytes after the data zero. The data bytes themselves are the user's clipboard text (UTF-16LE). | @0x17754 (`movb $-0x78`, type 0x88), @0x1775b (the header's StreamId), @0x17763 (Length), @0x17765 (DataSize), @0x17769 (`orb $0x2`), @0x1777e (data at 0x18), @0x177b6 / @0x177eb..0x177f2 ([0x04], last flag) | the text itself |
+| 0x88 clipboard data | Length = [0x00] = roundUp(DataSize + 0x18) = the transfer size; flags 0x02, or 0x03 on the last packet; TxSeq ≥ 1 (clipboard data starts at 2, a file job's TxSeq wraps 255 → 1); [0x04] = 0 exactly on the last packet, else a valid read length; [0x10] u32 DataSize ≥ 1; [0x14..0x18] zero; bytes after the data zero. The data bytes themselves are the user's clipboard text (UTF-16LE). | @0x17754 (`movb $-0x78`, type 0x88), @0x1775b (the header's StreamId), @0x17763 (Length), @0x17765 (DataSize), @0x17769 (`orb $0x2`), @0x1777e (data at 0x18), @0x177b6 / @0x177eb..0x177f2 ([0x04], last flag) | the text itself |
 
 Formats other than 7 (files placeholder 1, images 2 / 5) stay refused. Text is sent only while
 clipboard sharing is on, the link is Connected and this PC owns the cursor, never for items marked
@@ -366,3 +370,16 @@ names are sanitized before any file is created (the app's receiver has a path tr
 `..` and absolute parts as they come, files-re 4.2): `..`, `.`, `/`, NUL and control characters
 cancel the job, and every directory below the target is opened with O_NOFOLLOW, so a symlink
 there is never followed. The 4 GiB limit on FAT targets and the free-space check are the app's.
+
+### Gate P3 fix round (reports/p3-fix1.md)
+
+- **Job names (W-2):** the gate now admits only names both the app's Mac and Windows receivers take
+  as a plain relative path: `\A\B\` / `\A\b`, non-empty components, none `.` or `..`, no `/`, no
+  control unit (< 0x20, 0x7F..0x9F), no unpaired surrogate; folders at least 3 units. The app's own
+  receiver would otherwise join `..` (files-re 4.2).
+- **Clipboard header (W-4):** [0x04] at most the first data packet the total needs
+  (@0x176df..0x17708). **Data (W-8):** a DataSize above 0x80000 is refused before any arithmetic.
+- **Receiving files (F-1..F-8):** see docs/files.md "Safety": automatic pastes only after
+  `files auto on` and into a new folder; atomic temp-file publishing; declared totals enforced.
+- **Ctrl+Alt+Delete (W-1, W-3):** typed only with `AllowPeerCtrlAltDel=1` (default 0), at most one
+  sequence per 2 s, never while stopping; a stop mid-sequence releases what it holds first.

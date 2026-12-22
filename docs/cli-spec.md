@@ -304,6 +304,7 @@ ugreen-link files send <PATH>...
 ugreen-link files paste [DIR] [--policy ignore|overwrite|rename] [--no-wait]
 ugreen-link files cancel
 ugreen-link files status
+ugreen-link files auto on|off                       # AutoPasteDir takes offers (this link only)
 ugreen-link files policy ignore|overwrite|rename     # = config set FileMode
 ```
 
@@ -340,7 +341,8 @@ Exit codes: 0, 6, 7 (transfer already running), 8 (peer timeout), 10 (canceled),
 
 ### 3.11 `cad` (phase 3)
 
-Phase 3d implements the **receiving** side only, as the macOS app does (it has no sender): when the
+Phase 3d implements the **receiving** side only (the macOS app has no sender), behind
+`[ugreen-link] AllowPeerCtrlAltDel=1` (default 0; the app always does it): when the
 peer sends 0x52 (the Windows build, INFERRED), the daemon types Ctrl+Alt+Delete to the peer through
 the bridge keyboard (`ReceiveCtrlAltDel` @0x17bde, protocol.md 8.8). No command: the daemon log says
 "peer asked for Ctrl+Alt+Delete (0x52)", `status --json` counts `cad_in`, and `events --filter cad`
