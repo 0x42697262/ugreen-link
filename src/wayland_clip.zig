@@ -100,8 +100,8 @@ const event_capacity = 32;
 const event_reserve = 2;
 const read_chunk = 64 * 1024;
 
-const display_id: u32 = 1;
-const server_id_start: u32 = 0xff00_0000;
+pub const display_id: u32 = 1;
+pub const server_id_start: u32 = 0xff00_0000;
 
 /// Text mimes in reading preference order.
 pub const text_mimes = [_][]const u8{ "text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "STRING", "TEXT" };
@@ -186,16 +186,16 @@ pub const Event = union(enum) {
     closed: CloseReason,
 };
 
-fn sysErr(rc: usize) linux.E {
+pub fn sysErr(rc: usize) linux.E {
     const signed: isize = @bitCast(rc);
     return if (signed > -4096 and signed < 0) @enumFromInt(-signed) else .SUCCESS;
 }
 
-fn closeFd(fd: posix.fd_t) void {
+pub fn closeFd(fd: posix.fd_t) void {
     if (fd >= 0) _ = linux.close(fd);
 }
 
-fn setNonBlockCloexec(fd: posix.fd_t) error{Fcntl}!void {
+pub fn setNonBlockCloexec(fd: posix.fd_t) error{Fcntl}!void {
     if (sysErr(linux.fcntl(fd, posix.F.SETFD, linux.FD_CLOEXEC)) != .SUCCESS) return error.Fcntl;
     const fl = linux.fcntl(fd, posix.F.GETFL, 0);
     if (sysErr(fl) != .SUCCESS) return error.Fcntl;

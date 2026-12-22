@@ -60,6 +60,13 @@ const usage =
     \\                           e.g. 0x04 = A; modifier bits 01 LCtrl 02 LShift 04 LAlt 08 LGUI ...)
     \\                           With a daemon running, `hid` goes through it instead of the device.
     \\
+    \\Wayland probe (no device I/O; see `debug dragprobe --help`):
+    \\  dragprobe strip [--edge left|right|top|bottom] [--width N] [--seconds N]
+    \\  dragprobe overlay --on-capture [--socket PATH] | --after-ms N
+    \\  dragprobe drop [--seconds N]
+    \\                           file drag experiments with transparent layer-shell surfaces;
+    \\                           logs pointer and drag-and-drop events (docs/file-drag.md 3.6)
+    \\
     \\Only commands the UGREEN app sends are allowed; everything else is refused.
     \\
 ;
@@ -293,6 +300,17 @@ fn run(args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer, env: 
     const cfg = env.loadConfig(err);
     if (std.mem.eql(u8, sub, "keys")) return cmdKeys(out, cfg, hasFlag(rest, "--extended"));
     if (std.mem.eql(u8, sub, "find")) return cmdFind(out, err);
+    if (std.mem.eql(u8, sub, "dragprobe")) {
+        if (rest.len > 0 and isHelp(rest[0])) {
+            try out.writeAll(ugreen.dragprobe.usage);
+            return .ok;
+        }
+        return switch (try ugreen.dragprobe.run(std.heap.page_allocator, rest, out, err)) {
+            0 => .ok,
+            2 => .usage,
+            else => .failed,
+        };
+    }
 
     // Parse everything before touching the device.
     var action: Action = undefined;
@@ -934,6 +952,19 @@ fn reportError(err: *std.Io.Writer, e: anyerror, path: ?[]const u8) error{WriteF
     }
     if (path) |p| try err.print(" [{s}]", .{p});
     try err.writeAll("\n");
+}
+
+test "debug dragprobe: dispatched (help, usage errors); listed in the debug usage" {
+    var buf: [8 * 1024]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    var ebuf: [8 * 1024]u8 = undefined;
+    var ew = std.Io.Writer.fixed(&ebuf);
+    try std.testing.expectEqual(ExitCode.ok, try run(&.{ "debug", "dragprobe", "--help" }, &w, &ew, .{ .config = .{} }));
+    try std.testing.expect(std.mem.startsWith(u8, w.buffered(), "usage: ugreen-link debug dragprobe <mode>"));
+    try std.testing.expectEqual(ExitCode.usage, try run(&.{ "debug", "dragprobe", "sideways" }, &w, &ew, .{ .config = .{} }));
+    try std.testing.expectEqual(ExitCode.usage, try run(&.{ "debug", "dragprobe" }, &w, &ew, .{ .config = .{} }));
+    try std.testing.expect(std.mem.indexOf(u8, ew.buffered(), "unknown mode 'sideways'") != null);
+    try std.testing.expect(std.mem.indexOf(u8, usage, "dragprobe drop [--seconds N]") != null);
 }
 
 test "argument parsing never touches the device for bad input" {
