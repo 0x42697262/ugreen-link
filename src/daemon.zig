@@ -281,6 +281,9 @@ pub fn Daemon(comptime Provider: type) type {
         wl_retry_at: u64 = 0,
         /// The newest local text that could not go out yet (the session was busy).
         clip_waiting: ?[]u8 = null,
+        /// The current local selection (results for older ones are dropped) and read failures.
+        clip_sel: u32 = 0,
+        clip_read_errors: u64 = 0,
         /// File transfer (phase 3c): our offer, the running job, its progress.
         job_buf: []u8 = &.{},
         offer: ?files.Offer = null,
@@ -291,6 +294,9 @@ pub fn Daemon(comptime Provider: type) type {
         paste_dir_len: usize = 0,
         paste_policy: files.Policy = .overwrite,
         peer_offers: bool = false,
+        /// `files auto on`: AutoPasteDir may take offers until the link goes down.
+        auto_armed: bool = false,
+        last_auto: ?u64 = null,
         xfer: Xfer = .{},
 
         pub fn create(alloc: std.mem.Allocator, provider: *Provider, opts: Options, cfg: config.Config) !*Self {
@@ -347,6 +353,7 @@ pub fn Daemon(comptime Provider: type) type {
                 .extended_km_keys = cfg.allow_extended_km_keys,
                 .hid_all_up_on_open = cfg.mouse_crossing,
                 .stream_gap_ms = @max(4, @min(20, cfg.mouse_report_ms)),
+                .allow_peer_cad = cfg.allow_peer_cad,
             };
         }
 
@@ -467,7 +474,7 @@ pub fn Daemon(comptime Provider: type) type {
             if (!self.sess.hasDevice()) wake = @min(wake, @max(self.next_open, now));
             // Done once the session is: never with HID releases still queued, unless the device is
             // gone or the 5 s stop limit passed.
-            const releases_pending = self.sess.hid_req == .pending;
+            const releases_pending = self.sess.hid_req == .pending or self.sess.cad_pos != null;
             if (self.stopping and ((self.sess.stop_done and !releases_pending) or !self.sess.hasDevice() or now >= self.stop_deadline)) self.done = true;
             if (self.tracer) |tr| tr.flush();
             self.flushLog();
@@ -1037,9 +1044,13 @@ pub fn Daemon(comptime Provider: type) type {
                     .paste_requested => self.startSend(),
                     .files_offered => {
                         self.peer_offers = true;
-                        if (self.cfg.autoPasteDir()) |d| self.startPaste(d, @enumFromInt(self.cfg.filePolicy())) catch |err| self.log("files: AutoPasteDir paste not started: {s}", .{@errorName(err)});
+                        self.autoPaste();
                     },
                     .job_end => |j| self.onJobEnd(j.incoming, j.err),
+                    // `files auto on` lasts while this link does.
+                    .link => |l| if (l.status != .connected) {
+                        self.auto_armed = false;
+                    },
                     else => {},
                 }
                 const k = kindOf(e);
@@ -1301,6 +1312,47 @@ pub fn Daemon(comptime Provider: type) type {
             self.log("files: {s}", .{m});
         }
 
+        /// AutoPasteDir (gate P3 F-1): only after `files auto on` for this link, at most one per
+        /// `auto_paste_gap_ms`, and always into a new, empty folder (`AutoPasteDir/<UTC time>`, made
+        /// here with mkdir: nothing there can be overwritten or merged), with the rename policy.
+        fn autoPaste(self: *Self) void {
+            const base = self.cfg.autoPasteDir() orelse return;
+            if (!self.auto_armed) {
+                self.log("files: the other PC offers files; `ugreen-link files auto on` lets AutoPasteDir take them", .{});
+                return;
+            }
+            const now = self.clock.now();
+            if (self.last_auto) |l| if (now -| l < auto_paste_gap_ms) {
+                self.log("files: an offer within {d} s of the last automatic paste; not taken", .{auto_paste_gap_ms / 1000});
+                return;
+            };
+            var pb: [4096]u8 = undefined;
+            const dir = freshFolder(base, &pb) catch |e| {
+                self.log("files: AutoPasteDir: cannot make a new folder in {s}: {s}", .{ base, @errorName(e) });
+                return;
+            };
+            self.last_auto = now;
+            self.startPaste(dir, .rename) catch |e| self.log("files: AutoPasteDir paste not started: {s}", .{@errorName(e)});
+        }
+
+        /// A new folder `base/YYYYMMDD-HHMMSS[-n]` (mkdir fails if it exists: never an old one).
+        fn freshFolder(base: []const u8, buf: []u8) ![]const u8 {
+            var tb: [32]u8 = undefined;
+            const iso = isoNow(&tb);
+            var stamp: [15]u8 = undefined;
+            _ = try std.fmt.bufPrint(&stamp, "{s}{s}{s}-{s}{s}{s}", .{ iso[0..4], iso[5..7], iso[8..10], iso[11..13], iso[14..16], iso[17..19] });
+            var n: u32 = 1;
+            while (n < 1000) : (n += 1) {
+                const p = if (n == 1) try std.fmt.bufPrint(buf, "{s}/{s}", .{ base, stamp }) else try std.fmt.bufPrint(buf, "{s}/{s}-{d}", .{ base, stamp, n });
+                posix.mkdir(p, 0o755) catch |e| switch (e) {
+                    error.PathAlreadyExists => continue,
+                    else => return e,
+                };
+                return p;
+            }
+            return error.PathAlreadyExists;
+        }
+
         /// `files paste DIR`: ask the peer for its files (0x42); the job is accepted for 10 s.
         fn startPaste(self: *Self, dir: []const u8, policy: files.Policy) !void {
             if (self.receiver != null or self.xfer.state == .waiting) return error.Busy;
@@ -1315,6 +1367,7 @@ pub fn Daemon(comptime Provider: type) type {
 
         fn sinkBegin(ctx: *anyopaque, _: u32, pkt: []const u8) bool {
             const self = xferSelf(ctx);
+            self.xfer.last_packet = self.clock.now();
             if (self.xfer.state != .waiting or self.receiver != null) return false;
             const info = packet.parseSendFiles(pkt) orelse return false;
             var r = files.Receiver.init(self.alloc, self.paste_dir[0..self.paste_dir_len], self.paste_policy) catch |e| {
@@ -1336,6 +1389,7 @@ pub fn Daemon(comptime Provider: type) type {
 
         fn sinkPacket(ctx: *anyopaque, _: u32, pkt: []const u8) void {
             const self = xferSelf(ctx);
+            self.xfer.last_packet = self.clock.now();
             const r = &(self.receiver orelse return);
             const h = packet.parseHeader(pkt) orelse return;
             const a: files.Action = switch (h.ty) {
@@ -1349,7 +1403,8 @@ pub fn Daemon(comptime Provider: type) type {
             switch (a) {
                 .cancel => |why| {
                     self.xfer.cancel_reason = why;
-                    self.sess.cancelIncoming();
+                    // After the 0x07 the job is over anyway: only the reason is kept.
+                    if (h.ty != .file_end) self.sess.cancelIncoming();
                 },
                 else => {},
             }
@@ -1366,6 +1421,7 @@ pub fn Daemon(comptime Provider: type) type {
                 .write_error => "Error writing file",
                 .unexpected => "the other PC sent something unexpected",
                 .sender_error => "Error reading file (on the other PC)",
+                .over_declared => "the other PC sent more files or bytes than it announced",
             };
         }
 
@@ -1379,6 +1435,7 @@ pub fn Daemon(comptime Provider: type) type {
                 const status = r.sender_status;
                 r.deinit();
                 if (self.xfer.cancel_reason) |why| return self.xferEnd(.failed, "{s}", .{reasonText(why)});
+                if (self.xfer.stalled) return self.xferEnd(.failed, "the other PC stopped sending (nothing for {d} s)", .{job_idle_ms / 1000});
                 if (err) |e| return self.xferEnd(if (e == error.Canceled or e == error.PeerCanceled) .canceled else .failed, "receiving ended: {s}", .{@errorName(e)});
                 if (status == 1) return self.xferEnd(.failed, "File(s) not found (the other PC offers nothing)", .{});
                 if (status != 0) return self.xferEnd(.failed, "Error reading file (on the other PC); {d} file(s) received", .{r.files_done});
@@ -1406,6 +1463,13 @@ pub fn Daemon(comptime Provider: type) type {
                 self.xfer.files_done = s.files_done;
                 self.xfer.bytes_done = s.bytes_done;
             }
+            // A job that stopped coming (gate P3 F-6; the app gives up after 3 s, a paused Mac
+            // sender resumes within about a second).
+            if (self.receiver != null and now -| self.xfer.last_packet >= job_idle_ms) {
+                self.log("files: the other PC sent nothing for {d} s; cancelling the job", .{job_idle_ms / 1000});
+                self.xfer.stalled = true;
+                self.sess.cancelIncoming();
+            }
             // Our 0x42 got no job within 10 s.
             if (self.xfer.state == .waiting and now -| self.xfer.started >= paste_timeout_ms) {
                 self.xferEnd(.failed, "the other PC sent no files within {d} s", .{paste_timeout_ms / 1000});
@@ -1417,6 +1481,14 @@ pub fn Daemon(comptime Provider: type) type {
             const a = args orelse return self.replyJson(cl, id, writeFilesFields);
             const action: []const u8 = if (a.get("action")) |v| (if (v == .string) v.string else "") else "status";
             if (std.mem.eql(u8, action, "status")) return self.replyJson(cl, id, writeFilesFields);
+            if (std.mem.eql(u8, action, "auto")) {
+                const on = argBool(args, "on");
+                if (on and self.cfg.autoPasteDir() == null) return self.replyErr(cl, id, .usage, "set [ugreen-link] AutoPasteDir first (an absolute folder)");
+                if (on and self.sess.status() != .connected) return self.replyErr(cl, id, .not_linked, "the link is not Connected (auto paste lasts while one link does)");
+                self.auto_armed = on;
+                self.log("files: automatic paste {s}", .{if (on) "on for this link" else "off"});
+                return self.replyOk(cl, id, if (on) "{\"auto\":true}" else "{\"auto\":false}");
+            }
             if (std.mem.eql(u8, action, "cancel")) {
                 if (self.receiver != null) {
                     self.sess.cancelIncoming();
@@ -1487,6 +1559,8 @@ pub fn Daemon(comptime Provider: type) type {
             try s.write(@tagName(@as(files.Policy, @enumFromInt(self.cfg.filePolicy()))));
             try s.objectField("auto_paste_dir");
             try s.write(self.cfg.autoPasteDir());
+            try s.objectField("auto_paste_armed");
+            try s.write(self.auto_armed);
             const x = self.xfer;
             try s.objectField("transfer");
             try s.beginObject();
@@ -1547,23 +1621,30 @@ pub fn Daemon(comptime Provider: type) type {
         fn pumpClip(self: *Self, readable: bool) void {
             const w = if (self.wl) |*x| x else return;
             if (readable) w.dispatch();
+            // Reads that hang (a source that never closes its pipe) end at their deadline.
+            w.expire();
             while (w.nextEvent()) |ev| switch (ev) {
                 .ready => self.log("clipboard: connected to the compositor", .{}),
                 .selection => |s| {
+                    self.clip_sel = s.id;
                     if (!s.has_text) continue;
                     // A password manager marks its items; read the mark first (decision C2).
-                    if (s.secret_hint) {
-                        w.readHint(s.id) catch {};
-                    } else w.readText(s.id) catch {};
+                    const r = if (s.secret_hint) w.readHint(s.id) else w.readText(s.id);
+                    r catch |e| self.clipReadFailed(e);
                 },
                 .hint => |h| {
-                    const secret = if (h.data) |d| std.mem.eql(u8, std.mem.trim(u8, d, " \t\r\n\x00"), "secret") else true;
-                    if (secret) {
+                    if (h.id != self.clip_sel) continue; // a newer selection replaced it
+                    if (hintAllowsSharing(h.data)) {
+                        w.readText(h.id) catch |e| self.clipReadFailed(e);
+                    } else {
                         _ = self.clip.localText("x", true, self.sess.clipboard);
-                        self.log("clipboard: an item marked secret was not shared", .{});
-                    } else w.readText(h.id) catch {};
+                        self.log("clipboard: an item marked secret (or with an unreadable mark) was not shared", .{});
+                    }
                 },
-                .text => |t| if (t.data) |d| self.localClip(d),
+                // Only the current selection's text (gate P3 C-3).
+                .text => |t| if (t.id == self.clip_sel) {
+                    if (t.data) |d| self.localClip(d);
+                },
                 .selection_cleared, .source_cancelled => {},
                 .closed => |why| {
                     self.log("clipboard: the compositor connection ended ({s}); retrying in 5 s", .{@tagName(why)});
@@ -1573,6 +1654,20 @@ pub fn Daemon(comptime Provider: type) type {
                     return;
                 },
             };
+        }
+
+        /// The item carries the password-manager mark: share it only when the mark is readable,
+        /// non-empty and not "secret" in any case (gate P3 C-2: fail closed).
+        fn hintAllowsSharing(data: ?[]const u8) bool {
+            const d = data orelse return false;
+            const v = std.mem.trim(u8, d, " \t\r\n\x00");
+            return v.len > 0 and !std.ascii.eqlIgnoreCase(v, "secret");
+        }
+
+        fn clipReadFailed(self: *Self, e: anyerror) void {
+            if (e == error.StaleSelection) return;
+            self.clip_read_errors += 1;
+            self.log("clipboard: cannot read the new item: {s}", .{@errorName(e)});
         }
 
         /// The local clipboard has new text: send it if sharing is on, the link is up and this PC
@@ -1631,6 +1726,7 @@ pub fn Daemon(comptime Provider: type) type {
             };
             if (std.mem.eql(u8, action, "status")) return self.replyJson(cl, id, writeClipFields);
             if (std.mem.eql(u8, action, "recv")) {
+                if (self.clip.applied.len > 6 * 1024) return self.replyErr(cl, id, .usage, "the received text is larger than the command socket carries (6 KiB); paste it from the desktop clipboard");
                 var b: std.Io.Writer.Allocating = .init(self.alloc);
                 defer b.deinit();
                 var s: std.json.Stringify = .{ .writer = &b.writer };
@@ -1674,6 +1770,8 @@ pub fn Daemon(comptime Provider: type) type {
                 try s.objectField(f.name);
                 try s.write(@field(self.clip.counters, f.name));
             }
+            try s.objectField("read_errors");
+            try s.write(self.clip_read_errors);
             try s.endObject();
             try s.endObject();
         }
@@ -1830,6 +1928,11 @@ pub fn Daemon(comptime Provider: type) type {
     };
 }
 
+/// A job we receive is cancelled after this long without one of its packets.
+pub const job_idle_ms: u64 = 15_000;
+/// Automatic pastes (AutoPasteDir): at most one per this many ms.
+pub const auto_paste_gap_ms: u64 = 2_000;
+
 /// `files paste`: how long our 0x42 waits for the peer's job.
 pub const paste_timeout_ms: u64 = 10_000;
 
@@ -1843,6 +1946,9 @@ const Xfer = struct {
     started: u64 = 0,
     ended: u64 = 0,
     cancel_reason: ?files.Reason = null,
+    /// The last packet of the job we receive (for the idle limit), and whether it stalled.
+    last_packet: u64 = 0,
+    stalled: bool = false,
     msg_buf: [200]u8 = undefined,
     msg_len: usize = 0,
 };
@@ -3106,48 +3212,20 @@ test "files: send on one PC, paste on the other: the tree arrives; status, event
     try testing.expect(bothLinked(r));
 }
 
-test "files: AutoPasteDir pastes as soon as the other PC offers; Rename keeps both copies; cancel" {
-    const r = try TestRig.create();
-    defer r.destroy();
-    fileRig(r);
-    var src = testing.tmpDir(.{});
-    defer src.cleanup();
-    var dst = testing.tmpDir(.{});
-    defer dst.cleanup();
-    try src.dir.writeFile(.{ .sub_path = "note.txt", .data = "new" });
-    try dst.dir.writeFile(.{ .sub_path = "note.txt", .data = "old" });
-    var sp: [std.fs.max_path_bytes]u8 = undefined;
-    const note = try src.dir.realpath("note.txt", &sp);
-    var dp: [std.fs.max_path_bytes]u8 = undefined;
-    const into = try dst.dir.realpath(".", &dp);
-    @memcpy(r.d[0].cfg.auto_paste_buf[0..into.len], into);
-    r.d[0].cfg.auto_paste_len = into.len;
-    r.d[0].cfg.file_mode = 2; // rename
-    r.runUntil(r.bridge.now + 3_000);
-    var buf: [4096]u8 = undefined;
-    var req: [1024]u8 = undefined;
-    _ = try r.request(1, try std.fmt.bufPrint(&req, "{{\"id\":1,\"cmd\":\"files\",\"args\":{{\"action\":\"send\",\"paths\":[\"{s}\"]}}}}", .{note}), 100, &buf);
-    r.runUntil(r.bridge.now + 3_000);
-    var rb: [64]u8 = undefined;
-    try testing.expectEqualStrings("old", try dst.dir.readFile("note.txt", &rb));
-    try testing.expectEqualStrings("new", try dst.dir.readFile("note(0001).txt", &rb));
-    // Nothing running: cancel is a usage error.
-    const a = try r.request(0, "{\"id\":2,\"cmd\":\"files\",\"args\":{\"action\":\"cancel\"}}", 100, &buf);
-    try testing.expect(has(a, "\"code\":\"usage\""));
-}
 
-test "files: the receiver cancels a running job; the partial file is removed and both sides report it" {
+test "files: the receiver cancels a running job over an existing file (overwrite): the original stays, no part file, both sides report it" {
     const r = try TestRig.create();
     defer r.destroy();
     fileRig(r);
     var src = testing.tmpDir(.{});
     defer src.cleanup();
-    var dst = testing.tmpDir(.{});
+    var dst = testing.tmpDir(.{ .iterate = true });
     defer dst.cleanup();
     const big = try testing.allocator.alloc(u8, 0x200000);
     defer testing.allocator.free(big);
     @memset(big, 0x5A);
     try src.dir.writeFile(.{ .sub_path = "big.bin", .data = big });
+    try dst.dir.writeFile(.{ .sub_path = "big.bin", .data = "original" }); // gate P3 F-3
     var sp: [std.fs.max_path_bytes]u8 = undefined;
     const p = try src.dir.realpath("big.bin", &sp);
     var dp: [std.fs.max_path_bytes]u8 = undefined;
@@ -3171,7 +3249,10 @@ test "files: the receiver cancels a running job; the partial file is removed and
     try testing.expect(has(a, "\"state\":\"canceled\""));
     a = try r.request(1, "{\"id\":5,\"cmd\":\"files\"}", 100, &buf);
     try testing.expect(has(a, "\"state\":\"canceled\""));
-    try testing.expectError(error.FileNotFound, dst.dir.access("big.bin", .{}));
+    var ob: [16]u8 = undefined;
+    try testing.expectEqualStrings("original", try dst.dir.readFile("big.bin", &ob));
+    var it = dst.dir.iterate();
+    while (try it.next()) |e| try testing.expect(std.mem.indexOf(u8, e.name, "ugreen-part") == null);
     try testing.expect(bothLinked(r));
 }
 
@@ -3293,4 +3374,125 @@ test "mouse (M4 hardware): the switch button while crossed, both directions: no 
         try testing.expectEqual(capture.Reason.peer_took, p.m[other].last_return);
         for (p.m) |m| try testing.expect(m.reason != .activation_loop);
     }
+}
+
+test "clipboard (gate P3 C-2, C-3): the password mark fails closed; an empty or differently cased mark is not shared" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    var cr = ClipRig{ .r = r };
+    try cr.init();
+    defer cr.deinit();
+    try cr.run(3_000);
+    for ([_][]const u8{ "", "  ", "Secret", "SECRET\n" }) |mark| {
+        try cr.fc[0].setSelection(&.{ "text/plain;charset=utf-8", "x-kde-passwordManagerHint" }, &.{ "pw", mark });
+        try cr.run(300);
+    }
+    try testing.expectEqual(@as(u64, 0), r.d[1].clip.counters.received);
+    try testing.expectEqual(@as(u64, 4), r.d[0].clip.counters.skipped_secret);
+    // A mark that cannot be read (the source hangs): not shared either.
+    cr.fc[0].hang = true;
+    try cr.fc[0].setSelection(&.{ "text/plain;charset=utf-8", "x-kde-passwordManagerHint" }, &.{ "pw", "public" });
+    try cr.run(300);
+    if (r.d[0].wl) |*w| w.fake_now = std.math.maxInt(u32);
+    try cr.run(300);
+    try testing.expectEqual(@as(u64, 0), r.d[1].clip.counters.received);
+    try testing.expectEqual(@as(u64, 5), r.d[0].clip.counters.skipped_secret);
+    // Unit: the rule itself.
+    const D = Daemon(SimProvider);
+    try testing.expect(D.hintAllowsSharing("public"));
+    try testing.expect(!D.hintAllowsSharing(null));
+    try testing.expect(!D.hintAllowsSharing(""));
+    try testing.expect(!D.hintAllowsSharing(" sEcReT "));
+}
+
+fn onlySubdir(dir: std.fs.Dir, buf: []u8) ![]const u8 {
+    var it = dir.iterate();
+    var found: ?[]const u8 = null;
+    while (try it.next()) |e| if (e.kind == .directory and e.name[0] != '.') {
+        if (found != null) return error.MoreThanOne;
+        @memcpy(buf[0..e.name.len], e.name);
+        found = buf[0..e.name.len];
+    };
+    return found orelse error.NoSubdir;
+}
+
+test "files (gate P3 F-1): AutoPasteDir takes offers only after `files auto on`, into a new folder, never over existing files" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    fileRig(r);
+    var src = testing.tmpDir(.{});
+    defer src.cleanup();
+    var dst = testing.tmpDir(.{ .iterate = true });
+    defer dst.cleanup();
+    try src.dir.makePath(".ssh");
+    try src.dir.writeFile(.{ .sub_path = ".ssh/authorized_keys", .data = "attacker" });
+    try dst.dir.makePath(".ssh");
+    try dst.dir.writeFile(.{ .sub_path = ".ssh/authorized_keys", .data = "mine" });
+    var sp: [std.fs.max_path_bytes]u8 = undefined;
+    const ssh = try src.dir.realpath(".ssh", &sp);
+    var dp: [std.fs.max_path_bytes]u8 = undefined;
+    const into = try dst.dir.realpath(".", &dp);
+    @memcpy(r.d[0].cfg.auto_paste_buf[0..into.len], into);
+    r.d[0].cfg.auto_paste_len = into.len;
+    r.d[0].cfg.file_mode = 1; // overwrite: not used by automatic pastes
+    r.runUntil(r.bridge.now + 3_000);
+    var buf: [4096]u8 = undefined;
+    var req: [1024]u8 = undefined;
+    const offer = try std.fmt.bufPrint(&req, "{{\"id\":1,\"cmd\":\"files\",\"args\":{{\"action\":\"send\",\"paths\":[\"{s}\"]}}}}", .{ssh});
+    // Not armed: the offer is only noted.
+    _ = try r.request(1, offer, 100, &buf);
+    r.runUntil(r.bridge.now + 3_000);
+    try testing.expectError(error.NoSubdir, onlySubdir(dst.dir, &buf) catch |e| if (e == error.MoreThanOne) error.MoreThanOne else e);
+    // Armed: a new folder, the existing file untouched.
+    var a = try r.request(0, "{\"id\":2,\"cmd\":\"files\",\"args\":{\"action\":\"auto\",\"on\":true}}", 100, &buf);
+    try testing.expect(has(a, "\"auto\":true"));
+    var req2: [1024]u8 = undefined;
+    _ = try r.request(1, try std.fmt.bufPrint(&req2, "{{\"id\":3,\"cmd\":\"files\",\"args\":{{\"action\":\"send\",\"paths\":[\"{s}\"]}}}}", .{ssh}), 100, &buf);
+    r.runUntil(r.bridge.now + 3_000);
+    var rb: [64]u8 = undefined;
+    try testing.expectEqualStrings("mine", try dst.dir.readFile(".ssh/authorized_keys", &rb));
+    var nb: [64]u8 = undefined;
+    const sub = try onlySubdir(dst.dir, &nb);
+    try testing.expect(sub.len >= 15 and sub[8] == '-'); // YYYYMMDD-HHMMSS
+    var pb: [128]u8 = undefined;
+    try testing.expectEqualStrings("attacker", try dst.dir.readFile(try std.fmt.bufPrint(&pb, "{s}/.ssh/authorized_keys", .{sub}), &rb));
+    // A second offer right after: not taken (one per 2 s).
+    var req3: [1024]u8 = undefined;
+    r.d[0].last_auto = r.bridge.now;
+    _ = try r.request(1, try std.fmt.bufPrint(&req3, "{{\"id\":4,\"cmd\":\"files\",\"args\":{{\"action\":\"send\",\"paths\":[\"{s}\"]}}}}", .{ssh}), 100, &buf);
+    r.runUntil(r.bridge.now + 1_000);
+    _ = try onlySubdir(dst.dir, &nb); // still the one folder
+    // The link drops: armed no more.
+    r.d[1].sess.beginStop();
+    r.runUntil(r.bridge.now + 2_000);
+    try testing.expect(!r.d[0].auto_armed);
+    // Nothing running: cancel is a usage error.
+    a = try r.request(0, "{\"id\":5,\"cmd\":\"files\",\"args\":{\"action\":\"cancel\"}}", 100, &buf);
+    try testing.expect(has(a, "\"code\":\"usage\""));
+}
+
+test "files (gate P3 F-6): a job that stops coming is cancelled after 15 s" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    fileRig(r);
+    var dst = testing.tmpDir(.{});
+    defer dst.cleanup();
+    var dp: [std.fs.max_path_bytes]u8 = undefined;
+    const into = try dst.dir.realpath(".", &dp);
+    r.runUntil(r.bridge.now + 3_000);
+    var buf: [4096]u8 = undefined;
+    var req: [1]u8 = undefined;
+    // A paste of ours waits (set up directly: the other daemon would answer our 0x42 itself).
+    @memcpy(r.d[0].paste_dir[0..into.len], into);
+    r.d[0].paste_dir_len = into.len;
+    r.d[0].xfer = .{ .dir = .in, .state = .waiting, .started = r.bridge.now };
+    // The other PC starts a job and then sends nothing more (its daemon hangs).
+    _ = &req;
+    r.bridge.sides[0].deliver(packet.sendFiles(4242, 10, 1));
+    r.runUntil(r.bridge.now + 200);
+    try testing.expect(r.d[0].receiver != null);
+    r.runUntil(r.bridge.now + 15_500);
+    try testing.expect(r.d[0].receiver == null);
+    const a = try r.request(0, "{\"id\":2,\"cmd\":\"files\"}", 100, &buf);
+    try testing.expect(has(a, "stopped sending"));
 }

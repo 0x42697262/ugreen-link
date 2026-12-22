@@ -425,7 +425,7 @@ fn cmdConfig(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out:
 /// `files [status] | send PATH.. | paste [DIR] [--policy P] [--no-wait] | cancel | policy P`
 /// (cli-spec 3.10).
 fn cmdFiles(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
-    const usage = "usage: ugreen-link files [status | send PATH... | paste [DIR] [--policy ignore|overwrite|rename] [--no-wait] | cancel | policy ignore|overwrite|rename]\n";
+    const usage = "usage: ugreen-link files [status | send PATH... | paste [DIR] [--policy ignore|overwrite|rename] [--no-wait] | cancel | auto on|off | policy ignore|overwrite|rename]\n";
     const sub: []const u8 = if (args.len == 0) "status" else args[0];
     if (std.mem.eql(u8, sub, "policy")) {
         if (args.len != 2) {
@@ -447,7 +447,16 @@ fn cmdFiles(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out: 
     try s.objectField("action");
     var wait = false;
     var pb: [std.fs.max_path_bytes]u8 = undefined;
-    if (std.mem.eql(u8, sub, "status") or std.mem.eql(u8, sub, "cancel")) {
+    if (std.mem.eql(u8, sub, "auto")) {
+        const on = args.len == 2 and std.mem.eql(u8, args[1], "on");
+        if (args.len != 2 or !(on or std.mem.eql(u8, args[1], "off"))) {
+            try err.writeAll(usage);
+            return Exit.usage;
+        }
+        try s.write("auto");
+        try s.objectField("on");
+        try s.write(on);
+    } else if (std.mem.eql(u8, sub, "status") or std.mem.eql(u8, sub, "cancel")) {
         if (args.len > 1) {
             try err.writeAll(usage);
             return Exit.usage;
@@ -522,7 +531,7 @@ fn cmdFiles(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out: 
         return Exit.ok;
     }
     if (!wait) {
-        if (!g.quiet) try out.writeAll(if (std.mem.eql(u8, sub, "cancel")) "cancelled\n" else "pasting\n");
+        if (!g.quiet) try out.writeAll(if (std.mem.eql(u8, sub, "cancel")) "cancelled\n" else if (std.mem.eql(u8, sub, "auto")) "ok\n" else "pasting\n");
         return Exit.ok;
     }
     return waitFiles(alloc, g, out, err);
@@ -583,6 +592,10 @@ fn printFilesStatus(body: std.json.Value, out: *std.Io.Writer) !void {
     if (msg.len > 0 and !std.mem.eql(u8, msg, "-")) try out.print("{s}\n", .{msg});
 }
 
+/// Largest text `clipboard send` puts on the command socket (lines are at most 16 KiB; JSON
+/// escaping can nearly double a text).
+pub const max_socket_text: usize = 6 * 1024;
+
 /// `clipboard [status] | share on|off | send --text TEXT | send --stdin | recv` (cli-spec 3.9).
 fn cmdClipboard(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
     const usage = "usage: ugreen-link clipboard [status | share on|off | send --text TEXT [--force] | send --stdin [--force] | recv]\n";
@@ -616,16 +629,20 @@ fn cmdClipboard(alloc: std.mem.Allocator, g: Global, args: []const []const u8, o
     } else if (std.mem.eql(u8, sub, "send")) {
         try s.write("send");
         try s.objectField("text");
-        if (flagValue(args, "--text")) |t| {
-            try s.write(t);
-        } else if (hasFlag(args, "--stdin")) {
+        // The command socket carries lines of at most 16 KiB (gate P3 C-5): larger texts go
+        // through the desktop clipboard.
+        const text: []const u8 = if (flagValue(args, "--text")) |t| t else if (hasFlag(args, "--stdin")) blk: {
             var rb: [4096]u8 = undefined;
             var fr = std.fs.File.stdin().reader(&rb);
-            fr.interface.appendRemaining(alloc, &stdin_buf, .limited(4 * 1024 * 1024)) catch {
-                try err.writeAll("clipboard send: cannot read stdin (at most 4 MiB)\n");
-                return Exit.usage;
-            };
-            try s.write(stdin_buf.items);
+            fr.interface.appendRemaining(alloc, &stdin_buf, .limited(max_socket_text + 1)) catch {};
+            break :blk stdin_buf.items;
+        } else "";
+        if (text.len > max_socket_text) {
+            try err.print("clipboard send: at most {d} KiB through the command; copy larger texts on the desktop\n", .{max_socket_text / 1024});
+            return Exit.usage;
+        }
+        if (flagValue(args, "--text") != null or hasFlag(args, "--stdin")) {
+            try s.write(text);
         } else {
             try err.writeAll(usage);
             return Exit.usage;
@@ -1043,6 +1060,8 @@ test "clipboard command: share writes ClipboardMode offline; usage errors; no da
     try testing.expectEqual(Exit.usage, try run(testing.allocator, g, "clipboard", &.{"send"}, &o, &e));
     try testing.expectEqual(Exit.usage, try run(testing.allocator, g, "clipboard", &.{"paste"}, &o, &e));
     try testing.expectEqual(Exit.usage, try run(testing.allocator, g, "clipboard", &.{ "share" }, &o, &e));
+    const big = [_]u8{'a'} ** (7 * 1024);
+    try testing.expectEqual(Exit.usage, try run(testing.allocator, g, "clipboard", &.{ "send", "--text", &big }, &o, &e));
 }
 
 test "files command: policy writes FileMode offline; usage errors; missing paths; no daemon" {
@@ -1068,6 +1087,8 @@ test "files command: policy writes FileMode offline; usage errors; missing paths
     try testing.expectEqual(Exit.usage, try run(testing.allocator, g, "files", &.{ "paste", "--bogus" }, &o, &e));
     try testing.expectEqual(Exit.usage, try run(testing.allocator, g, "files", &.{"copy"}, &o, &e));
     try testing.expectEqual(Exit.usage, try run(testing.allocator, g, "files", &.{"policy"}, &o, &e));
+    try testing.expectEqual(Exit.usage, try run(testing.allocator, g, "files", &.{ "auto", "maybe" }, &o, &e));
+    try testing.expectEqual(Exit.no_daemon, try run(testing.allocator, g, "files", &.{ "auto", "on" }, &o, &e));
     e.end = 0;
     try testing.expectEqual(Exit.failed, try run(testing.allocator, g, "files", &.{ "send", "/nonexistent/x" }, &o, &e));
     try testing.expect(std.mem.indexOf(u8, e.buffered(), "File(s) not found") != null);

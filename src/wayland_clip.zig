@@ -73,7 +73,14 @@ const posix = std.posix;
 const Allocator = std.mem.Allocator;
 
 /// Longest clipboard text read or set.
-pub const max_text = 4 * 1024 * 1024;
+/// UTF-8 bytes of a clipboard text: the peer's largest text (4 MiB of UTF-16) is up to 6 MiB in
+/// UTF-8 (3 bytes per BMP unit; gate P3 C-6).
+pub const max_text = 6 * 1024 * 1024 + 16;
+/// A read of the hint / of the text gets this long (gate P3 C-1: a source that never closes its
+/// pipe must not hold a slot); a write to a paste target too.
+pub const hint_deadline_ms: u64 = 2_000;
+pub const text_deadline_ms: u64 = 10_000;
+pub const write_deadline_ms: u64 = 10_000;
 /// Longest x-kde-passwordManagerHint value read (longer -> `.hint` with null data).
 pub const max_hint = 4096;
 /// Longest message accepted or produced (libwayland's classic buffer size).
@@ -498,6 +505,8 @@ const Job = struct {
     text: ?*Shared = null,
     off: usize = 0,
     use_write: bool = false,
+    /// Monotonic ms after which a reading or writing job is abandoned.
+    deadline: u64 = 0,
 };
 
 pub const Error = error{ Closed, NotReady, StaleSelection, NoText, NoHint, Busy, TooBig, TooManyObjects, OutOfMemory, PipeFailed };
@@ -538,6 +547,11 @@ pub const Client = struct {
     marker_buf: [64]u8 = undefined,
     marker_len: usize = 0,
     jobs: [max_pipes]Job = [_]Job{.{}} ** max_pipes,
+    /// Tests set the clock (monotonic ms); else CLOCK_MONOTONIC.
+    fake_now: ?u64 = null,
+    /// Jobs abandoned at their deadline, and reads refused for want of a slot.
+    expired: u64 = 0,
+    busy: u64 = 0,
     events: [event_capacity]Event = undefined,
     ev_head: usize = 0,
     ev_count: usize = 0,
@@ -729,7 +743,11 @@ pub const Client = struct {
     }
 
     fn startRead(self: *Client, offer_id: u32, id: u32, mime: []const u8, hint: bool, limit: usize) Error!void {
-        const j = self.freeSlot() orelse return error.Busy;
+        self.expire();
+        const j = self.freeSlot() orelse {
+            self.busy += 1;
+            return error.Busy;
+        };
         var fds: [2]i32 = undefined;
         if (sysErr(linux.pipe2(&fds, .{ .CLOEXEC = true, .NONBLOCK = true })) != .SUCCESS) return error.PipeFailed;
         var m = Msg.init(offer_id, op.offer.req_receive);
@@ -740,7 +758,7 @@ pub const Client = struct {
             self.fail(.io_error);
             return error.Closed;
         };
-        j.* = .{ .state = .reading, .fd = fds[0], .id = id, .hint = hint, .limit = limit };
+        j.* = .{ .state = .reading, .fd = fds[0], .id = id, .hint = hint, .limit = limit, .deadline = self.nowMs() + (if (hint) hint_deadline_ms else text_deadline_ms) };
         self.wire.flush() catch {
             self.fail(.io_error);
             return error.Closed;
@@ -837,6 +855,35 @@ pub const Client = struct {
         self.sel_gen = 0;
         self.ready = false;
         self.push(.{ .closed = reason });
+    }
+
+    fn nowMs(self: *const Client) u64 {
+        if (self.fake_now) |n| return n;
+        var ts: linux.timespec = undefined;
+        _ = linux.clock_gettime(.MONOTONIC, &ts);
+        return @as(u64, @intCast(ts.sec)) * 1000 + @as(u64, @intCast(ts.nsec)) / 1_000_000;
+    }
+
+    /// Abandon reads and writes past their deadline (a source or paste target that never closes
+    /// its pipe). A read answers with data null. Call it from the owner's loop.
+    pub fn expire(self: *Client) void {
+        const now = self.nowMs();
+        for (&self.jobs) |*j| switch (j.state) {
+            .reading => if (now >= j.deadline) {
+                self.expired += 1;
+                self.finishRead(j, false);
+            },
+            .writing => if (now >= j.deadline) {
+                self.expired += 1;
+                self.freeJob(j);
+            },
+            else => {},
+        };
+    }
+
+    /// The selection changed: reads of the old one are no longer wanted.
+    fn dropStaleReads(self: *Client) void {
+        for (&self.jobs) |*j| if (j.state == .reading and j.id != self.sel_gen) self.freeJob(j);
     }
 
     fn freeJob(self: *Client, j: *Job) void {
@@ -1094,6 +1141,7 @@ pub const Client = struct {
         self.gen_counter +%= 1;
         if (self.gen_counter == 0) self.gen_counter = 1;
         self.sel_gen = self.gen_counter;
+        self.dropStaleReads();
         self.push(.{ .selection = .{ .id = self.sel_gen, .has_text = o.text_mask != 0, .secret_hint = o.hint } });
     }
 
@@ -1123,7 +1171,7 @@ pub const Client = struct {
                     return;
                 };
                 text.refs += 1;
-                j.* = .{ .state = .writing, .fd = fd, .text = text };
+                j.* = .{ .state = .writing, .fd = fd, .text = text, .deadline = self.nowMs() + write_deadline_ms };
                 self.runWrite(j);
             },
             op.source.ev_cancelled => {
@@ -1240,6 +1288,10 @@ pub const FakeCompositor = struct {
     source_destroys: u32 = 0,
     eof: bool = false,
     violation: ?[]const u8 = null,
+    /// Foreign sources hang: they keep the pipe write ends open and write nothing.
+    hang: bool = false,
+    hung: [16]posix.fd_t = undefined,
+    n_hung: usize = 0,
 
     pub const Options = struct { ext: bool = true, wlr: bool = false };
 
@@ -1266,6 +1318,7 @@ pub const FakeCompositor = struct {
     }
 
     pub fn deinit(self: *FakeCompositor) void {
+        for (self.hung[0..self.n_hung]) |fd| closeFd(fd);
         self.wire.close();
         for (&self.objects) |*o| self.freeObj(o);
         for (&self.writers) |*w| closeFd(w.fd);
@@ -1449,7 +1502,13 @@ pub const FakeCompositor = struct {
                     self.receives += 1;
                     self.received_len = @min(mime.len, self.received_mime.len);
                     @memcpy(self.received_mime[0..self.received_len], mime[0..self.received_len]);
-                    if (o.foreign) {
+                    if (o.foreign and self.hang) {
+                        // A source that never writes nor closes its pipe (a hung app).
+                        if (self.n_hung < self.hung.len) {
+                            self.hung[self.n_hung] = fd;
+                            self.n_hung += 1;
+                        } else closeFd(fd);
+                    } else if (o.foreign) {
                         const idx = for (self.foreign_mimes, 0..) |m, k| {
                             if (std.mem.eql(u8, m, mime)) break k;
                         } else null;
@@ -2549,4 +2608,43 @@ test "pollFds: a write blocked on a full pipe is polled for POLLOUT and finishes
     }
     try testing.expectEqual(big.len, total);
     try testing.expectEqual(@as(usize, 1), p.c.pollFds(&pfd));
+}
+
+test "transfers (gate P3 C-1): a source that never closes its pipe does not hold a slot: a new selection drops old reads, a deadline ends the rest" {
+    var fl: Flow = undefined;
+    try fl.init(.{});
+    defer fl.deinit();
+    _ = try fl.waitFor(.ready);
+    fl.c.fake_now = 1000;
+    fl.f.hang = true;
+    // Five copies in a hung app: each new selection drops the read of the one before.
+    var last: u32 = 0;
+    for (0..5) |i| {
+        var nb: [8]u8 = undefined;
+        try fl.f.setSelection(&.{"TEXT"}, &.{std.fmt.bufPrint(&nb, "t{d}", .{i}) catch unreachable});
+        last = (try fl.waitFor(.selection)).selection.id;
+        try fl.c.readText(last);
+    }
+    try testing.expectEqual(@as(u64, 0), fl.c.busy);
+    // The same selection read max_pipes times: full; past the deadline the slots come back.
+    for (0..max_pipes - 1) |_| try fl.c.readText(last);
+    try testing.expectError(error.Busy, fl.c.readText(last));
+    try testing.expectEqual(@as(u64, 1), fl.c.busy);
+    fl.c.fake_now = 1000 + text_deadline_ms;
+    fl.c.expire();
+    try testing.expectEqual(@as(u64, max_pipes), fl.c.expired);
+    for (0..max_pipes) |_| try testing.expect((try fl.waitFor(.text)).text.data == null);
+    try fl.c.readText(last);
+    // A hint read gets 2 s.
+    fl.f.hang = false;
+    try fl.f.setSelection(&.{ "TEXT", hint_mime }, &.{ "x", "secret" });
+    const s2 = (try fl.waitFor(.selection)).selection;
+    fl.f.hang = true;
+    try fl.f.setSelection(&.{ "TEXT", hint_mime }, &.{ "y", "secret" });
+    const s3 = (try fl.waitFor(.selection)).selection;
+    _ = s2;
+    try fl.c.readHint(s3.id);
+    fl.c.fake_now = 1000 + text_deadline_ms + hint_deadline_ms;
+    fl.c.expire();
+    try testing.expect((try fl.waitFor(.hint)).hint.data == null);
 }
