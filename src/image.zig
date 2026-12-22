@@ -1,0 +1,1750 @@
+//! Clipboard images (docs: clip-img-re sections 1.3, 2.3, 2.4).
+//!
+//! The app sends an image as clipboard format 2: a BMP file without its 14-byte file header (a
+//! "DIB"). The receiver rebuilds the file header with bfOffBits = 14 + biSize and hands it to
+//! ImageIO, so what we send is the shape that rebuild gets right: a 40-byte BITMAPINFOHEADER,
+//! 32 bpp, BI_RGB, bottom-up, pixels right after the header. Format 5 is an image file of any
+//! type (PNG, JPEG, ...), recognized here by its magic bytes.
+//!
+//! Locally, images go through PNG (the Wayland/X11 clipboard type everyone offers) and RGBA.
+//!
+//! Every input is untrusted (it comes from another PC or another app): no input may panic.
+//! Lengths and offsets use checked arithmetic, every slice is bounds-checked, and image sizes
+//! are checked against `max_side` / `max_pixels` before anything is allocated for them.
+//!
+//! No libc: only `std` (inflate is `std.compress.flate`).
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const flate = std.compress.flate;
+const Crc32 = std.hash.Crc32;
+const Adler32 = std.hash.Adler32;
+
+/// Largest width or height accepted (decode and encode).
+pub const max_side: u32 = 16384;
+/// Most pixels accepted: 64 MiB of RGBA.
+pub const max_pixels: u64 = 16 * 1024 * 1024;
+/// Largest PNG file accepted by `decodePng`.
+pub const max_png_bytes: usize = 64 * 1024 * 1024;
+
+/// An 8-bit RGBA image, rows top to bottom, `px.len == w * h * 4`.
+pub const Rgba = struct {
+    w: u32,
+    h: u32,
+    px: []u8,
+
+    pub fn deinit(self: *Rgba, gpa: Allocator) void {
+        gpa.free(self.px);
+        self.* = undefined;
+    }
+};
+
+pub const Error = error{ OutOfMemory, BadImage, TooLarge, Unsupported };
+
+/// Checks the dimensions against the limits; returns the RGBA byte count.
+fn rgbaLen(w: u64, h: u64) Error!usize {
+    if (w == 0 or h == 0) return error.BadImage;
+    if (w > max_side or h > max_side) return error.TooLarge;
+    const n = w * h; // both <= 2^14: no overflow
+    if (n > max_pixels) return error.TooLarge;
+    return std.math.cast(usize, n * 4) orelse error.TooLarge;
+}
+
+fn be32(b: []const u8, off: usize) u32 {
+    return std.mem.readInt(u32, b[off..][0..4], .big);
+}
+fn le32(b: []const u8, off: usize) u32 {
+    return std.mem.readInt(u32, b[off..][0..4], .little);
+}
+fn le16(b: []const u8, off: usize) u16 {
+    return std.mem.readInt(u16, b[off..][0..2], .little);
+}
+fn put32be(b: []u8, off: usize, v: u32) void {
+    std.mem.writeInt(u32, b[off..][0..4], v, .big);
+}
+fn put32le(b: []u8, off: usize, v: u32) void {
+    std.mem.writeInt(u32, b[off..][0..4], v, .little);
+}
+fn put16le(b: []u8, off: usize, v: u16) void {
+    std.mem.writeInt(u16, b[off..][0..2], v, .little);
+}
+
+// ---------------------------------------------------------------------------------------------
+// PNG
+
+const png_sig = [8]u8{ 0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n' };
+
+const Chunk = struct { kind: [4]u8, data: []const u8 };
+
+/// Reads the chunk at `pos.*` (length, type, data, CRC), checks its CRC and advances `pos`.
+fn nextChunk(png: []const u8, pos: *usize) Error!Chunk {
+    const p = pos.*;
+    if (p > png.len or png.len - p < 12) return error.BadImage;
+    const len = be32(png, p);
+    if (len > 0x7fff_ffff) return error.BadImage;
+    if (len > png.len - p - 12) return error.BadImage;
+    const end = p + 8 + len;
+    const kind = png[p + 4 ..][0..4].*;
+    for (kind) |c| if (!std.ascii.isAlphabetic(c)) return error.BadImage;
+    if (Crc32.hash(png[p + 4 .. end]) != be32(png, end)) return error.BadImage;
+    pos.* = end + 4;
+    return .{ .kind = kind, .data = png[p + 8 .. end] };
+}
+
+fn channelsOf(ctype: u8) u8 {
+    return switch (ctype) {
+        0, 3 => 1,
+        2 => 3,
+        4 => 2,
+        6 => 4,
+        else => 0,
+    };
+}
+
+fn validDepth(ctype: u8, depth: u8) bool {
+    return switch (ctype) {
+        0 => depth == 1 or depth == 2 or depth == 4 or depth == 8 or depth == 16,
+        3 => depth == 1 or depth == 2 or depth == 4 or depth == 8,
+        2, 4, 6 => depth == 8 or depth == 16,
+        else => false,
+    };
+}
+
+const Ihdr = struct { w: u32, h: u32, depth: u8, ctype: u8 };
+
+fn parseIhdr(d: []const u8) Error!Ihdr {
+    if (d.len != 13) return error.BadImage;
+    const h: Ihdr = .{ .w = be32(d, 0), .h = be32(d, 4), .depth = d[8], .ctype = d[9] };
+    _ = try rgbaLen(h.w, h.h);
+    if (!validDepth(h.ctype, h.depth)) return error.BadImage;
+    if (d[10] != 0 or d[11] != 0) return error.BadImage;
+    switch (d[12]) {
+        0 => {},
+        1 => return error.Unsupported, // Adam7
+        else => return error.BadImage,
+    }
+    return h;
+}
+
+/// Reverses the PNG filter of one scanline (`row` without the filter byte) in place.
+fn unfilter(filter: u8, row: []u8, prior: []const u8, bpp: usize) Error!void {
+    switch (filter) {
+        0 => {},
+        1 => {
+            var i: usize = bpp;
+            while (i < row.len) : (i += 1) row[i] +%= row[i - bpp];
+        },
+        2 => for (row, prior) |*x, b| {
+            x.* +%= b;
+        },
+        3 => for (row, 0..) |*x, i| {
+            const a: u16 = if (i >= bpp) row[i - bpp] else 0;
+            x.* +%= @intCast((a + prior[i]) >> 1);
+        },
+        4 => for (row, 0..) |*x, i| {
+            const a: u8 = if (i >= bpp) row[i - bpp] else 0;
+            const c: u8 = if (i >= bpp) prior[i - bpp] else 0;
+            x.* +%= paeth(a, prior[i], c);
+        },
+        else => return error.BadImage,
+    }
+}
+
+fn paeth(a: u8, b: u8, c: u8) u8 {
+    const p: i16 = @as(i16, a) + b - c;
+    const pa = @abs(p - a);
+    const pb = @abs(p - b);
+    const pc = @abs(p - c);
+    if (pa <= pb and pa <= pc) return a;
+    if (pb <= pc) return b;
+    return c;
+}
+
+/// Sample `x` of a row packed at `depth` < 8 bits (most significant bits first).
+fn lowSample(row: []const u8, x: usize, depth: u8) u8 {
+    const bit = x * depth;
+    const shift: u3 = @intCast(8 - depth - bit % 8);
+    const mask: u8 = @intCast((@as(u16, 1) << @intCast(depth)) - 1);
+    return (row[bit / 8] >> shift) & mask;
+}
+
+const Transparency = struct {
+    palette: [256][4]u8 = undefined,
+    pal_len: usize = 0,
+    /// tRNS color key for types 0 (gray in [0]) and 2, in the image's sample depth.
+    key: ?[3]u16 = null,
+};
+
+/// Converts one unfiltered scanline to RGBA.
+fn convertRow(hdr: Ihdr, t: *const Transparency, row: []const u8, out: []u8) Error!void {
+    const w: usize = hdr.w;
+    var x: usize = 0;
+    while (x < w) : (x += 1) {
+        const o = out[x * 4 ..][0..4];
+        switch (hdr.depth) {
+            1, 2, 4 => {
+                const s = lowSample(row, x, hdr.depth);
+                if (hdr.ctype == 3) {
+                    if (s >= t.pal_len) return error.BadImage;
+                    o.* = t.palette[s];
+                } else {
+                    const scale: u8 = switch (hdr.depth) {
+                        1 => 255,
+                        2 => 85,
+                        else => 17,
+                    };
+                    const g = s * scale;
+                    o.* = .{ g, g, g, 255 };
+                    if (t.key) |k| {
+                        if (k[0] == s) o[3] = 0;
+                    }
+                }
+            },
+            8 => switch (hdr.ctype) {
+                0 => {
+                    const g = row[x];
+                    o.* = .{ g, g, g, 255 };
+                    if (t.key) |k| {
+                        if (k[0] == g) o[3] = 0;
+                    }
+                },
+                2 => {
+                    const p = row[x * 3 ..][0..3];
+                    o.* = .{ p[0], p[1], p[2], 255 };
+                    if (t.key) |k| {
+                        if (k[0] == p[0] and k[1] == p[1] and k[2] == p[2]) o[3] = 0;
+                    }
+                },
+                3 => {
+                    if (row[x] >= t.pal_len) return error.BadImage;
+                    o.* = t.palette[row[x]];
+                },
+                4 => o.* = .{ row[x * 2], row[x * 2], row[x * 2], row[x * 2 + 1] },
+                else => o.* = row[x * 4 ..][0..4].*,
+            },
+            else => { // 16: keep the high byte; the color key compares full samples
+                const n = channelsOf(hdr.ctype);
+                const p = row[x * 2 * n ..][0 .. 2 * n];
+                switch (hdr.ctype) {
+                    0 => {
+                        o.* = .{ p[0], p[0], p[0], 255 };
+                        if (t.key) |k| {
+                            if (k[0] == std.mem.readInt(u16, p[0..2], .big)) o[3] = 0;
+                        }
+                    },
+                    2 => {
+                        o.* = .{ p[0], p[2], p[4], 255 };
+                        if (t.key) |k| {
+                            if (k[0] == std.mem.readInt(u16, p[0..2], .big) and
+                                k[1] == std.mem.readInt(u16, p[2..4], .big) and
+                                k[2] == std.mem.readInt(u16, p[4..6], .big)) o[3] = 0;
+                        }
+                    },
+                    4 => o.* = .{ p[0], p[0], p[0], p[2] },
+                    else => o.* = .{ p[0], p[2], p[4], p[6] },
+                }
+            },
+        }
+    }
+}
+
+/// PNG -> RGBA. Non-interlaced PNGs of every standard color type and bit depth (16-bit samples
+/// keep their high byte). Chunk CRCs, the zlib header and its Adler-32 are checked; the inflated
+/// data must be exactly `h * (1 + row_bytes)` bytes. Unknown ancillary chunks are ignored,
+/// unknown critical chunks and Adam7 interlace give `error.Unsupported`.
+pub fn decodePng(gpa: Allocator, png: []const u8) Error!Rgba {
+    if (png.len > max_png_bytes) return error.TooLarge;
+    if (png.len < 8 or !std.mem.eql(u8, png[0..8], &png_sig)) return error.BadImage;
+
+    var pos: usize = 8;
+    const first = try nextChunk(png, &pos);
+    if (!std.mem.eql(u8, &first.kind, "IHDR")) return error.BadImage;
+    const hdr = try parseIhdr(first.data);
+
+    var t: Transparency = .{};
+    var have_plte = false;
+    var idat: std.ArrayList(u8) = .empty;
+    defer idat.deinit(gpa);
+    var in_idat = false;
+    var idat_done = false;
+    while (true) {
+        const ch = try nextChunk(png, &pos);
+        const k = &ch.kind;
+        const is_idat = std.mem.eql(u8, k, "IDAT");
+        if (in_idat and !is_idat) idat_done = true;
+        if (std.mem.eql(u8, k, "IEND")) break;
+        if (is_idat) {
+            if (idat_done) return error.BadImage; // IDATs must be consecutive
+            in_idat = true;
+            try idat.appendSlice(gpa, ch.data);
+        } else if (std.mem.eql(u8, k, "PLTE")) {
+            if (in_idat or have_plte) return error.BadImage;
+            if (ch.data.len == 0 or ch.data.len % 3 != 0 or ch.data.len > 768) return error.BadImage;
+            have_plte = true;
+            if (hdr.ctype == 3) {
+                t.pal_len = ch.data.len / 3;
+                for (0..t.pal_len) |i| {
+                    const c = ch.data[i * 3 ..][0..3];
+                    t.palette[i] = .{ c[0], c[1], c[2], 255 };
+                }
+            }
+        } else if (std.mem.eql(u8, k, "tRNS")) {
+            // Invalid tRNS chunks are ignored, as libpng does.
+            if (in_idat) return error.BadImage;
+            const d = ch.data;
+            switch (hdr.ctype) {
+                3 => if (have_plte and d.len <= t.pal_len) {
+                    for (d, 0..) |a, i| t.palette[i][3] = a;
+                },
+                0 => if (d.len == 2) {
+                    t.key = .{ std.mem.readInt(u16, d[0..2], .big), 0, 0 };
+                },
+                2 => if (d.len == 6) {
+                    t.key = .{
+                        std.mem.readInt(u16, d[0..2], .big),
+                        std.mem.readInt(u16, d[2..4], .big),
+                        std.mem.readInt(u16, d[4..6], .big),
+                    };
+                },
+                else => {},
+            }
+        } else if (std.mem.eql(u8, k, "IHDR")) {
+            return error.BadImage;
+        } else if (k[0] & 0x20 == 0) {
+            return error.Unsupported; // unknown critical chunk
+        }
+    }
+    // No IDAT: `z` below is empty and refused.
+    if (hdr.ctype == 3 and !have_plte) return error.BadImage;
+
+    // zlib header (RFC 1950): deflate, window <= 32 KiB, FCHECK, no preset dictionary.
+    const z = idat.items;
+    if (z.len < 2) return error.BadImage;
+    if (z[0] & 0x0f != 8 or z[0] >> 4 > 7) return error.BadImage;
+    if ((@as(u16, z[0]) << 8 | z[1]) % 31 != 0) return error.BadImage;
+    if (z[1] & 0x20 != 0) return error.BadImage;
+
+    const bits_pp: usize = @as(usize, channelsOf(hdr.ctype)) * hdr.depth;
+    const row_bytes: usize = (@as(usize, hdr.w) * bits_pp + 7) / 8;
+    const bpp: usize = @max(1, bits_pp / 8);
+    const out_len = try rgbaLen(hdr.w, hdr.h);
+
+    const rows = try gpa.alloc(u8, 2 * (1 + row_bytes));
+    defer gpa.free(rows);
+    @memset(rows, 0);
+    var prev = rows[0 .. 1 + row_bytes];
+    var cur = rows[1 + row_bytes ..];
+    const window = try gpa.alloc(u8, flate.max_window_len);
+    defer gpa.free(window);
+    const px = try gpa.alloc(u8, out_len);
+    errdefer gpa.free(px);
+
+    var in: std.Io.Reader = .fixed(z);
+    var dec = flate.Decompress.init(&in, .zlib, window);
+    var adler: Adler32 = .{};
+    const out_stride: usize = @as(usize, hdr.w) * 4;
+    for (0..hdr.h) |y| {
+        dec.reader.readSliceAll(cur) catch return error.BadImage;
+        adler.update(cur);
+        try unfilter(cur[0], cur[1..], prev[1..], bpp);
+        try convertRow(hdr, &t, cur[1..], px[y * out_stride ..][0..out_stride]);
+        std.mem.swap([]u8, &prev, &cur);
+    }
+    // The stream must end here (no extra data), with a matching Adler-32.
+    if (dec.reader.takeByte()) |_| {
+        return error.BadImage;
+    } else |err| switch (err) {
+        error.EndOfStream => {},
+        error.ReadFailed => return error.BadImage,
+    }
+    // The decompressor reads the (big-endian) checksum as a little-endian integer.
+    if (@byteSwap(dec.container_metadata.zlib.adler) != adler.adler) return error.BadImage;
+
+    return .{ .w = hdr.w, .h = hdr.h, .px = px };
+}
+
+/// Stored deflate blocks hold at most this many bytes.
+const stored_max: u64 = 65535;
+
+/// Copies bytes `[off, off + dst.len)` of the unfiltered PNG stream of `img` (each row is a 0
+/// filter byte, then `w * 4` RGBA bytes) into `dst`.
+fn rawCopy(img: Rgba, off: usize, dst: []u8) void {
+    const stride: usize = @as(usize, img.w) * 4 + 1;
+    var o = off;
+    var i: usize = 0;
+    while (i < dst.len) {
+        const row = o / stride;
+        const col = o % stride;
+        if (col == 0) {
+            dst[i] = 0;
+            i += 1;
+            o += 1;
+            continue;
+        }
+        const n = @min(dst.len - i, stride - col);
+        const src = row * (stride - 1) + col - 1;
+        @memcpy(dst[i..][0..n], img.px[src..][0..n]);
+        i += n;
+        o += n;
+    }
+}
+
+fn putChunk(out: []u8, pos: *usize, kind: *const [4]u8, data: []const u8) void {
+    const p = pos.*;
+    put32be(out, p, @intCast(data.len));
+    @memcpy(out[p + 4 ..][0..4], kind);
+    @memcpy(out[p + 8 ..][0..data.len], data);
+    const end = p + 8 + data.len;
+    put32be(out, end, Crc32.hash(out[p + 4 .. end]));
+    pos.* = end + 4;
+}
+
+/// RGBA -> PNG: color type 6, bit depth 8, filter 0 on every row, one IDAT holding a zlib
+/// stream of stored deflate blocks.
+pub fn encodePng(gpa: Allocator, img: Rgba) Error![]u8 {
+    const n = try rgbaLen(img.w, img.h);
+    if (img.px.len != n) return error.BadImage;
+    const stride: u64 = @as(u64, img.w) * 4 + 1;
+    const raw_len: u64 = stride * img.h;
+    const blocks: u64 = @max(1, (raw_len + stored_max - 1) / stored_max);
+    const zlen: u64 = 2 + raw_len + 5 * blocks + 4;
+    if (zlen > 0x7fff_ffff) return error.TooLarge;
+    const total = std.math.cast(usize, 8 + 25 + 12 + zlen + 12) orelse return error.TooLarge;
+    const out = try gpa.alloc(u8, total);
+    errdefer gpa.free(out);
+
+    @memcpy(out[0..8], &png_sig);
+    var pos: usize = 8;
+    var ihdr: [13]u8 = undefined;
+    put32be(&ihdr, 0, img.w);
+    put32be(&ihdr, 4, img.h);
+    ihdr[8..13].* = .{ 8, 6, 0, 0, 0 };
+    putChunk(out, &pos, "IHDR", &ihdr);
+
+    const chunk = pos;
+    put32be(out, chunk, @intCast(zlen));
+    @memcpy(out[chunk + 4 ..][0..4], "IDAT");
+    var p = chunk + 8;
+    out[p] = 0x78; // deflate, 32 KiB window
+    out[p + 1] = 0x01; // FCHECK: 0x7801 % 31 == 0, no dictionary, fastest
+    p += 2;
+    var adler: Adler32 = .{};
+    var off: usize = 0;
+    const raw: usize = @intCast(raw_len);
+    var b: u64 = 0;
+    while (b < blocks) : (b += 1) {
+        const len: usize = @min(raw - off, stored_max);
+        out[p] = if (b + 1 == blocks) 1 else 0; // BFINAL, BTYPE 00
+        std.mem.writeInt(u16, out[p + 1 ..][0..2], @intCast(len), .little);
+        std.mem.writeInt(u16, out[p + 3 ..][0..2], ~@as(u16, @intCast(len)), .little);
+        p += 5;
+        rawCopy(img, off, out[p..][0..len]);
+        adler.update(out[p..][0..len]);
+        p += len;
+        off += len;
+    }
+    put32be(out, p, adler.adler);
+    p += 4;
+    put32be(out, p, Crc32.hash(out[chunk + 4 .. p]));
+    pos = p + 4;
+    putChunk(out, &pos, "IEND", "");
+    std.debug.assert(pos == out.len);
+    return out;
+}
+
+// ---------------------------------------------------------------------------------------------
+// DIB (clipboard format 2) and BMP
+
+const bi_rgb: u32 = 0;
+const bi_bitfields: u32 = 3;
+const bi_alphabitfields: u32 = 6;
+
+const Field = struct {
+    mask: u32,
+    shift: u5,
+    bits: u6,
+
+    fn init(mask: u32) Error!Field {
+        if (mask == 0) return .{ .mask = 0, .shift = 0, .bits = 0 };
+        const shift: u5 = @intCast(@ctz(mask));
+        const m: u64 = mask >> shift;
+        if (m & (m + 1) != 0) return error.BadImage; // not contiguous
+        return .{ .mask = mask, .shift = shift, .bits = @intCast(@popCount(mask)) };
+    }
+
+    /// The field of pixel `v`, scaled to 8 bits (`none` if the mask is empty).
+    fn get(f: Field, v: u32, none: u8) u8 {
+        if (f.bits == 0) return none;
+        const x: u32 = (v & f.mask) >> f.shift;
+        if (f.bits >= 8) return @intCast(x >> @intCast(f.bits - 8));
+        const max: u32 = (@as(u32, 1) << @intCast(f.bits)) - 1;
+        return @intCast(x * 255 / max);
+    }
+};
+
+const Dib = struct {
+    w: u32,
+    h: u32,
+    top_down: bool,
+    bpp: u16,
+    /// Masks (r, g, b, a) for BI_BITFIELDS / BI_ALPHABITFIELDS, null for BI_RGB.
+    masks: ?[4]u32,
+    /// Offset of the pixel data in the DIB.
+    off: usize,
+    stride: usize,
+};
+
+fn parseDib(dib: []const u8) Error!Dib {
+    if (dib.len < 4) return error.BadImage;
+    const size = le32(dib, 0);
+    switch (size) {
+        40, 108, 124 => {},
+        12, 16, 52, 56, 64 => return error.Unsupported, // OS/2 and V2/V3 headers
+        else => return error.BadImage,
+    }
+    if (dib.len < size) return error.BadImage;
+    const sw: i32 = @bitCast(le32(dib, 4));
+    const sh: i32 = @bitCast(le32(dib, 8));
+    if (sw <= 0 or sh == 0) return error.BadImage;
+    const w: u32 = @intCast(sw);
+    const h: u32 = @abs(sh);
+    if (le16(dib, 12) != 1) return error.BadImage;
+    const bpp = le16(dib, 14);
+    switch (bpp) {
+        24, 32 => {},
+        0, 1, 2, 4, 8, 16 => return error.Unsupported,
+        else => return error.BadImage,
+    }
+    const comp = le32(dib, 16);
+    var off: usize = size;
+    var masks: ?[4]u32 = null;
+    switch (comp) {
+        bi_rgb => {},
+        bi_bitfields, bi_alphabitfields => {
+            if (bpp != 32) return error.BadImage;
+            if (size == 40) {
+                const n: usize = if (comp == bi_alphabitfields) 4 else 3;
+                if (dib.len - off < n * 4) return error.BadImage;
+                masks = .{ le32(dib, 40), le32(dib, 44), le32(dib, 48), if (n == 4) le32(dib, 52) else 0 };
+                off += n * 4;
+            } else {
+                masks = .{ le32(dib, 40), le32(dib, 44), le32(dib, 48), le32(dib, 52) };
+            }
+            for (masks.?) |m| _ = try Field.init(m);
+        },
+        1, 2, 4, 5 => return error.Unsupported, // RLE, JPEG, PNG
+        else => return error.BadImage,
+    }
+    _ = try rgbaLen(w, h);
+    const stride: usize = if (bpp == 24) (@as(usize, w) * 3 + 3) & ~@as(usize, 3) else @as(usize, w) * 4;
+    const data_len = std.math.mul(usize, stride, h) catch return error.TooLarge;
+    const fits = struct {
+        fn f(len: usize, o: usize, n: usize) bool {
+            return o <= len and len - o >= n;
+        }
+    }.f;
+    // A color table is not expected at 24/32 bpp; skip biClrUsed entries only if that fits.
+    const clr_used = le32(dib, 32);
+    if (clr_used != 0) {
+        if (std.math.mul(usize, clr_used, 4)) |skip| {
+            if (std.math.add(usize, off, skip)) |o| {
+                if (fits(dib.len, o, data_len)) off = o;
+            } else |_| {}
+        } else |_| {}
+    }
+    if (!fits(dib.len, off, data_len)) return error.BadImage;
+    return .{ .w = w, .h = h, .top_down = sh < 0, .bpp = bpp, .masks = masks, .off = off, .stride = stride };
+}
+
+/// RGBA -> clipboard format 2 payload: 40-byte BITMAPINFOHEADER, 32 bpp BI_RGB, bottom-up,
+/// BGRA pixels (alpha in the 4th byte) right after the header.
+pub fn encodeDib(gpa: Allocator, img: Rgba) Error![]u8 {
+    const n = try rgbaLen(img.w, img.h);
+    if (img.px.len != n) return error.BadImage;
+    const out = try gpa.alloc(u8, 40 + n);
+    errdefer gpa.free(out);
+    @memset(out[0..40], 0);
+    put32le(out, 0, 40);
+    put32le(out, 4, img.w);
+    put32le(out, 8, img.h);
+    put16le(out, 12, 1);
+    put16le(out, 14, 32);
+    put32le(out, 16, bi_rgb);
+    put32le(out, 20, @intCast(n));
+    put32le(out, 24, 2835);
+    put32le(out, 28, 2835);
+    const stride: usize = @as(usize, img.w) * 4;
+    for (0..img.h) |y| {
+        const src = img.px[y * stride ..][0..stride];
+        const dst = out[40 + (img.h - 1 - y) * stride ..][0..stride];
+        var x: usize = 0;
+        while (x < stride) : (x += 4) {
+            dst[x..][0..4].* = .{ src[x + 2], src[x + 1], src[x], src[x + 3] };
+        }
+    }
+    return out;
+}
+
+/// A received clipboard format 2 payload -> RGBA. 24/32 bpp, BI_RGB or BI_BITFIELDS
+/// (also BI_ALPHABITFIELDS), 40/108/124-byte headers, either row order.
+pub fn decodeDib(gpa: Allocator, dib: []const u8) Error!Rgba {
+    const d = try parseDib(dib);
+    const n = try rgbaLen(d.w, d.h);
+    const data = dib[d.off..][0 .. d.stride * d.h];
+    const w: usize = d.w;
+
+    var fields: [4]Field = undefined;
+    if (d.bpp == 32) {
+        if (d.masks) |m| {
+            for (&fields, m) |*f, mask| f.* = try Field.init(mask);
+        } else {
+            fields = .{
+                try Field.init(0x00ff_0000), try Field.init(0x0000_ff00),
+                try Field.init(0x0000_00ff), try Field.init(0xff00_0000),
+            };
+            // 32-bit BI_RGB: an all-zero alpha channel means "no alpha".
+            var any = false;
+            var i: usize = 3;
+            while (i < data.len) : (i += 4) {
+                if (data[i] != 0) {
+                    any = true;
+                    break;
+                }
+            }
+            if (!any) fields[3] = try Field.init(0);
+        }
+    }
+
+    const px = try gpa.alloc(u8, n);
+    errdefer gpa.free(px);
+    for (0..d.h) |r| {
+        const src = data[r * d.stride ..][0..d.stride];
+        const y = if (d.top_down) r else d.h - 1 - r;
+        const dst = px[y * w * 4 ..][0 .. w * 4];
+        for (0..w) |x| {
+            const o = dst[x * 4 ..][0..4];
+            if (d.bpp == 24) {
+                const p = src[x * 3 ..][0..3];
+                o.* = .{ p[2], p[1], p[0], 255 };
+            } else {
+                const v = le32(src, x * 4);
+                o.* = .{ fields[0].get(v, 0), fields[1].get(v, 0), fields[2].get(v, 0), fields[3].get(v, 255) };
+            }
+        }
+    }
+    return .{ .w = d.w, .h = d.h, .px = px };
+}
+
+/// A full BMP file for a received DIB: 'BM', bfSize = 14 + dib.len, bfOffBits = 14 + the pixel
+/// offset (biSize, + 12 masks after a 40-byte BI_BITFIELDS header), then the DIB unchanged.
+pub fn bmpFile(gpa: Allocator, dib: []const u8) Error![]u8 {
+    const d = try parseDib(dib);
+    const total = std.math.add(usize, dib.len, 14) catch return error.TooLarge;
+    if (total > std.math.maxInt(u32)) return error.TooLarge;
+    const out = try gpa.alloc(u8, total);
+    out[0] = 'B';
+    out[1] = 'M';
+    put32le(out, 2, @intCast(total));
+    put32le(out, 6, 0);
+    put32le(out, 10, @intCast(14 + d.off));
+    @memcpy(out[14..], dib);
+    return out;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Format 5
+
+/// MIME type of image file bytes, by magic; null if not a known image type.
+pub fn sniffMime(bytes: []const u8) ?[]const u8 {
+    const b = bytes;
+    if (std.mem.startsWith(u8, b, &png_sig)) return "image/png";
+    if (std.mem.startsWith(u8, b, "\xff\xd8\xff")) return "image/jpeg";
+    if (std.mem.startsWith(u8, b, "GIF87a") or std.mem.startsWith(u8, b, "GIF89a")) return "image/gif";
+    if (std.mem.startsWith(u8, b, "II*\x00") or std.mem.startsWith(u8, b, "MM\x00*")) return "image/tiff";
+    if (b.len >= 12 and std.mem.eql(u8, b[0..4], "RIFF") and std.mem.eql(u8, b[8..12], "WEBP")) return "image/webp";
+    if (b.len >= 18 and b[0] == 'B' and b[1] == 'M') {
+        const size = le32(b, 14);
+        const off = le32(b, 10);
+        switch (size) {
+            12, 16, 40, 52, 56, 64, 108, 124 => if (off >= 14 + size) return "image/bmp",
+            else => {},
+        }
+    }
+    return null;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tests
+
+const testing = std.testing;
+
+fn unhex(comptime s: []const u8) [s.len / 2]u8 {
+    @setEvalBranchQuota(100_000);
+    var out: [s.len / 2]u8 = undefined;
+    _ = std.fmt.hexToBytes(&out, s) catch unreachable;
+    return out;
+}
+
+const ref8_png = unhex("89504e470d0a1a0a0000000d4948445200000008000000060806000000fe05dffb000000c44944415408d725c14f4bc2" ++
+    "6000c0e1dfbbbd738e49e06c447f1c5ee6a18b86274f41b70e41e017e86b75e8cb74083a940da68188eea0bc7a3097c9" ++
+    "68b87a3df83ce259af74c61a8f1cf56be1ff7f534f5276671257373035dcc9d777658ed7eaf42956a349a8ecbaa106c9" ++
+    "429949aac455f7f6b1f61312d87fdcd7faccb60ecb871ec39721c7ae833cd97ebd6d444496177cc605d6b58df5d1c799" ++
+    "09966c108daae804de392bb34a731aa3c50d465bb2984758a904970b421f2e39288b0a47b48012007b0d2444f5c78239" ++
+    "510000000049454e44ae426082");
+const ref8_rgba = unhex("c2ffedffb8ffdcffcaffd5ffb1f7daffc6f5cbffe3d5bbffdeefbfffe9eedfff607f76cc908877ccb09f95ccc9688bcc" ++
+    "a18cd0ccc9cdc7cca8beabcccbb6b5cc31394999442c6e9962336b99b2463a99963a43997f9a969955606c99696b7599" ++
+    "482d37663a2d3f66582c3b66891a36668e594a66846a65665e44666652445e66201101333e231c332b262d3351050133" ++
+    "50064333523647333a1b18333f0b1c330b001c00251500002a0000000000000008010c000e002f000000060000000000");
+const ref16_png = unhex("89504e470d0a1a0a0000000d494844520000000500000004100600000016a32903000000974944415408d763dc213bf3" ++
+    "d4cf93ffffef5e6872fefe050606a7bb5fa3f72a31309c99fb37538d99814144ce20cec5918181e553afe0838d0f57af" ++
+    "664b664bbb3d9181e16be7ddd5aa0d0c0cba62aaab35b81918fe84ecf65dbd9a818159c78f639db90703c3c2854bff7c" ++
+    "eabd764de51c57dbb31dd7aed56bccdcb859fedab5578759aff34cba768d010114f391380c9ae57cb391f9001b233976" ++
+    "533b25130000000049454e44ae426082");
+const ref16_rgba = unhex("b81d99caf9c9ffff73becd99d899ffffb59bc2f495bbffff8138bf5dbbbeffff9556efbbffffffffaaaaaaaaaaaaaaaa" ++
+    "7921d3ff852aaaaaaaaaaaaaaaaaaaaaae4ecf08e3b5aaaaaaaaaaaaaaaaaaaa81a35d038c9d55551e033d7d7af05555" ++
+    "88247d19788555551a613fc160bc55554c48798c9145555500000000000000000000216f000000000000000000000000" ++
+    "29770e9b000000000000000000000000");
+
+/// Test-side PNG writer: chunks with CRCs, independent of the decoder.
+const TestPng = struct {
+    buf: std.ArrayList(u8) = .empty,
+
+    fn init() !TestPng {
+        var t: TestPng = .{};
+        try t.buf.appendSlice(testing.allocator, &png_sig);
+        return t;
+    }
+    fn deinit(t: *TestPng) void {
+        t.buf.deinit(testing.allocator);
+    }
+    fn chunk(t: *TestPng, kind: *const [4]u8, data: []const u8) !void {
+        const a = testing.allocator;
+        var len: [4]u8 = undefined;
+        std.mem.writeInt(u32, &len, @intCast(data.len), .big);
+        try t.buf.appendSlice(a, &len);
+        try t.buf.appendSlice(a, kind);
+        try t.buf.appendSlice(a, data);
+        var crc = Crc32.init();
+        crc.update(kind);
+        crc.update(data);
+        std.mem.writeInt(u32, &len, crc.final(), .big);
+        try t.buf.appendSlice(a, &len);
+    }
+    fn ihdr(t: *TestPng, w: u32, h: u32, depth: u8, ctype: u8, interlace: u8) !void {
+        var d: [13]u8 = undefined;
+        std.mem.writeInt(u32, d[0..4], w, .big);
+        std.mem.writeInt(u32, d[4..8], h, .big);
+        d[8..13].* = .{ depth, ctype, 0, 0, interlace };
+        try t.chunk("IHDR", &d);
+    }
+};
+
+/// zlib stream of stored blocks of at most `max_block` bytes.
+fn testZlib(raw: []const u8, max_block: usize) ![]u8 {
+    const a = testing.allocator;
+    var z: std.ArrayList(u8) = .empty;
+    errdefer z.deinit(a);
+    try z.appendSlice(a, &.{ 0x78, 0x9c });
+    var off: usize = 0;
+    while (true) {
+        const n = @min(max_block, raw.len - off);
+        const last = off + n == raw.len;
+        try z.append(a, if (last) 1 else 0);
+        var hdr: [4]u8 = undefined;
+        std.mem.writeInt(u16, hdr[0..2], @intCast(n), .little);
+        std.mem.writeInt(u16, hdr[2..4], @intCast(0xffff - n), .little);
+        try z.appendSlice(a, &hdr);
+        try z.appendSlice(a, raw[off..][0..n]);
+        off += n;
+        if (last) break;
+    }
+    var ad: [4]u8 = undefined;
+    std.mem.writeInt(u32, &ad, Adler32.hash(raw), .big);
+    try z.appendSlice(a, &ad);
+    return z.toOwnedSlice(a);
+}
+
+fn testPaeth(a: i32, b: i32, c: i32) i32 {
+    const p = a + b - c;
+    const pa = @abs(p - a);
+    const pb = @abs(p - b);
+    const pc = @abs(p - c);
+    return if (pa <= pb and pa <= pc) a else if (pb <= pc) b else c;
+}
+
+/// Applies PNG filter `kind` to `raw` (previous unfiltered row `prior`) into `out`.
+fn testFilter(kind: u8, raw: []const u8, prior: []const u8, bpp: usize, out: []u8) void {
+    for (raw, 0..) |x, i| {
+        const a: i32 = if (i >= bpp) raw[i - bpp] else 0;
+        const b: i32 = prior[i];
+        const c: i32 = if (i >= bpp) prior[i - bpp] else 0;
+        const pred: i32 = switch (kind) {
+            0 => 0,
+            1 => a,
+            2 => b,
+            3 => @divFloor(a + b, 2),
+            else => testPaeth(a, b, c),
+        };
+        out[i] = @intCast(@mod(@as(i32, x) - pred, 256));
+    }
+}
+
+/// Packs samples at `depth` bits, most significant first, rows padded to a byte.
+fn testPack(samples: []const u16, depth: u8, out: []u8) void {
+    @memset(out, 0);
+    for (samples, 0..) |s, i| switch (depth) {
+        16 => std.mem.writeInt(u16, out[i * 2 ..][0..2], s, .big),
+        8 => out[i] = @intCast(s),
+        else => {
+            const bit = i * depth;
+            out[bit / 8] |= @as(u8, @intCast(s)) << @intCast(8 - depth - bit % 8);
+        },
+    };
+}
+
+const PngCase = struct { ctype: u8, depth: u8, trns: bool = false, w: u32 = 5, h: u32 = 7 };
+
+/// Builds a PNG for `c` with random samples, every filter type and split IDATs, and checks
+/// that it decodes to independently computed RGBA.
+fn runPngCase(c: PngCase) !void {
+    const a = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(@as(u64, c.ctype) * 1000 + c.depth * 10 + @intFromBool(c.trns));
+    const r = prng.random();
+    const nch: usize = switch (c.ctype) {
+        0, 3 => 1,
+        2 => 3,
+        4 => 2,
+        else => 4,
+    };
+    const maxv: u32 = (@as(u32, 1) << @intCast(c.depth)) - 1;
+    const w: usize = c.w;
+    const h: usize = c.h;
+
+    var pal: [256][4]u8 = undefined;
+    const pal_len: usize = @min(maxv + 1, 20);
+    for (pal[0..pal_len], 0..) |*p, i| {
+        p.* = .{ r.int(u8), r.int(u8), r.int(u8), if (i + 2 < pal_len) r.int(u8) else 255 };
+    }
+    var key: [3]u16 = undefined;
+    for (&key) |*k| k.* = @intCast(r.intRangeAtMost(u32, 0, maxv));
+
+    const samples = try a.alloc(u16, w * h * nch);
+    defer a.free(samples);
+    for (samples) |*s| s.* = @intCast(r.intRangeAtMost(u32, 0, if (c.ctype == 3) @as(u32, @intCast(pal_len - 1)) else maxv));
+    if (c.trns) for (0..h) |y| {
+        for (0..nch) |k| samples[(y * w + 1) * nch + k] = key[k];
+        // Near misses: one component off by one.
+        for (0..nch) |m| if (2 + m < w) for (0..nch) |k| {
+            samples[(y * w + 2 + m) * nch + k] = if (k == m) key[k] ^ 1 else key[k];
+        };
+    };
+
+    const to8 = struct {
+        fn f(v: u16, depth: u8) u8 {
+            return switch (depth) {
+                16 => @intCast(v >> 8),
+                8 => @intCast(v),
+                else => @intCast(@as(u32, v) * 255 / ((@as(u32, 1) << @intCast(depth)) - 1)),
+            };
+        }
+    }.f;
+    const want = try a.alloc(u8, w * h * 4);
+    defer a.free(want);
+    for (0..w * h) |i| {
+        const s = samples[i * nch ..][0..nch];
+        const o = want[i * 4 ..][0..4];
+        switch (c.ctype) {
+            0 => {
+                const g = to8(s[0], c.depth);
+                o.* = .{ g, g, g, if (c.trns and s[0] == key[0]) 0 else 255 };
+            },
+            2 => o.* = .{ to8(s[0], c.depth), to8(s[1], c.depth), to8(s[2], c.depth), if (c.trns and s[0] == key[0] and s[1] == key[1] and s[2] == key[2]) 0 else 255 },
+            3 => o.* = pal[s[0]],
+            4 => o.* = .{ to8(s[0], c.depth), to8(s[0], c.depth), to8(s[0], c.depth), to8(s[1], c.depth) },
+            else => o.* = .{ to8(s[0], c.depth), to8(s[1], c.depth), to8(s[2], c.depth), to8(s[3], c.depth) },
+        }
+    }
+
+    const bits = nch * c.depth;
+    const row_bytes = (w * bits + 7) / 8;
+    const bpp = @max(1, bits / 8);
+    const stream = try a.alloc(u8, h * (1 + row_bytes));
+    defer a.free(stream);
+    const rows = try a.alloc(u8, 2 * row_bytes);
+    defer a.free(rows);
+    @memset(rows, 0);
+    var prior = rows[0..row_bytes];
+    var raw = rows[row_bytes..];
+    for (0..h) |y| {
+        testPack(samples[y * w * nch ..][0 .. w * nch], c.depth, raw);
+        const f: u8 = @intCast((y + c.depth) % 5);
+        const line = stream[y * (1 + row_bytes) ..][0 .. 1 + row_bytes];
+        line[0] = f;
+        testFilter(f, raw, prior, bpp, line[1..]);
+        std.mem.swap([]u8, &prior, &raw);
+    }
+    const z = try testZlib(stream, 13);
+    defer a.free(z);
+
+    var png = try TestPng.init();
+    defer png.deinit();
+    try png.ihdr(c.w, c.h, c.depth, c.ctype, 0);
+    try png.chunk("gAMA", &.{ 0, 0, 0xb1, 0x8f });
+    if (c.ctype == 3) {
+        var plte: [768]u8 = undefined;
+        for (pal[0..pal_len], 0..) |p, i| plte[i * 3 ..][0..3].* = p[0..3].*;
+        try png.chunk("PLTE", plte[0 .. pal_len * 3]);
+        var trns: [256]u8 = undefined;
+        for (pal[0 .. pal_len - 2], 0..) |p, i| trns[i] = p[3];
+        try png.chunk("tRNS", trns[0 .. pal_len - 2]);
+    } else if (c.trns) {
+        var d: [6]u8 = undefined;
+        for (0..3) |k| std.mem.writeInt(u16, d[k * 2 ..][0..2], key[k], .big);
+        try png.chunk("tRNS", if (c.ctype == 0) d[0..2] else d[0..6]);
+    }
+    const half = z.len / 2;
+    try png.chunk("IDAT", z[0..half]);
+    try png.chunk("IDAT", z[half..]);
+    try png.chunk("tEXt", "Comment\x00hi");
+    try png.chunk("IEND", "");
+
+    var img = try decodePng(a, png.buf.items);
+    defer img.deinit(a);
+    try testing.expectEqual(c.w, img.w);
+    try testing.expectEqual(c.h, img.h);
+    try testing.expectEqualSlices(u8, want, img.px);
+}
+
+test "png: every color type, bit depth and filter type" {
+    const cases = [_]PngCase{
+        .{ .ctype = 0, .depth = 1 },               .{ .ctype = 0, .depth = 2 },
+        .{ .ctype = 0, .depth = 4 },               .{ .ctype = 0, .depth = 8 },
+        .{ .ctype = 0, .depth = 16 },              .{ .ctype = 0, .depth = 2, .trns = true },
+        .{ .ctype = 0, .depth = 8, .trns = true }, .{ .ctype = 0, .depth = 16, .trns = true },
+        .{ .ctype = 2, .depth = 8 },               .{ .ctype = 2, .depth = 16 },
+        .{ .ctype = 2, .depth = 8, .trns = true }, .{ .ctype = 2, .depth = 16, .trns = true },
+        .{ .ctype = 3, .depth = 1 },               .{ .ctype = 3, .depth = 2 },
+        .{ .ctype = 3, .depth = 4 },               .{ .ctype = 3, .depth = 8, .w = 9 },
+        .{ .ctype = 4, .depth = 8 },               .{ .ctype = 4, .depth = 16 },
+        .{ .ctype = 6, .depth = 8 },               .{ .ctype = 6, .depth = 16, .w = 3 },
+        .{ .ctype = 0, .depth = 1, .w = 17 },      .{ .ctype = 0, .depth = 4, .w = 1, .h = 10 },
+    };
+    for (cases) |c| runPngCase(c) catch |e| {
+        std.debug.print("case {any}\n", .{c});
+        return e;
+    };
+}
+
+test "png: Paeth ties pick a, then b, then c" {
+    // Gray 8-bit 4x2; row 1 is Paeth over row 0. At x = 1: a = 14, b = 2, c = 10 (pb == pc,
+    // pick b). At x = 3: a = 2, b = 14, c = 10 (pa == pc, pick a).
+    const raw = [2][4]u8{ .{ 10, 2, 10, 14 }, .{ 14, 50, 2, 60 } };
+    var stream: [2 * 5]u8 = undefined;
+    stream[0] = 0;
+    @memcpy(stream[1..5], &raw[0]);
+    stream[5] = 4;
+    testFilter(4, &raw[1], &raw[0], 1, stream[6..10]);
+    try testing.expectEqual(@as(u8, 48), stream[7]);
+    try testing.expectEqual(@as(u8, 58), stream[9]);
+    const z = try testZlib(&stream, 100);
+    defer testing.allocator.free(z);
+    var png = try TestPng.init();
+    defer png.deinit();
+    try png.ihdr(4, 2, 8, 0, 0);
+    try png.chunk("IDAT", z);
+    try png.chunk("IEND", "");
+    var img = try decodePng(testing.allocator, png.buf.items);
+    defer img.deinit(testing.allocator);
+    for (0..8) |i| try testing.expectEqual(raw[i / 4][i % 4], img.px[i * 4]);
+}
+
+test "png: real files with dynamic Huffman blocks (ImageMagick, 8 and 16 bit RGBA)" {
+    var img = try decodePng(testing.allocator, &ref8_png);
+    defer img.deinit(testing.allocator);
+    try testing.expectEqual(@as(u32, 8), img.w);
+    try testing.expectEqual(@as(u32, 6), img.h);
+    try testing.expectEqualSlices(u8, &ref8_rgba, img.px);
+
+    var img16 = try decodePng(testing.allocator, &ref16_png);
+    defer img16.deinit(testing.allocator);
+    try testing.expectEqual(@as(u32, 5), img16.w);
+    try testing.expectEqual(@as(u32, 4), img16.h);
+    var want: [ref16_rgba.len / 2]u8 = undefined;
+    for (&want, 0..) |*x, i| x.* = ref16_rgba[i * 2];
+    try testing.expectEqualSlices(u8, &want, img16.px);
+}
+
+fn testImage(w: u32, h: u32, seed: u64) !Rgba {
+    const px = try testing.allocator.alloc(u8, @as(usize, w) * h * 4);
+    var prng = std.Random.DefaultPrng.init(seed);
+    prng.random().bytes(px);
+    return .{ .w = w, .h = h, .px = px };
+}
+
+test "png: RGBA -> PNG -> RGBA round trip, stored blocks, header fields" {
+    const a = testing.allocator;
+    // 130 * (1 + 130 * 4) = 67730 raw bytes: two stored blocks.
+    for ([_][2]u32{ .{ 130, 130 }, .{ 1, 1 }, .{ 3, 2 } }) |dim| {
+        var img = try testImage(dim[0], dim[1], dim[0]);
+        defer img.deinit(a);
+        const png = try encodePng(a, img);
+        defer a.free(png);
+        try testing.expectEqualSlices(u8, &png_sig, png[0..8]);
+        try testing.expectEqualSlices(u8, "\x00\x00\x00\x0dIHDR", png[8..16]);
+        try testing.expectEqual(dim[0], be32(png, 16));
+        try testing.expectEqual(dim[1], be32(png, 20));
+        try testing.expectEqualSlices(u8, &.{ 8, 6, 0, 0, 0 }, png[24..29]);
+        try testing.expectEqualSlices(u8, "\x00\x00\x00\x00IEND\xae\x42\x60\x82", png[png.len - 12 ..]);
+        // The stream is exactly the stored blocks (no padding blocks).
+        const raw_len = dim[1] * (1 + dim[0] * 4);
+        const blocks = (raw_len + 65534) / 65535;
+        try testing.expectEqual(@as(usize, 8 + 25 + 12 + 2 + raw_len + 5 * blocks + 4 + 12), png.len);
+        var back = try decodePng(a, png);
+        defer back.deinit(a);
+        try testing.expectEqual(img.w, back.w);
+        try testing.expectEqual(img.h, back.h);
+        try testing.expectEqualSlices(u8, img.px, back.px);
+    }
+    {
+        // The first of the two stored blocks is full: BFINAL 0, LEN 65535, NLEN 0.
+        var img = try testImage(130, 130, 1);
+        defer img.deinit(a);
+        const png = try encodePng(a, img);
+        defer a.free(png);
+        try testing.expectEqualSlices(u8, &.{ 0x78, 0x01, 0, 0xff, 0xff, 0, 0 }, png[41..48]);
+        try testing.expectEqualSlices(u8, &.{ 1, 0x93, 0x08, 0x6c, 0xf7 }, png[48 + 65535 ..][0..5]);
+    }
+    // Invalid images are refused.
+    var px: [8]u8 = undefined;
+    try testing.expectError(error.BadImage, encodePng(a, .{ .w = 1, .h = 1, .px = &px }));
+    try testing.expectError(error.BadImage, encodePng(a, .{ .w = 0, .h = 2, .px = px[0..0] }));
+    try testing.expectError(error.TooLarge, encodePng(a, .{ .w = 16385, .h = 1, .px = &px }));
+}
+
+test "png: CRC mismatch rejected" {
+    const a = testing.allocator;
+    var img = try testImage(2, 2, 1);
+    defer img.deinit(a);
+    const png = try encodePng(a, img);
+    defer a.free(png);
+    // IHDR data, IHDR CRC, IDAT data, IEND CRC.
+    for ([_]usize{ 18, 30, 45, png.len - 1 }) |at| {
+        png[at] ^= 0x01;
+        try testing.expectError(error.BadImage, decodePng(a, png));
+        png[at] ^= 0x01;
+    }
+    var ok = try decodePng(a, png);
+    ok.deinit(a);
+}
+
+test "png: interlaced rejected" {
+    var png = try TestPng.init();
+    defer png.deinit();
+    try png.ihdr(1, 1, 8, 0, 1);
+    const z = try testZlib(&.{ 0, 0x55 }, 100);
+    defer testing.allocator.free(z);
+    try png.chunk("IDAT", z);
+    try png.chunk("IEND", "");
+    try testing.expectError(error.Unsupported, decodePng(testing.allocator, png.buf.items));
+    png.buf.items[28] = 2; // invalid interlace method
+    std.mem.writeInt(u32, png.buf.items[29..33], Crc32.hash(png.buf.items[12..29]), .big);
+    try testing.expectError(error.BadImage, decodePng(testing.allocator, png.buf.items));
+    png.buf.items[28] = 0;
+    std.mem.writeInt(u32, png.buf.items[29..33], Crc32.hash(png.buf.items[12..29]), .big);
+    var img = try decodePng(testing.allocator, png.buf.items);
+    defer img.deinit(testing.allocator);
+    try testing.expectEqualSlices(u8, &.{ 0x55, 0x55, 0x55, 255 }, img.px);
+}
+
+/// A PNG with the given header and a tiny valid IDAT.
+fn headerPng(w: u32, h: u32) !TestPng {
+    var png = try TestPng.init();
+    errdefer png.deinit();
+    try png.ihdr(w, h, 8, 6, 0);
+    const z = try testZlib(&.{ 0, 1, 2, 3, 4 }, 100);
+    defer testing.allocator.free(z);
+    try png.chunk("IDAT", z);
+    try png.chunk("IEND", "");
+    return png;
+}
+
+test "png: oversize dimensions rejected before any allocation" {
+    for ([_][2]u32{
+        .{ 100000, 100000 }, .{ 16385, 1 },   .{ 1, 16385 },
+        .{ 16384, 16384 },   .{ 8192, 2049 }, .{ 0xffff_ffff, 0xffff_ffff },
+    }) |dim| {
+        var png = try headerPng(dim[0], dim[1]);
+        defer png.deinit();
+        var fa = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+        try testing.expectError(error.TooLarge, decodePng(fa.allocator(), png.buf.items));
+        try testing.expectEqual(@as(usize, 0), fa.allocations);
+    }
+    // The largest accepted sizes pass the check (and then reach the allocator).
+    for ([_][2]u32{ .{ 8192, 2048 }, .{ 16384, 1 }, .{ 1, 16384 } }) |dim| {
+        var png = try headerPng(dim[0], dim[1]);
+        defer png.deinit();
+        var fa = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+        try testing.expectError(error.OutOfMemory, decodePng(fa.allocator(), png.buf.items));
+    }
+    // Zero width or height, with exactly the data such a size would need (4 empty rows / none).
+    for ([_][3]u32{ .{ 0, 4, 4 }, .{ 2, 0, 0 } }) |dim| {
+        var zero = try TestPng.init();
+        defer zero.deinit();
+        try zero.ihdr(dim[0], dim[1], 8, 6, 0);
+        const z = try testZlib((&[_]u8{0} ** 4)[0..dim[2]], 100);
+        defer testing.allocator.free(z);
+        try zero.chunk("IDAT", z);
+        try zero.chunk("IEND", "");
+        try testing.expectError(error.BadImage, decodePng(testing.allocator, zero.buf.items));
+    }
+    // An oversize file is refused before it is parsed.
+    const big = try testing.allocator.alloc(u8, max_png_bytes + 1);
+    defer testing.allocator.free(big);
+    @memcpy(big[0..8], &png_sig);
+    try testing.expectError(error.TooLarge, decodePng(testing.allocator, big));
+}
+
+/// A 2x1 gray 8-bit PNG whose IDAT is `z`, with extra chunks before the IDAT.
+fn grayPng(z: []const u8, pre: []const [2][]const u8) !TestPng {
+    var png = try TestPng.init();
+    errdefer png.deinit();
+    try png.ihdr(2, 1, 8, 0, 0);
+    for (pre) |c| try png.chunk(c[0][0..4], c[1]);
+    try png.chunk("IDAT", z);
+    try png.chunk("IEND", "");
+    return png;
+}
+
+/// A zlib header error must be found before anything is allocated after the IDAT copy.
+fn expectGrayEarly(z: []const u8) !void {
+    var png = try grayPng(z, &.{});
+    defer png.deinit();
+    var fa = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 1 });
+    try testing.expectError(error.BadImage, decodePng(fa.allocator(), png.buf.items));
+}
+
+fn expectGray(want: anyerror!void, z: []const u8, pre: []const [2][]const u8) !void {
+    var png = try grayPng(z, pre);
+    defer png.deinit();
+    if (decodePng(testing.allocator, png.buf.items)) |img| {
+        var m = img;
+        defer m.deinit(testing.allocator);
+        try want;
+        try testing.expectEqualSlices(u8, &.{ 7, 7, 7, 255, 9, 9, 9, 255 }, m.px);
+    } else |err| {
+        try testing.expectError(err, want);
+    }
+}
+
+test "png: zlib container, data size and chunk rules" {
+    const a = testing.allocator;
+    const good = try testZlib(&.{ 0, 7, 9 }, 100);
+    defer a.free(good);
+    try expectGray({}, good, &.{});
+    // Ancillary chunks are ignored, unknown critical ones are refused.
+    try expectGray({}, good, &.{.{ "prVt", "x" }});
+    try expectGray(error.Unsupported, good, &.{.{ "PRVT", "x" }});
+    try expectGray(error.BadImage, good, &.{.{ "IHDR", "x" }});
+    try expectGray(error.BadImage, good, &.{.{ "pr1t", "x" }}); // chunk types are letters
+    // Bad Adler-32.
+    var z = try a.dupe(u8, good);
+    defer a.free(z);
+    z[z.len - 1] ^= 1;
+    try expectGray(error.BadImage, z, &.{});
+    // zlib header: FCHECK, method, window, preset dictionary.
+    @memcpy(z, good);
+    z[1] = 0x9d;
+    try expectGray(error.BadImage, z, &.{});
+    try expectGrayEarly(z);
+    z[0] = 0x79; // CM 9, FCHECK valid
+    z[1] = @intCast(31 - (@as(u16, 0x79) << 8) % 31);
+    try expectGray(error.BadImage, z, &.{});
+    try expectGrayEarly(z);
+    z[0] = 0x88; // CINFO 8
+    z[1] = @intCast(31 - (@as(u16, 0x88) << 8) % 31);
+    try expectGray(error.BadImage, z, &.{});
+    try expectGrayEarly(z);
+    z[0] = 0x78;
+    z[1] = 0xbb; // FDICT set, 0x78bb % 31 == 0
+    try expectGray(error.BadImage, z, &.{});
+    try expectGrayEarly(z);
+    // Too little and too much image data, bad filter type.
+    const short = try testZlib(&.{ 0, 7 }, 100);
+    defer a.free(short);
+    try expectGray(error.BadImage, short, &.{});
+    const long = try testZlib(&.{ 0, 7, 9, 0 }, 100);
+    defer a.free(long);
+    try expectGray(error.BadImage, long, &.{});
+    {
+        // Extra data that leaves the Adler-32 unchanged (65521 zero bytes) is still refused.
+        const tail = try a.alloc(u8, 3 + 65521);
+        defer a.free(tail);
+        @memset(tail, 0);
+        tail[1] = 7;
+        tail[2] = 9;
+        try testing.expectEqual(Adler32.hash(tail[0..3]), Adler32.hash(tail));
+        const zz = try testZlib(tail, 65535);
+        defer a.free(zz);
+        try expectGray(error.BadImage, zz, &.{});
+    }
+    {
+        // Image data whose Adler-32 is 0, the value the decompressor reports before it reads
+        // the footer: a stream cut right after the data must still be refused.
+        var raw = [_]u8{0} ** 4000;
+        @memset(raw[1..256], 255);
+        raw[265] = 255;
+        raw[1894] = 240;
+        try testing.expectEqual(@as(u32, 0), Adler32.hash(&raw));
+        const zz = try testZlib(&raw, 65535);
+        defer a.free(zz);
+        var png = try TestPng.init();
+        defer png.deinit();
+        try png.ihdr(3999, 1, 8, 0, 0);
+        try png.chunk("IDAT", zz[0 .. zz.len - 4]);
+        try png.chunk("IEND", "");
+        try testing.expectError(error.BadImage, decodePng(a, png.buf.items));
+        // The same data followed by one extra byte.
+        var more: [4001]u8 = undefined;
+        @memcpy(more[0..4000], &raw);
+        more[4000] = 5;
+        const zm = try testZlib(&more, 65535);
+        defer a.free(zm);
+        png.buf.items.len = 8 + 25;
+        try png.chunk("IDAT", zm);
+        try png.chunk("IEND", "");
+        try testing.expectError(error.BadImage, decodePng(a, png.buf.items));
+        png.buf.items.len = 8 + 25;
+        try png.chunk("IDAT", zz);
+        try png.chunk("IEND", "");
+        var img = try decodePng(a, png.buf.items);
+        img.deinit(a);
+    }
+    const filt = try testZlib(&.{ 5, 7, 9 }, 100);
+    defer a.free(filt);
+    try expectGray(error.BadImage, filt, &.{});
+    try expectGray(error.BadImage, good[0..1], &.{});
+    // A truncated stream (no Adler-32).
+    try expectGray(error.BadImage, good[0 .. good.len - 4], &.{});
+
+    // IDATs must be consecutive; IEND is required; the signature is checked.
+    {
+        var png = try TestPng.init();
+        defer png.deinit();
+        try png.ihdr(2, 1, 8, 0, 0);
+        try png.chunk("IDAT", good[0..4]);
+        try png.chunk("tEXt", "a\x00b");
+        try png.chunk("IDAT", good[4..]);
+        try png.chunk("IEND", "");
+        try testing.expectError(error.BadImage, decodePng(a, png.buf.items));
+        const len = png.buf.items.len;
+        png.buf.items.len = 8 + 25;
+        try png.chunk("IDAT", good);
+        try testing.expectError(error.BadImage, decodePng(a, png.buf.items)); // no IEND
+        try png.chunk("IEND", "");
+        var img = try decodePng(a, png.buf.items);
+        img.deinit(a);
+        png.buf.items[1] = 'Q';
+        try testing.expectError(error.BadImage, decodePng(a, png.buf.items));
+        _ = len;
+    }
+    // No IDAT; IHDR not first; bad color type / depth combinations; bad compression method.
+    {
+        var png = try TestPng.init();
+        defer png.deinit();
+        try png.ihdr(2, 1, 8, 0, 0);
+        try png.chunk("IEND", "");
+        try testing.expectError(error.BadImage, decodePng(a, png.buf.items));
+    }
+    {
+        var png = try TestPng.init();
+        defer png.deinit();
+        try png.chunk("gAMA", &.{ 0, 0, 0xb1, 0x8f });
+        try png.ihdr(2, 1, 8, 0, 0);
+        try png.chunk("IDAT", good);
+        try png.chunk("IEND", "");
+        try testing.expectError(error.BadImage, decodePng(a, png.buf.items));
+    }
+    for ([_][2]u8{ .{ 2, 4 }, .{ 3, 16 }, .{ 4, 4 }, .{ 6, 1 }, .{ 0, 3 }, .{ 5, 8 }, .{ 1, 8 } }) |ct| {
+        var png = try TestPng.init();
+        defer png.deinit();
+        try png.ihdr(2, 1, ct[1], ct[0], 0);
+        try png.chunk("IDAT", good);
+        try png.chunk("IEND", "");
+        try testing.expectError(error.BadImage, decodePng(a, png.buf.items));
+    }
+    {
+        var png = try TestPng.init();
+        defer png.deinit();
+        var d: [13]u8 = .{ 0, 0, 0, 2, 0, 0, 0, 1, 8, 0, 1, 0, 0 };
+        try png.chunk("IHDR", &d);
+        try png.chunk("IDAT", good);
+        try png.chunk("IEND", "");
+        try testing.expectError(error.BadImage, decodePng(a, png.buf.items));
+        d[10] = 0;
+        d[11] = 1;
+        png.buf.items.len = 8;
+        try png.chunk("IHDR", &d);
+        try png.chunk("IDAT", good);
+        try png.chunk("IEND", "");
+        try testing.expectError(error.BadImage, decodePng(a, png.buf.items));
+    }
+}
+
+test "png: palette rules" {
+    const a = testing.allocator;
+    // 2x1, 8-bit palette, indices 0 and 2.
+    const z = try testZlib(&.{ 0, 0, 2 }, 100);
+    defer a.free(z);
+    const plte = "\x01\x02\x03\x04\x05\x06\x07\x08\x09";
+    const Case = struct { plte: ?[]const u8, trns: ?[]const u8, want: anyerror![8]u8 };
+    const cases = [_]Case{
+        .{ .plte = plte, .trns = null, .want = .{ 1, 2, 3, 255, 7, 8, 9, 255 } },
+        .{ .plte = plte, .trns = "\x10", .want = .{ 1, 2, 3, 0x10, 7, 8, 9, 255 } },
+        .{ .plte = plte, .trns = "\x10\x20\x30", .want = .{ 1, 2, 3, 0x10, 7, 8, 9, 0x30 } },
+        .{ .plte = plte, .trns = "\x10\x20\x30\x40", .want = .{ 1, 2, 3, 255, 7, 8, 9, 255 } }, // too long: ignored
+        .{ .plte = plte[0..6], .trns = null, .want = error.BadImage }, // index 2 out of range
+        .{ .plte = null, .trns = null, .want = error.BadImage }, // no PLTE
+        .{ .plte = plte[0..5], .trns = null, .want = error.BadImage }, // not a multiple of 3
+        .{ .plte = "", .trns = null, .want = error.BadImage },
+    };
+    for (cases) |c| {
+        var png = try TestPng.init();
+        defer png.deinit();
+        try png.ihdr(2, 1, 8, 3, 0);
+        if (c.plte) |p| try png.chunk("PLTE", p);
+        if (c.trns) |t| try png.chunk("tRNS", t);
+        try png.chunk("IDAT", z);
+        try png.chunk("IEND", "");
+        if (c.want) |want| {
+            var img = try decodePng(a, png.buf.items);
+            defer img.deinit(a);
+            try testing.expectEqualSlices(u8, &want, img.px);
+        } else |err| {
+            try testing.expectError(err, decodePng(a, png.buf.items));
+        }
+    }
+    {
+        // No PLTE: refused before the image is allocated.
+        var png = try TestPng.init();
+        defer png.deinit();
+        try png.ihdr(2, 1, 8, 3, 0);
+        try png.chunk("IDAT", z);
+        try png.chunk("IEND", "");
+        var fa = std.testing.FailingAllocator.init(a, .{ .fail_index = 1 });
+        try testing.expectError(error.BadImage, decodePng(fa.allocator(), png.buf.items));
+    }
+    // Too many palette entries, two PLTEs, a PLTE after IDAT, a tRNS after IDAT.
+    for (0..4) |k| {
+        var png = try TestPng.init();
+        defer png.deinit();
+        try png.ihdr(2, 1, 8, 3, 0);
+        const big = [_]u8{0} ** 771;
+        if (k == 0) try png.chunk("PLTE", &big);
+        if (k == 1) try png.chunk("PLTE", plte);
+        if (k != 2) try png.chunk("PLTE", plte);
+        try png.chunk("IDAT", z);
+        if (k == 2) try png.chunk("PLTE", plte);
+        if (k == 3) try png.chunk("tRNS", "\x10");
+        try png.chunk("IEND", "");
+        try testing.expectError(error.BadImage, decodePng(a, png.buf.items));
+    }
+}
+
+// --- DIB / BMP ---
+
+/// A DIB header (`size` bytes) with the given fields; masks go to offset 40 (V4/V5 layout).
+fn dibHeader(buf: []u8, size: u32, w: i32, h: i32, bpp: u16, comp: u32, masks: [4]u32) void {
+    @memset(buf[0..size], 0);
+    put32le(buf, 0, size);
+    put32le(buf, 4, @bitCast(w));
+    put32le(buf, 8, @bitCast(h));
+    put16le(buf, 12, 1);
+    put16le(buf, 14, bpp);
+    put32le(buf, 16, comp);
+    if (size >= 56) for (masks, 0..) |m, i| put32le(buf, 40 + i * 4, m);
+}
+
+test "dib: RGBA -> DIB -> RGBA round trip and the header we send" {
+    const a = testing.allocator;
+    var img = try testImage(3, 2, 5);
+    defer img.deinit(a);
+    img.px[3] = 0; // one fully transparent pixel survives
+    const dib = try encodeDib(a, img);
+    defer a.free(dib);
+    try testing.expectEqual(@as(usize, 40 + 24), dib.len);
+    const hdr = [_]u32{ 40, 3, 2 };
+    for (hdr, 0..) |v, i| try testing.expectEqual(v, le32(dib, i * 4));
+    try testing.expectEqual(@as(u16, 1), le16(dib, 12));
+    try testing.expectEqual(@as(u16, 32), le16(dib, 14));
+    const rest = [_]u32{ 0, 24, 2835, 2835, 0, 0 };
+    for (rest, 0..) |v, i| try testing.expectEqual(v, le32(dib, 16 + i * 4));
+    // Bottom-up BGRA: the first stored row is the last image row.
+    try testing.expectEqualSlices(u8, &.{ img.px[14], img.px[13], img.px[12], img.px[15] }, dib[40..44]);
+    try testing.expectEqualSlices(u8, &.{ img.px[2], img.px[1], img.px[0], img.px[3] }, dib[52..56]);
+
+    var back = try decodeDib(a, dib);
+    defer back.deinit(a);
+    try testing.expectEqual(img.w, back.w);
+    try testing.expectEqual(img.h, back.h);
+    try testing.expectEqualSlices(u8, img.px, back.px);
+
+    var big = try testImage(61, 47, 6);
+    defer big.deinit(a);
+    const dib2 = try encodeDib(a, big);
+    defer a.free(dib2);
+    var back2 = try decodeDib(a, dib2);
+    defer back2.deinit(a);
+    try testing.expectEqualSlices(u8, big.px, back2.px);
+
+    var px: [4]u8 = undefined;
+    try testing.expectError(error.BadImage, encodeDib(a, .{ .w = 2, .h = 1, .px = &px }));
+    try testing.expectError(error.TooLarge, encodeDib(a, .{ .w = 1, .h = 16385, .px = &px }));
+}
+
+test "dib: 24-bit bottom-up rows padded to 4 bytes (width 3)" {
+    var dib: [40 + 2 * 12]u8 = undefined;
+    dibHeader(&dib, 40, 3, 2, 24, 0, .{ 0, 0, 0, 0 });
+    // Row stored first = bottom row. BGR triplets then 3 padding bytes.
+    @memcpy(dib[40..52], &[_]u8{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 0xee, 0xee, 0xee });
+    @memcpy(dib[52..64], &[_]u8{ 10, 11, 12, 13, 14, 15, 16, 17, 18, 0xee, 0xee, 0xee });
+    var img = try decodeDib(testing.allocator, &dib);
+    defer img.deinit(testing.allocator);
+    try testing.expectEqualSlices(u8, &.{
+        12, 11, 10, 255, 15, 14, 13, 255, 18, 17, 16, 255,
+        3,  2,  1,  255, 6,  5,  4,  255, 9,  8,  7,  255,
+    }, img.px);
+    // Without the last padding bytes the data does not fit.
+    try testing.expectError(error.BadImage, decodeDib(testing.allocator, dib[0 .. dib.len - 1]));
+}
+
+test "dib: 32-bit top-down, alpha used; all-zero alpha means opaque" {
+    var dib: [40 + 2 * 4]u8 = undefined;
+    dibHeader(&dib, 40, 1, -2, 32, 0, .{ 0, 0, 0, 0 });
+    @memcpy(dib[40..48], &[_]u8{ 1, 2, 3, 0x80, 4, 5, 6, 0 });
+    var img = try decodeDib(testing.allocator, &dib);
+    try testing.expectEqualSlices(u8, &.{ 3, 2, 1, 0x80, 6, 5, 4, 0 }, img.px);
+    img.deinit(testing.allocator);
+    dib[43] = 0;
+    img = try decodeDib(testing.allocator, &dib);
+    try testing.expectEqualSlices(u8, &.{ 3, 2, 1, 255, 6, 5, 4, 255 }, img.px);
+    img.deinit(testing.allocator);
+    dib[47] = 1; // the last alpha byte alone counts
+    img = try decodeDib(testing.allocator, &dib);
+    try testing.expectEqualSlices(u8, &.{ 3, 2, 1, 0, 6, 5, 4, 1 }, img.px);
+    img.deinit(testing.allocator);
+}
+
+test "dib: V5 and V4 BI_BITFIELDS with an alpha mask" {
+    const a = testing.allocator;
+    // V5, bottom-up, masks in RGBA byte order.
+    var dib: [124 + 2 * 4]u8 = undefined;
+    dibHeader(&dib, 124, 1, 2, 32, 3, .{ 0x0000_00ff, 0x0000_ff00, 0x00ff_0000, 0xff00_0000 });
+    @memcpy(dib[124..132], &[_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 });
+    var img = try decodeDib(a, &dib);
+    try testing.expectEqualSlices(u8, &.{ 5, 6, 7, 8, 1, 2, 3, 4 }, img.px);
+    img.deinit(a);
+    // Zero alpha mask: opaque.
+    put32le(&dib, 52, 0);
+    img = try decodeDib(a, &dib);
+    try testing.expectEqualSlices(u8, &.{ 5, 6, 7, 255, 1, 2, 3, 255 }, img.px);
+    img.deinit(a);
+
+    // V4, A2R10G10B10, top-down.
+    var v4: [108 + 2 * 4]u8 = undefined;
+    dibHeader(&v4, 108, 2, -1, 32, 3, .{ 0x3ff0_0000, 0x000f_fc00, 0x0000_03ff, 0xc000_0000 });
+    put32le(&v4, 108, (3 << 30) | (0x3ff << 20) | (0x200 << 10) | 0x004);
+    put32le(&v4, 112, (1 << 30) | (0x0ff << 20) | (0x001 << 10) | 0x3fc);
+    img = try decodeDib(a, &v4);
+    try testing.expectEqualSlices(u8, &.{ 255, 128, 1, 255, 63, 0, 255, 85 }, img.px);
+    img.deinit(a);
+
+    // 5-bit fields are scaled up to 8 bits.
+    dibHeader(&v4, 108, 1, 1, 32, 3, .{ 0x7c00, 0x03e0, 0x001f, 0 });
+    put32le(&v4, 108, (31 << 10) | (16 << 5) | 1);
+    img = try decodeDib(a, v4[0..112]);
+    try testing.expectEqualSlices(u8, &.{ 255, 131, 8, 255 }, img.px);
+    img.deinit(a);
+
+    // Non-contiguous masks and BI_BITFIELDS at 24 bpp are refused.
+    dibHeader(&v4, 108, 1, 1, 32, 3, .{ 0xff00_ff00, 0x00ff_0000, 0xff, 0 });
+    try testing.expectError(error.BadImage, decodeDib(a, v4[0..112]));
+    dibHeader(&v4, 108, 1, 1, 24, 3, .{ 0xff0000, 0xff00, 0xff, 0 });
+    try testing.expectError(error.BadImage, decodeDib(a, v4[0..112]));
+}
+
+test "dib: 40-byte BI_BITFIELDS with the masks after the header" {
+    const a = testing.allocator;
+    var dib: [40 + 12 + 4]u8 = undefined;
+    dibHeader(&dib, 40, 1, 1, 32, 3, .{ 0, 0, 0, 0 });
+    put32le(&dib, 40, 0x0000_ff00); // red
+    put32le(&dib, 44, 0x00ff_0000); // green
+    put32le(&dib, 48, 0xff00_0000); // blue
+    @memcpy(dib[52..56], &[_]u8{ 0x11, 0x22, 0x33, 0x44 });
+    var img = try decodeDib(a, &dib);
+    try testing.expectEqualSlices(u8, &.{ 0x22, 0x33, 0x44, 255 }, img.px);
+    img.deinit(a);
+    // The masks must be present.
+    try testing.expectError(error.BadImage, decodeDib(a, dib[0..50]));
+    try testing.expectError(error.BadImage, decodeDib(a, dib[0..55]));
+
+    // BI_ALPHABITFIELDS: 4 masks after the header, the 4th is alpha.
+    var dib6: [40 + 16 + 4]u8 = undefined;
+    dibHeader(&dib6, 40, 1, 1, 32, 6, .{ 0, 0, 0, 0 });
+    put32le(&dib6, 40, 0x0000_00ff);
+    put32le(&dib6, 44, 0x0000_ff00);
+    put32le(&dib6, 48, 0x00ff_0000);
+    put32le(&dib6, 52, 0xff00_0000);
+    @memcpy(dib6[56..60], &[_]u8{ 0x11, 0x22, 0x33, 0x44 });
+    img = try decodeDib(a, &dib6);
+    try testing.expectEqualSlices(u8, &.{ 0x11, 0x22, 0x33, 0x44 }, img.px);
+    img.deinit(a);
+}
+
+test "dib: refused and odd headers" {
+    const a = testing.allocator;
+    var buf: [200]u8 = undefined;
+    const Case = struct { size: u32 = 40, w: i32 = 1, h: i32 = 1, bpp: u16 = 32, comp: u32 = 0, err: Error };
+    const cases = [_]Case{
+        .{ .size = 12, .err = error.Unsupported },
+        .{ .size = 64, .err = error.Unsupported },
+        .{ .size = 41, .err = error.BadImage },
+        .{ .bpp = 8, .err = error.Unsupported },
+        .{ .bpp = 16, .err = error.Unsupported },
+        .{ .bpp = 0, .err = error.Unsupported },
+        .{ .bpp = 33, .err = error.BadImage },
+        .{ .comp = 1, .bpp = 8, .err = error.Unsupported },
+        .{ .comp = 2, .err = error.Unsupported },
+        .{ .comp = 4, .err = error.Unsupported },
+        .{ .comp = 9, .err = error.BadImage },
+        .{ .w = 0, .err = error.BadImage },
+        .{ .w = 0, .bpp = 8, .err = error.BadImage },
+        .{ .h = 0, .bpp = 8, .err = error.BadImage },
+        .{ .w = -1, .err = error.BadImage },
+        .{ .h = 0, .err = error.BadImage },
+        .{ .w = 16385, .err = error.TooLarge },
+        .{ .h = -16385, .err = error.TooLarge },
+        .{ .h = std.math.minInt(i32), .err = error.TooLarge },
+        .{ .w = 100000, .h = 100000, .err = error.TooLarge },
+        .{ .w = 4097, .h = -4096, .err = error.TooLarge },
+    };
+    for (cases) |c| {
+        dibHeader(&buf, @max(c.size, 40), c.w, c.h, c.bpp, c.comp, .{ 0, 0, 0, 0 });
+        put32le(&buf, 0, c.size);
+        var fa = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+        try testing.expectError(c.err, decodeDib(fa.allocator(), &buf));
+        try testing.expectError(c.err, bmpFile(fa.allocator(), &buf));
+        try testing.expectEqual(@as(usize, 0), fa.allocations);
+    }
+    // biPlanes must be 1.
+    dibHeader(&buf, 40, 1, 1, 32, 0, .{ 0, 0, 0, 0 });
+    put16le(&buf, 12, 2);
+    try testing.expectError(error.BadImage, decodeDib(a, buf[0..44]));
+    put16le(&buf, 12, 1);
+    // Shorter than its header.
+    try testing.expectError(error.BadImage, decodeDib(a, buf[0..39]));
+    try testing.expectError(error.BadImage, decodeDib(a, buf[0..3]));
+    try testing.expectError(error.BadImage, decodeDib(a, buf[0..43]));
+    // 4096 x 4096 is the largest square: it passes the check and reaches the allocator, but the
+    // pixel data is missing.
+    dibHeader(&buf, 40, 4096, 4096, 32, 0, .{ 0, 0, 0, 0 });
+    try testing.expectError(error.BadImage, decodeDib(a, &buf));
+
+    // biClrUsed: the entries are skipped when the pixels still fit after them, else ignored.
+    dibHeader(&buf, 40, 1, 1, 24, 0, .{ 0, 0, 0, 0 });
+    put32le(&buf, 32, 2);
+    @memcpy(buf[40..44], &[_]u8{ 1, 2, 3, 0 });
+    @memcpy(buf[48..52], &[_]u8{ 4, 5, 6, 0 });
+    var img = try decodeDib(a, buf[0..52]);
+    try testing.expectEqualSlices(u8, &.{ 6, 5, 4, 255 }, img.px);
+    img.deinit(a);
+    img = try decodeDib(a, buf[0..51]);
+    try testing.expectEqualSlices(u8, &.{ 3, 2, 1, 255 }, img.px);
+    img.deinit(a);
+    const bmp = try bmpFile(a, buf[0..52]);
+    defer a.free(bmp);
+    try testing.expectEqual(@as(u32, 14 + 48), le32(bmp, 10));
+    put32le(&buf, 32, 0xffff_ffff);
+    img = try decodeDib(a, buf[0..52]);
+    try testing.expectEqualSlices(u8, &.{ 3, 2, 1, 255 }, img.px);
+    img.deinit(a);
+}
+
+test "bmp: file header fields" {
+    const a = testing.allocator;
+    var img = try testImage(2, 3, 9);
+    defer img.deinit(a);
+    const dib = try encodeDib(a, img);
+    defer a.free(dib);
+    const bmp = try bmpFile(a, dib);
+    defer a.free(bmp);
+    try testing.expectEqual(dib.len + 14, bmp.len);
+    try testing.expectEqualSlices(u8, "BM", bmp[0..2]);
+    try testing.expectEqual(@as(u32, @intCast(dib.len + 14)), le32(bmp, 2));
+    try testing.expectEqual(@as(u32, 0), le32(bmp, 6));
+    try testing.expectEqual(@as(u32, 54), le32(bmp, 10));
+    try testing.expectEqualSlices(u8, dib, bmp[14..]);
+    try testing.expectEqualStrings("image/bmp", sniffMime(bmp).?);
+
+    var v5: [124 + 4]u8 = undefined;
+    dibHeader(&v5, 124, 1, 1, 32, 3, .{ 0xff0000, 0xff00, 0xff, 0xff000000 });
+    const b5 = try bmpFile(a, &v5);
+    defer a.free(b5);
+    try testing.expectEqual(@as(u32, 14 + 124), le32(b5, 10));
+    try testing.expectEqual(@as(u32, 14 + 128), le32(b5, 2));
+
+    var bf: [40 + 12 + 4]u8 = undefined;
+    dibHeader(&bf, 40, 1, 1, 32, 3, .{ 0, 0, 0, 0 });
+    put32le(&bf, 40, 0xff0000);
+    put32le(&bf, 44, 0xff00);
+    put32le(&bf, 48, 0xff);
+    const b3 = try bmpFile(a, &bf);
+    defer a.free(b3);
+    try testing.expectEqual(@as(u32, 14 + 40 + 12), le32(b3, 10));
+
+    try testing.expectError(error.BadImage, bmpFile(a, dib[0 .. dib.len - 1]));
+}
+
+test "sniffMime" {
+    const T = struct { []const u8, ?[]const u8 };
+    const cases = [_]T{
+        .{ &ref8_png, "image/png" },
+        .{ "\xff\xd8\xff\xe0\x00\x10JFIF", "image/jpeg" },
+        .{ "GIF87a\x01\x00", "image/gif" },
+        .{ "GIF89a\x01\x00", "image/gif" },
+        .{ "II*\x00\x08\x00\x00\x00", "image/tiff" },
+        .{ "MM\x00*\x00\x00\x00\x08", "image/tiff" },
+        .{ "RIFF\x24\x00\x00\x00WEBPVP8 ", "image/webp" },
+        .{ "BM\x00\x00\x00\x00\x00\x00\x00\x00\x36\x00\x00\x00\x28\x00\x00\x00", "image/bmp" },
+        .{ "BM\x00\x00\x00\x00\x00\x00\x00\x00\x8a\x00\x00\x00\x7c\x00\x00\x00", "image/bmp" },
+        .{ "BM\x00\x00\x00\x00\x00\x00\x00\x00\x1a\x00\x00\x00\x0c\x00\x00\x00", "image/bmp" },
+        // BMP: unknown header size, pixels inside the header, too short.
+        .{ "BM\x00\x00\x00\x00\x00\x00\x00\x00\x40\x00\x00\x00\x29\x00\x00\x00", null },
+        .{ "BM\x00\x00\x00\x00\x00\x00\x00\x00\x35\x00\x00\x00\x28\x00\x00\x00", null },
+        .{ "BM\x00\x00\x00\x00\x00\x00\x00\x00\x36\x00\x00\x00\x28\x00\x00", null },
+        .{ "BMP is a format", null },
+        .{ "RIFF\x24\x00\x00\x00WAVEfmt ", null },
+        .{ "RIFF\x24\x00\x00\x00WEB", null },
+        .{ "GIF88a", null },
+        .{ "\x89PNG\r\n\x1a", null },
+        .{ "\xff\xd8", null },
+        .{ "II*", null },
+        .{ "MM*\x00", null },
+        .{ "hello world", null },
+        .{ "", null },
+    };
+    for (cases) |c| {
+        const got = sniffMime(c[0]);
+        if (c[1]) |want| {
+            try testing.expectEqualStrings(want, got orelse return error.TestExpectedMime);
+        } else try testing.expectEqual(@as(?[]const u8, null), got);
+    }
+}
+
+/// Rewrites the CRC of every whole chunk so that mutations reach the parsers behind it.
+fn fixCrcs(png: []u8) void {
+    var p: usize = 8;
+    while (p + 12 <= png.len) {
+        const len = be32(png, p);
+        if (len > png.len - p - 12) return;
+        const end = p + 8 + len;
+        put32be(png, end, Crc32.hash(png[p + 4 .. end]));
+        p = end + 4;
+    }
+}
+
+const Decoder = enum { png, dib };
+
+/// Decodes `input`; an error is fine, a result must be consistent. Never panics.
+fn fuzzOne(kind: Decoder, input: []const u8) !void {
+    const a = testing.allocator;
+    _ = sniffMime(input);
+    const res = switch (kind) {
+        .png => decodePng(a, input),
+        .dib => decodeDib(a, input),
+    };
+    if (res) |img| {
+        var m = img;
+        defer m.deinit(a);
+        try testing.expectEqual(@as(usize, m.w) * m.h * 4, m.px.len);
+    } else |_| {}
+    if (kind == .dib) {
+        if (bmpFile(a, input)) |b| a.free(b) else |_| {}
+    }
+}
+
+test "fuzz-ish: truncated and bit-flipped PNG and DIB inputs never panic" {
+    const a = testing.allocator;
+    var img = try testImage(3, 2, 77);
+    defer img.deinit(a);
+    const enc = try encodePng(a, img);
+    defer a.free(enc);
+
+    // A 4x3 2-bit palette PNG with tRNS and a Paeth row.
+    var pal = try TestPng.init();
+    defer pal.deinit();
+    try pal.ihdr(4, 3, 2, 3, 0);
+    try pal.chunk("PLTE", "\x00\x00\x00\xff\x00\x00\x00\xff\x00");
+    try pal.chunk("tRNS", "\x80");
+    const z = try testZlib(&.{ 4, 0x18, 1, 0x64, 3, 0xf2 }, 3);
+    defer a.free(z);
+    try pal.chunk("IDAT", z);
+    try pal.chunk("IEND", "");
+    var check = try decodePng(a, pal.buf.items);
+    check.deinit(a);
+
+    var dib24: [40 + 2 * 12]u8 = undefined;
+    dibHeader(&dib24, 40, 3, 2, 24, 0, .{ 0, 0, 0, 0 });
+    for (dib24[40..], 0..) |*x, i| x.* = @intCast(i * 7 % 256);
+    var dib_v5: [124 + 2 * 8]u8 = undefined;
+    dibHeader(&dib_v5, 124, 2, -2, 32, 3, .{ 0x3ff0_0000, 0x000f_fc00, 0x0000_03ff, 0xc000_0000 });
+    for (dib_v5[124..], 0..) |*x, i| x.* = @intCast(i * 13 % 256);
+    var dib_bf: [40 + 12 + 4]u8 = undefined;
+    dibHeader(&dib_bf, 40, 1, 1, 32, 3, .{ 0, 0, 0, 0 });
+    put32le(&dib_bf, 40, 0xff0000);
+    put32le(&dib_bf, 44, 0xff00);
+    put32le(&dib_bf, 48, 0xff);
+
+    const inputs = [_]struct { Decoder, []const u8 }{
+        .{ .png, enc },    .{ .png, pal.buf.items }, .{ .png, &ref8_png }, .{ .png, &ref16_png },
+        .{ .dib, &dib24 }, .{ .dib, &dib_v5 },       .{ .dib, &dib_bf },
+    };
+    var ok: usize = 0;
+    for (inputs) |in| {
+        const kind = in[0];
+        const orig = in[1];
+        // Every prefix.
+        for (0..orig.len + 1) |n| try fuzzOne(kind, orig[0..n]);
+        const buf = try a.dupe(u8, orig);
+        defer a.free(buf);
+        for (0..orig.len) |i| for ([_]u8{ 0xff, 0x01, 0x80 }) |x| {
+            @memcpy(buf, orig);
+            buf[i] ^= x;
+            try fuzzOne(kind, buf);
+            if (kind == .png) {
+                // With fixed CRCs the flip reaches IHDR, the zlib stream and the filters.
+                fixCrcs(buf);
+                try fuzzOne(kind, buf);
+                if (decodePng(a, buf)) |r| {
+                    var m = r;
+                    m.deinit(a);
+                    ok += 1;
+                } else |_| {}
+            }
+        };
+    }
+    // Some flips (in pixel data of stored blocks) still decode.
+    try testing.expect(ok > 0);
+
+    // Random multi-byte damage to the dynamic-Huffman stream, CRCs fixed.
+    var prng = std.Random.DefaultPrng.init(1234);
+    const r = prng.random();
+    const buf = try a.dupe(u8, &ref8_png);
+    defer a.free(buf);
+    for (0..20000) |_| {
+        @memcpy(buf, &ref8_png);
+        const n = r.intRangeAtMost(usize, 1, 4);
+        for (0..n) |_| buf[r.intRangeLessThan(usize, 41, 41 + 0xc4)] = r.int(u8);
+        fixCrcs(buf);
+        try fuzzOne(.png, buf);
+    }
+}

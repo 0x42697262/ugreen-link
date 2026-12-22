@@ -22,6 +22,7 @@ pub const portal = @import("portal.zig");
 pub const clipboard = @import("clipboard.zig");
 pub const wayland_clip = @import("wayland_clip.zig");
 pub const files = @import("files.zig");
+pub const image = @import("image.zig");
 
 test {
     @import("std").testing.refAllDeclsRecursive(@This());
