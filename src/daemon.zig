@@ -298,6 +298,9 @@ pub fn Daemon(comptime Provider: type) type {
         /// `files auto on`: AutoPasteDir may take offers until the link goes down.
         auto_armed: bool = false,
         last_auto: ?u64 = null,
+        /// Automatic pastes and their bytes on this armed link.
+        auto_count: u32 = 0,
+        auto_bytes: u64 = 0,
         xfer: Xfer = .{},
 
         pub fn create(alloc: std.mem.Allocator, provider: *Provider, opts: Options, cfg: config.Config) !*Self {
@@ -1302,7 +1305,10 @@ pub fn Daemon(comptime Provider: type) type {
         }
 
         fn xferBegin(self: *Self, dir: @TypeOf(@as(Xfer, .{}).dir), n: u32, bytes: u64) void {
-            self.xfer = .{ .dir = dir, .state = .running, .files_total = n, .bytes_total = bytes, .started = self.clock.now() };
+            const now = self.clock.now();
+            // The idle limit counts from the start (gate P3 r2 F2-1: a reset to 0 made every job
+            // look stalled on a real, boot-based clock).
+            self.xfer = .{ .dir = dir, .state = .running, .files_total = n, .bytes_total = bytes, .started = now, .last_packet = now, .auto = self.xfer.auto and dir == .in };
         }
 
         fn xferEnd(self: *Self, state: @TypeOf(@as(Xfer, .{}).state), comptime fmt: []const u8, args: anytype) void {
@@ -1327,13 +1333,30 @@ pub fn Daemon(comptime Provider: type) type {
                 self.log("files: an offer within {d} s of the last automatic paste; not taken", .{auto_paste_gap_ms / 1000});
                 return;
             };
+            // Busy: no folder is made (gate P3 r2 F2-4).
+            if (self.receiver != null or self.sender != null or self.xfer.state == .waiting) {
+                self.log("files: an offer while a transfer runs; not taken", .{});
+                return;
+            }
+            // A running total per armed link (gate P3 r2 F2-3): then off until `files auto on`.
+            if (self.auto_count >= auto_max_pastes or self.auto_bytes >= auto_max_bytes) {
+                self.auto_armed = false;
+                self.log("files: automatic paste took {d} offers / {d} MiB on this link; off until `ugreen-link files auto on`", .{ self.auto_count, self.auto_bytes >> 20 });
+                return;
+            }
             var pb: [4096]u8 = undefined;
             const dir = freshFolder(base, &pb) catch |e| {
                 self.log("files: AutoPasteDir: cannot make a new folder in {s}: {s}", .{ base, @errorName(e) });
                 return;
             };
             self.last_auto = now;
-            self.startPaste(dir, .rename) catch |e| self.log("files: AutoPasteDir paste not started: {s}", .{@errorName(e)});
+            self.startPaste(dir, .rename) catch |e| {
+                posix.rmdir(dir) catch {};
+                self.log("files: AutoPasteDir paste not started: {s}", .{@errorName(e)});
+                return;
+            };
+            self.auto_count += 1;
+            self.xfer.auto = true;
         }
 
         /// A new folder `base/YYYYMMDD-HHMMSS[-n]` (mkdir fails if it exists: never an old one).
@@ -1345,7 +1368,8 @@ pub fn Daemon(comptime Provider: type) type {
             var n: u32 = 1;
             while (n < 1000) : (n += 1) {
                 const p = if (n == 1) try std.fmt.bufPrint(buf, "{s}/{s}", .{ base, stamp }) else try std.fmt.bufPrint(buf, "{s}/{s}-{d}", .{ base, stamp, n });
-                posix.mkdir(p, 0o755) catch |e| switch (e) {
+                // 0700: other local users cannot read automatic pastes (gate P3 r2 F2-8).
+                posix.mkdir(p, 0o700) catch |e| switch (e) {
                     error.PathAlreadyExists => continue,
                     else => return e,
                 };
@@ -1356,7 +1380,8 @@ pub fn Daemon(comptime Provider: type) type {
 
         /// `files paste DIR`: ask the peer for its files (0x42); the job is accepted for 10 s.
         fn startPaste(self: *Self, dir: []const u8, policy: files.Policy) !void {
-            if (self.receiver != null or self.xfer.state == .waiting) return error.Busy;
+            // Not while we send either (`SendDpPasteFiles` @0x179e3..0x179f3; gate P3 r2 W2-8).
+            if (self.receiver != null or self.sender != null or self.xfer.state == .waiting) return error.Busy;
             if (dir.len == 0 or dir.len > self.paste_dir.len or dir[0] != '/') return error.BadPath;
             try self.sess.requestPaste();
             @memcpy(self.paste_dir[0..dir.len], dir);
@@ -1375,6 +1400,8 @@ pub fn Daemon(comptime Provider: type) type {
                 self.xferEnd(.failed, "cannot open {s}: {s}", .{ self.paste_dir[0..self.paste_dir_len], @errorName(e) });
                 return false;
             };
+            // Automatic pastes keep a larger reserve (gate P3 r2 F2-3).
+            if (self.xfer.auto) r.min_free = auto_min_free;
             switch (r.begin(info)) {
                 .cancel => |why| {
                     r.deinit();
@@ -1432,6 +1459,7 @@ pub fn Daemon(comptime Provider: type) type {
                 self.receiver = null;
                 self.xfer.files_done = r.files_done;
                 self.xfer.bytes_done = r.bytes_done;
+                if (self.xfer.auto) self.auto_bytes +|= r.bytes_done;
                 if (err != null) r.abort();
                 const status = r.sender_status;
                 r.deinit();
@@ -1487,6 +1515,8 @@ pub fn Daemon(comptime Provider: type) type {
                 if (on and self.cfg.autoPasteDir() == null) return self.replyErr(cl, id, .usage, "set [ugreen-link] AutoPasteDir first (an absolute folder)");
                 if (on and self.sess.status() != .connected) return self.replyErr(cl, id, .not_linked, "the link is not Connected (auto paste lasts while one link does)");
                 self.auto_armed = on;
+                self.auto_count = 0;
+                self.auto_bytes = 0;
                 self.log("files: automatic paste {s}", .{if (on) "on for this link" else "off"});
                 return self.replyOk(cl, id, if (on) "{\"auto\":true}" else "{\"auto\":false}");
             }
@@ -1604,14 +1634,17 @@ pub fn Daemon(comptime Provider: type) type {
                 .image => |im| return self.applyImage(im.format, im.bytes),
             };
             const w = if (self.wl) |*x| x else {
-                self.log("clipboard: received {d} bytes of text, but there is no clipboard connection", .{text.len});
+                self.log("clipboard: received a text, but there is no clipboard connection", .{});
                 return;
             };
             w.setText(text) catch |e| {
                 self.log("clipboard: cannot set the received text: {s}", .{@errorName(e)});
                 return;
             };
-            self.log("clipboard: received text ({d} bytes) from the other PC", .{text.len});
+            // A late read of our old item must not go out over this one (gate P3 r2 C2-1).
+            self.clip_sel = 0;
+            // No length in the log: an unmarked password's length is private too (C2-5).
+            self.log("clipboard: received a text from the other PC", .{});
         }
 
         /// A received image: format 2 (the app's DIB) becomes a PNG; format 5 is used as it is when it
@@ -1643,6 +1676,7 @@ pub fn Daemon(comptime Provider: type) type {
                 self.log("clipboard: cannot set the received image: {s}", .{@errorName(e)});
                 return;
             };
+            self.clip_sel = 0;
             self.log("clipboard: received an image ({d} bytes) from the other PC", .{bytes.len});
         }
 
@@ -1711,13 +1745,15 @@ pub fn Daemon(comptime Provider: type) type {
                     }
                 },
                 .image => |im| if (im.id == self.clip_sel) {
-                    if (im.data) |d| self.localImageClip(d, im.mime);
+                    if (im.data) |d| self.localImageClip(d, im.mime) else self.clip_read_errors += 1;
                 },
-                // Only the current selection's text (gate P3 C-3).
+                // Only the current selection's text (gate P3 C-3). A failed read (timeout, too
+                // big) counts as a read error (gate P3 r2 C2-3).
                 .text => |t| if (t.id == self.clip_sel) {
-                    if (t.data) |d| self.localClip(d);
+                    if (t.data) |d| self.localClip(d) else self.clip_read_errors += 1;
                 },
-                .selection_cleared, .source_cancelled => {},
+                .selection_cleared => self.clip_sel = 0,
+                .source_cancelled => {},
                 .closed => |why| {
                     self.log("clipboard: the compositor connection ended ({s}); retrying in 5 s", .{@tagName(why)});
                     w.deinit();
@@ -1758,7 +1794,7 @@ pub fn Daemon(comptime Provider: type) type {
                 self.clip.sendDone();
                 return;
             };
-            self.log("clipboard: sending text ({d} bytes) to the other PC", .{text.len});
+            self.log("clipboard: sending a text to the other PC", .{});
         }
 
         fn clipWork(self: *Self, now: u64) void {
@@ -1798,7 +1834,7 @@ pub fn Daemon(comptime Provider: type) type {
             };
             if (std.mem.eql(u8, action, "status")) return self.replyJson(cl, id, writeClipFields);
             if (std.mem.eql(u8, action, "recv")) {
-                if (self.clip.applied.len > 6 * 1024) return self.replyErr(cl, id, .usage, "the received text is larger than the command socket carries (6 KiB); paste it from the desktop clipboard");
+                if (ipc.jsonStringLen(self.clip.applied) > ipc.max_text_json) return self.replyErr(cl, id, .usage, "the received text is larger than the command socket carries (12 KiB as JSON); paste it from the desktop clipboard");
                 var b: std.Io.Writer.Allocating = .init(self.alloc);
                 defer b.deinit();
                 var s: std.json.Stringify = .{ .writer = &b.writer };
@@ -2004,6 +2040,10 @@ pub fn Daemon(comptime Provider: type) type {
 pub const job_idle_ms: u64 = 15_000;
 /// Automatic pastes (AutoPasteDir): at most one per this many ms.
 pub const auto_paste_gap_ms: u64 = 2_000;
+/// Per armed link: at most this many automatic pastes and bytes; each keeps 1 GiB free.
+pub const auto_max_pastes: u32 = 50;
+pub const auto_max_bytes: u64 = 20 * 1024 * 1024 * 1024;
+pub const auto_min_free: u64 = 1024 * 1024 * 1024;
 
 /// `files paste`: how long our 0x42 waits for the peer's job.
 pub const paste_timeout_ms: u64 = 10_000;
@@ -2021,6 +2061,8 @@ const Xfer = struct {
     /// The last packet of the job we receive (for the idle limit), and whether it stalled.
     last_packet: u64 = 0,
     stalled: bool = false,
+    /// An automatic paste (AutoPasteDir).
+    auto: bool = false,
     msg_buf: [200]u8 = undefined,
     msg_len: usize = 0,
 };
@@ -3555,7 +3597,8 @@ test "files (gate P3 F-6): a job that stops coming is cancelled after 15 s" {
     defer dst.cleanup();
     var dp: [std.fs.max_path_bytes]u8 = undefined;
     const into = try dst.dir.realpath(".", &dp);
-    r.runUntil(r.bridge.now + 3_000);
+    // A clock far from 0, as on hardware (boot-based; gate P3 r2 F2-1).
+    r.runUntil(r.bridge.now + 20_000);
     var buf: [4096]u8 = undefined;
     var req: [1]u8 = undefined;
     // A paste of ours waits (set up directly: the other daemon would answer our 0x42 itself).
@@ -3567,6 +3610,15 @@ test "files (gate P3 F-6): a job that stops coming is cancelled after 15 s" {
     r.bridge.sides[0].deliver(packet.sendFiles(4242, 10, 1));
     r.runUntil(r.bridge.now + 200);
     try testing.expect(r.d[0].receiver != null);
+    // A job that keeps sending (a folder every 5 s) for 20 s is not cancelled.
+    var seq: u8 = 2;
+    for (0..4) |k| {
+        var nb: [4]u16 = .{ '\\', 'A' + @as(u16, @intCast(k)), '\\', 0 };
+        r.bridge.sides[0].deliver(packet.folderInfo(4242, seq, nb[0..3], false));
+        seq += 1;
+        r.runUntil(r.bridge.now + 5_000);
+        try testing.expect(r.d[0].receiver != null);
+    }
     r.runUntil(r.bridge.now + 15_500);
     try testing.expect(r.d[0].receiver == null);
     const a = try r.request(0, "{\"id\":2,\"cmd\":\"files\"}", 100, &buf);
@@ -3614,4 +3666,96 @@ test "clipboard images: a PNG copied on one PC arrives as image/png on the other
     try cr.fc[0].setSelection(&.{"image/png"}, &.{png2});
     try cr.run(500);
     try testing.expectEqual(@as(u64, 1), r.d[0].clip.counters.images_sent);
+}
+
+test "files (gate P3 r2 F2-3, F2-4, F2-8, F2-13): auto paste arming, busy, caps, fresh 0700 folders" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    fileRig(r);
+    var dst = testing.tmpDir(.{ .iterate = true });
+    defer dst.cleanup();
+    var dp: [std.fs.max_path_bytes]u8 = undefined;
+    const into = try dst.dir.realpath(".", &dp);
+    @memcpy(r.d[0].cfg.auto_paste_buf[0..into.len], into);
+    r.d[0].cfg.auto_paste_len = into.len;
+    var buf: [4096]u8 = undefined;
+    // Not linked: `auto on` is refused.
+    var a = try r.request(0, "{\"id\":1,\"cmd\":\"files\",\"args\":{\"action\":\"auto\",\"on\":true}}", 100, &buf);
+    try testing.expect(has(a, "\"code\":\"not_linked\""));
+    r.runUntil(r.bridge.now + 3_000);
+    a = try r.request(0, "{\"id\":2,\"cmd\":\"files\",\"args\":{\"action\":\"auto\",\"on\":true}}", 100, &buf);
+    try testing.expect(r.d[0].auto_armed);
+    a = try r.request(0, "{\"id\":3,\"cmd\":\"files\",\"args\":{\"action\":\"auto\",\"on\":false}}", 100, &buf);
+    try testing.expect(!r.d[0].auto_armed);
+    r.d[0].auto_armed = true;
+    // Busy (a paste waits): no folder is made, last_auto not set.
+    r.d[0].xfer = .{ .dir = .in, .state = .waiting, .started = r.bridge.now };
+    const D = @TypeOf(r.d[0].*);
+    D.autoPaste(r.d[0]);
+    var nb: [64]u8 = undefined;
+    try testing.expectError(error.NoSubdir, onlySubdir(dst.dir, &nb));
+    try testing.expect(r.d[0].last_auto == null);
+    r.d[0].xfer = .{};
+    // Two folders in the same second: the second gets "-2"; both are 0700.
+    var pb1: [4096]u8 = undefined;
+    var pb2: [4096]u8 = undefined;
+    const f1 = try D.freshFolder(into, &pb1);
+    const f2 = try D.freshFolder(into, &pb2);
+    try testing.expect(!std.mem.eql(u8, f1, f2));
+    for ([_][]const u8{ f1, f2 }) |f| {
+        const st = try std.fs.cwd().statFile(f);
+        try testing.expectEqual(@as(u32, 0o700), @as(u32, @intCast(st.mode & 0o777)));
+    }
+    // The running total: past the cap the next offer disarms.
+    r.d[0].auto_count = auto_max_pastes;
+    r.d[0].last_auto = null;
+    D.autoPaste(r.d[0]);
+    try testing.expect(!r.d[0].auto_armed);
+    // `auto on` starts a new count.
+    a = try r.request(0, "{\"id\":4,\"cmd\":\"files\",\"args\":{\"action\":\"auto\",\"on\":true}}", 100, &buf);
+    try testing.expectEqual(@as(u32, 0), r.d[0].auto_count);
+}
+
+test "settings (gate P3 r2 D2-1): AllowPeerCtrlAltDel reaches the session, off by default" {
+    const D = Daemon(SimProvider);
+    try testing.expect(!D.settingsFrom(.{}).allow_peer_cad);
+    var c: config.Config = .{};
+    c.allow_peer_cad = true;
+    try testing.expect(D.settingsFrom(c).allow_peer_cad);
+}
+
+test "clipboard (gate P3 r2 C2-1, C2-3): a slow local read does not go out over the peer's newer text; failed reads are counted" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    var cr = ClipRig{ .r = r };
+    try cr.init();
+    defer cr.deinit();
+    try cr.run(3_000);
+    // Side 0's source hangs on its item.
+    cr.fc[0].hang = true;
+    try cr.fc[0].setSelection(&.{"text/plain;charset=utf-8"}, &.{"old-local"});
+    try cr.run(200);
+    // Side 1 copies a new text; it arrives on side 0 (side 0 becomes the owner).
+    try cr.fc[1].setSelection(&.{"text/plain;charset=utf-8"}, &.{"peer-new"});
+    try cr.run(500);
+    try testing.expectEqual(@as(u32, 0), r.d[0].clip_sel); // the old item is no longer current
+    try testing.expectEqual(@as(u64, 1), r.d[0].clip.counters.received);
+    // The hung read is gone: whatever the old source does now, nothing goes back to side 1.
+    for (cr.fc[0].hung[0..cr.fc[0].n_hung]) |fd| {
+        _ = posix.write(fd, "old-local") catch {};
+        posix.close(fd);
+    }
+    cr.fc[0].n_hung = 0;
+    cr.fc[0].hang = false;
+    try cr.run(500);
+    try testing.expectEqual(@as(u64, 0), r.d[0].clip.counters.sent);
+    var out: [64]u8 = undefined;
+    try testing.expectEqualStrings("peer-new", try cr.paste(0, &out));
+    // A read that times out counts as a read error.
+    cr.fc[0].hang = true;
+    try cr.fc[0].setSelection(&.{"text/plain;charset=utf-8"}, &.{"slow"});
+    try cr.run(100);
+    if (r.d[0].wl) |*w| w.fake_now = std.math.maxInt(u32);
+    try cr.run(300);
+    try testing.expect(r.d[0].clip_read_errors >= 1);
 }

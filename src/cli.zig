@@ -594,7 +594,7 @@ fn printFilesStatus(body: std.json.Value, out: *std.Io.Writer) !void {
 
 /// Largest text `clipboard send` puts on the command socket (lines are at most 16 KiB; JSON
 /// escaping can nearly double a text).
-pub const max_socket_text: usize = 6 * 1024;
+pub const max_socket_text: usize = ipc.max_text_json;
 
 /// `clipboard [status] | share on|off | send --text TEXT | send --stdin | recv` (cli-spec 3.9).
 fn cmdClipboard(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
@@ -634,11 +634,12 @@ fn cmdClipboard(alloc: std.mem.Allocator, g: Global, args: []const []const u8, o
         const text: []const u8 = if (flagValue(args, "--text")) |t| t else if (hasFlag(args, "--stdin")) blk: {
             var rb: [4096]u8 = undefined;
             var fr = std.fs.File.stdin().reader(&rb);
-            fr.interface.appendRemaining(alloc, &stdin_buf, .limited(max_socket_text + 1)) catch {};
+            fr.interface.appendRemaining(alloc, &stdin_buf, .limited(ipc.max_text_json + 1)) catch {};
             break :blk stdin_buf.items;
         } else "";
-        if (text.len > max_socket_text) {
-            try err.print("clipboard send: at most {d} KiB through the command; copy larger texts on the desktop\n", .{max_socket_text / 1024});
+        // Counted as JSON: control bytes take 6 (gate P3 r2 C2-2).
+        if (ipc.jsonStringLen(text) > ipc.max_text_json) {
+            try err.print("clipboard send: at most {d} KiB (as JSON) through the command; copy larger texts on the desktop\n", .{ipc.max_text_json / 1024});
             return Exit.usage;
         }
         if (flagValue(args, "--text") != null or hasFlag(args, "--stdin")) {
@@ -1060,8 +1061,13 @@ test "clipboard command: share writes ClipboardMode offline; usage errors; no da
     try testing.expectEqual(Exit.usage, try run(testing.allocator, g, "clipboard", &.{"send"}, &o, &e));
     try testing.expectEqual(Exit.usage, try run(testing.allocator, g, "clipboard", &.{"paste"}, &o, &e));
     try testing.expectEqual(Exit.usage, try run(testing.allocator, g, "clipboard", &.{ "share" }, &o, &e));
-    const big = [_]u8{'a'} ** (7 * 1024);
+    const big = [_]u8{'a'} ** (13 * 1024);
     try testing.expectEqual(Exit.usage, try run(testing.allocator, g, "clipboard", &.{ "send", "--text", &big }, &o, &e));
+    // Counted as JSON (gate P3 r2 C2-2): 3 KiB of control bytes is 18 KiB escaped.
+    const ctl = [_]u8{0x01} ** (3 * 1024);
+    try testing.expectEqual(Exit.usage, try run(testing.allocator, g, "clipboard", &.{ "send", "--text", &ctl }, &o, &e));
+    const ok = [_]u8{'a'} ** (7 * 1024);
+    try testing.expectEqual(Exit.no_daemon, try run(testing.allocator, g, "clipboard", &.{ "send", "--text", &ok }, &o, &e));
 }
 
 test "files command: policy writes FileMode offline; usage errors; missing paths; no daemon" {
