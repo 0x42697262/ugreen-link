@@ -124,5 +124,13 @@ ugreen-link files policy rename                       # = config set FileMode (i
 
 - A temporary `.name.ugreen-part-N` file left by a crash (power loss, `kill -9`) is not cleaned up;
   delete it by hand.
-- Each file is synced before it is published; on a slow disk this holds the daemon's loop for a
-  moment at the end of a very large file.
+- Each file is synced before it is published. Writeback starts every 16 MiB while it arrives, so
+  little is left at the end; a slow disk (USB stick) can still hold the daemon's loop briefly.
+- Parent folders are never made implicitly: each folder needs its own 0x87 first (as the app sends
+  them), else the job is cancelled. At most 64 levels. More than 1024 free inodes are needed
+  (filesystems that report no inode count pass). Automatic pastes keep 1 GiB free.
+- Folders already made stay after a cancel (they may be empty).
+- An automatic paste gets a `-2`, `-3`, .. suffix when two land in the same second; its folder is
+  0700 (only you can read it), its files 0644.
+- An early 0x07 (the sender ended with files missing) is acknowledged as the app does (0x85 code
+  4): the sender may show "done" while this PC reports the failure.

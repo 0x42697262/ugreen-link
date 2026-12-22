@@ -798,9 +798,10 @@ mid-forwarding).
     has ended, or the frontend would not have passed it);
   - stray input (EIS events can arrive before the portal's Activated) was answered with a Release at
     once, which ended the capture that had just begun. Now only after 100 ms of continuous stray
-    input (the KDE N1 case is a lasting state).
+    input, or 3 separate runs of it within 3 s (slow typing; gate P3 X-1, r2 X2-2), counted afresh
+    after each Release of ours (r2 X2-1).
   - Guard: more than 20 activations within a second close the session (`off (activation_loop)`),
-    reopened after 5 s.
+    reopened after 5 s; three such loops within a minute leave crossing off until `mouse enable`.
 - **Remote cursor "faster and lower Hz"** (CachyOS into NixOS): double acceleration on NixOS (no
   flat profile there yet), made worse by 10 ms batching (each report carries 10 ms of motion, which
   an adaptive profile reads as a fast movement), and a 100 Hz report rate (the app's pace).
