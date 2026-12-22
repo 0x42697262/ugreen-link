@@ -11,7 +11,14 @@
 //! the target directory without any check (`AppendFileName` @0x1520a, files-re 4.2: `..`,
 //! a `/` inside a name and symlinks all lead outside the target). We decode and check every name
 //! component, walk the target with `openat(O_NOFOLLOW)` one component at a time and never write
-//! through or replace a symlink.
+//! through or replace a symlink. Every file is written to a temporary `.<name>.ugreen-part-<n>`
+//! next to its final name and published with a rename only when it is complete, so a cancel, a
+//! lost link or an error never truncates or deletes an existing file (overwrite is an atomic
+//! replace of the directory entry, never a write through a hard link).
+//!
+//! The sender opens every file again when it sends it, relative to the parent directory of the
+//! selected item (pinned by an fd when the offer is made) without following any symlink
+//! (`openat2(RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH)`, or an `O_NOFOLLOW` walk).
 //!
 //! No libc: only `std.os.linux` syscalls (the binary is a static build without libc).
 
@@ -21,6 +28,7 @@ const linux = std.os.linux;
 const posix = std.posix;
 const Allocator = std.mem.Allocator;
 const fd_t = posix.fd_t;
+const builtin = @import("builtin");
 
 /// The duplicate policy, ini `FileMode` (`s_cfg+8`, used by `MAC_CreateFileFunc` @0x13b1a).
 pub const Policy = enum(u8) { ignore = 0, overwrite = 1, rename = 2 };
@@ -38,6 +46,24 @@ const msdos_magic: i64 = 0x4d44;
 const max_copy: u32 = 9999;
 /// Most folder renames remembered in one job (each one is a prefix remap).
 const max_remaps: usize = 4096;
+/// Free space a file must leave on its filesystem (checked per file, on top of the job check).
+const space_margin: u64 = 1 << 20;
+/// Temporary name of a file being received: `.<name>.ugreen-part-<n>`, n = 1..max_copy.
+const part_suffix = ".ugreen-part-";
+/// Bytes of the final name kept in the temporary name (NAME_MAX minus `.`, suffix, 4 digits).
+const part_keep: usize = name_max - 1 - part_suffix.len - 4;
+
+/// Test hooks (read only in test builds): use the fallbacks of kernels or filesystems without
+/// openat2 / renameat2(RENAME_NOREPLACE) / hard links.
+var test_no_openat2: bool = false;
+var test_rename_fallback: u2 = 0;
+
+/// Characters a file name may not contain (both directions): C0 controls, DEL, C1 controls and
+/// the bidi embedding / override / isolate controls (they make a name look like another one).
+fn forbiddenChar(cp: u21) bool {
+    return cp < 0x20 or cp == 0x7F or (cp >= 0x80 and cp <= 0x9F) or
+        (cp >= 0x202A and cp <= 0x202E) or (cp >= 0x2066 and cp <= 0x2069);
+}
 
 // ---- syscall helpers ---------------------------------------------------------------------------
 
@@ -66,6 +92,92 @@ fn openAt(dir: fd_t, path: [*:0]const u8, flags: linux.O, mode: linux.mode_t, ou
         if (e == .SUCCESS) out.* = @intCast(rc);
         return e;
     }
+}
+
+/// `struct open_how` of openat2(2).
+const OpenHow = extern struct { flags: u64, mode: u64, resolve: u64 };
+const resolve_no_magiclinks: u64 = 0x02;
+const resolve_no_symlinks: u64 = 0x04;
+const resolve_beneath: u64 = 0x08;
+
+/// Open `rel` (components joined by `/`, none of them `.`, `..` or empty) below the directory
+/// `root` without following any symlink, in any component: openat2 with RESOLVE_NO_SYMLINKS |
+/// RESOLVE_BENEATH; without openat2 (ENOSYS, before Linux 5.6) one `O_NOFOLLOW` component at a
+/// time. A symlink anywhere gives ELOOP (or EXDEV / ENOTDIR).
+fn openBeneath(root: fd_t, rel: []const u8, flags: linux.O, out: *fd_t) linux.E {
+    var zb: [path_max + 1]u8 = undefined;
+    if (rel.len == 0 or rel.len > path_max) return .NAMETOOLONG;
+    @memcpy(zb[0..rel.len], rel);
+    zb[rel.len] = 0;
+    var f = flags;
+    f.NOFOLLOW = true;
+    f.CLOEXEC = true;
+    if (!(builtin.is_test and test_no_openat2)) {
+        const how: OpenHow = .{
+            .flags = @as(u32, @bitCast(f)),
+            .mode = 0,
+            .resolve = resolve_no_symlinks | resolve_beneath | resolve_no_magiclinks,
+        };
+        while (true) {
+            const rc = linux.syscall4(.openat2, @bitCast(@as(isize, root)), @intFromPtr(&zb), @intFromPtr(&how), @sizeOf(OpenHow));
+            const e = errno(rc);
+            switch (e) {
+                .INTR => continue,
+                .SUCCESS => out.* = @intCast(rc),
+                else => {},
+            }
+            if (e != .NOSYS) return e;
+            break;
+        }
+    }
+    // Fallback: every directory with O_NOFOLLOW, then the last component with O_NOFOLLOW.
+    var cur = root;
+    defer if (cur != root) closeFd(cur);
+    var start: usize = 0;
+    while (std.mem.indexOfScalarPos(u8, zb[0..rel.len], start, '/')) |slash| {
+        if (slash == start or slash - start > name_max) return .NOENT;
+        zb[slash] = 0;
+        var nfd: fd_t = undefined;
+        const e = openAt(cur, zb[start..slash :0], .{ .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0, &nfd);
+        zb[slash] = '/';
+        if (e != .SUCCESS) return e;
+        if (cur != root) closeFd(cur);
+        cur = nfd;
+        start = slash + 1;
+    }
+    if (start == rel.len) return .NOENT;
+    return openAt(cur, zb[start..rel.len :0], f, 0, out);
+}
+
+const rename_noreplace: u32 = 1; // RENAME_NOREPLACE
+
+/// Rename `old` to `new` in `dir` only if `new` does not exist (EEXIST otherwise).
+/// renameat2(RENAME_NOREPLACE); on filesystems without it (EINVAL, e.g. some FUSE) linkat +
+/// unlink, which fails with EEXIST the same way; without hard links either (EPERM, EOPNOTSUPP,
+/// EMLINK) a check, then a plain rename (a name created between the two is replaced).
+fn renameNoReplace(dir: fd_t, old: [*:0]const u8, new: [*:0]const u8) linux.E {
+    const level: u2 = if (builtin.is_test) test_rename_fallback else 0;
+    if (level == 0) {
+        const e = errno(linux.renameat2(dir, old, dir, new, rename_noreplace));
+        if (e != .INVAL and e != .NOSYS) return e;
+    }
+    if (level <= 1) {
+        const e = errno(linux.linkat(dir, old, dir, new, 0));
+        switch (e) {
+            .SUCCESS => {
+                _ = linux.unlinkat(dir, old, 0);
+                return .SUCCESS;
+            },
+            .PERM, .OPNOTSUPP, .MLINK => {},
+            else => return e,
+        }
+    }
+    var st: linux.Statx = undefined;
+    return switch (statxAt(dir, new, linux.AT.SYMLINK_NOFOLLOW, &st)) {
+        .SUCCESS => .EXIST,
+        .NOENT => errno(linux.renameat(dir, old, dir, new)),
+        else => |e| e,
+    };
 }
 
 const stat_mask = linux.STATX_TYPE | linux.STATX_MODE | linux.STATX_SIZE | linux.STATX_ATIME |
@@ -125,6 +237,11 @@ pub fn enoughSpace(free: u64, total: u64) bool {
     return free > total;
 }
 
+/// The per-file check (ours): the file must leave `space_margin` bytes free.
+fn fileFits(free: u64, size: u64) bool {
+    return enoughSpace(free, size +| space_margin);
+}
+
 fn unixTimes(t: packet.FileTimes) [2]linux.timespec {
     return .{
         .{ .sec = @intCast(packet.unixTime(t.access)), .nsec = 0 },
@@ -144,7 +261,15 @@ pub const Entry = struct {
     /// File size at walk time (folders 0); the 0x86 carries it and exactly this many bytes are sent.
     size: u64,
     times: packet.FileTimes,
+    /// Index into `Offer.roots`: the parent directory of the selected item the entry belongs to.
+    root: u32,
+    /// `path[rel..]` is the path below that directory (`Top/Sub/a.txt`); the entry is opened
+    /// through it, never through `path`.
+    rel: usize,
 };
+
+/// The parent directory of selected items, opened (O_PATH) when the offer is made.
+pub const Root = struct { fd: fd_t, path: []u8 };
 
 const Info = struct { kind: ?Entry.Kind, size: u64, times: packet.FileTimes };
 
@@ -173,6 +298,8 @@ fn childLess(_: void, a: Child, b: Child) bool {
 pub const Offer = struct {
     gpa: Allocator,
     entries: std.ArrayList(Entry),
+    /// The parent directories of the selected items (one fd each, closed by `deinit`).
+    roots: std.ArrayList(Root) = .empty,
     /// Sum of the file sizes ([0x10] of the 0x44).
     total: u64,
     /// Number of files, folders not counted ([0x18] of the 0x44, @0x158a5).
@@ -193,8 +320,12 @@ pub const Offer = struct {
     /// (the app checks access(R_OK)). Wire name = the path relative to the parent of the selected
     /// item with `/` -> `\` and a leading `\` (@0x6548..0x6591); folders also get a trailing `\`
     /// (@0x15ab5). Names that are not valid UTF-8, longer than `packet.max_name_units`, or contain
-    /// `\` or a control character (they would change meaning on the receiver, deviation from the
-    /// app) are skipped and counted; a skipped folder is skipped with all its contents.
+    /// `\`, a control character (C0, DEL, C1) or a bidi control (U+202A..U+202E, U+2066..U+2069)
+    /// (they would change meaning or look on the receiver, deviation from the app) are skipped and
+    /// counted; a skipped folder is skipped with all its contents.
+    /// The parent directory of each selected item is opened now and kept (`roots`); the walk and
+    /// the later sends open every entry below it without following symlinks (`openBeneath`), so a
+    /// folder of the tree swapped for a symlink after the offer cannot leak another file.
     /// error.FileNotFound if a selected path does not exist; error.BadPath if one is not absolute,
     /// is `/` or has a `.` or `..` component; error.TooManyEntries above `max_entries`.
     pub fn init(gpa: Allocator, paths: []const []const u8) !Offer {
@@ -206,12 +337,20 @@ pub const Offer = struct {
         errdefer self.deinit();
         const infos = try gpa.alloc(?Info, paths.len);
         defer gpa.free(infos);
-        for (paths, infos) |p, *info| {
+        const roots = try gpa.alloc(u32, paths.len);
+        defer gpa.free(roots);
+        for (paths, infos, roots) |p, *info, *root| {
             const t = try trimPath(p);
-            const z = try gpa.dupeZ(u8, t);
+            const parent_len = t.len - std.fs.path.basename(t).len;
+            info.* = null;
+            root.* = (try self.openRoot(t[0..parent_len])) orelse {
+                self.skipped += 1;
+                continue;
+            };
+            const z = try gpa.dupeZ(u8, t[parent_len..]);
             defer gpa.free(z);
             var st: linux.Statx = undefined;
-            info.* = switch (statxAt(linux.AT.FDCWD, z, linux.AT.SYMLINK_NOFOLLOW, &st)) {
+            info.* = switch (statxAt(self.roots.items[root.*].fd, z, linux.AT.SYMLINK_NOFOLLOW, &st)) {
                 .SUCCESS => infoOf(&st),
                 .NOENT, .NOTDIR => return error.FileNotFound,
                 else => null,
@@ -220,18 +359,37 @@ pub const Offer = struct {
         }
         // Pass 1: the selected directories; pass 2: the selected files (@0x5ee9..0x6259).
         for ([_]Entry.Kind{ .dir, .file }) |pass| {
-            for (paths, infos) |p, info| {
+            for (paths, infos, roots) |p, info, root| {
                 const i = info orelse continue;
                 if (i.kind != pass) continue;
                 const t = trimPath(p) catch unreachable;
                 const parent_len = t.len - std.fs.path.basename(t).len;
                 switch (pass) {
-                    .dir => try self.walkDir(t, parent_len, i),
-                    .file => try self.addFile(t, parent_len, i),
+                    .dir => try self.walkDir(root, t, parent_len, i),
+                    .file => try self.addFile(root, t, parent_len, i),
                 }
             }
         }
         return self;
+    }
+
+    /// The index of the root for the directory `path` (with its trailing `/`), opened once.
+    /// null if it cannot be opened for another reason than not existing.
+    fn openRoot(self: *Offer, path: []const u8) !?u32 {
+        for (self.roots.items, 0..) |r, i| if (std.mem.eql(u8, r.path, path)) return @intCast(i);
+        const z = try self.gpa.dupeZ(u8, path);
+        defer self.gpa.free(z);
+        var fd: fd_t = undefined;
+        switch (openAt(linux.AT.FDCWD, z, .{ .PATH = true, .DIRECTORY = true, .CLOEXEC = true }, 0, &fd)) {
+            .SUCCESS => {},
+            .NOENT, .NOTDIR => return error.FileNotFound,
+            else => return null,
+        }
+        errdefer closeFd(fd);
+        const owned = try self.gpa.dupe(u8, path);
+        errdefer self.gpa.free(owned);
+        try self.roots.append(self.gpa, .{ .fd = fd, .path = owned });
+        return @intCast(self.roots.items.len - 1);
     }
 
     pub fn deinit(self: *Offer) void {
@@ -240,6 +398,11 @@ pub const Offer = struct {
             self.gpa.free(e.name);
         }
         self.entries.deinit(self.gpa);
+        for (self.roots.items) |r| {
+            closeFd(r.fd);
+            self.gpa.free(r.path);
+        }
+        self.roots.deinit(self.gpa);
         self.* = undefined;
     }
 
@@ -254,8 +417,10 @@ pub const Offer = struct {
 
     /// The wire name of `rel` (path below the selection's parent), or null if it cannot be sent.
     fn wireName(self: *Offer, rel: []const u8, dir: bool) !?[]u16 {
-        for (rel) |b| if (b == '\\' or b < 0x20) return null;
-        const n = std.unicode.calcUtf16LeLen(rel) catch return null; // also rejects invalid UTF-8
+        if (!std.unicode.utf8ValidateSlice(rel)) return null;
+        var cps = std.unicode.Utf8View.initUnchecked(rel).iterator();
+        while (cps.nextCodepoint()) |cp| if (cp == '\\' or forbiddenChar(cp)) return null;
+        const n = std.unicode.calcUtf16LeLen(rel) catch return null;
         const total = 1 + n + @intFromBool(dir);
         if (total > packet.max_name_units) return null;
         const out = try self.gpa.alloc(u16, total);
@@ -268,23 +433,21 @@ pub const Offer = struct {
         return out;
     }
 
-    fn push(self: *Offer, kind: Entry.Kind, path: []const u8, name: []u16, info: Info) !void {
+    fn push(self: *Offer, kind: Entry.Kind, root: u32, path: []const u8, parent_len: usize, name: []u16, info: Info) !void {
         errdefer self.gpa.free(name);
         if (self.entries.items.len >= self.limit) return error.TooManyEntries;
         const owned = try self.gpa.dupe(u8, path);
         errdefer self.gpa.free(owned);
-        try self.entries.append(self.gpa, .{ .kind = kind, .path = owned, .name = name, .size = info.size, .times = info.times });
+        try self.entries.append(self.gpa, .{ .kind = kind, .path = owned, .name = name, .size = info.size, .times = info.times, .root = root, .rel = parent_len });
         if (kind == .file) {
             self.total +|= info.size;
             self.files += 1;
         }
     }
 
-    fn addFile(self: *Offer, path: []const u8, parent_len: usize, info: Info) !void {
-        const z = try self.gpa.dupeZ(u8, path);
-        defer self.gpa.free(z);
+    fn addFile(self: *Offer, root: u32, path: []const u8, parent_len: usize, info: Info) !void {
         var fd: fd_t = undefined;
-        if (openAt(linux.AT.FDCWD, z, .{ .NOFOLLOW = true, .CLOEXEC = true, .NONBLOCK = true }, 0, &fd) != .SUCCESS) {
+        if (openBeneath(self.roots.items[root].fd, path[parent_len..], .{ .NONBLOCK = true }, &fd) != .SUCCESS) {
             self.skipped += 1;
             return;
         }
@@ -293,14 +456,12 @@ pub const Offer = struct {
             self.skipped += 1;
             return;
         };
-        try self.push(.file, path, name, info);
+        try self.push(.file, root, path, parent_len, name, info);
     }
 
-    fn walkDir(self: *Offer, path: []const u8, parent_len: usize, info: Info) !void {
-        const z = try self.gpa.dupeZ(u8, path);
-        defer self.gpa.free(z);
+    fn walkDir(self: *Offer, root: u32, path: []const u8, parent_len: usize, info: Info) !void {
         var fd: fd_t = undefined;
-        if (openAt(linux.AT.FDCWD, z, .{ .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0, &fd) != .SUCCESS) {
+        if (openBeneath(self.roots.items[root].fd, path[parent_len..], .{ .DIRECTORY = true }, &fd) != .SUCCESS) {
             self.skipped += 1;
             return;
         }
@@ -310,7 +471,7 @@ pub const Offer = struct {
             self.skipped += 1;
             return;
         };
-        try self.push(.dir, path, name, info);
+        try self.push(.dir, root, path, parent_len, name, info);
 
         var kids: std.ArrayList(Child) = .empty;
         defer {
@@ -331,8 +492,8 @@ pub const Offer = struct {
                 const child = try std.mem.concat(self.gpa, u8, &.{ path, "/", k.name });
                 defer self.gpa.free(child);
                 switch (pass) {
-                    .dir => try self.walkDir(child, parent_len, k.info),
-                    .file => try self.addFile(child, parent_len, k.info),
+                    .dir => try self.walkDir(root, child, parent_len, k.info),
+                    .file => try self.addFile(root, child, parent_len, k.info),
                 }
             }
         }
@@ -463,7 +624,7 @@ pub const Sender = struct {
         if (self.phase != .data) return;
         self.closeFile();
         self.files_done += 1;
-        self.bytes_done += self.remaining;
+        self.bytes_done +|= self.remaining;
         self.remaining = 0;
         self.idx += 1;
         self.phase = .entries;
@@ -536,10 +697,10 @@ pub const Sender = struct {
                     },
                     .file => {
                         if (!cancelling) {
-                            const z = self.offer.gpa.dupeZ(u8, e.path) catch null;
-                            defer if (z) |s| self.offer.gpa.free(s);
+                            // Below the pinned parent, no symlink in any component (F-5).
+                            const root = self.offer.roots.items[e.root].fd;
                             var fd: fd_t = undefined;
-                            if (z == null or openAt(linux.AT.FDCWD, z.?, .{ .NOFOLLOW = true, .CLOEXEC = true, .NONBLOCK = true }, 0, &fd) != .SUCCESS) {
+                            if (openBeneath(root, e.path[e.rel..], .{ .NONBLOCK = true }, &fd) != .SUCCESS) {
                                 self.end_status = .read_error;
                                 return self.endPacket(buf, stream, seq);
                             }
@@ -579,7 +740,7 @@ pub const Sender = struct {
                     return self.endPacket(buf, stream, seq);
                 }
                 self.remaining -= n;
-                self.bytes_done += n;
+                self.bytes_done +|= n;
                 // Not the last chunk: the next 0x88's length; the last: 0x800 (@0x15f18..0x15f4c).
                 const next_len = if (self.remaining > 0) self.dataLen(self.remaining) else packet.min_len;
                 const p = packet.fileData(buf, stream, seq, dst, next_len, cancelling);
@@ -613,13 +774,16 @@ pub const Sender = struct {
 
 // ---- receiver ----------------------------------------------------------------------------------
 
-pub const Reason = enum { no_space, too_large, bad_name, unsafe_path, name_too_long, open_error, write_error, unexpected, sender_error };
+/// Why a received job is cancelled. `over_declared`: the entries exceed what the 0x44 announced
+/// (more files, a larger sum of sizes) or `max_entries` (ours, F-2). `sender_error` also covers a
+/// job that ends (0x07) before all announced files arrived.
+pub const Reason = enum { no_space, too_large, bad_name, unsafe_path, name_too_long, open_error, write_error, unexpected, sender_error, over_declared };
 
 /// What the daemon does after a packet: go on, the job is over, or cancel it (0x85 code 2,
 /// files-re 4.5).
 pub const Action = union(enum) { ok, done, cancel: Reason };
 
-const Fail = error{ no_space, too_large, bad_name, unsafe_path, name_too_long, open_error, write_error, unexpected, sender_error };
+const Fail = error{ no_space, too_large, bad_name, unsafe_path, name_too_long, open_error, write_error, unexpected, sender_error, over_declared };
 
 fn reasonOf(e: Fail) Reason {
     return switch (e) {
@@ -629,18 +793,45 @@ fn reasonOf(e: Fail) Reason {
 
 const Remap = struct { from: []u8, to: []u8 };
 
+/// A file being received: written to the temporary `tmp` in `dir`, renamed to `final` when it is
+/// complete (`Receiver.publish`).
 const OpenFile = struct {
+    /// The temporary file; -1 once closed.
     fd: fd_t,
-    /// The directory holding the file (owned), to remove a partial file by name.
+    /// The directory holding both names (owned).
     dir: fd_t,
-    name: [name_max + 1]u8,
-    name_len: usize,
+    tmp: [name_max + 1]u8,
+    tmp_len: usize,
+    /// The name it gets when complete (as sent, after the folder renames).
+    final: [name_max + 1]u8,
+    final_len: usize,
+    /// The temporary file's inode, to touch `tmp` only while it is ours.
     ino: u64,
     dev_major: u32,
     dev_minor: u32,
     size: u64,
     written: u64,
     times: packet.FileTimes,
+
+    fn tmpName(f: *const OpenFile) [:0]const u8 {
+        return f.tmp[0..f.tmp_len :0];
+    }
+
+    fn finalName(f: *const OpenFile) [:0]const u8 {
+        return f.final[0..f.final_len :0];
+    }
+
+    /// `tmp` still names the file we created.
+    fn tmpIsOurs(f: *const OpenFile) bool {
+        var st: linux.Statx = undefined;
+        return statxAt(f.dir, f.tmpName(), linux.AT.SYMLINK_NOFOLLOW, &st) == .SUCCESS and st.ino == f.ino and
+            st.dev_major == f.dev_major and st.dev_minor == f.dev_minor;
+    }
+
+    /// Remove the temporary file, but only if the name still refers to it.
+    fn dropTmp(f: *const OpenFile) void {
+        if (f.tmpIsOurs()) _ = linux.unlinkat(f.dir, f.tmpName(), 0);
+    }
 };
 
 /// Most UTF-16 units of a received name after the skipped prefix (a longer one cannot give a
@@ -667,6 +858,12 @@ pub const Receiver = struct {
     failed: ?Reason = null,
     skip: u16 = 0,
     file: ?OpenFile = null,
+    /// `max_entries` (smaller in tests): most 0x87 + 0x86 in one job.
+    limit: usize = max_entries,
+    /// Entries, files and announced file bytes so far, checked against the 0x44 (F-2).
+    entries_seen: usize = 0,
+    files_seen: u32 = 0,
+    bytes_seen: u64 = 0,
     /// The current file is being skipped (policy ignore): its 0x88s are discarded. The daemon may
     /// answer its data with 0x85 code 1 (files-re 4.5).
     skipping: bool = false,
@@ -707,7 +904,7 @@ pub const Receiver = struct {
         return .{ .gpa = gpa, .root = root, .policy = policy, .fat = fat, .units = units, .text = text, .orig = orig, .rel = rel };
     }
 
-    /// Closes every fd; removes a partially written file.
+    /// Closes every fd; removes the temporary file of an incomplete file.
     pub fn deinit(self: *Receiver) void {
         self.removePartial();
         closeFd(self.root);
@@ -755,6 +952,7 @@ pub const Receiver = struct {
         // A new entry while the current file still waits for data.
         if (self.file != null) return self.fail(error.unexpected);
         self.skipping = false;
+        self.countEntry(folder, e.size) catch |err| return self.fail(err);
         self.decodeName(e.name) catch |err| return self.fail(err);
         self.current = self.rel[0..self.rel_len];
         if (folder) {
@@ -765,11 +963,22 @@ pub const Receiver = struct {
         return .ok;
     }
 
+    /// A job may not hold more entries than `limit`, more files than its 0x44 announced, or
+    /// files whose sizes add up to more than its total (ours, F-2: the app checks neither).
+    fn countEntry(self: *Receiver, folder: bool, size: u64) Fail!void {
+        self.entries_seen +|= 1;
+        if (self.entries_seen > self.limit) return error.over_declared;
+        if (folder) return;
+        self.files_seen +|= 1;
+        self.bytes_seen +|= size;
+        if (self.files_seen > self.files_total or self.bytes_seen > self.bytes_total) return error.over_declared;
+    }
+
     /// One 0x88 payload (`packet.dataPayload`) of the current file. Discarded for a skipped file.
     pub fn data(self: *Receiver, bytes: []const u8) Action {
         if (self.failed) |r| return .{ .cancel = r };
         if (self.skipping) return .ok;
-        const f = &(self.file orelse return self.fail(error.unexpected));
+        const f = if (self.file) |*p| p else return self.fail(error.unexpected);
         if (bytes.len > f.size - f.written) return self.fail(error.unexpected);
         var off: usize = 0;
         while (off < bytes.len) {
@@ -782,51 +991,125 @@ pub const Receiver = struct {
             }
         }
         f.written += bytes.len;
-        self.bytes_done += bytes.len;
-        if (f.written == f.size) self.finishFile();
+        self.bytes_done +|= bytes.len;
+        if (f.written == f.size) self.finishFile() catch |err| return self.fail(err);
         return .ok;
     }
 
-    /// 0x07 with its status byte: the job is over; an incomplete file is removed. A status other
-    /// than 0 is kept in `sender_status` for the log.
+    /// 0x07 with its status byte: the job is over. A status other than 0 is kept in
+    /// `sender_status` for the log. A file still incomplete, or fewer files done than the 0x44
+    /// announced (skipped existing files count as done), is not a success: the temporary file
+    /// is removed and the result is `.cancel = .sender_error` (F-7); likewise the reason of an
+    /// earlier cancel.
     pub fn end(self: *Receiver, status: u8) Action {
+        const incomplete = self.file != null;
         self.removePartial();
         self.skipping = false;
         self.sender_status = status;
         self.over = true;
+        if (self.failed) |r| return .{ .cancel = r };
+        if (incomplete or self.files_done < self.files_total) {
+            self.failed = .sender_error;
+            return .{ .cancel = .sender_error };
+        }
         return .done;
     }
 
-    /// Cancelled by us or the link: remove the partial file.
+    /// Cancelled by us or the link: remove the temporary file (an existing file is untouched).
     pub fn abort(self: *Receiver) void {
         self.removePartial();
         self.skipping = false;
         self.over = true;
     }
 
-    /// Close the complete file and apply its times (`CloseFileFunc` @0x142f6 -> `setFileStat`
-    /// @0x14352: atime = [0x20], mtime = [0x28], seconds only; Linux cannot set a birth time).
-    fn finishFile(self: *Receiver) void {
+    /// The file is complete: apply its times (`CloseFileFunc` @0x142f6 -> `setFileStat` @0x14352:
+    /// atime = [0x20], mtime = [0x28], seconds only; Linux cannot set a birth time), flush it to
+    /// disk, close it and publish it under its final name.
+    fn finishFile(self: *Receiver) Fail!void {
         const f = &self.file.?;
         const ts = unixTimes(f.times);
         _ = linux.futimens(f.fd, &ts);
+        while (true) switch (errno(linux.fsync(f.fd))) {
+            .SUCCESS => break,
+            .INTR => {},
+            .NOSPC, .DQUOT => return error.no_space,
+            else => return error.write_error,
+        };
         closeFd(f.fd);
+        f.fd = -1;
+        try self.publish(f);
         closeFd(f.dir);
         self.file = null;
-        self.files_done += 1;
+        self.files_done +|= 1;
     }
 
-    /// Remove the open, incomplete file, but only if the name still refers to the file we wrote.
-    fn removePartial(self: *Receiver) void {
-        const f = &(self.file orelse return);
-        const name = f.name[0..f.name_len :0];
+    /// Give the complete temporary file its final name, by the policy decided against that name
+    /// now (it may have appeared since the 0x86):
+    /// - free: renameat2(RENAME_NOREPLACE), so a name that appears meanwhile is not replaced;
+    /// - taken, ignore: the temporary file is dropped (counted in `skipped_existing`);
+    /// - taken by a regular file, overwrite: renameat over it, an atomic replace of the directory
+    ///   entry (never a write through a symlink or into a hard-linked inode);
+    /// - else (rename, or overwrite of anything else): the first free `name(000n).ext`.
+    fn publish(self: *Receiver, f: *OpenFile) Fail!void {
+        if (!f.tmpIsOurs()) return error.open_error;
+        const tmp = f.tmpName();
+        const final = f.finalName();
         var st: linux.Statx = undefined;
-        if (statxAt(f.dir, name, linux.AT.SYMLINK_NOFOLLOW, &st) == .SUCCESS and st.ino == f.ino and
-            st.dev_major == f.dev_major and st.dev_minor == f.dev_minor)
-        {
-            _ = linux.unlinkat(f.dir, name, 0);
+        var tries: u32 = 0;
+        while (true) : (tries += 1) {
+            switch (statxAt(f.dir, final, linux.AT.SYMLINK_NOFOLLOW, &st)) {
+                .SUCCESS => break,
+                .NOENT => {},
+                .NAMETOOLONG => return error.name_too_long,
+                else => return error.open_error,
+            }
+            switch (renameNoReplace(f.dir, tmp, final)) {
+                .SUCCESS => return,
+                .EXIST => if (tries >= 3) return error.open_error, // appeared meanwhile: decide again
+                else => |e| return renameError(e),
+            }
         }
-        closeFd(f.fd);
+        switch (self.policy) {
+            .ignore => {
+                f.dropTmp();
+                self.skipped_existing +|= 1;
+                return;
+            },
+            .overwrite => if (isReg(&st)) switch (errno(linux.renameat(f.dir, tmp, f.dir, final))) {
+                .SUCCESS => return,
+                .ISDIR, .NOTEMPTY, .EXIST => {}, // became a directory meanwhile: keep it
+                else => |e| return renameError(e),
+            },
+            .rename => {},
+        }
+        var nb: [name_max + 1]u8 = undefined;
+        var n: u32 = 1;
+        while (n <= max_copy) : (n += 1) {
+            switch (renameNoReplace(f.dir, tmp, try copyName(final, n, &nb))) {
+                .SUCCESS => {
+                    self.renamed +|= 1;
+                    return;
+                },
+                .EXIST => {},
+                else => |e| return renameError(e),
+            }
+        }
+        return error.open_error;
+    }
+
+    fn renameError(e: linux.E) Fail {
+        return switch (e) {
+            .NOSPC, .DQUOT => error.no_space,
+            .NAMETOOLONG => error.name_too_long,
+            else => error.open_error,
+        };
+    }
+
+    /// Remove the temporary file of the current file (if the name still refers to it).
+    fn removePartial(self: *Receiver) void {
+        const f = if (self.file) |*p| p else return;
+        f.dropTmp();
+        if (f.fd >= 0) closeFd(f.fd);
         closeFd(f.dir);
         self.file = null;
     }
@@ -840,16 +1123,16 @@ pub const Receiver = struct {
         const count = n - self.skip;
         if (count > max_units) return error.name_too_long;
         for (0..count) |i| self.units[i] = std.mem.readInt(u16, name[2 * (self.skip + i) ..][0..2], .little);
+        // Controls and bidi overrides (all in the BMP, outside the surrogates: a unit is a
+        // character).
+        for (self.units[0..count]) |u| if (forbiddenChar(u)) return error.bad_name;
         const len = std.unicode.utf16LeToUtf8(self.text, self.units[0..count]) catch return error.bad_name;
         var out: usize = 0;
         var it = std.mem.splitScalar(u8, self.text[0..len], '\\');
         while (it.next()) |c| {
             if (c.len == 0) continue;
             if (std.mem.eql(u8, c, ".") or std.mem.eql(u8, c, "..")) return error.unsafe_path;
-            for (c) |b| {
-                if (b == '/') return error.unsafe_path;
-                if (b < 0x20) return error.bad_name;
-            }
+            if (std.mem.indexOfScalar(u8, c, '/') != null) return error.unsafe_path;
             if (c.len > name_max) return error.name_too_long;
             const sep = @intFromBool(out > 0);
             if (out + sep + c.len > path_max) return error.name_too_long;
@@ -989,7 +1272,10 @@ pub const Receiver = struct {
         return error.open_error;
     }
 
-    /// 0x86 (`MAC_CreateFileFunc` @0x13d6a..0x14020).
+    /// 0x86 (`MAC_CreateFileFunc` @0x13d6a..0x14020). An existing name with policy ignore is
+    /// skipped now (@0x13d6a..0x13d99: counted as done, its data discarded). Otherwise the data
+    /// goes to a new temporary file, published by `finishFile` (the existing file is untouched
+    /// until then). The free space of the file's folder must exceed its size plus `space_margin`.
     fn makeFile(self: *Receiver, e: packet.EntryInfo) Fail!void {
         if (self.fat and e.size >= fat_limit) return error.too_large;
         const s = self.splitRel();
@@ -997,54 +1283,55 @@ pub const Receiver = struct {
         var keep_dir = false;
         defer if (!keep_dir) closeFd(dir);
         var zb: [name_max + 1]u8 = undefined;
-        var name: [:0]const u8 = zName(&zb, s.last);
+        const name = zName(&zb, s.last);
         var st: linux.Statx = undefined;
-        var fd: fd_t = undefined;
         switch (statxAt(dir, name, linux.AT.SYMLINK_NOFOLLOW, &st)) {
-            .NOENT => fd = try createExcl(dir, name) orelse return error.open_error,
-            .SUCCESS => {
-                if (self.policy == .ignore) {
-                    // Skip (@0x13d6a..0x13d99): counted as done, its data discarded.
-                    self.skipping = true;
-                    self.files_done += 1;
-                    self.bytes_done += e.size;
-                    self.skipped_existing += 1;
-                    return;
-                }
-                if (isReg(&st) and self.policy == .overwrite) {
-                    fd = try openTrunc(dir, name);
-                } else {
-                    // Rename, also for anything that is not a regular file (never replace it).
-                    fd = try renameFile(dir, s.last, &zb);
-                    name = zb[0..std.mem.indexOfScalar(u8, &zb, 0).? :0];
-                    self.renamed += 1;
-                }
+            .NOENT => {},
+            .SUCCESS => if (self.policy == .ignore) {
+                self.skipping = true;
+                self.files_done +|= 1;
+                self.bytes_done +|= e.size;
+                self.skipped_existing +|= 1;
+                return;
             },
             .NAMETOOLONG => return error.name_too_long,
             .LOOP, .NOTDIR => return error.unsafe_path,
             else => return error.open_error,
         }
-        if (statxFd(fd, &st) != .SUCCESS) {
-            closeFd(fd);
-            return error.open_error;
-        }
-        keep_dir = true;
+        // The filesystem of this folder (a mount below the target may differ).
+        var sf: Statfs = undefined;
+        if (fstatfs(dir, &sf) != .SUCCESS) return error.open_error;
+        if (sf.f_type == msdos_magic and e.size >= fat_limit) return error.too_large;
+        if (!fileFits(freeBytes(&sf), e.size)) return error.no_space;
         var f: OpenFile = .{
-            .fd = fd,
+            .fd = -1,
             .dir = dir,
-            .name = undefined,
-            .name_len = name.len,
-            .ino = st.ino,
-            .dev_major = st.dev_major,
-            .dev_minor = st.dev_minor,
+            .tmp = undefined,
+            .tmp_len = 0,
+            .final = undefined,
+            .final_len = s.last.len,
+            .ino = 0,
+            .dev_major = 0,
+            .dev_minor = 0,
             .size = e.size,
             .written = 0,
             .times = e.times,
         };
-        @memcpy(f.name[0 .. name.len + 1], name.ptr[0 .. name.len + 1]);
+        f.fd = try createTemp(dir, s.last, &f.tmp, &f.tmp_len);
+        if (statxFd(f.fd, &st) != .SUCCESS) {
+            closeFd(f.fd);
+            _ = linux.unlinkat(dir, f.tmpName(), 0);
+            return error.open_error;
+        }
+        f.ino = st.ino;
+        f.dev_major = st.dev_major;
+        f.dev_minor = st.dev_minor;
+        @memcpy(f.final[0..s.last.len], s.last);
+        f.final[s.last.len] = 0;
+        keep_dir = true;
         self.file = f;
-        // Zero-size file: done at once.
-        if (e.size == 0) self.finishFile();
+        // Zero-size file: complete at once.
+        if (e.size == 0) try self.finishFile();
     }
 
     /// Create a new file (0644) that must not exist; null if it does.
@@ -1059,42 +1346,34 @@ pub const Receiver = struct {
         };
     }
 
-    /// Overwrite an existing regular file (`fopen "w"` @0x13fc0), never through a symlink.
-    fn openTrunc(dir: fd_t, name: [*:0]const u8) Fail!fd_t {
-        var fd: fd_t = undefined;
-        switch (openAt(dir, name, .{ .ACCMODE = .WRONLY, .TRUNC = true, .NOFOLLOW = true, .CLOEXEC = true, .NONBLOCK = true }, 0, &fd)) {
-            .SUCCESS => {},
-            .LOOP, .NXIO => return error.unsafe_path,
-            .NOSPC, .DQUOT => return error.no_space,
-            else => return error.open_error,
-        }
-        var st: linux.Statx = undefined;
-        if (statxFd(fd, &st) != .SUCCESS or !isReg(&st)) {
-            closeFd(fd);
-            return error.unsafe_path;
-        }
-        return fd;
-    }
-
-    /// `name(0001).ext`, the number before the last `.` (@0x13df5..0x13fbb): `a.tar.gz` ->
-    /// `a.tar(0001).gz`, `.bashrc` -> `(0001).bashrc`, no dot -> `name(0001)`. The first free
-    /// of 0001..9999 (created with O_EXCL); all taken -> open_error (the app reuses 9999).
-    /// The new name is left NUL-terminated in `out`.
-    fn renameFile(dir: fd_t, last: []const u8, out: *[name_max + 1]u8) Fail!fd_t {
-        var orig: [name_max]u8 = undefined;
-        @memcpy(orig[0..last.len], last);
-        const base = orig[0..last.len];
-        const dot = std.mem.lastIndexOfScalar(u8, base, '.');
+    /// The temporary file for `last` in `dir`: `.<last>.ugreen-part-<n>` (`last` cut to
+    /// `part_keep` bytes at a UTF-8 character boundary), the first free n of 1..9999, created with
+    /// O_EXCL. Its name is left NUL-terminated in `out`, its length in `out_len`.
+    fn createTemp(dir: fd_t, last: []const u8, out: *[name_max + 1]u8, out_len: *usize) Fail!fd_t {
+        var keep = @min(last.len, part_keep);
+        while (keep > 0 and keep < last.len and (last[keep] & 0xC0) == 0x80) keep -= 1;
         var n: u32 = 1;
         while (n <= max_copy) : (n += 1) {
-            const nn = (if (dot) |d|
-                std.fmt.bufPrint(out[0..name_max], "{s}({d:0>4}){s}", .{ base[0..d], n, base[d..] })
-            else
-                std.fmt.bufPrint(out[0..name_max], "{s}({d:0>4})", .{ base, n })) catch return error.name_too_long;
+            const nn = std.fmt.bufPrint(out[0..name_max], ".{s}" ++ part_suffix ++ "{d}", .{ last[0..keep], n }) catch return error.name_too_long;
             out[nn.len] = 0;
-            if (try createExcl(dir, out[0..nn.len :0])) |fd| return fd;
+            if (try createExcl(dir, out[0..nn.len :0])) |fd| {
+                out_len.* = nn.len;
+                return fd;
+            }
         }
         return error.open_error;
+    }
+
+    /// `name(000n).ext`, the number before the last `.` (@0x13df5..0x13fbb): `a.tar.gz` ->
+    /// `a.tar(0001).gz`, `.bashrc` -> `(0001).bashrc`, no dot -> `name(0001)`; NUL-terminated in
+    /// `out` (which must not hold `last`). The caller tries 1..9999 (the app reuses 9999).
+    fn copyName(last: []const u8, n: u32, out: *[name_max + 1]u8) Fail![:0]const u8 {
+        const nn = (if (std.mem.lastIndexOfScalar(u8, last, '.')) |d|
+            std.fmt.bufPrint(out[0..name_max], "{s}({d:0>4}){s}", .{ last[0..d], n, last[d..] })
+        else
+            std.fmt.bufPrint(out[0..name_max], "{s}({d:0>4})", .{ last, n })) catch return error.name_too_long;
+        out[nn.len] = 0;
+        return out[0..nn.len :0];
     }
 };
 
@@ -1179,6 +1458,8 @@ test "Offer: the app's walk order (GetAllFolderAndFileOnDirByUrl @0x5ee9) and wi
     try testing.expectEqual(@as(u64, 3), e.size);
     try testing.expect(std.mem.endsWith(u8, e.path, "/Top/a.txt"));
     try testing.expect(e.path[0] == '/');
+    try testing.expectEqualStrings("Top/a.txt", e.path[e.rel..]);
+    try testing.expectEqual(@as(usize, 1), offer.roots.items.len); // one parent, opened once
     try testing.expectEqual(packet.filetime(1_600_000_100), e.times.change); // mtime, not ctime
     try testing.expectEqual(packet.filetime(1_600_000_050), e.times.access);
     try testing.expectEqual(Entry.Kind.dir, offer.entries.items[0].kind);
@@ -1563,8 +1844,13 @@ test "Receiver: round trip from a Sender gives the same tree, contents and mtime
     empty.close();
 }
 
+/// Begin a job of `files` files and 1 MiB.
+fn beginN(r: *Receiver, files: u32) !void {
+    try testing.expectEqual(Action.ok, r.begin(.{ .total = 1 << 20, .files = files, .skip = 1 }));
+}
+
 fn beginJob(r: *Receiver) !void {
-    try testing.expectEqual(Action.ok, r.begin(.{ .total = 100, .files = 1, .skip = 1 }));
+    try beginN(r, 1000);
 }
 
 const times0 = packet.FileTimes{ .birth = packet.filetime(1_400_000_000), .access = packet.filetime(1_400_000_001), .change = packet.filetime(1_400_000_002) };
@@ -1806,7 +2092,7 @@ test "Receiver: policy ignore skips existing files (counted) and merges folders"
     defer testing.allocator.free(target);
     var r = try Receiver.init(testing.allocator, target, .ignore);
     defer r.deinit();
-    try beginJob(&r);
+    try beginN(&r, 2);
     try testing.expectEqual(Action.ok, fileEntry(&r, L("\\a.tar.gz"), 10));
     try testing.expect(r.skipping);
     try testing.expectEqual(Action.ok, r.data("new-conten"));
@@ -1823,7 +2109,7 @@ test "Receiver: policy ignore skips existing files (counted) and merges folders"
     try expectListing(tmp.dir, ".bashrc|Dir|a.tar.gz|noext");
 }
 
-test "Receiver: policy overwrite truncates existing files and merges folders" {
+test "Receiver: policy overwrite replaces existing files and merges folders" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     try setupExisting(&tmp);
@@ -1957,51 +2243,245 @@ test "Receiver: begin checks the skip prefix and the free space (strictly greate
     try testing.expectError(error.NotDir, Receiver.init(testing.allocator, plain, .ignore));
 }
 
-test "Receiver: overwrite never opens a symlink or a non-regular file swapped in after the check" {
+test "Receiver: publishing never replaces a symlink, FIFO or folder; O_EXCL never opens an existing name" {
+    for ([_]Policy{ .overwrite, .rename }) |pol| {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(.{ .sub_path = "real", .data = "keep" });
+        try tmp.dir.symLink("real", "ln", .{});
+        try testing.expectEqual(linux.E.SUCCESS, errno(linux.mknodat(tmp.dir.fd, "fifo", linux.S.IFIFO | 0o644, 0)));
+        try tmp.dir.makePath("dir");
+        const target = try tmpPath(&tmp, "");
+        defer testing.allocator.free(target);
+        var r = try Receiver.init(testing.allocator, target, pol);
+        defer r.deinit();
+        try beginJob(&r);
+        try testing.expectEqual(Action.ok, putFile(&r, L("\\ln"), "L"));
+        try testing.expectEqual(Action.ok, putFile(&r, L("\\fifo"), "F"));
+        try testing.expectEqual(Action.ok, putFile(&r, L("\\dir"), "D"));
+        try testing.expectEqual(@as(u32, 3), r.renamed);
+        try expectContent(tmp.dir, "ln(0001)", "L");
+        try expectContent(tmp.dir, "fifo(0001)", "F");
+        try expectContent(tmp.dir, "dir(0001)", "D");
+        try expectContent(tmp.dir, "real", "keep");
+        var lb: [16]u8 = undefined;
+        try testing.expectEqualStrings("real", try tmp.dir.readLink("ln", &lb));
+        var st: linux.Statx = undefined;
+        try testing.expectEqual(linux.E.SUCCESS, statxAt(tmp.dir.fd, "fifo", linux.AT.SYMLINK_NOFOLLOW, &st));
+        try testing.expect(linux.S.ISFIFO(st.mode));
+        try expectListing(tmp.dir, "dir|dir(0001)|fifo|fifo(0001)|ln|ln(0001)|real");
+    }
+    // O_EXCL creation: an existing name, even a dangling symlink, is never opened.
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     try tmp.dir.writeFile(.{ .sub_path = "real", .data = "keep" });
     try tmp.dir.symLink("real", "ln", .{});
-    try testing.expectEqual(linux.E.SUCCESS, errno(linux.mknodat(tmp.dir.fd, "fifo", linux.S.IFIFO | 0o644, 0)));
-    try tmp.dir.makePath("dir");
-    try testing.expectError(error.unsafe_path, Receiver.openTrunc(tmp.dir.fd, "ln"));
-    try testing.expectError(error.unsafe_path, Receiver.openTrunc(tmp.dir.fd, "fifo"));
-    try testing.expectError(error.open_error, Receiver.openTrunc(tmp.dir.fd, "dir"));
-    // A FIFO with a reader opens fine for writing: the regular-file check after open refuses it.
-    var reader: fd_t = undefined;
-    try testing.expectEqual(linux.E.SUCCESS, openAt(tmp.dir.fd, "fifo", .{ .NONBLOCK = true, .CLOEXEC = true }, 0, &reader));
-    defer closeFd(reader);
-    try testing.expectError(error.unsafe_path, Receiver.openTrunc(tmp.dir.fd, "fifo"));
-    try expectContent(tmp.dir, "real", "keep");
-    // O_EXCL creation: an existing name, even a dangling symlink, is never opened.
     try tmp.dir.symLink("missing", "dangling", .{});
     try testing.expect((try Receiver.createExcl(tmp.dir.fd, "dangling")) == null);
     try testing.expect((try Receiver.createExcl(tmp.dir.fd, "ln")) == null);
-    try expectListing(tmp.dir, "dangling|dir|fifo|ln|real");
+    try expectListing(tmp.dir, "dangling|ln|real");
     const fd = (try Receiver.createExcl(tmp.dir.fd, "new")).?;
     closeFd(fd);
     const st = try tmp.dir.statFile("new");
     try testing.expectEqual(@as(u32, 0), @as(u32, @intCast(st.mode)) & 0o111);
+    try expectContent(tmp.dir, "real", "keep");
 }
 
-test "Receiver: FAT target refuses files of 4 GiB or more (@0x13b78)" {
+test "Receiver: the policy is applied again at publish time (a name created or changed meanwhile)" {
+    for ([_]u2{ 0, 1, 2 }) |level| {
+        test_rename_fallback = level;
+        defer test_rename_fallback = 0;
+        for ([_]Policy{ .ignore, .overwrite, .rename }) |pol| {
+            var tmp = testing.tmpDir(.{ .iterate = true });
+            defer tmp.cleanup();
+            const target = try tmpPath(&tmp, "");
+            defer testing.allocator.free(target);
+            var r = try Receiver.init(testing.allocator, target, pol);
+            defer r.deinit();
+            try beginJob(&r);
+            // New at the 0x86, created by another program before the last 0x88.
+            try testing.expectEqual(Action.ok, fileEntry(&r, L("\\n"), 2));
+            try testing.expectEqual(Action.ok, r.data("a"));
+            try tmp.dir.writeFile(.{ .sub_path = "n", .data = "theirs" });
+            try testing.expectEqual(Action.ok, r.data("b"));
+            try testing.expectEqual(@as(u32, 1), r.files_done);
+            switch (pol) {
+                .ignore => {
+                    try expectContent(tmp.dir, "n", "theirs");
+                    try testing.expectEqual(@as(u32, 1), r.skipped_existing);
+                    try expectListing(tmp.dir, "n");
+                },
+                .overwrite => {
+                    try expectContent(tmp.dir, "n", "ab");
+                    try expectListing(tmp.dir, "n");
+                },
+                .rename => {
+                    try expectContent(tmp.dir, "n", "theirs");
+                    try expectContent(tmp.dir, "n(0001)", "ab");
+                    try testing.expectEqual(@as(u32, 1), r.renamed);
+                    try expectListing(tmp.dir, "n|n(0001)");
+                },
+            }
+            if (pol == .ignore) continue;
+            // A taken copy name is skipped (rename), never replaced.
+            try testing.expectEqual(Action.ok, putFile(&r, L("\\n"), "c"));
+            if (pol == .rename) {
+                try expectContent(tmp.dir, "n(0001)", "ab");
+                try expectContent(tmp.dir, "n(0002)", "c");
+            } else try expectContent(tmp.dir, "n", "c");
+            // An existing file that became a folder meanwhile: the folder is kept.
+            try tmp.dir.writeFile(.{ .sub_path = "d", .data = "old" });
+            try testing.expectEqual(Action.ok, fileEntry(&r, L("\\d"), 1));
+            try tmp.dir.deleteFile("d");
+            try tmp.dir.makePath("d");
+            try testing.expectEqual(Action.ok, r.data("x"));
+            try expectContent(tmp.dir, "d(0001)", "x");
+            var d = try tmp.dir.openDir("d", .{});
+            d.close();
+            // A free name is never replaced (RENAME_NOREPLACE or its fallbacks).
+            try testing.expectEqual(Action.ok, putFile(&r, L("\\fresh"), "f"));
+            try expectContent(tmp.dir, "fresh", "f");
+        }
+    }
+}
+
+const Ending = enum { abort, cancel, early_end, deinit, complete };
+
+test "Receiver: overwrite is atomic: the original survives abort, cancel, an early 0x07 and deinit (F-3)" {
+    for (std.enums.values(Ending)) |ending| {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(.{ .sub_path = "orig", .data = "ORIGINAL" });
+        const target = try tmpPath(&tmp, "");
+        defer testing.allocator.free(target);
+        var r = try Receiver.init(testing.allocator, target, .overwrite);
+        var live = true;
+        defer if (live) r.deinit();
+        try beginN(&r, 1);
+        try testing.expectEqual(Action.ok, fileEntry(&r, L("\\orig"), 10));
+        try testing.expectEqual(Action.ok, r.data("abcd"));
+        // The partial data is never visible under the final name.
+        try expectContent(tmp.dir, "orig", "ORIGINAL");
+        try expectListing(tmp.dir, ".orig.ugreen-part-1|orig");
+        try expectContent(tmp.dir, ".orig.ugreen-part-1", "abcd");
+        switch (ending) {
+            .abort => r.abort(),
+            .cancel => try testing.expectEqual(Action{ .cancel = .unexpected }, r.data("0123456789")),
+            .early_end => try testing.expectEqual(Action{ .cancel = .sender_error }, r.end(0)),
+            .deinit => {
+                r.deinit();
+                live = false;
+            },
+            .complete => {
+                try testing.expectEqual(Action.ok, r.data("efghij"));
+                try testing.expectEqual(Action.done, r.end(0));
+            },
+        }
+        try expectContent(tmp.dir, "orig", if (ending == .complete) "abcdefghij" else "ORIGINAL");
+        try expectListing(tmp.dir, "orig");
+    }
+    // A zero-size file replaces the original the same way.
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "orig", .data = "ORIGINAL" });
+    const target = try tmpPath(&tmp, "");
+    defer testing.allocator.free(target);
+    var r = try Receiver.init(testing.allocator, target, .overwrite);
+    defer r.deinit();
+    try beginN(&r, 1);
+    try testing.expectEqual(Action.ok, fileEntry(&r, L("\\orig"), 0));
+    try expectContent(tmp.dir, "orig", "");
+    try expectListing(tmp.dir, "orig");
+}
+
+test "Receiver: overwrite never writes into a hard-linked file outside the target (F-3)" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.makePath("out");
+    try tmp.dir.makePath("outside");
+    try tmp.dir.writeFile(.{ .sub_path = "outside/x", .data = "outside" });
+    try testing.expectEqual(linux.E.SUCCESS, errno(linux.linkat(tmp.dir.fd, "outside/x", tmp.dir.fd, "out/a", 0)));
+    const target = try tmpPath(&tmp, "out");
+    defer testing.allocator.free(target);
+    var r = try Receiver.init(testing.allocator, target, .overwrite);
+    defer r.deinit();
+    try beginN(&r, 1);
+    try testing.expectEqual(Action.ok, putFile(&r, L("\\a"), "new"));
+    try testing.expectEqual(Action.done, r.end(0));
+    try expectContent(tmp.dir, "out/a", "new");
+    try expectContent(tmp.dir, "outside/x", "outside");
+    var out = try tmp.dir.openDir("out", .{ .iterate = true });
+    defer out.close();
+    try expectListing(out, "a");
+}
+
+test "Receiver: temporary names fit NAME_MAX, cut at a character boundary, and skip taken numbers" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const target = try tmpPath(&tmp, "");
     defer testing.allocator.free(target);
-    var r = try Receiver.init(testing.allocator, target, .rename);
-    defer r.deinit();
-    try testing.expect(!r.fat);
-    r.fat = true;
-    try beginJob(&r);
-    try testing.expectEqual(Action.ok, fileEntry(&r, L("\\fits"), fat_limit - 1));
-    r.abort();
-    r.over = false;
-    try testing.expectEqual(Action{ .cancel = .too_large }, fileEntry(&r, L("\\big"), fat_limit));
+    const long = "\u{e9}" ** 127 ++ "x"; // 255 bytes, a 2-byte character across byte 237
+    {
+        var r = try Receiver.init(testing.allocator, target, .rename);
+        defer r.deinit();
+        try beginJob(&r);
+        try testing.expectEqual(Action.ok, fileEntry(&r, L("\\" ++ long), 2));
+        try testing.expectEqual(Action.ok, r.data("a"));
+        var it = tmp.dir.iterate();
+        const e = (try it.next()).?;
+        try testing.expect((try it.next()) == null);
+        try testing.expect(e.name.len <= name_max);
+        try testing.expect(std.unicode.utf8ValidateSlice(e.name));
+        try testing.expect(std.mem.startsWith(u8, e.name, "." ++ "\u{e9}" ** 118 ++ part_suffix));
+        try testing.expectEqual(Action.ok, r.data("b"));
+        try expectContent(tmp.dir, long, "ab");
+        try expectListing(tmp.dir, long);
+    }
+    {
+        // A leftover temporary name is never reused (O_EXCL) nor removed.
+        try tmp.dir.writeFile(.{ .sub_path = ".q.ugreen-part-1", .data = "stale" });
+        var r = try Receiver.init(testing.allocator, target, .rename);
+        defer r.deinit();
+        try beginJob(&r);
+        try testing.expectEqual(Action.ok, fileEntry(&r, L("\\q"), 2));
+        try testing.expectEqual(Action.ok, r.data("a"));
+        try expectListing(tmp.dir, ".q.ugreen-part-1|.q.ugreen-part-2|" ++ long);
+        r.abort();
+        try expectListing(tmp.dir, ".q.ugreen-part-1|" ++ long);
+        try expectContent(tmp.dir, ".q.ugreen-part-1", "stale");
+    }
+}
+
+test "Receiver: FAT refuses files of 4 GiB or more (@0x13b78), other filesystems do not" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const target = try tmpPath(&tmp, "");
+    defer testing.allocator.free(target);
+    const Case = struct { fat: bool, size: u64, too_large: bool };
+    for ([_]Case{
+        .{ .fat = false, .size = fat_limit, .too_large = false },
+        .{ .fat = false, .size = fat_limit * 4, .too_large = false },
+        .{ .fat = true, .size = fat_limit - 1, .too_large = false },
+        .{ .fat = true, .size = fat_limit, .too_large = true },
+    }) |c| {
+        var r = try Receiver.init(testing.allocator, target, .rename);
+        defer r.deinit();
+        try testing.expect(!r.fat);
+        r.fat = c.fat;
+        try beginJob(&r);
+        r.bytes_total = std.math.maxInt(u64);
+        // Not refused for its size: it starts, or the free space is too small for it.
+        const a = fileEntry(&r, L("\\big"), c.size);
+        if (c.too_large) {
+            try testing.expectEqual(Action{ .cancel = .too_large }, a);
+        } else {
+            try testing.expect(a == .ok or std.meta.eql(a, Action{ .cancel = .no_space }));
+        }
+    }
     try expectListing(tmp.dir, "");
 }
 
-test "Receiver: unexpected data and entries, partial files removed" {
+test "Receiver: unexpected data and entries, temporary files removed" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const target = try tmpPath(&tmp, "");
@@ -2024,13 +2504,13 @@ test "Receiver: unexpected data and entries, partial files removed" {
         try tmp.dir.deleteFile("done");
     }
     {
-        // More bytes than announced: cancelled, partial file removed.
+        // More bytes than announced: cancelled, temporary file removed.
         var r = try Receiver.init(testing.allocator, target, .rename);
         defer r.deinit();
         try beginJob(&r);
         try testing.expectEqual(Action.ok, fileEntry(&r, L("\\p"), 4));
         try testing.expectEqual(Action.ok, r.data("ab"));
-        try expectListing(tmp.dir, "p");
+        try expectListing(tmp.dir, ".p.ugreen-part-1");
         try testing.expectEqual(Action{ .cancel = .unexpected }, r.data("cde"));
         try expectListing(tmp.dir, "");
     }
@@ -2045,7 +2525,7 @@ test "Receiver: unexpected data and entries, partial files removed" {
         try expectListing(tmp.dir, "");
     }
     {
-        // abort() removes the partial file.
+        // abort() removes the temporary file.
         var r = try Receiver.init(testing.allocator, target, .rename);
         defer r.deinit();
         try beginJob(&r);
@@ -2055,33 +2535,48 @@ test "Receiver: unexpected data and entries, partial files removed" {
         try expectListing(tmp.dir, "");
     }
     {
-        // end() with an incomplete file removes it; a non-zero status is kept.
+        // end() with an incomplete file removes it, keeps the complete one and the status, and
+        // is not a success (F-7).
         var r = try Receiver.init(testing.allocator, target, .rename);
         defer r.deinit();
         try beginJob(&r);
         try testing.expectEqual(Action.ok, putFile(&r, L("\\keep"), "k"));
         try testing.expectEqual(Action.ok, fileEntry(&r, L("\\p"), 4));
         try testing.expectEqual(Action.ok, r.data("ab"));
-        try testing.expectEqual(Action.done, r.end(2));
+        try testing.expectEqual(Action{ .cancel = .sender_error }, r.end(2));
         try testing.expectEqual(@as(u8, 2), r.sender_status);
         try expectListing(tmp.dir, "keep");
-        try testing.expectEqual(Action{ .cancel = .unexpected }, fileEntry(&r, L("\\late"), 0)); // after the 0x07
+        try testing.expectEqual(Action{ .cancel = .sender_error }, fileEntry(&r, L("\\late"), 0)); // after the 0x07
     }
     {
-        // A partial file replaced by someone else is not removed (the name no longer is ours).
+        // A temporary file replaced by someone else is not removed (the name no longer is ours).
         var r = try Receiver.init(testing.allocator, target, .rename);
         defer r.deinit();
         try beginJob(&r);
         try testing.expectEqual(Action.ok, fileEntry(&r, L("\\p"), 4));
-        try tmp.dir.rename("p", "moved");
-        try tmp.dir.writeFile(.{ .sub_path = "p", .data = "theirs" });
+        try tmp.dir.rename(".p.ugreen-part-1", "moved");
+        try tmp.dir.writeFile(.{ .sub_path = ".p.ugreen-part-1", .data = "theirs" });
         r.abort();
-        try expectContent(tmp.dir, "p", "theirs");
-        try tmp.dir.deleteFile("p");
+        try expectContent(tmp.dir, ".p.ugreen-part-1", "theirs");
+        try tmp.dir.deleteFile(".p.ugreen-part-1");
         try tmp.dir.deleteFile("moved");
     }
     {
-        // deinit() removes the partial file too.
+        // ... nor published.
+        var r = try Receiver.init(testing.allocator, target, .rename);
+        defer r.deinit();
+        try beginJob(&r);
+        try testing.expectEqual(Action.ok, fileEntry(&r, L("\\p"), 1));
+        try tmp.dir.rename(".p.ugreen-part-1", "moved");
+        try tmp.dir.writeFile(.{ .sub_path = ".p.ugreen-part-1", .data = "theirs" });
+        try testing.expectEqual(Action{ .cancel = .open_error }, r.data("x"));
+        try expectContent(tmp.dir, ".p.ugreen-part-1", "theirs");
+        try expectListing(tmp.dir, ".p.ugreen-part-1|keep|moved");
+        try tmp.dir.deleteFile(".p.ugreen-part-1");
+        try tmp.dir.deleteFile("moved");
+    }
+    {
+        // deinit() removes the temporary file too.
         var r = try Receiver.init(testing.allocator, target, .rename);
         try beginJob(&r);
         try testing.expectEqual(Action.ok, fileEntry(&r, L("\\p"), 4));
@@ -2092,12 +2587,315 @@ test "Receiver: unexpected data and entries, partial files removed" {
         // A zero-size file is complete at once, with its times.
         var r = try Receiver.init(testing.allocator, target, .rename);
         defer r.deinit();
-        try beginJob(&r);
+        try beginN(&r, 1);
         try testing.expectEqual(Action.ok, fileEntry(&r, L("\\zero"), 0));
         try testing.expectEqual(@as(u32, 1), r.files_done);
         try testing.expect(r.file == null);
         try testing.expectEqual(@as(i128, 1_400_000_002) * std.time.ns_per_s, try mtimeOf(tmp.dir, "zero"));
         try testing.expectEqual(Action.done, r.end(0));
         try expectListing(tmp.dir, "keep|zero");
+    }
+}
+
+test "Receiver: a 0x07 before every announced file arrived is a failure, not done (F-7)" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const target = try tmpPath(&tmp, "");
+    defer testing.allocator.free(target);
+    {
+        // 1 of 2 files, nothing open.
+        var r = try Receiver.init(testing.allocator, target, .rename);
+        defer r.deinit();
+        try beginN(&r, 2);
+        try testing.expectEqual(Action.ok, putFile(&r, L("\\a"), "x"));
+        try testing.expectEqual(Action{ .cancel = .sender_error }, r.end(0));
+        try testing.expectEqual(@as(?Reason, .sender_error), r.failed);
+        try expectListing(tmp.dir, "a");
+    }
+    {
+        // The only file still open: removed.
+        var r = try Receiver.init(testing.allocator, target, .rename);
+        defer r.deinit();
+        try beginN(&r, 1);
+        try testing.expectEqual(Action.ok, fileEntry(&r, L("\\p"), 4));
+        try testing.expectEqual(Action.ok, r.data("ab"));
+        try testing.expectEqual(Action{ .cancel = .sender_error }, r.end(0));
+        try expectListing(tmp.dir, "a");
+    }
+    {
+        // Skipped existing files count as done.
+        var r = try Receiver.init(testing.allocator, target, .ignore);
+        defer r.deinit();
+        try beginN(&r, 2);
+        try testing.expectEqual(Action.ok, putFile(&r, L("\\a"), "zz"));
+        try testing.expectEqual(Action.ok, putFile(&r, L("\\b"), "y"));
+        try testing.expectEqual(Action.done, r.end(0));
+        try expectContent(tmp.dir, "a", "x");
+        try expectListing(tmp.dir, "a|b");
+    }
+    {
+        // After a cancel the 0x07 keeps the reason.
+        var r = try Receiver.init(testing.allocator, target, .rename);
+        defer r.deinit();
+        try beginN(&r, 0);
+        try testing.expectEqual(Action{ .cancel = .unexpected }, r.data("x"));
+        try testing.expectEqual(Action{ .cancel = .unexpected }, r.end(0));
+    }
+}
+
+test "Receiver: entries beyond the 0x44's file count or total, or max_entries, cancel the job (F-2)" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const target = try tmpPath(&tmp, "");
+    defer testing.allocator.free(target);
+    {
+        // Total 0, no files: the first byte of a file is too much.
+        var r = try Receiver.init(testing.allocator, target, .rename);
+        defer r.deinit();
+        try testing.expectEqual(Action.ok, r.begin(.{ .total = 0, .files = 0, .skip = 1 }));
+        try testing.expectEqual(Action{ .cancel = .over_declared }, fileEntry(&r, L("\\a"), 4096));
+        try testing.expectEqual(Action{ .cancel = .over_declared }, r.data("x"));
+        try expectListing(tmp.dir, "");
+    }
+    {
+        // The sizes may add up to the total exactly, not more.
+        var r = try Receiver.init(testing.allocator, target, .rename);
+        defer r.deinit();
+        try testing.expectEqual(Action.ok, r.begin(.{ .total = 10, .files = 3, .skip = 1 }));
+        try testing.expectEqual(Action.ok, putFile(&r, L("\\a"), "12345"));
+        try testing.expectEqual(Action.ok, putFile(&r, L("\\b"), "12345"));
+        try testing.expectEqual(Action{ .cancel = .over_declared }, fileEntry(&r, L("\\c"), 1));
+        try expectListing(tmp.dir, "a|b");
+    }
+    {
+        // As many files as announced, not more (empty ones too).
+        var r = try Receiver.init(testing.allocator, target, .rename);
+        defer r.deinit();
+        try testing.expectEqual(Action.ok, r.begin(.{ .total = 100, .files = 2, .skip = 1 }));
+        try testing.expectEqual(Action.ok, putFile(&r, L("\\e1"), ""));
+        try testing.expectEqual(Action.ok, putFile(&r, L("\\e2"), ""));
+        try testing.expectEqual(Action{ .cancel = .over_declared }, fileEntry(&r, L("\\e3"), 0));
+        try expectListing(tmp.dir, "a|b|e1|e2");
+    }
+    {
+        // Skipped files count too.
+        var r = try Receiver.init(testing.allocator, target, .ignore);
+        defer r.deinit();
+        try testing.expectEqual(Action.ok, r.begin(.{ .total = 5, .files = 2, .skip = 1 }));
+        try testing.expectEqual(Action.ok, fileEntry(&r, L("\\a"), 5));
+        try testing.expect(r.skipping);
+        try testing.expectEqual(Action{ .cancel = .over_declared }, fileEntry(&r, L("\\t"), 1));
+    }
+    {
+        // At most `limit` entries, folders included.
+        var r = try Receiver.init(testing.allocator, target, .rename);
+        defer r.deinit();
+        r.limit = 3;
+        try beginJob(&r);
+        try testing.expectEqual(Action.ok, folderEntry(&r, L("\\d1\\")));
+        try testing.expectEqual(Action.ok, folderEntry(&r, L("\\d2\\")));
+        try testing.expectEqual(Action.ok, putFile(&r, L("\\f"), ""));
+        try testing.expectEqual(Action{ .cancel = .over_declared }, folderEntry(&r, L("\\d3\\")));
+        try expectListing(tmp.dir, "a|b|d1|d2|e1|e2|f");
+    }
+}
+
+fn statfsOf(bsize: i64, frsize: i64, bfree: u64, bavail: u64) Statfs {
+    return .{ .f_type = 0, .f_bsize = bsize, .f_blocks = 1 << 40, .f_bfree = bfree, .f_bavail = bavail, .f_files = 0, .f_ffree = 0, .f_fsid = .{ 0, 0 }, .f_namelen = 255, .f_frsize = frsize, .f_flags = 0, .f_spare = .{ 0, 0, 0, 0 } };
+}
+
+test "Receiver: free space is f_bavail blocks, checked per file with a 1 MiB margin" {
+    // Pure: what an unprivileged writer may use (f_bavail, not f_bfree), in f_frsize units.
+    try testing.expectEqual(@as(u64, 40960), freeBytes(&statfsOf(512, 4096, 100, 10)));
+    try testing.expectEqual(@as(u64, 3072), freeBytes(&statfsOf(1024, 0, 9, 3)));
+    try testing.expectEqual(@as(u64, std.math.maxInt(u64)), freeBytes(&statfsOf(4096, 4096, 1 << 62, 1 << 62)));
+    try testing.expect(fileFits(space_margin + 11, 10));
+    try testing.expect(!fileFits(space_margin + 10, 10));
+    try testing.expect(!fileFits(std.math.maxInt(u64), std.math.maxInt(u64) - 1));
+    // A file larger than the free space is refused before anything is created.
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const target = try tmpPath(&tmp, "");
+    defer testing.allocator.free(target);
+    var r = try Receiver.init(testing.allocator, target, .overwrite);
+    defer r.deinit();
+    try beginJob(&r);
+    r.bytes_total = std.math.maxInt(u64);
+    try testing.expectEqual(Action{ .cancel = .no_space }, fileEntry(&r, L("\\huge"), std.math.maxInt(u64) - 2));
+    try expectListing(tmp.dir, "");
+}
+
+test "Receiver: peer sizes never overflow a counter (F-4)" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "a", .data = "" });
+    const target = try tmpPath(&tmp, "");
+    defer testing.allocator.free(target);
+    var r = try Receiver.init(testing.allocator, target, .ignore);
+    defer r.deinit();
+    try beginJob(&r);
+    r.bytes_total = std.math.maxInt(u64);
+    try testing.expectEqual(Action.ok, fileEntry(&r, L("\\a"), 0));
+    try testing.expectEqual(Action.ok, fileEntry(&r, L("\\a"), 1 << 63));
+    try testing.expectEqual(Action.ok, fileEntry(&r, L("\\a"), 1 << 63));
+    try testing.expectEqual(@as(u64, std.math.maxInt(u64)), r.bytes_done);
+    try testing.expectEqual(@as(u32, 3), r.files_done);
+}
+
+test "Receiver: names with DEL, C1 controls or bidi controls are refused (F-8)" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const target = try tmpPath(&tmp, "");
+    defer testing.allocator.free(target);
+    for ([_]u16{ 0x7F, 0x80, 0x9F, 0x202A, 0x202E, 0x2066, 0x2069 }) |u| {
+        var r = try Receiver.init(testing.allocator, target, .rename);
+        defer r.deinit();
+        try beginJob(&r);
+        try testing.expectEqual(Action{ .cancel = .bad_name }, putFile(&r, &[_]u16{ '\\', 'x', u, 'y' }, "e"));
+    }
+    try expectListing(tmp.dir, "");
+    var r = try Receiver.init(testing.allocator, target, .rename);
+    defer r.deinit();
+    try beginJob(&r);
+    for ([_]u16{ 0x7E, 0xA0, 0x2029, 0x202F, 0x2065, 0x206A }) |u| {
+        try testing.expectEqual(Action.ok, putFile(&r, &[_]u16{ '\\', 'x', u, 'y' }, "e"));
+    }
+    try testing.expectEqual(@as(u32, 6), r.files_done);
+}
+
+test "Offer: names with DEL, C1 controls or bidi controls are skipped (F-8)" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const d = tmp.dir;
+    try d.makePath("T");
+    const bad = [_][]const u8{ "T/del\x7f", "T/c1\u{80}", "T/c1\u{9f}", "T/lre\u{202a}", "T/rlo\u{202e}txt.sh", "T/lri\u{2066}", "T/pdi\u{2069}" };
+    const good = [_][]const u8{ "T/tilde~", "T/nbsp\u{a0}", "T/ps\u{2029}", "T/nnbsp\u{202f}", "T/x\u{2065}", "T/iss\u{206a}" };
+    for (bad ++ good) |n| try writeFile(d, n, "1", 1_600_000_000);
+    const p = try tmpPath(&tmp, "T");
+    defer testing.allocator.free(p);
+    var offer = try Offer.init(testing.allocator, &.{p});
+    defer offer.deinit();
+    try testing.expectEqual(@as(u32, bad.len), offer.skipped);
+    try testing.expectEqual(@as(u32, good.len), offer.files);
+}
+
+fn umask(mask: u32) u32 {
+    return @truncate(linux.syscall1(.umask, mask));
+}
+
+fn modeOf(dir: std.fs.Dir, path: [*:0]const u8) !u32 {
+    var st: linux.Statx = undefined;
+    try testing.expectEqual(linux.E.SUCCESS, statxAt(dir.fd, path, linux.AT.SYMLINK_NOFOLLOW, &st));
+    return st.mode & 0o7777;
+}
+
+test "Receiver: files are created 0644 and folders 0755 (minus the umask), never from the peer" {
+    const old = umask(0);
+    defer _ = umask(old);
+    for ([_]u32{ 0, 0o022 }) |mask| {
+        _ = umask(mask);
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        try tmp.dir.makePath("D");
+        const target = try tmpPath(&tmp, "");
+        defer testing.allocator.free(target);
+        var r = try Receiver.init(testing.allocator, target, .rename);
+        defer r.deinit();
+        try beginJob(&r);
+        try testing.expectEqual(Action.ok, folderEntry(&r, L("\\D\\"))); // D(0001)
+        try testing.expectEqual(Action.ok, folderEntry(&r, L("\\E\\"))); // new
+        try testing.expectEqual(Action.ok, putFile(&r, L("\\N\\f"), "x")); // N made by the walk
+        try testing.expectEqual(Action.ok, putFile(&r, L("\\z"), "")); // zero-size
+        try testing.expectEqual(Action.ok, putFile(&r, L("\\z"), "y")); // z(0001)
+        try testing.expectEqual(@as(u32, 0o755), try modeOf(tmp.dir, "D(0001)"));
+        try testing.expectEqual(@as(u32, 0o755), try modeOf(tmp.dir, "E"));
+        try testing.expectEqual(@as(u32, 0o755), try modeOf(tmp.dir, "N"));
+        try testing.expectEqual(@as(u32, 0o644), try modeOf(tmp.dir, "N/f"));
+        try testing.expectEqual(@as(u32, 0o644), try modeOf(tmp.dir, "z"));
+        try testing.expectEqual(@as(u32, 0o644), try modeOf(tmp.dir, "z(0001)"));
+    }
+}
+
+/// All packets of a send job, concatenated.
+fn runSender(s: *Sender, out: *std.ArrayList(u8)) !void {
+    var buf: [0x800]u8 = undefined;
+    var seq: u8 = 1;
+    while (s.next(&buf, 1, seq)) |p| : (seq +%= 1) try out.appendSlice(testing.allocator, p);
+}
+
+test "Sender: a folder of the offer swapped for a symlink later is not followed (F-5)" {
+    for ([_]bool{ false, true }) |no_openat2| {
+        test_no_openat2 = no_openat2;
+        defer test_no_openat2 = false;
+        // Swapped: a subfolder (to a sibling of the selection, inside the parent: RESOLVE_BENEATH
+        // alone would allow it), or the selected folder itself.
+        for ([_][]const u8{ "Top/sub", "Top" }) |swap| {
+            var tmp = testing.tmpDir(.{ .iterate = true });
+            defer tmp.cleanup();
+            try tmp.dir.makePath("Top/sub");
+            try tmp.dir.makePath("Secret/sub");
+            try writeFile(tmp.dir, "Top/sub/f", "public", 1_600_000_000);
+            try writeFile(tmp.dir, "Secret/f", "SECRET", 1_600_000_000);
+            try writeFile(tmp.dir, "Secret/sub/f", "SECRET", 1_600_000_000);
+            const p = try tmpPath(&tmp, "Top");
+            defer testing.allocator.free(p);
+            var offer = try Offer.init(testing.allocator, &.{p});
+            defer offer.deinit();
+            try expectNames(&offer, &.{ "\\Top\\", "\\Top\\sub\\", "\\Top\\sub\\f" });
+            try tmp.dir.rename(swap, "moved");
+            try tmp.dir.symLink(if (swap.len == 3) "Secret" else "../Secret", swap, .{ .is_directory = true });
+            var s = try Sender.init(&offer, 64);
+            defer s.deinit();
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(testing.allocator);
+            try runSender(&s, &out);
+            try testing.expect(std.mem.indexOf(u8, out.items, "SECRET") == null);
+            try testing.expectEqual(packet.FileEndStatus.read_error, s.status);
+            // 0x44, two 0x87, then the 0x07 instead of the 0x86.
+            try testing.expectEqual(@as(usize, 4 * packet.min_len), out.items.len);
+            try packetsEqual(&packet.fileEnd(1, 4, .read_error), out.items[3 * packet.min_len ..]);
+        }
+    }
+}
+
+test "Offer: the walk never follows a symlink swapped in for a folder or file (F-5, M27)" {
+    for ([_]bool{ false, true }) |no_openat2| {
+        test_no_openat2 = no_openat2;
+        defer test_no_openat2 = false;
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        try tmp.dir.makePath("Real/sub");
+        try writeFile(tmp.dir, "Real/secret", "s", 1_600_000_000);
+        try tmp.dir.symLink("Real", "Top", .{ .is_directory = true });
+        try tmp.dir.symLink("Real/secret", "lnf", .{});
+        const base = try tmpPath(&tmp, "");
+        defer testing.allocator.free(base);
+        const parent = try std.mem.concat(testing.allocator, u8, &.{ base, "/" });
+        defer testing.allocator.free(parent);
+        var offer: Offer = .{ .gpa = testing.allocator, .entries = .empty, .total = 0, .files = 0, .skipped = 0 };
+        defer offer.deinit();
+        const root = (try offer.openRoot(parent)).?;
+        try testing.expectEqual(root, (try offer.openRoot(parent)).?); // opened once
+        const dir_info: Info = .{ .kind = .dir, .size = 0, .times = times0 };
+        const file_info: Info = .{ .kind = .file, .size = 1, .times = times0 };
+        // As if statx had seen folders and a file, then they were swapped for symlinks.
+        for ([_][]const u8{ "Top", "Top/sub" }) |rel| {
+            const path = try std.mem.concat(testing.allocator, u8, &.{ parent, rel });
+            defer testing.allocator.free(path);
+            try offer.walkDir(root, path, parent.len, dir_info);
+        }
+        for ([_][]const u8{ "lnf", "Top/secret" }) |rel| {
+            const path = try std.mem.concat(testing.allocator, u8, &.{ parent, rel });
+            defer testing.allocator.free(path);
+            try offer.addFile(root, path, parent.len, file_info);
+        }
+        try testing.expectEqual(@as(usize, 0), offer.entries.items.len);
+        try testing.expectEqual(@as(u32, 4), offer.skipped);
+        // The real folder is walked.
+        const real = try std.mem.concat(testing.allocator, u8, &.{ parent, "Real" });
+        defer testing.allocator.free(real);
+        try offer.walkDir(root, real, parent.len, dir_info);
+        try expectNames(&offer, &.{ "\\Real\\", "\\Real\\sub\\", "\\Real\\secret" });
+        try testing.expectEqualStrings("Real/secret", offer.entries.items[2].path[offer.entries.items[2].rel..]);
     }
 }
