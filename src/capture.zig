@@ -274,9 +274,9 @@ pub const Capture = struct {
     /// Stray input (arriving while not pending or forwarding): start of the current run, and the
     /// last one. Gaps over `stray_gap_ms` start a new run.
     stray_since: ?u64 = null,
-    /// Stray input events in the current one-second window.
-    stray_window: ?u64 = null,
-    stray_count: u32 = 0,
+    /// Starts of the last stray-input runs (a run: events less than `stray_gap_ms` apart).
+    stray_runs: [3]u64 = .{ 0, 0, 0 },
+    n_runs: usize = 0,
     /// Activation loops in the last minute (three: off until `mouse enable`).
     loops: [3]u64 = .{ 0, 0, 0 },
     n_loops: usize = 0,
@@ -586,7 +586,7 @@ pub const Capture = struct {
         if (self.allowed() and (self.state == .pending or self.state == .crossing or self.state == .forwarding)) {
             self.activation_id = id;
             self.stray_since = null;
-            self.stray_window = null;
+            self.n_runs = 0;
             if (self.state == .pending) self.last_motion = now;
             return;
         }
@@ -604,7 +604,7 @@ pub const Capture = struct {
         self.activation_id = id;
         self.activation_at = self.sanePoint(cursor);
         self.stray_since = null;
-        self.stray_window = null;
+        self.n_runs = 0;
         self.state = .pending;
         self.pushed = 0;
         self.pending_since = now;
@@ -696,13 +696,19 @@ pub const Capture = struct {
     }
 
     const stray_gap_ms: u64 = 100;
-    /// This many stray events within a second (spread out, at least `stray_release_ms` apart from
-    /// the first) also count as a capture we do not know about.
-    const stray_sparse_events: u32 = 4;
+    /// Three separate runs of stray input within 3 s also count as a capture we do not know about.
+    const stray_sparse_ms: u64 = 3000;
+
+    /// A Release of ours (not for stray input): its in-flight events start a new stray count.
+    fn ownRelease(self: *Capture, id: u32, at: ?Point) void {
+        self.backend.release(id, at);
+        self.n_runs = 0;
+    }
 
     fn noteReleased(self: *Capture, now: u64) void {
         _ = now;
         self.stray_since = null;
+        self.n_runs = 0;
     }
 
     /// Input while we do not capture. A few events in flight right after a release, or just
@@ -711,14 +717,18 @@ pub const Capture = struct {
         if (self.state == .off or self.state == .starting) return;
         if (self.stray_since == null or now -| self.last_stray > stray_gap_ms) self.stray_since = now;
         self.last_stray = now;
-        // Sparse input (slow typing) never makes a continuous run: count events per second too
-        // (gate P3 X-1).
-        if (self.stray_window == null or now -| self.stray_window.? >= 1000) {
-            self.stray_window = now;
-            self.stray_count = 0;
+        // Sparse input (slow typing) never makes a continuous run: count runs, the last
+        // `stray_sparse_runs` within `stray_sparse_ms` (a sliding window; gate P3 X-1, r2 X2-2).
+        // Our own releases start the count afresh (their in-flight events are one run; r2 X2-1).
+        if (self.stray_since.? == now) {
+            if (self.n_runs == self.stray_runs.len) {
+                std.mem.copyForwards(u64, self.stray_runs[0 .. self.stray_runs.len - 1], self.stray_runs[1..]);
+                self.n_runs -= 1;
+            }
+            self.stray_runs[self.n_runs] = now;
+            self.n_runs += 1;
         }
-        self.stray_count += 1;
-        const sparse_stuck = self.stray_count >= stray_sparse_events and now -| self.stray_window.? >= self.cfg.stray_release_ms;
+        const sparse_stuck = self.n_runs == self.stray_runs.len and now -| self.stray_runs[0] <= stray_sparse_ms;
         // The compositor captures although we think it does not (KDE: an Activated the portal
         // frontend dropped after our Disable, gate N1): give the cursor back, at most every 50 ms,
         // once the stray input lasts `stray_release_ms` (its Activated may just be on its way).
@@ -811,7 +821,7 @@ pub const Capture = struct {
                 // Both crossed at once: both become owners (no loop).
                 self.sink.cancel_cross(self.sink.ctx);
                 self.release_override = p;
-                self.backend.release(self.activation_id, self.nextReleasePoint(1));
+                self.ownRelease(self.activation_id, self.nextReleasePoint(1));
                 self.noteReleased(now);
                 self.last_return = .peer_took;
                 self.state = if (self.enabled) .armed else .idle;
@@ -943,7 +953,7 @@ pub const Capture = struct {
     /// Pending -> armed: the cursor reappears `inset` pixels inside the edge.
     fn releaseTo(self: *Capture, why: Reason, inset: f64) void {
         if (self.state == .crossing and why != .cross_failed) self.sink.cancel_cross(self.sink.ctx);
-        self.backend.release(self.activation_id, self.releasePoint(inset));
+        self.ownRelease(self.activation_id, self.releasePoint(inset));
         self.last_return = why;
         self.cooldown_until = self.now + self.cfg.cooldown_ms;
         self.state = if (self.enabled) .armed else .idle;
@@ -965,7 +975,7 @@ pub const Capture = struct {
         self.n_down = 0;
         self.last_return = why;
         self.quiet_until = self.now + self.cfg.quiet_ms;
-        if (release_capture) self.backend.release(self.activation_id, self.nextReleasePoint(1));
+        if (release_capture) self.ownRelease(self.activation_id, self.nextReleasePoint(1));
         self.release_override = null;
         self.state = if (self.enabled) .armed else .idle;
     }
@@ -993,7 +1003,7 @@ pub const Capture = struct {
         self.n_down = 0;
         self.last_return = r;
         self.quiet_until = self.now + self.cfg.quiet_ms;
-        self.backend.release(self.activation_id, self.releasePoint(1));
+        self.ownRelease(self.activation_id, self.releasePoint(1));
         self.state = if (self.enabled) .armed else .idle;
         if (r == .device_lost) {
             self.has_device = false;
@@ -2441,25 +2451,6 @@ test "capture (M4 hardware): many activations spread over time are not a loop" {
     try testing.expect(r.cap.reason != .activation_loop);
 }
 
-test "capture (gate P3 X-1): sparse stray input (slow typing into a hidden capture) is released too" {
-    var r = Rig{};
-    try r.arm(.{});
-    const before = r.fb.count(.release);
-    var t: u64 = 1000;
-    for (0..3) |_| {
-        r.cap.onEvent(t, .{ .key = .{ .code = 30, .pressed = true } });
-        t += 101;
-    }
-    try testing.expectEqual(before, r.fb.count(.release));
-    r.cap.onEvent(t, .{ .key = .{ .code = 30, .pressed = true } });
-    try testing.expectEqual(before + 1, r.fb.count(.release));
-    // A quick burst (the next activation's early EIS events) is not enough.
-    var q = Rig{};
-    try q.arm(.{});
-    const b2 = q.fb.count(.release);
-    for (0..6) |i| q.cap.onEvent(5000 + i, .{ .motion = .{ .dx = 1, .dy = 0 } });
-    try testing.expectEqual(b2, q.fb.count(.release));
-}
 
 test "capture (gate P3 X-2): three activation loops within a minute: off until enable" {
     var r = Rig{};
@@ -2505,4 +2496,71 @@ test "capture (gate P3 X-6): a new activation while the 0x50 is on its way conti
     try testing.expectEqual(rel, r.fb.count(.release));
     r.cap.crossResult(13, true);
     try testing.expectEqual(State.forwarding, r.cap.state);
+}
+
+test "capture (gate P3 X-1, r2 X2-1, X2-2): sparse stray input is released after 3 runs within 3 s; our own release starts the count afresh" {
+    var r = Rig{};
+    try r.arm(.{});
+    const before = r.fb.count(.release);
+    // Slow typing (a key every 1.1 s, each its own run): the third run releases.
+    r.cap.onEvent(1000, .{ .key = .{ .code = 30, .pressed = true } });
+    r.cap.onEvent(2100, .{ .key = .{ .code = 30, .pressed = true } });
+    try testing.expectEqual(before, r.fb.count(.release));
+    r.cap.onEvent(3200, .{ .key = .{ .code = 30, .pressed = true } });
+    try testing.expectEqual(before + 1, r.fb.count(.release));
+    // Runs further apart than 3 s for three: none.
+    var q = Rig{};
+    try q.arm(.{});
+    const b2 = q.fb.count(.release);
+    for (0..6) |i| q.cap.onEvent(1000 + i * 1600, .{ .key = .{ .code = 30, .pressed = true } });
+    try testing.expectEqual(b2, q.fb.count(.release));
+    // A quick burst is one run.
+    var b = Rig{};
+    try b.arm(.{});
+    const b3 = b.fb.count(.release);
+    for (0..6) |i| b.cap.onEvent(5000 + i, .{ .motion = .{ .dx = 1, .dy = 0 } });
+    try testing.expectEqual(b3, b.fb.count(.release));
+    // r2 X2-1: forwarding ends by the peer's 0x50 (our release); 3 in-flight motions, then the
+    // next activation's early motion 300 ms later: two runs, no stray release.
+    var p = Rig{};
+    try p.arm(.{});
+    try p.crossRight(10, 1);
+    p.cap.onPeerCross(1500, 100, 100);
+    const b4 = p.fb.count(.release);
+    for (0..3) |i| p.cap.onEvent(1501 + i, .{ .motion = .{ .dx = 1, .dy = 0 } });
+    p.cap.onEvent(1800, .{ .motion = .{ .dx = 2, .dy = 0 } });
+    try testing.expectEqual(b4, p.fb.count(.release));
+}
+
+test "capture (gate P3 r2 X2-3): the loop guard trips on the 21st activation within a second, ends forwarding first" {
+    var r = Rig{};
+    try r.arm(.{});
+    try r.crossRight(10, 1);
+    // 19 more within the second: forwarding continues (each continues the capture).
+    var id: u32 = 1;
+    var t: u64 = 100;
+    for (0..19) |_| {
+        id += 5;
+        r.cap.onEvent(t, .{ .activated = .{ .activation_id = id, .cursor = null, .barrier_id = 1 } });
+        t += 10;
+    }
+    try testing.expectEqual(State.forwarding, r.cap.state);
+    // A 21st activation 990 ms after the first: the guard trips; the stream is detached first.
+    r.cap.onEvent(1005, .{ .activated = .{ .activation_id = id + 5, .cursor = null, .barrier_id = 1 } });
+    try testing.expectEqual(State.off, r.cap.state);
+    try testing.expectEqual(Reason.activation_loop, r.cap.reason);
+    try testing.expectEqual(@as(usize, 1), r.fs.detaches);
+    // The window is one second: 20 activations, then one 1.1 s after the first, is no loop.
+    var q = Rig{};
+    try q.arm(.{});
+    try q.crossRight(10, 1);
+    id = 1;
+    t = 100;
+    for (0..19) |_| {
+        id += 5;
+        q.cap.onEvent(t, .{ .activated = .{ .activation_id = id, .cursor = null, .barrier_id = 1 } });
+        t += 10;
+    }
+    q.cap.onEvent(1111, .{ .activated = .{ .activation_id = id + 5, .cursor = null, .barrier_id = 1 } });
+    try testing.expectEqual(State.forwarding, q.cap.state);
 }
