@@ -28,9 +28,7 @@ toward the other PC and your mouse, keyboard and touchpad drive that PC. Design 
    - Needed on **both** PCs (each one receives the other's forwarded motion). Without it on
      NixOS, crossing from CachyOS makes the NixOS cursor too fast (M4 hardware test): every
      10 ms report carries the motion of 10 ms, and KDE's adaptive profile reads that as a fast
-     hand movement and speeds it up again. After the change, unplug-free: KWin applies it at
-     once; check with `qdbus org.kde.KWin /org/kde/KWin/InputDevice/event<N> pointerAccelerationProfileFlat`
-     or simply in System Settings.
+     hand movement and speeds it up again. System Settings applies the change at once.
    - The remote cursor updates 100 times a second (`MouseReportMs=10`, the app's pace), which
      looks less smooth than a local 1000 Hz mouse. `MouseReportMs=5` doubles it.
 4. **An escape key that does not depend on ugreen-link.**
