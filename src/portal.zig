@@ -612,6 +612,16 @@ pub const PortalBackend = struct {
         try self.call(.create_session, portal_path, ic_iface, "CreateSession2", &b);
     }
 
+    /// Session handle and capabilities from the legacy CreateSession's Response.
+    fn legacySession(self: *PortalBackend, vd: anytype) !u32 {
+        var shr = (try vd.find("session_handle")) orelse return error.NoSessionHandle;
+        const sh = try shr.readObjectPath();
+        if (sh.len == 0 or sh.len > self.session_buf.len) return error.PathTooLong;
+        @memcpy(self.session_buf[0..sh.len], sh);
+        self.session_len = sh.len;
+        return (try vd.get("capabilities", u32)) orelse return error.NoCapabilities;
+    }
+
     /// The legacy call for an impl of version 1: the session and the "start" in one Request.
     fn createSessionV1(self: *PortalBackend) !void {
         self.phase = .starting;
@@ -688,12 +698,9 @@ pub const PortalBackend = struct {
                 var vd = try r.enterVardict();
                 self.remembered = false;
                 if (self.legacy) {
-                    var shr = (try vd.find("session_handle")) orelse return error.NoSessionHandle;
-                    const sh = try shr.readObjectPath();
-                    if (sh.len == 0 or sh.len > self.session_buf.len) return error.PathTooLong;
-                    @memcpy(self.session_buf[0..sh.len], sh);
-                    self.session_len = sh.len;
-                    const caps = (try vd.get("capabilities", u32)) orelse 0;
+                    // A malformed answer ends the session with a reason (gate P3 X-4); it must not
+                    // leave it starting forever.
+                    const caps = self.legacySession(&vd) catch |e| return self.failWith(.io_error, "InputCapture.CreateSession (version 1): malformed answer ({s})", .{@errorName(e)});
                     if (caps & capabilities != capabilities) return self.failWith(.unavailable, "InputCapture.CreateSession (version 1) granted capabilities {d}, need keyboard and pointer (3)", .{caps});
                     self.setDetail("InputCapture version 1 (legacy CreateSession; no restore token)", .{});
                     // No dialog exists on this path, so nothing has to be remembered: no "may ask
@@ -893,6 +900,10 @@ const FakePortal = struct {
     impl_v1: bool = false,
     /// Capabilities the legacy CreateSession grants.
     v1_caps: u32 = 3,
+    /// CreateSession2 fails with this D-Bus error (null = per the modes above).
+    cs2_error: ?[]const u8 = null,
+    /// The legacy Response is malformed: no capabilities, or a session handle of the wrong type.
+    v1_bad: enum { none, no_caps, caps_string } = .none,
     /// Extra zones (beyond the 1920x1080 one) for GetZones.
     extra_zone: ?[4]i64 = null,
 
@@ -966,6 +977,10 @@ const FakePortal = struct {
             if (std.mem.eql(u8, member, "Register")) {
                 try self.srv.replyError(&m, "org.freedesktop.portal.Error.Failed", "no desktop file");
             } else if (std.mem.eql(u8, member, "CreateSession2")) {
+                if (self.cs2_error) |name| {
+                    try self.srv.replyError(&m, name, "refused");
+                    continue;
+                }
                 if (self.no_input_capture or self.impl_v1) {
                     try self.srv.replyError(&m, "org.freedesktop.DBus.Error.UnknownMethod", "No such method CreateSession2");
                     continue;
@@ -999,7 +1014,11 @@ const FakePortal = struct {
                 try res.beginVardict();
                 if (!self.deny) {
                     try res.entryObjectPath("session_handle", sp);
-                    try res.entry("capabilities", self.v1_caps);
+                    switch (self.v1_bad) {
+                        .none => try res.entry("capabilities", self.v1_caps),
+                        .no_caps => {},
+                        .caps_string => try res.entry("capabilities", "3"),
+                    }
                 }
                 try res.endVardict();
                 try self.response(rp, if (self.deny) 2 else 0, &res);
@@ -1680,4 +1699,26 @@ test "portal: the exact reason is kept for the log when InputCapture is unusable
     try d.pb.start();
     try d.pump();
     try testing.expect(std.mem.indexOf(u8, d.pb.backend().detail(), "InputCapture.Start: the portal answered 1") != null);
+}
+
+test "portal (gate P3 X-3, X-4): only UnknownMethod falls back to the legacy call; a malformed legacy answer ends the session" {
+    var a = Rig{};
+    try a.init(.{});
+    defer a.deinit();
+    a.fp.cs2_error = "org.freedesktop.DBus.Error.AccessDenied";
+    try a.pb.start();
+    try a.pump();
+    try testing.expectEqual(cb.CloseReason.io_error, a.lastOf(.closed).?.closed);
+    try testing.expectEqual(@as(usize, 0), a.fp.called("CreateSession"));
+    for ([_]@TypeOf(a.fp.v1_bad){ .no_caps, .caps_string }) |bad| {
+        var r = Rig{};
+        try r.init(.{});
+        defer r.deinit();
+        r.fp.impl_v1 = true;
+        r.fp.v1_bad = bad;
+        try r.pb.start();
+        try r.pump();
+        try testing.expectEqual(cb.CloseReason.io_error, r.lastOf(.closed).?.closed);
+        try testing.expect(std.mem.indexOf(u8, r.pb.backend().detail(), "malformed answer") != null);
+    }
 }
