@@ -407,6 +407,7 @@ pub fn Session(comptime Bus: type) type {
         cad_pos: ?usize = null,
         /// When the last sequence started (one per `cad_gap_ms`).
         cad_last: ?u64 = null,
+        cad_log_at: ?u64 = null,
         hid_err: ?anyerror = null,
         /// Keys / buttons held on the other PC by reports already sent (survives a device loss:
         /// the releases go out first after the reopen).
@@ -586,6 +587,8 @@ pub fn Session(comptime Bus: type) type {
         pub fn requestHid(self: *Self, reports: []const protocol.HidReport) error{ NoDevice, Busy, TooManyReports }!void {
             if (self.t == null or self.phase == .idle) return error.NoDevice;
             if (self.hid_req == .pending) return error.Busy;
+            // Not inside a Ctrl+Alt+Delete sequence (gate P3 r2 D2-3).
+            if (self.cad_pos != null) return error.Busy;
             if (self.stream != null) return error.Busy;
             if (reports.len > self.hid_queue.len) return error.TooManyReports;
             @memcpy(self.hid_queue[0..reports.len], reports);
@@ -872,7 +875,8 @@ pub fn Session(comptime Bus: type) type {
         /// 0x42 PasteFiles: ask the peer for its offered files (`SendDpPasteFiles` @0x17992).
         pub fn requestPaste(self: *Self) error{ NotLinked, Busy }!void {
             if (self.t == null or !self.connected) return error.NotLinked;
-            if (self.paste_req == .pending or self.job_in != null) return error.Busy;
+            // Not while we send a job (`SendDpPasteFiles` @0x179e3..0x179f3; gate P3 r2 W2-8).
+            if (self.paste_req == .pending or self.job_in != null or self.job_out != null) return error.Busy;
             self.paste_req = .pending;
             self.paste_err = null;
         }
@@ -893,6 +897,7 @@ pub fn Session(comptime Bus: type) type {
         }
 
         fn refuseJob(self: *Self, s: u32) void {
+            std.debug.assert(s != 0);
             if (self.job_in == s) self.job_in = null;
             self.job_refused = s;
             self.cancel_in = s;
@@ -950,7 +955,7 @@ pub fn Session(comptime Bus: type) type {
                     if (self.lost) return;
                     if (j.paused_since == null) j.paused_since = now;
                     j.tries += 1;
-                    j.retry_at = now + self.timing.job_retry;
+                    j.retry_at = now + jobRetryDelay(self.timing, j.tries);
                     return;
                 };
                 self.counters.packets_out += 1;
@@ -967,13 +972,19 @@ pub fn Session(comptime Bus: type) type {
             sent catch |e| {
                 self.cmdError("transmit (file job)", e);
                 if (self.lost) return;
+                // The gate refused it: it never will take it (gate P3 r2 W2-9).
+                if (isRefusal(e)) {
+                    self.finishJob(e);
+                    self.cmdFlush() catch {};
+                    return;
+                }
                 j.active = false;
                 j.tries += 1;
                 if (j.paused_since == null) {
                     j.paused_since = now;
                     self.log("file job: packet {d} not taken; waiting for the other PC", .{j.seq});
                 }
-                j.retry_at = now + self.timing.job_retry;
+                j.retry_at = now + jobRetryDelay(self.timing, j.tries);
                 return;
             };
             const h = packet.parseHeader(p).?;
@@ -1285,8 +1296,12 @@ pub fn Session(comptime Bus: type) type {
                 } else {
                     // `PauseFileStream` @0x4fa2 / `MAC_pasteJobCancelHandle` @0x151c5: abort the
                     // packet on its way, then 0x85 code 2.
-                    self.t.?.abortTransfer() catch |e| self.cmdError("AbortTransfer", e);
-                    if (self.lost) return;
+                    // The app sends no 0x85 when its abort fails (@0x5034..0x503e; gate P3 r2 W2-7).
+                    self.t.?.abortTransfer() catch |e| {
+                        self.cmdError("AbortTransfer", e);
+                        self.cancel_in = null;
+                        return;
+                    };
                     self.log("file job: cancelling the received stream {d}", .{s});
                     self.startTx(.job_cancel, now);
                     return;
@@ -1660,7 +1675,11 @@ pub fn Session(comptime Bus: type) type {
                     // Off unless allowed (`AllowPeerCtrlAltDel`, gate P3 W-3), never while stopping,
                     // and at most one sequence per `cad_gap_ms`.
                     if (!self.settings.allow_peer_cad or self.stopping) {
-                        self.log("peer asked for Ctrl+Alt+Delete (0x52): ignored (AllowPeerCtrlAltDel=0)", .{});
+                        // One log line per `cad_gap_ms` (gate P3 r2 D2-2).
+                        if (self.cad_log_at == null or now -| self.cad_log_at.? >= cad_gap_ms) {
+                            self.cad_log_at = now;
+                            self.log("peer asked for Ctrl+Alt+Delete (0x52): ignored ({s})", .{if (self.stopping) "stopping" else "AllowPeerCtrlAltDel=0"});
+                        }
                         return false;
                     }
                     if (self.cad_last) |l| if (now -| l < cad_gap_ms) return false;
@@ -1683,6 +1702,11 @@ pub fn Session(comptime Bus: type) type {
                 // `ReceiveDpSendFiles` @0x17aee: a job; accepted only for our own 0x42.
                 .send_files => {
                     self.alive_time = now;
+                    // The app never sends StreamId 0 (gate P3 r2 W2-6): malformed, dropped.
+                    if (h.stream_id == 0) {
+                        self.counters.dropped += 1;
+                        return true;
+                    }
                     const ok = self.job_in == null and self.job_sink != null and
                         self.job_sink.?.begin(self.job_sink.?.ctx, h.stream_id, buf);
                     if (ok) {

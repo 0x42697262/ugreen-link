@@ -80,6 +80,8 @@ pub const Side = struct {
     abort_next: bool = false,
     /// Type-5 commands this side sent.
     aborts: usize = 0,
+    /// The next `fail_type0` type-0 transmits fail after their grant (a peer that does not take them).
+    fail_type0: usize = 0,
     /// A granted stream packet with [0x04] != 0 and no last flag keeps the stream open: its
     /// next packets go out without SendCmd and grant (`GlTransmitPacket` @0x189cb).
     stream_open: bool = false,
@@ -242,7 +244,8 @@ pub const Bridge = struct {
                 const peer_full = self.full_fails and self.sides[side ^ 1].present and self.sides[side ^ 1].inbox_len == self.sides[side ^ 1].inbox.len;
                 if (!s.granted and !s.stream_open) {
                     s.status = .failed;
-                } else if (s.abort_next or peer_full) {
+                } else if (s.abort_next or peer_full or s.fail_type0 > 0) {
+                    if (s.fail_type0 > 0) s.fail_type0 -= 1;
                     // Not taken: the peer aborted it, or its buffer is full. The stream is no
                     // longer active; the grant is used up.
                     s.abort_next = false;
@@ -2219,4 +2222,81 @@ test "clipboard: text keeps its own cap (4 MiB of UTF-16), an image the larger o
     try testing.expectError(error.TooLarge, h.sess(0).requestClipboard(big));
     try h.sess(0).requestClipboardFormat(big, packet.clip_format_dib);
     try testing.expectEqual(session.RequestState.pending, h.sess(0).clip_req);
+}
+
+test "file job (gate P3 r2 W2-1): a packet the peer does not take is tried 3 times quickly, then every 5 rounds" {
+    // Long packets (the resend goes with a 0x84) and 0x800 packets (no 0x84).
+    for ([_]u32{ long_max - packet.data_offset, 16 }) |chunk| try w21Case(chunk);
+}
+
+fn w21Case(chunk: u32) !void {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    const jb = try testing.allocator.alloc(u8, 2 * long_max);
+    defer testing.allocator.free(jb);
+    jobRig(h, jb);
+    var rec = JobRecorder{};
+    h.sess(0).job_sink = rec.sink();
+    try testing.expect(h.runFor(5_000, bothConnected));
+    var job = FakeJob{ .chunks = 30, .chunk = chunk };
+    try h.sess(1).requestJob(job.source());
+    while (rec.n < 4) h.runUntil(h.bridge.now + 1);
+    // Every transmit fails for a while (grants still come).
+    h.side(1).fail_type0 = 1000;
+    const r0 = h.sess(1).counters.job_resends;
+    h.runUntil(h.bridge.now + 600);
+    const resends = h.sess(1).counters.job_resends - r0;
+    // job_retry 20 ms: 3 quick, then one per 100 ms: about 8 (not 30). The job gives up after
+    // 40 x 20 ms without an answer.
+    try testing.expect(resends >= 5 and resends <= 12);
+    h.side(1).fail_type0 = 0;
+    h.runUntil(h.bridge.now + 3_000);
+    try testing.expectEqual(session.RequestState.sent, h.sess(1).job_req);
+}
+
+test "file job (gate P3 r2 W2-6, W2-8): a 0x44 with StreamId 0 is dropped (no abort, link stays); no 0x42 while we send" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    const jb = try testing.allocator.alloc(u8, 2 * long_max);
+    defer testing.allocator.free(jb);
+    jobRig(h, jb);
+    var rec = JobRecorder{};
+    h.sess(0).job_sink = rec.sink();
+    try testing.expect(h.runFor(5_000, bothConnected));
+    h.side(0).deliver(packet.sendFiles(0, 10, 1));
+    h.runUntil(h.bridge.now + 500);
+    try testing.expectEqual(@as(usize, 0), h.side(0).aborts);
+    try testing.expectEqual(@as(usize, 0), rec.begins);
+    try testing.expect(bothConnected(h));
+    var job = FakeJob{ .chunks = 30 };
+    try h.sess(1).requestJob(job.source());
+    try testing.expectError(error.Busy, h.sess(1).requestPaste());
+}
+
+test "0x52 CtrlAltDel (gate P3 r2 D2-1, D2-3): the 2 s gap, ignored while stopping, no hid batch inside a sequence, a device loss ends it" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{ .allow_peer_cad = true } });
+    defer h.destroy();
+    try testing.expect(h.runFor(5_000, bothConnected));
+    var before = h.side(1).n_hid;
+    h.side(1).deliver(packet.header(.ctrl_alt_del, 77));
+    h.runUntil(h.bridge.now + 15);
+    try testing.expectError(error.Busy, h.sess(1).requestHid(&.{protocol.keyReport(0, 0x04)}));
+    h.runUntil(h.bridge.now + 1_485);
+    // 1.5 s after the first: still ignored.
+    before = h.side(1).n_hid;
+    h.side(1).deliver(packet.header(.ctrl_alt_del, 78));
+    h.runUntil(h.bridge.now + 200);
+    try testing.expectEqual(before, h.side(1).n_hid);
+    // While stopping: ignored (the 0x52 waits in the inbox when the stop begins).
+    h.runUntil(h.bridge.now + 1_000);
+    before = h.side(1).n_hid;
+    h.side(1).deliver(packet.header(.ctrl_alt_del, 79));
+    h.sess(1).beginStop();
+    h.runUntil(h.bridge.now + 300);
+    try testing.expect(h.sess(1).cad_pos == null);
+    for (h.side(1).hid_reports[before..h.side(1).n_hid]) |rep| try testing.expectEqual(@as(u8, 0), rep[2]); // no Delete typed
+    // A device loss mid-sequence ends it.
+    h.sess(1).cad_pos = 2;
+    h.sess(1).detach();
+    try testing.expect(h.sess(1).cad_pos == null);
 }

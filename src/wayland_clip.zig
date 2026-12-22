@@ -1166,6 +1166,9 @@ pub const Client = struct {
             if (o.live and o.kind == .offer and (idx == null or i != idx.?) and o.seq < keep_seq) try self.destroyOffer(i);
         }
         self.sel_gen = 0;
+        // Any new selection (also ours, a stale one, a clear) ends the reads of the old one (gate
+        // P3 r2 C2-1).
+        self.dropStaleReads();
         const own_alive = self.source != 0;
         const i = idx orelse {
             self.sel_offer = 0;
@@ -1183,7 +1186,6 @@ pub const Client = struct {
         self.gen_counter +%= 1;
         if (self.gen_counter == 0) self.gen_counter = 1;
         self.sel_gen = self.gen_counter;
-        self.dropStaleReads();
         self.push(.{ .selection = .{ .id = self.sel_gen, .has_text = o.text_mask != 0, .secret_hint = o.hint, .has_image = o.image_mask != 0 } });
     }
 
@@ -2755,4 +2757,23 @@ test "images: an image offer is read as image/png first; setImage offers image/p
         got += k;
     }
     try testing.expectEqual(@as(usize, 0), got);
+}
+
+test "transfers (gate P3 r2 C2-1): our own new selection also ends the reads of the old one" {
+    var fl: Flow = undefined;
+    try fl.init(.{});
+    defer fl.deinit();
+    _ = try fl.waitFor(.ready);
+    fl.f.hang = true;
+    try fl.f.setSelection(&.{"TEXT"}, &.{"old"});
+    const s = (try fl.waitFor(.selection)).selection;
+    try fl.c.readText(s.id);
+    var reading: usize = 0;
+    for (fl.c.jobs) |j| reading += @intFromBool(j.state == .reading);
+    try testing.expectEqual(@as(usize, 1), reading);
+    try fl.c.setText("ours");
+    _ = try fl.settle();
+    reading = 0;
+    for (fl.c.jobs) |j| reading += @intFromBool(j.state == .reading);
+    try testing.expectEqual(@as(usize, 0), reading);
 }
