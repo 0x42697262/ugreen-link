@@ -2,9 +2,10 @@
 //!
 //! The packets we build, each in the exact shape of the app's builder: 0xC1 DpConnect, 0xC2
 //! DpDisconnect, 0xC3 DpAlive (phase 2), 0x53 ChgOrien and the 0x85 code-4 ack (3a), 0x50
-//! MouseCross (3b), and the clipboard text stream 0x41 + 0x88 (3b). `checkOutbound` is the packet
-//! rule of the allowlist (docs/safety.md): the type-0 transmit payload must be one of these, byte
-//! for byte (`SendDpConnect` @0x16ea2 + the fields `GlTransmitPacket` @0x1886d writes itself,
+//! MouseCross (3b), the clipboard stream 0x41 + 0x88 (3b: text, format 7; images, format 2), and the
+//! file job 0x41 format 1, 0x42, 0x44, 0x87, 0x86, 0x88, 0x07, 0x84 and the 0x85 code-2 cancel (3c).
+//! `checkOutbound` is the packet rule of the allowlist (docs/safety.md): the type-0 transmit
+//! payload must be one of these, byte for byte (`SendDpConnect` @0x16ea2 + the fields `GlTransmitPacket` @0x1886d writes itself,
 //! `SendDpDisconnect` @0x17230, `SendDpAlive` @0x17b17, `SendDpChgOrien` @0x16f63, `ReceiveData`
 //! @0x1918a, `SendDpMouseCross` @0x17372, `SendDpClipboard` @0x17631). Everything inside a packet
 //! is little-endian.
@@ -416,7 +417,11 @@ pub const filetime_epoch: u64 = 116444736000000000;
 /// epoch.
 pub fn filetime(secs: i64) u64 {
     if (secs <= 0) return filetime_epoch;
-    return @as(u64, @intCast(secs)) * 10_000_000 + filetime_epoch;
+    // Far-future times (a file dated year 60000) saturate at the largest whole-second FILETIME
+    // (gate P3 r2 F2-6: the multiplication overflowed).
+    const max_secs: u64 = (std.math.maxInt(u64) - filetime_epoch) / 10_000_000;
+    const s: u64 = @min(@as(u64, @intCast(secs)), max_secs);
+    return s * 10_000_000 + filetime_epoch;
 }
 
 /// Unix seconds of a received FILETIME (`MAC_getFileName` @0x1389b: 0 if not after the epoch).
@@ -591,6 +596,8 @@ fn checkJobName(data: []const u8, folder: bool) OutboundError!usize {
         if (!end_here) {
             const u = unit(units, i);
             if (u < 0x20 or (u >= 0x7F and u <= 0x9F) or u == '/') return error.PacketNotAllowed;
+            // Bidi controls: a name that looks different in a file manager (r2 W2-11).
+            if ((u >= 0x202A and u <= 0x202E) or (u >= 0x2066 and u <= 0x2069)) return error.PacketNotAllowed;
             if (u >= 0xD800 and u <= 0xDBFF) {
                 if (i + 1 >= n) return error.PacketNotAllowed;
                 const lo = unit(units, i + 1);
@@ -1250,4 +1257,56 @@ test "clipboard image (format 2, SendClipboardDataWithImage @0x6a62): header sha
     try testing.expectError(E, checkOutbound(&clipHeaderFormat(5, max_clip_bytes + 1, 1000, clip_format_text)));
     // Formats the app never sends: 5 (receive only), 3, 4, 6, 8.
     for ([_]u8{ 0, 3, 4, 5, 6, 8, 0xFF }) |f| try testing.expectError(E, checkOutbound(&clipHeaderFormat(5, 1000, 1000, f)));
+}
+
+test "gate P3 r2: filetime saturates; bidi names refused; the test gaps M19, E07, G4, J08, J15, G1, M52" {
+    const E = error.PacketNotAllowed;
+    // F2-6.
+    try testing.expectEqual(@as(u64, 0), (filetime(std.math.maxInt(i64)) - filetime_epoch) % 10_000_000);
+    try testing.expect(filetime(std.math.maxInt(i64)) > filetime(1_000_000_000_000));
+    try testing.expect(validFiletime(filetime(std.math.maxInt(i64))));
+    const t = FileTimes{ .birth = filetime(1), .access = filetime(1), .change = filetime(1) };
+    // W2-11, J08 (0x9F), J15 (lone 0xDBFF at the end of a component).
+    for ([_]u16{ 0x202A, 0x202E, 0x2066, 0x2069, 0x9F }) |u| {
+        const name = [_]u16{ '\\', 'a', u };
+        try testing.expectError(E, checkOutbound(&fileInfo(5, 3, 0, t, &name, min_len, false)));
+    }
+    const lone = [_]u16{ '\\', 0xDBFF, '\\', 'b' };
+    try testing.expectError(E, checkOutbound(&fileInfo(5, 3, 0, t, &lone, min_len, false)));
+    const ok_bidi_neighbor = [_]u16{ '\\', 0x2029, 0x2070 };
+    try checkOutbound(&fileInfo(5, 3, 0, t, &ok_bidi_neighbor, min_len, false));
+    // G1: the longest name that fits (996 units) passes, one more does not.
+    var long: [max_name_units]u16 = undefined;
+    @memset(&long, 'a');
+    long[0] = '\\';
+    try checkOutbound(&fileInfo(5, 3, 0, t, &long, min_len, false));
+    var p = fileInfo(5, 3, 0, t, &long, min_len, false);
+    std.mem.writeInt(u32, p[0x34..0x38], max_name_units + 1, .little);
+    try testing.expectError(E, checkOutbound(&p));
+    // M52: n = 0 and 1.
+    for ([_]u32{ 0, 1 }) |n| {
+        var q = fileInfo(5, 3, 0, t, &long, min_len, false);
+        @memset(q[0x34..], 0);
+        std.mem.writeInt(u32, q[0x34..0x38], n, .little);
+        if (n == 1) q[0x38] = '\\';
+        try testing.expectError(E, checkOutbound(&q));
+    }
+    // M19: DataSize 0 in a 0x800 data packet.
+    var buf: [0x800]u8 = undefined;
+    const d = clipData(&buf, 5, 2, "x", 0);
+    var dz: [0x800]u8 = undefined;
+    @memcpy(&dz, d);
+    std.mem.writeInt(u32, dz[0x10..0x14], 0, .little);
+    dz[0x18] = 0;
+    try testing.expectError(E, checkOutbound(&dz));
+    // E07: 0x84 with flags 0x03.
+    var an = streamAnnounce(5, 0x2000);
+    an[0x0E] = 0x03;
+    try testing.expectError(E, checkOutbound(&an));
+    // G4: a format-7 header with [0x04] 0 or 0x801.
+    for ([_]u32{ 0, 0x801 }) |nx| {
+        var h = clipHeader(5, 10, 10);
+        std.mem.writeInt(u32, h[4..8], nx, .little);
+        try testing.expectError(E, checkOutbound(&h));
+    }
 }
