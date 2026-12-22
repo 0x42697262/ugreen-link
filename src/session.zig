@@ -428,6 +428,10 @@ pub fn Session(comptime Bus: type) type {
         /// `clip_req` is no longer pending) and where to build data packets (`clip_buf`, 0x80000).
         clip_req: RequestState = .idle,
         clip_data: []const u8 = &.{},
+        clip_format: u8 = packet.clip_format_text,
+        /// The data packets of the clipboard stream still going out.
+        clip_send: ?struct { stream: u32, pos: usize = 0, seq: u8 = 2 } = null,
+        clip_next_at: u64 = 0,
         clip_err: ?anyerror = null,
         clip_buf: ?[]u8 = null,
         clip_sink: ?ClipSink = null,
@@ -496,6 +500,7 @@ pub fn Session(comptime Bus: type) type {
             if (self.switch_req == .pending) self.finishSwitch(error.DeviceLost);
             if (self.km_req == .pending) self.finishKm(error.DeviceLost);
             if (self.cross_req == .pending) self.finishCross(error.DeviceLost);
+            self.clip_send = null;
             if (self.clip_req == .pending) self.finishClip(error.DeviceLost);
             self.endStream(error.DeviceLost);
             if (self.hid_req == .pending) self.finishHid(error.DeviceLost);
@@ -761,10 +766,20 @@ pub fn Session(comptime Bus: type) type {
         /// Send clipboard text (`SendDpClipboard` @0x17631, format 7): `data` is UTF-16LE with the
         /// 2-byte NUL, at most `packet.max_clip_bytes`. Linked only. Result in `clip_req`.
         pub fn requestClipboard(self: *Self, data: []const u8) error{ NotLinked, Busy, NoBuffer, TooLarge }!void {
+            return self.requestClipboardFormat(data, packet.clip_format_text);
+        }
+
+        /// Format 2: an image as a DIB (`SendClipboardDataWithImage` @0x6a62), at most
+        /// `packet.max_clip_image`. Not to a peer whose ConnectType is 4 (`GetClipboardData`
+        /// @0x701a: no image sends).
+        pub fn requestClipboardFormat(self: *Self, data: []const u8, format: u8) error{ NotLinked, Busy, NoBuffer, TooLarge }!void {
             if (self.t == null or !self.connected) return error.NotLinked;
             if (self.clip_req == .pending) return error.Busy;
             if (self.clip_buf == null) return error.NoBuffer;
-            if (data.len == 0 or data.len > packet.max_clip_bytes) return error.TooLarge;
+            const cap: u64 = if (format == packet.clip_format_dib) packet.max_clip_image else packet.max_clip_bytes;
+            if (data.len == 0 or data.len > cap) return error.TooLarge;
+            if (format == packet.clip_format_dib) if (self.peer) |p| if (p.connect_type == 4) return error.NotLinked;
+            self.clip_format = format;
             self.clip_req = .pending;
             self.clip_data = data;
             self.clip_err = null;
@@ -788,21 +803,34 @@ pub fn Session(comptime Bus: type) type {
 
         /// The data packets of the clipboard stream, after its header went out with a grant: the
         /// stream is active, so they go out without SendCmd (`GlTransmitPacket` @0x189cb).
-        fn sendClipData(self: *Self, stream: u32) !void {
+        /// One data packet per step (an image can be 128 of them): mouse reports go out between
+        /// them, and nothing else is transmitted until the stream ends (its receiver reads the
+        /// packets of this stream in a row, `ReceiveDpClipboard` @0x178cd).
+        fn clipStep(self: *Self, now: u64) void {
             const t = self.t.?;
+            const s = &(self.clip_send orelse return);
             const chunk = self.clipChunk();
-            var pos: usize = 0;
-            var seq: u8 = 2;
-            while (pos < self.clip_data.len) {
-                const n = @min(chunk, self.clip_data.len - pos);
-                const rest = self.clip_data.len - pos - n;
-                const next: u32 = @intCast(@min(chunk, rest));
-                const p = packet.clipData(self.clip_buf.?, stream, seq, self.clip_data[pos..][0..n], next);
-                try t.transmitLong(p);
-                self.counters.packets_out += 1;
-                pos += n;
-                seq +%= 1;
-                if (seq == 0) seq = 1;
+            const n = @min(chunk, self.clip_data.len - s.pos);
+            const rest = self.clip_data.len - s.pos - n;
+            const next: u32 = @intCast(@min(chunk, rest));
+            const p = packet.clipData(self.clip_buf.?, s.stream, s.seq, self.clip_data[s.pos..][0..n], next);
+            t.transmitLong(p) catch |e| {
+                self.cmdError("transmit", e);
+                self.clip_send = null;
+                self.finishClip(e);
+                // Close the half-sent stream on the device (FlushCmdReq, as after a failed
+                // transmit, @0x18bc1); the link stays.
+                if (!self.lost) self.cmdFlush() catch {};
+                return;
+            };
+            self.counters.packets_out += 1;
+            s.pos += n;
+            self.clip_next_at = now + self.timing.job_gap;
+            s.seq +%= 1;
+            if (s.seq == 0) s.seq = 1;
+            if (s.pos == self.clip_data.len) {
+                self.clip_send = null;
+                self.finishClip(null);
             }
         }
 
@@ -1125,6 +1153,7 @@ pub fn Session(comptime Bus: type) type {
                 if (self.reinit_switch_at) |r| w = @min(w, r);
                 if (self.hid_req == .pending) w = @min(w, self.hid_next_at);
                 if (self.cad_pos != null) w = @min(w, self.hid_next_at);
+                if (self.clip_send != null and self.tx == null) w = @min(w, self.clip_next_at);
                 if (self.job_out) |j| {
                     if (j.paused_since != null) w = @min(w, j.retry_at) else if (self.tx == null) w = @min(w, self.job_next_at);
                 }
@@ -1188,6 +1217,15 @@ pub fn Session(comptime Bus: type) type {
                 self.linkDown();
             }
             if (self.tx != null) return;
+            if (self.clip_send != null) {
+                if (!self.connected) {
+                    self.clip_send = null;
+                    if (self.clip_req == .pending) self.finishClip(error.NotLinked);
+                } else {
+                    if (now >= self.clip_next_at) self.clipStep(now);
+                    return;
+                }
+            }
             // Ownership is free: user and delayed commands first (they wait on the same lock).
             if (self.km_req == .pending) {
                 self.doKmRequest();
@@ -1384,7 +1422,7 @@ pub fn Session(comptime Bus: type) type {
                 .mouse_cross => packet.mouseCross(id, self.cross_x, self.cross_y),
                 .chg_orien => packet.chgOrien(id, self.arrangement, self.clipboard),
                 .ack => packet.ackEndOfStream(id, self.acks[0]),
-                .clipboard => packet.clipHeader(id, self.clip_data.len, @intCast(@min(self.clipChunk(), self.clip_data.len))),
+                .clipboard => packet.clipHeaderFormat(id, self.clip_data.len, @intCast(@min(self.clipChunk(), self.clip_data.len)), self.clip_format),
                 .clip_files => packet.clipFiles(id),
                 .paste_files => packet.pasteFiles(id),
                 .job_cancel => packet.response(id, packet.resp_cancel, self.cancel_in orelse 0),
@@ -1422,15 +1460,9 @@ pub fn Session(comptime Bus: type) type {
                 .chg_orien => self.counters.orien_out += 1,
                 .clipboard => {
                     self.counters.clip_out += 1;
-                    self.sendClipData(id) catch |e| {
-                        self.cmdError("transmit", e);
-                        self.finishClip(e);
-                        // Close the half-sent stream on the device (FlushCmdReq, as after a failed
-                        // transmit, @0x18bc1); the link stays.
-                        if (!self.lost) self.cmdFlush() catch {};
-                        return;
-                    };
-                    self.finishClip(null);
+                    // The data packets follow in the open stream, one per step (`clipStep`).
+                    self.clip_send = .{ .stream = id };
+                    self.clipStep(now);
                 },
                 .clip_files => self.announce_req = .sent,
                 .paste_files => {

@@ -1543,7 +1543,7 @@ const ClipRecorder = struct {
     format: u8 = 0,
     total: u64 = 0,
     stream: u32 = 0,
-    data: [0x10000]u8 = undefined,
+    data: [0x40000]u8 = undefined,
     len: usize = 0,
     lasts: usize = 0,
 
@@ -2163,4 +2163,60 @@ test "0x52 CtrlAltDel (gate P3 W-1, W-3): off by default; at most one per 2 s; a
     h.runUntil(h.bridge.now + 200);
     try testing.expectEqual(n_after, h.side(1).n_hid);
     try testing.expect(!h.sess(1).hid_held.any());
+}
+
+test "clipboard image (format 2): sent like text, one data packet per step with mouse reports in between; not to a ConnectType 4 peer" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    const buf = try testing.allocator.alloc(u8, long_max);
+    defer testing.allocator.free(buf);
+    h.sess(0).clip_buf = buf;
+    h.sess(0).timing.max_packet = long_max;
+    var rec = ClipRecorder{};
+    h.sess(1).clip_sink = rec.sink();
+    try testing.expect(h.runFor(5_000, bothConnected));
+    h.sess(0).timing.job_gap = 2; // the receiver polls every 10 ms and holds 8 packets
+    const dib = try testing.allocator.alloc(u8, 0x3C000);
+    defer testing.allocator.free(dib);
+    for (dib, 0..) |*b, i| b.* = @truncate(i * 5 + 3);
+    // Mouse motion waits in a stream at the same time.
+    var ts = TestStream{};
+    try h.sess(0).attachStream(ts.src());
+    ts.out.motion(127 * 20, 0);
+    try h.sess(0).requestClipboardFormat(dib, packet.clip_format_dib);
+    h.runUntil(h.bridge.now + 500);
+    try testing.expectEqual(session.RequestState.sent, h.sess(0).clip_req);
+    try testing.expectEqual(@as(u8, 2), rec.format);
+    try testing.expectEqualSlices(u8, dib, rec.data[0..rec.len]);
+    // Between the first and the last data packet a mouse report went out.
+    var first: ?u64 = null;
+    var last: u64 = 0;
+    for (h.side(0).commands()) |c| if (c.op == 0 and c.detail == 0x88) {
+        if (first == null) first = c.t;
+        last = c.t;
+    };
+    var between = false;
+    for (h.side(0).commands()) |c| if (c.op == 2 and c.t > first.? and c.t < last) {
+        between = true;
+    };
+    try testing.expect(between);
+    // A ConnectType 4 peer gets no images (`GetClipboardData` @0x701a).
+    h.sess(0).peer.?.connect_type = 4;
+    try testing.expectError(error.NotLinked, h.sess(0).requestClipboardFormat(dib, packet.clip_format_dib));
+    try h.sess(0).requestClipboardFormat("a\x00\x00\x00", packet.clip_format_text);
+}
+
+test "clipboard: text keeps its own cap (4 MiB of UTF-16), an image the larger one" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    const buf = try testing.allocator.alloc(u8, long_max);
+    defer testing.allocator.free(buf);
+    h.sess(0).clip_buf = buf;
+    try testing.expect(h.runFor(5_000, bothConnected));
+    const big = try testing.allocator.alloc(u8, packet.max_clip_bytes + 2);
+    defer testing.allocator.free(big);
+    @memset(big, 0x41);
+    try testing.expectError(error.TooLarge, h.sess(0).requestClipboard(big));
+    try h.sess(0).requestClipboardFormat(big, packet.clip_format_dib);
+    try testing.expectEqual(session.RequestState.pending, h.sess(0).clip_req);
 }
