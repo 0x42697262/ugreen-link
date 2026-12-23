@@ -104,12 +104,18 @@ consequences:
      falls back (3.3).
 5. **Cleanup.** Unmap the overlay after the drop, on Esc, on a 0x50 from the peer, or after 30 s.
    Remove leftover placeholders.
+   - Also unmap it on any local input (this PC's own mouse or keyboard) and on every way back; the
+     overlay must never hold the local pointer (gate P3 r3 E-3).
+   - At most one Drag=1 overlay per 2 s; more are ignored (E-3).
 
-### 3.3 Fallback (any failure on the receiver)
+### 3.3 Fallback (a real drop whose folder can't be resolved)
 
-Ask for the files anyway (0x42 drag=1) and save them into a new folder
-`~/Downloads/<UTC time>`. This is the same safe path as AutoPasteDir: a new folder, never an
-overwrite. Then show a desktop notification ("12 files from the other PC: Open folder").
+Only after a real drop (dnd_drop_performed) whose destination can't be resolved (a move across
+filesystems, a target that copies). A cancelled drag (Esc, a drop on nothing, a refusing target)
+asks for nothing (gate P3 r3 E-2). Then ask for the files (0x42 drag=1) and save them into a new
+0700 folder `~/Downloads/<UTC time>` under the automatic-paste caps and reserve (50 pastes, 20 GiB,
+100 000 entries, 1 GiB and 5 % of the inodes free). This is the same safe path as AutoPasteDir: a
+new folder, never an overwrite. Then show a desktop notification ("12 files from the other PC: Open folder").
 
 ### 3.4 Wire and gate
 
@@ -119,7 +125,9 @@ overwrite. Then show a desktop notification ("12 files from the other PC: Open f
   - 0x42 with [0x10] = 1 (`SendDraggedPasteFileCmd` @0xab62).
 - Both bytes are evidenced. Everything else is the existing file job.
 - A received 0x42 drag=1 is answered only from the drag offer (never from `files send`), and only
-  while one exists.
+  while one exists. The offer is answered **once**, only after we sent 0x50 Drag=1 for it, within
+  60 s; it is cleared on our Release and on every way back. A drag that only touched the edge strip
+  without crossing is never offered (gate P3 r3 E-1).
 
 ### 3.5 New code
 

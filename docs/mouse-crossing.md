@@ -802,6 +802,9 @@ mid-forwarding).
     after each Release of ours (r2 X2-1).
   - Guard: more than 20 activations within a second close the session (`off (activation_loop)`),
     reopened after 5 s; three such loops within a minute leave crossing off until `mouse enable`.
+  - Stray input in one millisecond counts as one run (gate P3 r3 G3-X1). Known limit: a key pressed
+    every 1.5 s or more slowly into a frozen screen is never released by this rule; use the return
+    chord (G3-X6).
 - **Remote cursor "faster and lower Hz"** (CachyOS into NixOS): double acceleration on NixOS (no
   flat profile there yet), made worse by 10 ms batching (each report carries 10 ms of motion, which
   an adaptive profile reads as a fast movement), and a 100 Hz report rate (the app's pace).

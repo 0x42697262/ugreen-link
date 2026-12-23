@@ -44,8 +44,9 @@ work).
   `ugreen-link clipboard share off` (both PCs follow while linked).
 - Secret-marked items are never sent; the daemon log notes it ("an item marked secret was not
   shared"), never the content.
-- The daemon logs only sizes, never clipboard contents. A `--trace` file does contain the text
-  (as UTF-16 in the 0x88 packets); it is created 0600.
+- The daemon never logs clipboard contents, nor text lengths (only the size and dimensions of
+  images). A `--trace` file does contain the text and image bytes (in the 0x88 packets); it is
+  created 0600.
 - Gate widening: docs/safety.md "Phase 3b widening: the clipboard text stream".
 
 ## Limits worth knowing (gate P3)
@@ -60,7 +61,8 @@ work).
   `[ugreen-link] ClipboardBackend=none` (no connection to the desktop clipboard at all).
 - **Hung sources:** reading an item gets 10 s (its mark 2 s); a new copy drops the reads of the old
   one. `ugreen-link clipboard` counts read failures (`read_errors`).
-- **Command socket:** `clipboard send` / `recv` carry at most 6 KiB; larger texts go through the
+- **Command socket:** `clipboard send` / `recv` carry at most 12 KiB measured as JSON (control
+  characters count 6), valid UTF-8 only; larger texts go through the
   desktop clipboard.
 - **Echo protection** remembers only the last text: a clipboard tool that re-offers an older text
   can send it again once.
@@ -77,7 +79,8 @@ Copy a picture on one PC, paste it on the other.
   never an item marked secret. Not to a peer whose DpConnect says ConnectType 4 (the app sends no
   images then).
 - **Receiving:** format 2 (from the Mac app or us) is decoded and offered as `image/png`; format 5
-  (image file bytes, which another build may send) is taken as it is when it is a PNG.
+  (image file bytes) is refused: the app never sends it, and nothing the peer sends reaches local
+  apps undecoded. A copied image marked secret is skipped (logged, never read).
 - **Limits:** at most 16 Mi pixels (4096 x 4096, or a 5K screen), 64 MiB on the wire; larger
   images are not sent. The decoders refuse anything malformed without crashing (fuzz-tested).
 - **Speed:** an image is sent one 512 KiB packet per loop step, so the mouse keeps moving during a

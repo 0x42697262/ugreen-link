@@ -138,3 +138,11 @@ ugreen-link files policy rename                       # = config set FileMode (i
   0700 (only you can read it), its files 0644.
 - An early 0x07 (the sender ended with files missing) is acknowledged as the app does (0x85 code
   4): the sender may show "done" while this PC reports the failure.
+- Automatic pastes: at most 50 per armed link and 20 GiB in all (a paste's declared size counts at
+  its start), 100 000 entries each, 1 GiB and 5 % of the inodes kept free. AutoPasteDir must be
+  private (only you can write to it).
+- `files paste` without DIR pastes into the current folder with the configured policy (default
+  overwrite): the peer chooses the names, so never run it in `$HOME`; pass a fresh DIR.
+- Temporary files are 0644 while they arrive.
+- If the bridge is unplugged or re-enumerates during a transfer, the job ends at once on both sides;
+  nothing of it goes out on the next link.
