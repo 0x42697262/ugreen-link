@@ -68,6 +68,7 @@
 //!   without libc).
 
 const std = @import("std");
+const image = @import("image.zig");
 const linux = std.os.linux;
 const posix = std.posix;
 const Allocator = std.mem.Allocator;
@@ -109,8 +110,12 @@ pub const text_mimes = [_][]const u8{ "text/plain;charset=utf-8", "UTF8_STRING",
 pub const offer_mimes = [_][]const u8{ "text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "STRING", "TEXT" };
 /// Image mimes read from other apps, in order of preference (phase 3b images).
 pub const image_mimes = [_][]const u8{ "image/png", "image/bmp" };
-/// Longest image read or set (a 64 MiB RGBA picture as PNG or BMP, with room for headers).
-pub const max_image = 64 * 1024 * 1024 + 4096;
+/// Longest image read or set: the PNG cap of image.zig, which holds our own worst-case PNG at
+/// the pixel limit (gate P3 r3 G3-I5).
+pub const max_image = image.max_png_bytes;
+comptime {
+    if (max_image < image.max_png_encoded) @compileError("max_image must hold our own largest PNG");
+}
 /// KDE's password manager hint mime (value e.g. "secret").
 pub const hint_mime = "x-kde-passwordManagerHint";
 /// Prefix of the private mime that marks our own selections.
@@ -719,6 +724,8 @@ pub const Client = struct {
         const data: ?[]const u8 = switch (ev) {
             .text => |t| t.data,
             .hint => |t| t.data,
+            // Image reads too, or their slots are never freed (gate P3 r3 G3-C1).
+            .image => |t| t.data,
             else => null,
         };
         if (data) |d| {
@@ -2776,4 +2783,41 @@ test "transfers (gate P3 r2 C2-1): our own new selection also ends the reads of 
     reading = 0;
     for (fl.c.jobs) |j| reading += @intFromBool(j.state == .reading);
     try testing.expectEqual(@as(usize, 0), reading);
+}
+
+test "images (gate P3 r3 G3-C1): many image reads in a row free their slots; text reads and pastes still work" {
+    var fl: Flow = undefined;
+    try fl.init(.{});
+    defer fl.deinit();
+    _ = try fl.waitFor(.ready);
+    for (0..max_pipes + 3) |i| {
+        var nb: [16]u8 = undefined;
+        try fl.f.setSelection(&.{"image/png"}, &.{std.fmt.bufPrint(&nb, "PNG{d}", .{i}) catch unreachable});
+        const s = (try fl.waitFor(.selection)).selection;
+        try fl.c.readImage(s.id);
+        _ = (try fl.waitFor(.image)).image;
+    }
+    try testing.expectEqual(@as(u64, 0), fl.c.busy);
+    try fl.f.setSelection(&.{"TEXT"}, &.{"after"});
+    const s = (try fl.waitFor(.selection)).selection;
+    try fl.c.readText(s.id);
+    try testing.expectEqualStrings("after", (try fl.waitFor(.text)).text.data.?);
+    // Our own source can still serve a paste (it needs a free slot).
+    try fl.c.setText("ours");
+    _ = try fl.settle();
+    const fd = try fl.f.requestSend("text/plain");
+    defer posix.close(fd);
+    var buf: [16]u8 = undefined;
+    var n: usize = 0;
+    var tries: usize = 0;
+    while (tries < 100) : (tries += 1) {
+        _ = try fl.settle();
+        const k = posix.read(fd, buf[n..]) catch |e| switch (e) {
+            error.WouldBlock => continue,
+            else => return e,
+        };
+        if (k == 0) break;
+        n += k;
+    }
+    try testing.expectEqualStrings("ours", buf[0..n]);
 }

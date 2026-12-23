@@ -67,6 +67,10 @@ pub const Clipboard = struct {
         self.* = .{ .gpa = self.gpa };
     }
 
+    pub fn hashBytes(text: []const u8) u64 {
+        return hash(text);
+    }
+
     fn hash(text: []const u8) u64 {
         return std.hash.Wyhash.hash(0x75676c, text);
     }
@@ -136,8 +140,9 @@ pub const Clipboard = struct {
         self.in_active = false;
         const cap: u64 = switch (format) {
             packet.clip_format_text => packet.max_clip_bytes,
-            // An image: the app's DIB, or (another build) image file bytes.
-            packet.clip_format_dib, clip_format_image_file => packet.max_clip_image,
+            // An image: the app's DIB. Format 5 (image file bytes) is refused: the app never sends it,
+            // and its bytes would go to local apps undecoded (gate P3 r3 G3-I3).
+            packet.clip_format_dib => packet.max_clip_image,
             else => {
                 self.counters.skipped_other_format += 1;
                 return;
@@ -327,9 +332,9 @@ test "clipboard images: a DIB stream (format 2) and image bytes (format 5) come 
     try testing.expectEqual(packet.clip_format_dib, r.image.format);
     try testing.expectEqualStrings("abcdef", r.image.bytes);
     try testing.expectEqual(@as(u64, 1), c.counters.images_received);
-    // Format 5 too; others not.
+    // Format 5 is not taken (gate P3 r3 G3-I3); nor others.
     c.peerBegin(8, clip_format_image_file, 3);
-    try testing.expectEqual(clip_format_image_file, c.peerData(8, "png", true, true).?.image.format);
+    try testing.expect(c.peerData(8, "png", true, true) == null);
     c.peerBegin(9, 3, 3);
     try testing.expect(c.peerData(9, "abc", true, true) == null);
     // An image may be larger than text, up to max_clip_image.
