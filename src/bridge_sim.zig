@@ -2527,7 +2527,6 @@ test "hid stream 6KRO: with KeyRollover=6 overlapping keys go out held together;
     }
 }
 
-
 test "hid (gate P3 r5 G5-K2): after a --multi-key batch the gate is back to KeyRollover=1 (stream multi refused)" {
     const h = try Harness.create(testing.allocator, .{ .{}, .{} });
     defer h.destroy();
