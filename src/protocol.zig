@@ -74,9 +74,9 @@ pub fn isAllowedHidReport(r: []const u8) bool {
     return isAllowedHidReportWith(.{}, r);
 }
 
-/// `isAllowedHidReport` with an opt-in policy: `key_rollover` > 1 also allows keyboard reports
-/// with 2..key_rollover keys held. Not app-evidenced; descriptor shape, OBSERVED forwarded by the
-/// CM691 on the hardware (docs/safety.md "6-key rollover", reports/p3-6kro.md):
+/// `isAllowedHidReport` with a policy: `key_rollover` > 1 (the daemon's default 6, `KeyRollover`)
+/// also allows keyboard reports with 2..key_rollover keys held. Not app-evidenced; descriptor
+/// shape, OBSERVED forwarded by the CM691 on the hardware (docs/safety.md "6-key rollover", reports/p3-6kro.md):
 /// the usages packed from slot 1, distinct, each in `key_usages` and at most 0x65, the rest zero.
 pub fn isAllowedHidReportWith(policy: Policy, r: []const u8) bool {
     if (r.len == hid_report_len and r[0] == hid_report_id_keyboard and r[3] != 0) {

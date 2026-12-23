@@ -248,22 +248,26 @@ which sends its keyboard sequence when the 0x52 packet arrives. `debug hid` send
 link or cursor state: the shapes are the app's exactly, the timing is wider, which is acceptable
 for a command typed on purpose. Phase-3 mouse crossing must mirror the `MousePosition == 3` gate.
 
-### 6-key rollover: opt-in, NOT app-evidenced (descriptor + hardware)
+### 6-key rollover: on by default, NOT app-evidenced (descriptor + hardware)
 
-The app fills only the first key slot (`SendKeyboardCommand` @0x10b57), so by default the gate
-allows only that shape and the peer gets 1-key rollover: of two overlapping keys only the newer
-one is held. The bridge's HID descriptor (interface 1, boot keyboard, report ID 2; OBSERVED on the
+The app fills only the first key slot (`SendKeyboardCommand` @0x10b57), so the app's peer gets
+1-key rollover: of two overlapping keys only the newer one is held. The bridge's HID descriptor (interface 1, boot keyboard, report ID 2; OBSERVED on the
 hardware) has **6 key slots** (6 x u8 usages, logical max 0x65). Reports with 2..6 keys use that
 descriptor shape, but no app code ever sends one. **OBSERVED on the hardware** (reports/p3-6kro.md):
 with `KeyRollover=6`, NixOS crossed into CachyOS, the CM691 forwarded multi-key reports
-unchanged; held diagonals (A+W, S+D) worked in a game on CachyOS. The default stays 1 (the app's
-shape) until the user decides; the gate keeps the opt-in.
+unchanged; held diagonals (A+W, S+D) worked in a game on CachyOS. On that evidence (descriptor +
+hardware, still not app-evidenced) the user made `KeyRollover=6` the **default**; `KeyRollover=1`
+restores the app's one-slot shape.
 
-The wider shape is allowed only with an explicit opt-in (`protocol.Policy.key_rollover`):
+The wider shape is allowed only through the policy (`protocol.Policy.key_rollover`; the gate's
+built-in default stays 1, the app's shape):
 - `ugreen-link debug hid key <usage> <usage>.. --multi-key` (one press report with all keys held,
   then the all-up `02 00..`), for that batch only; through the daemon the same (`hid` socket
   command with `more`, still behind `AllowSocketHid=1`);
-- `[ugreen-link] KeyRollover=6` for crossing (default 1).
+- `[ugreen-link] KeyRollover` for crossing: 6 by default, 1 to opt out. The gate follows the report
+  builder: a change while keys are held takes effect after the return to this PC (gate P3 r5 G5-K4).
+- F16 (usage 0x6B, above the slots' range) goes out alone in the app's one-key shape, which also
+  releases the held keys on the peer (G5-K3).
 
 | Rule (keyboard report, 2..N keys) | Why |
 |---|---|

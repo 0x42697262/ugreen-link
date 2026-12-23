@@ -49,9 +49,10 @@ pub const Config = struct {
     /// Crossing: one mouse/keyboard report per this many ms (the app's pace is the poll interval,
     /// about 10 ms; 4..20 allowed). Lower = smoother remote cursor, more USB commands.
     mouse_report_ms: u32 = 10,
-    /// Keys per keyboard report while crossed: 1 (the app's one slot) or 6 (the descriptor's six
-    /// slots; not app-evidenced, OBSERVED working on the hardware; docs/safety.md "6-key rollover").
-    key_rollover: u8 = 1,
+    /// Keys per keyboard report while crossed: 6 (default, user decision; the descriptor's six slots,
+    /// OBSERVED forwarded by the CM691) or 1 (the app's one slot). Not app-evidenced; docs/safety.md
+    /// "6-key rollover".
+    key_rollover: u8 = 6,
     /// KDE: while the cursor is on the other PC, a transparent overlay with the pointer locked keeps
     /// the hidden local pointer from hovering windows (docs/kwin-hover-re.md option d). Off until
     /// checked on hardware.
@@ -167,7 +168,7 @@ pub const Key = enum {
             .ScrollStep => "15",
             .IdleReleaseS => "0",
             .MouseReportMs => "10",
-            .KeyRollover => "1",
+            .KeyRollover => "6",
             .HoverGuard => "0",
             .PeerScreen => "",
             .PeerPointerGain => "1.0",
@@ -417,7 +418,7 @@ pub fn parse(text: []const u8) Parsed {
             .ScrollStep => out.config.scroll_step = std.fmt.parseInt(u32, f, 10) catch 15,
             .IdleReleaseS => out.config.idle_release_s = std.fmt.parseInt(u32, f, 10) catch 0,
             .MouseReportMs => out.config.mouse_report_ms = std.fmt.parseInt(u32, f, 10) catch 10,
-            .KeyRollover => out.config.key_rollover = if (std.mem.eql(u8, f, "6")) 6 else 1,
+            .KeyRollover => out.config.key_rollover = if (std.mem.eql(u8, f, "1")) 1 else 6,
             .HoverGuard => out.config.hover_guard = f[0] == '1',
             .PointerScale => out.config.pointer_scale_pct = parseScalePct(f) orelse 100,
             .PeerPointerGain => out.config.peer_gain_pct = parseScalePct(f) orelse 100,
@@ -837,11 +838,14 @@ test "AutoPasteDir must be absolute and fit (gate P3 F-9); MouseReportMs out of 
     try testing.expectEqual(@as(u32, 10), parse("[ugreen-link]\nMouseReportMs=50\n").config.mouse_report_ms);
 }
 
-test "KeyRollover: 1 or 6, default 1" {
-    try testing.expectEqual(@as(u8, 1), parse("").config.key_rollover);
+test "KeyRollover: 6 or 1, default 6 (user decision; hardware-proven)" {
+    try testing.expectEqual(@as(u8, 6), parse("").config.key_rollover);
+    try testing.expectEqualStrings("6", Key.KeyRollover.default());
     try testing.expectEqual(@as(u8, 6), parse("[ugreen-link]\nKeyRollover=6\n").config.key_rollover);
-    try testing.expectEqual(@as(u8, 1), parse("[ugreen-link]\nKeyRollover=3\n").config.key_rollover);
-    try testing.expectEqual(@as(u8, 1), parse("KeyRollover=6\n").config.key_rollover); // wrong section
+    // The explicit opt-out (gate P3 r5 G5-K1): exactly what `config set KeyRollover 1` writes.
+    try testing.expectEqual(@as(u8, 1), parse("[ugreen-link]\nKeyRollover=1\n").config.key_rollover);
+    try testing.expectEqual(@as(u8, 6), parse("[ugreen-link]\nKeyRollover=3\n").config.key_rollover);
+    try testing.expectEqual(@as(u8, 6), parse("KeyRollover=1\n").config.key_rollover); // wrong section
     try testing.expect(normalize(.KeyRollover, "2") == null);
     try testing.expectEqualStrings("6", normalize(.KeyRollover, "6").?.file());
 }
