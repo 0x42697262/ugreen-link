@@ -2300,3 +2300,140 @@ test "0x52 CtrlAltDel (gate P3 r2 D2-1, D2-3): the 2 s gap, ignored while stoppi
     h.sess(1).detach();
     try testing.expect(h.sess(1).cad_pos == null);
 }
+
+test "clipboard (gate P3 r3 G3-W1): a stream longer than 13 s keeps the link (each data packet is traffic)" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    const buf = try testing.allocator.alloc(u8, long_max);
+    defer testing.allocator.free(buf);
+    // Side 0 is the Master (it checks the 13 s limit).
+    h.sess(0).clip_buf = buf;
+    h.sess(0).timing.max_packet = long_max;
+    h.sess(0).timing.job_gap = 500; // one data packet every 500 ms
+    var rec = ClipRecorder{};
+    h.sess(1).clip_sink = rec.sink();
+    try testing.expect(h.runFor(5_000, bothConnected));
+    const dib = try testing.allocator.alloc(u8, 30 * (long_max - packet.data_offset));
+    defer testing.allocator.free(dib);
+    for (dib, 0..) |*b, i| b.* = @truncate(i * 3 + 1);
+    try h.sess(0).requestClipboardFormat(dib, packet.clip_format_dib);
+    h.runUntil(h.bridge.now + 17_000);
+    try testing.expectEqual(session.RequestState.sent, h.sess(0).clip_req);
+    try testing.expectEqual(dib.len, rec.len);
+    try testing.expect(bothConnected(h));
+}
+
+test "file job (gate P3 r3 G3-F1): the bridge re-enumerates mid-job: both sides end it at once, nothing of it on the next link" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    const jb = try testing.allocator.alloc(u8, 2 * long_max);
+    defer testing.allocator.free(jb);
+    jobRig(h, jb);
+    var rec = JobRecorder{};
+    h.sess(0).job_sink = rec.sink();
+    try testing.expect(h.runFor(5_000, bothConnected));
+    var job = FakeJob{ .chunks = 200 };
+    try h.sess(1).requestJob(job.source());
+    while (rec.n < 4) h.runUntil(h.bridge.now + 1);
+    _ = countEvents(h.sess(0), .job_end);
+    h.sess(0).detach(); // what the loop does on a device loss
+    try testing.expectEqual(@as(usize, 1), countEvents(h.sess(0), .job_end));
+    try testing.expect(h.sess(0).job_in == null);
+    // A queued cancel (type 5 + 0x85) does not survive the device either.
+    h.sess(0).cancel_in = 9;
+    h.sess(0).job_refused = 9;
+    h.sess(0).detach();
+    try testing.expect(h.sess(0).cancel_in == null);
+    try testing.expect(h.sess(0).job_refused == null);
+    h.bridge.reenumerate();
+    h.runUntil(h.bridge.now + 50);
+    try testing.expect(h.sess(1).job_out == null);
+    try testing.expect(h.runFor(8_000, bothConnected));
+    h.runUntil(h.bridge.now + 1_000);
+    try testing.expectEqual(@as(usize, 0), h.side(0).aborts);
+}
+
+test "0x52 CtrlAltDel (gate P3 r3 G3-D1): ignored while a stop waits behind a clipboard stream" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{ .allow_peer_cad = true } });
+    defer h.destroy();
+    const buf = try testing.allocator.alloc(u8, long_max);
+    defer testing.allocator.free(buf);
+    h.sess(1).clip_buf = buf;
+    h.sess(1).timing.max_packet = long_max;
+    h.sess(1).timing.job_gap = 50;
+    var rec = ClipRecorder{};
+    h.sess(0).clip_sink = rec.sink();
+    try testing.expect(h.runFor(5_000, bothConnected));
+    const data = try testing.allocator.alloc(u8, 20 * (long_max - packet.data_offset));
+    defer testing.allocator.free(data);
+    @memset(data, 7);
+    try h.sess(1).requestClipboardFormat(data, packet.clip_format_dib);
+    h.runUntil(h.bridge.now + 100);
+    try testing.expect(h.sess(1).clip_send != null);
+    h.sess(1).beginStop();
+    const before = h.side(1).n_hid;
+    h.side(1).deliver(packet.header(.ctrl_alt_del, 77));
+    h.runUntil(h.bridge.now + 300);
+    try testing.expect(h.sess(1).counters.cad_in >= 1);
+    for (h.side(1).hid_reports[before..h.side(1).n_hid]) |rep| try testing.expectEqual(@as(u8, 0), rep[2]);
+}
+
+test "clipboard stream (gate P3 r3 G3-W2): data TxSeq from 2; a failed packet ends it with FlushCmdReq, link up; no data after the link drops" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    const buf = try testing.allocator.alloc(u8, long_max);
+    defer testing.allocator.free(buf);
+    h.sess(0).clip_buf = buf;
+    h.sess(0).timing.max_packet = long_max;
+    h.sess(0).timing.job_gap = 5;
+    var rec = ClipRecorder{};
+    h.sess(1).clip_sink = rec.sink();
+    try testing.expect(h.runFor(5_000, bothConnected));
+    const data = try testing.allocator.alloc(u8, 6 * (long_max - packet.data_offset));
+    defer testing.allocator.free(data);
+    @memset(data, 3);
+    try h.sess(0).requestClipboardFormat(data, packet.clip_format_dib);
+    while (h.sess(0).clip_send == null) h.runUntil(h.bridge.now + 1);
+    try testing.expectEqual(@as(u8, 3), h.sess(0).clip_send.?.seq); // the first 0x88 went out with 2
+    // A failed data packet: the stream ends, FlushCmdReq, the link stays.
+    const flushes = h.side(0).count(6, null);
+    h.side(0).fail_type0 = 1;
+    h.runUntil(h.bridge.now + 50);
+    try testing.expectEqual(session.RequestState.failed, h.sess(0).clip_req);
+    try testing.expect(h.sess(0).clip_send == null);
+    try testing.expect(h.side(0).count(6, null) > flushes);
+    try testing.expect(bothConnected(h));
+    // A new stream, then the link drops: no 0x88 after it.
+    h.sess(0).clip_req = .idle;
+    h.sess(0).timing.job_gap = 30;
+    try h.sess(0).requestClipboardFormat(data, packet.clip_format_dib);
+    while (h.sess(0).clip_send == null) h.runUntil(h.bridge.now + 1);
+    h.sess(1).beginStop();
+    h.runUntil(h.bridge.now + 300);
+    try testing.expect(!h.sess(0).connected);
+    const data_pkts = std.mem.count(u8, h.side(0).sent(), &.{0x88});
+    h.runUntil(h.bridge.now + 300);
+    try testing.expectEqual(data_pkts, std.mem.count(u8, h.side(0).sent(), &.{0x88}));
+    try testing.expect(h.sess(0).clip_send == null);
+}
+
+test "acks (gate P3 r3 G3-W5): a last packet of stream 0 is not acknowledged; the link stays" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    try testing.expect(h.runFor(5_000, bothConnected));
+    const acks = h.sess(0).counters.acks_out;
+    h.side(0).deliver(packet.fileEnd(0, 3, .ok));
+    h.runUntil(h.bridge.now + 500);
+    try testing.expectEqual(acks, h.sess(0).counters.acks_out);
+    try testing.expect(bothConnected(h));
+}
+
+test "clipboard (gate P3 r3 G3-W6): only formats 7 and 2 are sent" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    const buf = try testing.allocator.alloc(u8, long_max);
+    defer testing.allocator.free(buf);
+    h.sess(0).clip_buf = buf;
+    try testing.expect(h.runFor(5_000, bothConnected));
+    for ([_]u8{ 0, 1, 3, 5, 0xff }) |f| try testing.expectError(error.TooLarge, h.sess(0).requestClipboardFormat("abcd", f));
+}

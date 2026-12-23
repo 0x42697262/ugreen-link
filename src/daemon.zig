@@ -1391,6 +1391,13 @@ pub fn Daemon(comptime Provider: type) type {
             self.log("files: asking the other PC for its files, into {s}", .{dir});
         }
 
+        /// The limits of an automatic paste's receiver.
+        fn autoLimits(r: *files.Receiver) void {
+            r.min_free = auto_min_free;
+            r.limit = auto_max_entries;
+            r.inode_reserve_pct = 5;
+        }
+
         fn sinkBegin(ctx: *anyopaque, _: u32, pkt: []const u8) bool {
             const self = xferSelf(ctx);
             self.xfer.last_packet = self.clock.now();
@@ -1400,8 +1407,18 @@ pub fn Daemon(comptime Provider: type) type {
                 self.xferEnd(.failed, "cannot open {s}: {s}", .{ self.paste_dir[0..self.paste_dir_len], @errorName(e) });
                 return false;
             };
-            // Automatic pastes keep a larger reserve (gate P3 r2 F2-3).
-            if (self.xfer.auto) r.min_free = auto_min_free;
+            // Automatic pastes keep a larger reserve (gate P3 r2 F2-3), fewer entries and 5 % of the
+            // inodes (r3 G3-F3), and the declared total counts against the link's budget at once
+            // (r3 G3-F2).
+            if (self.xfer.auto) {
+                autoLimits(&r);
+                if (info.total > auto_max_bytes -| self.auto_bytes) {
+                    r.deinit();
+                    self.xferEnd(.failed, "the automatic paste budget of this link ({d} GiB) is used up", .{auto_max_bytes >> 30});
+                    return false;
+                }
+                self.auto_bytes +|= info.total;
+            }
             switch (r.begin(info)) {
                 .cancel => |why| {
                     r.deinit();
@@ -1459,7 +1476,6 @@ pub fn Daemon(comptime Provider: type) type {
                 self.receiver = null;
                 self.xfer.files_done = r.files_done;
                 self.xfer.bytes_done = r.bytes_done;
-                if (self.xfer.auto) self.auto_bytes +|= r.bytes_done;
                 if (err != null) r.abort();
                 const status = r.sender_status;
                 r.deinit();
@@ -1647,37 +1663,45 @@ pub fn Daemon(comptime Provider: type) type {
             self.log("clipboard: received a text from the other PC", .{});
         }
 
-        /// A received image: format 2 (the app's DIB) becomes a PNG; format 5 is used as it is when it
-        /// is a PNG (other image types are not converted). Set as image/png.
+        /// A received image (format 2, the app's DIB) is decoded and set as image/png. Nothing the peer
+        /// sends reaches local apps undecoded (gate P3 r3 G3-I3).
         fn applyImage(self: *Self, format: u8, bytes: []const u8) void {
             const w = if (self.wl) |*x| x else return;
-            var owned: ?[]u8 = null;
-            defer if (owned) |o| self.alloc.free(o);
-            const png: []const u8 = if (format == packet.clip_format_dib) blk: {
-                var img = image.decodeDib(self.alloc, bytes) catch |e| {
-                    self.log("clipboard: received an image this PC cannot read ({s})", .{@errorName(e)});
-                    return;
-                };
-                defer img.deinit(self.alloc);
-                owned = image.encodePng(self.alloc, img) catch |e| {
-                    self.log("clipboard: cannot convert the received image: {s}", .{@errorName(e)});
-                    return;
-                };
-                break :blk owned.?;
-            } else blk: {
-                const mime = image.sniffMime(bytes) orelse "unknown";
-                if (!std.mem.eql(u8, mime, "image/png")) {
-                    self.log("clipboard: received an image of type {s}; only PNG is taken as it is", .{mime});
-                    return;
-                }
-                break :blk bytes;
+            if (format != packet.clip_format_dib) return;
+            var img = image.decodeDib(self.alloc, bytes) catch |e| {
+                self.log("clipboard: received an image this PC cannot read ({s})", .{@errorName(e)});
+                return;
             };
+            defer img.deinit(self.alloc);
+            // Echo protection on the pixels: the same picture coming back is our canonical DIB of it,
+            // whatever layout the peer sent (gate P3 r3 G3-I4).
+            if (image.encodeDib(self.alloc, img)) |canon| {
+                self.clip.last_hash = clipboard.Clipboard.hashBytes(canon);
+                self.alloc.free(canon);
+            } else |_| {}
+            const png = image.encodePng(self.alloc, img) catch |e| {
+                self.log("clipboard: cannot convert the received image: {s}", .{@errorName(e)});
+                return;
+            };
+            defer self.alloc.free(png);
             w.setImage(png) catch |e| {
                 self.log("clipboard: cannot set the received image: {s}", .{@errorName(e)});
                 return;
             };
             self.clip_sel = 0;
             self.log("clipboard: received an image ({d} bytes) from the other PC", .{bytes.len});
+        }
+
+        /// The DIB of a BMP file, when its pixels start right after the header (and masks), as
+        /// `decodeDib` expects; null for other BMPs (gate P3 r3 G3-I7).
+        fn bmpDib(bytes: []const u8) ?[]const u8 {
+            if (bytes.len < 34 or !std.mem.eql(u8, bytes[0..2], "BM")) return null;
+            const off = std.mem.readInt(u32, bytes[10..14], .little);
+            const bi = std.mem.readInt(u32, bytes[14..18], .little);
+            const comp = std.mem.readInt(u32, bytes[30..34], .little);
+            const masks: u64 = if (bi == 40 and comp == 3) 12 else if (bi == 40 and comp == 6) 16 else 0;
+            if (@as(u64, off) != 14 + @as(u64, bi) + masks) return null;
+            return bytes[14..];
         }
 
         /// A local image (image/png or image/bmp from another app): converted to the app's DIB and
@@ -1689,7 +1713,7 @@ pub fn Daemon(comptime Provider: type) type {
                 self.log("clipboard: an image was copied while a send was running; not sent", .{});
                 return;
             }
-            var img = (if (std.mem.eql(u8, mime, "image/png")) image.decodePng(self.alloc, bytes) else if (bytes.len > 14) image.decodeDib(self.alloc, bytes[14..]) else error.BadImage) catch |e| {
+            var img = (if (std.mem.eql(u8, mime, "image/png")) image.decodePng(self.alloc, bytes) else if (bmpDib(bytes)) |dib| image.decodeDib(self.alloc, dib) else error.BadImage) catch |e| {
                 self.log("clipboard: cannot read the copied image ({s}); not sent", .{@errorName(e)});
                 return;
             };
@@ -1725,10 +1749,14 @@ pub fn Daemon(comptime Provider: type) type {
                 .ready => self.log("clipboard: connected to the compositor", .{}),
                 .selection => |s| {
                     self.clip_sel = s.id;
+                    // Read only what could be sent now (gate P3 r3 G3-C4).
+                    if (!self.sess.clipboard or self.sess.status() != .connected or !self.clipOwner()) continue;
                     // Text first, as the app (`GetClipboardData` @0x6f9d..0x702d); an image only when
                     // there is no text.
                     if (!s.has_text) {
-                        if (s.has_image and !s.secret_hint) w.readImage(s.id) catch |e| self.clipReadFailed(e);
+                        if (s.has_image and s.secret_hint) {
+                            self.log("clipboard: an image marked secret was not shared", .{});
+                        } else if (s.has_image) w.readImage(s.id) catch |e| self.clipReadFailed(e);
                         continue;
                     }
                     // A password manager marks its items; read the mark first (decision C2).
@@ -2044,6 +2072,8 @@ pub const auto_paste_gap_ms: u64 = 2_000;
 pub const auto_max_pastes: u32 = 50;
 pub const auto_max_bytes: u64 = 20 * 1024 * 1024 * 1024;
 pub const auto_min_free: u64 = 1024 * 1024 * 1024;
+/// Files and folders per automatic paste.
+pub const auto_max_entries: usize = 100_000;
 
 /// `files paste`: how long our 0x42 waits for the peer's job.
 pub const paste_timeout_ms: u64 = 10_000;
@@ -3758,4 +3788,128 @@ test "clipboard (gate P3 r2 C2-1, C2-3): a slow local read does not go out over 
     if (r.d[0].wl) |*w| w.fake_now = std.math.maxInt(u32);
     try cr.run(300);
     try testing.expect(r.d[0].clip_read_errors >= 1);
+}
+
+test "clipboard images (gate P3 r3 G3-I2, G3-C4, G3-I7): marked, sharing off, not owner, text first; nothing read when nothing could be sent; BMP layout" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    for (&r.d) |d| d.sess.timing.max_packet = bridge_sim.long_max;
+    var cr = ClipRig{ .r = r };
+    try cr.init();
+    defer cr.deinit();
+    try cr.run(3_000);
+    var px: [8 * 8 * 4]u8 = undefined;
+    for (&px, 0..) |*b, i| b.* = @truncate(i * 11 + 5);
+    const img = image.Rgba{ .w = 8, .h = 8, .px = &px };
+    const png = try image.encodePng(testing.allocator, img);
+    defer testing.allocator.free(png);
+    // A marked image is never read or sent.
+    try cr.fc[0].setSelection(&.{ "image/png", "x-kde-passwordManagerHint" }, &.{ png, "secret" });
+    try cr.run(500);
+    try testing.expectEqual(@as(u64, 0), r.d[0].clip.counters.images_sent);
+    // Sharing off: not sent, and (G3-C4) not even read.
+    r.d[0].sess.clipboard = false;
+    const reads0 = cr.fc[0].receives;
+    try cr.fc[0].setSelection(&.{"image/png"}, &.{png});
+    try cr.run(500);
+    try testing.expectEqual(@as(u64, 0), r.d[0].clip.counters.images_sent);
+    try testing.expectEqual(reads0, cr.fc[0].receives);
+    r.d[0].sess.clipboard = true;
+    // The cursor is on the other PC: not sent.
+    var fb = capture.FakeBackend{};
+    const m = withMouse(r, 0, &fb, .{});
+    m.state = .forwarding;
+    px[0] +%= 1;
+    const png2 = try image.encodePng(testing.allocator, img);
+    defer testing.allocator.free(png2);
+    try cr.fc[0].setSelection(&.{"image/png"}, &.{png2});
+    try cr.run(500);
+    try testing.expectEqual(@as(u64, 0), r.d[0].clip.counters.images_sent);
+    m.state = .armed;
+    // Text and an image: only the text is read.
+    const reads1 = cr.fc[0].receives;
+    try cr.fc[0].setSelection(&.{ "text/plain;charset=utf-8", "image/png" }, &.{ "caption", png2 });
+    try cr.run(500);
+    try testing.expectEqual(reads1 + 1, cr.fc[0].receives);
+    try testing.expectEqualStrings("text/plain;charset=utf-8", cr.fc[0].receivedMime());
+    try testing.expectEqual(@as(u64, 0), r.d[0].clip.counters.images_sent);
+    // G3-I7: a BMP whose pixels sit right after the header is taken; another layout is not.
+    const D = Daemon(SimProvider);
+    const dib = try image.encodeDib(testing.allocator, img);
+    defer testing.allocator.free(dib);
+    const bmp = try image.bmpFile(testing.allocator, dib);
+    defer testing.allocator.free(bmp);
+    try testing.expect(D.bmpDib(bmp) != null);
+    var odd = try testing.allocator.dupe(u8, bmp);
+    defer testing.allocator.free(odd);
+    std.mem.writeInt(u32, odd[10..14], 200, .little);
+    try testing.expect(D.bmpDib(odd) == null);
+    std.mem.writeInt(u32, odd[10..14], std.mem.readInt(u32, bmp[10..14], .little), .little);
+    try testing.expect(D.bmpDib(odd) != null);
+    odd[0] = 'X';
+    try testing.expect(D.bmpDib(odd) == null);
+}
+
+test "clipboard images (gate P3 r3 G3-I3): a received format 5 is not put on the clipboard" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    var cr = ClipRig{ .r = r };
+    try cr.init();
+    defer cr.deinit();
+    try cr.run(3_000);
+    // A raw 0x41 format 5 + one 0x88 from the other PC.
+    var h = packet.clipHeaderFormat(900, 8, 8, 5);
+    r.bridge.sides[0].deliver(h);
+    var buf: [0x800]u8 = undefined;
+    const d = packet.clipData(&buf, 900, 2, "\x89PNG\r\n\x1a\n", 0);
+    var p: packet.Packet = undefined;
+    @memcpy(&p, d[0..0x800]);
+    r.bridge.sides[0].deliver(p);
+    _ = &h;
+    try cr.run(500);
+    try testing.expectEqual(@as(u64, 0), r.d[0].clip.counters.images_received);
+    try testing.expect(cr.fc[0].clientMimes().len == 0);
+}
+
+test "files (gate P3 r3 G3-F2, F5): automatic pastes count their declared totals at once and stop at the budget" {
+    {
+        var rcv: files.Receiver = undefined;
+        rcv.min_free = 0;
+        rcv.limit = files.max_entries;
+        rcv.inode_reserve_pct = 0;
+        Daemon(SimProvider).autoLimits(&rcv);
+        try testing.expectEqual(auto_min_free, rcv.min_free);
+        try testing.expectEqual(auto_max_entries, rcv.limit);
+        try testing.expectEqual(@as(u8, 5), rcv.inode_reserve_pct);
+    }
+    const r = try TestRig.create();
+    defer r.destroy();
+    fileRig(r);
+    var src = testing.tmpDir(.{});
+    defer src.cleanup();
+    var dst = testing.tmpDir(.{ .iterate = true });
+    defer dst.cleanup();
+    try src.dir.writeFile(.{ .sub_path = "a.bin", .data = "0123456789" });
+    var sp: [std.fs.max_path_bytes]u8 = undefined;
+    const p = try src.dir.realpath("a.bin", &sp);
+    var dp: [std.fs.max_path_bytes]u8 = undefined;
+    const into = try dst.dir.realpath(".", &dp);
+    @memcpy(r.d[0].cfg.auto_paste_buf[0..into.len], into);
+    r.d[0].cfg.auto_paste_len = into.len;
+    r.runUntil(r.bridge.now + 3_000);
+    var buf: [4096]u8 = undefined;
+    _ = try r.request(0, "{\"id\":1,\"cmd\":\"files\",\"args\":{\"action\":\"auto\",\"on\":true}}", 100, &buf);
+    var req: [1024]u8 = undefined;
+    _ = try r.request(1, try std.fmt.bufPrint(&req, "{{\"id\":2,\"cmd\":\"files\",\"args\":{{\"action\":\"send\",\"paths\":[\"{s}\"]}}}}", .{p}), 100, &buf);
+    r.runUntil(r.bridge.now + 3_000);
+    try testing.expectEqual(@as(u32, 1), r.d[0].auto_count);
+    try testing.expectEqual(@as(u64, 10), r.d[0].auto_bytes);
+    // 5 bytes of budget left: the next 10-byte paste is refused at its 0x44, nothing written.
+    r.d[0].auto_bytes = auto_max_bytes - 5;
+    r.d[0].last_auto = null;
+    _ = try r.request(1, try std.fmt.bufPrint(&req, "{{\"id\":3,\"cmd\":\"files\",\"args\":{{\"action\":\"send\",\"paths\":[\"{s}\"]}}}}", .{p}), 100, &buf);
+    r.runUntil(r.bridge.now + 3_000);
+    const a = try r.request(0, "{\"id\":4,\"cmd\":\"files\"}", 100, &buf);
+    try testing.expect(has(a, "budget"));
+    try testing.expectEqual(auto_max_bytes - 5, r.d[0].auto_bytes);
 }
