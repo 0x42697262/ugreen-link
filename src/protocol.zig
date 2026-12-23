@@ -61,10 +61,41 @@ pub fn isAppKeyUsage(u: u8) bool {
     return std.mem.indexOfScalar(u8, &key_usages, u) != null;
 }
 
+/// Key slots of the bridge's boot keyboard report (its HID descriptor, interface 1: 6 x u8 usages,
+/// logical max 0x65; OBSERVED, docs/safety.md "6-key rollover"). The app fills only the first.
+pub const key_slots = 6;
+/// Highest usage the descriptor allows in a slot.
+pub const key_slot_max_usage: u8 = 0x65;
+
 /// The type-2 report rule: the DpConnect report, or a mouse / keyboard report in exactly the
 /// shape the app builds. Mouse: buttons one of `mouse_buttons`, wheel/dX/dY any int8, bytes 5..7
 /// zero. Keyboard: any modifier mask, usage 0 or one of `key_usages`, bytes 3..7 zero.
 pub fn isAllowedHidReport(r: []const u8) bool {
+    return isAllowedHidReportWith(.{}, r);
+}
+
+/// `isAllowedHidReport` with an opt-in policy: `key_rollover` > 1 also allows keyboard reports
+/// with 2..key_rollover keys held. Not app-evidenced; descriptor-evidenced only (docs/safety.md):
+/// the usages packed from slot 1, distinct, each in `key_usages` and at most 0x65, the rest zero.
+pub fn isAllowedHidReportWith(policy: Policy, r: []const u8) bool {
+    if (r.len == hid_report_len and r[0] == hid_report_id_keyboard and r[3] != 0) {
+        if (policy.key_rollover < 2) return false;
+        var n: usize = 0;
+        for (r[2..], 0..) |u, i| {
+            if (u == 0) {
+                for (r[2 + i ..]) |z| if (z != 0) return false;
+                break;
+            }
+            if (u > key_slot_max_usage or !isAppKeyUsage(u)) return false;
+            if (std.mem.indexOfScalar(u8, r[2 .. 2 + i], u) != null) return false;
+            n += 1;
+        }
+        return n <= @min(policy.key_rollover, key_slots);
+    }
+    return isAllowedHidReportApp(r);
+}
+
+fn isAllowedHidReportApp(r: []const u8) bool {
     if (r.len != hid_report_len) return false;
     if (std.mem.eql(u8, r, &hid_report_dp_connect)) return true;
     switch (r[0]) {
@@ -90,6 +121,14 @@ pub fn keyReport(modifiers: u8, usage: u8) HidReport {
     return .{ hid_report_id_keyboard, modifiers, usage, 0, 0, 0, 0, 0 };
 }
 
+/// A keyboard report with up to 6 keys held (`usages` packed from slot 1; 6-key rollover).
+pub fn keyReportMulti(modifiers: u8, usages: []const u8) HidReport {
+    var r: HidReport = .{ hid_report_id_keyboard, modifiers, 0, 0, 0, 0, 0, 0 };
+    const n = @min(usages.len, key_slots);
+    @memcpy(r[2..][0..n], usages[0..n]);
+    return r;
+}
+
 pub const MouseError = error{ ButtonsNotAllowed, TooManyReports };
 
 /// What this PC holds down on the other PC through the bridge, from the reports already sent.
@@ -106,7 +145,8 @@ pub const HidHeld = struct {
     /// Update after a report reached the device (CSW passed).
     pub fn noteSent(self: *HidHeld, r: HidReport) void {
         switch (r[0]) {
-            hid_report_id_keyboard => self.key = r[1] != 0 or r[2] != 0,
+            // Any modifier or any of the 6 slots (6-key rollover: one all-up `02 00..` releases all).
+            hid_report_id_keyboard => self.key = !std.mem.allEqual(u8, r[1..], 0),
             hid_report_id_mouse => self.button = r[1] != 0,
             else => {},
         }
@@ -134,8 +174,9 @@ pub const HidHeld = struct {
 /// What `debug hid` asks for.
 pub const HidRequest = union(enum) {
     mouse: struct { dx: i32, dy: i32, buttons: u8 = 0, wheel: i8 = 0 },
-    /// Press, then release all keys (`02 00 00..`).
-    key: struct { usage: u8, modifiers: u8 = 0 },
+    /// Press, then release all keys (`02 00 00..`). More than one usage: one report with all of
+    /// them held (6-key rollover; the gate needs `Policy.key_rollover`).
+    key: struct { usage: u8, modifiers: u8 = 0, more: [key_slots - 1]u8 = .{0} ** (key_slots - 1), n_more: u8 = 0 },
 
     pub const Error = MouseError || error{UsageNotAllowed};
 
@@ -146,6 +187,17 @@ pub const HidRequest = union(enum) {
                 if (k.usage != 0 and !isAppKeyUsage(k.usage)) return error.UsageNotAllowed;
                 if (out.len < 2) return error.TooManyReports;
                 out[0] = keyReport(k.modifiers, k.usage);
+                if (k.n_more > 0) {
+                    var all: [key_slots]u8 = undefined;
+                    all[0] = k.usage;
+                    @memcpy(all[1..][0..k.n_more], k.more[0..k.n_more]);
+                    const keys = all[0 .. 1 + @as(usize, k.n_more)];
+                    for (keys, 0..) |u, i| {
+                        if (u == 0 or u > key_slot_max_usage or !isAppKeyUsage(u)) return error.UsageNotAllowed;
+                        if (std.mem.indexOfScalar(u8, keys[0..i], u) != null) return error.UsageNotAllowed;
+                    }
+                    out[0] = keyReportMulti(k.modifiers, keys);
+                }
                 out[1] = keyReport(0, 0);
                 return out[0..2];
             },
@@ -455,6 +507,9 @@ pub const Policy = struct {
     /// Allow all 27 KM hotkeys of the GlSetKmKey table, not only the 6 the macOS UI offers.
     /// Enabled by `[ugreen-link] AllowExtendedKmKeys=1` or `debug kmkey --extended`.
     extended_km_keys: bool = false,
+    /// Keys per keyboard report: 1 (the app) or up to 6 (`[ugreen-link] KeyRollover=6`, or
+    /// `debug hid key --multi-key`). Descriptor-evidenced only (docs/safety.md).
+    key_rollover: u8 = 1,
 };
 
 pub const AllowError = error{
@@ -546,7 +601,7 @@ pub fn checkAllowedWith(policy: Policy, cdb: []const u8, direction: Direction, d
             const key = KmKey.fromPayload(data_out.?) orelse return error.PayloadNotAllowed;
             if (!key.isUiChoice() and !policy.extended_km_keys) return error.KmKeyNotEnabled;
         },
-        .hid_cmd => if (!isAllowedHidReport(data_out.?)) return error.PayloadNotAllowed,
+        .hid_cmd => if (!isAllowedHidReportWith(policy, data_out.?)) return error.PayloadNotAllowed,
         .transmit_packet => packet.checkOutbound(data_out.?) catch return error.PacketNotAllowed,
         else => {},
     }
@@ -969,4 +1024,50 @@ test "KmKey policy: 6 UI keys by default, all 27 only with the extended opt-in" 
     // The opt-in does not widen anything else.
     try testing.expectError(error.PayloadNotAllowed, checkAllowedWith(.{ .extended_km_keys = true }, &c, .out, 11, &([_]u8{0x03} ++ [_]u8{0} ** 10)));
     try testing.expectError(error.ArgumentNotAllowed, checkAllowedWith(.{ .extended_km_keys = true }, &cdbWith(7, 0x02, 0), .none, 0, null));
+}
+
+test "6-key rollover: only with the policy; packed, distinct, app usages up to 0x65, zero padded" {
+    const six = Policy{ .key_rollover = 6 };
+    const two = Policy{ .key_rollover = 2 };
+    const r2 = keyReportMulti(0x02, &.{ 0x04, 0x05 });
+    try testing.expect(!isAllowedHidReport(&r2));
+    try testing.expect(isAllowedHidReportWith(six, &r2));
+    try testing.expect(isAllowedHidReportWith(two, &r2));
+    const r6 = keyReportMulti(0, &.{ 0x04, 0x05, 0x06, 0x07, 0x08, 0x65 });
+    try testing.expect(isAllowedHidReportWith(six, &r6));
+    try testing.expect(!isAllowedHidReportWith(two, &r6)); // more keys than the rollover
+    // Duplicates, a gap, a usage over 0x65, one not in KeyCodeTable: refused.
+    try testing.expect(!isAllowedHidReportWith(six, &keyReportMulti(0, &.{ 0x04, 0x04 })));
+    try testing.expect(!isAllowedHidReportWith(six, &[_]u8{ 2, 0, 0x04, 0, 0x05, 0, 0, 0 }));
+    try testing.expect(!isAllowedHidReportWith(six, &[_]u8{ 2, 0, 0, 0x05, 0, 0, 0, 0 }));
+    try testing.expect(!isAllowedHidReportWith(six, &keyReportMulti(0, &.{ 0x04, 0x6b })));
+    try testing.expect(!isAllowedHidReportWith(six, &keyReportMulti(0, &.{ 0x04, 0xe0 })));
+    try testing.expect(!isAllowedHidReportWith(six, &keyReportMulti(0, &.{ 0x04, 0x32 })));
+    try testing.expect(!isAllowedHidReportWith(six, &keyReportMulti(0, &.{ 0x04, 0x01 })));
+    // One key stays the app's rule (0x6b and modifiers' usages allowed in slot 1).
+    try testing.expect(isAllowedHidReportWith(six, &keyReport(0, 0x6b)));
+    // Mouse reports unchanged.
+    try testing.expect(!isAllowedHidReportWith(six, &[_]u8{ 1, 3, 0, 0, 0, 0, 0, 0 }));
+    // The CDB gate follows the policy.
+    const req = try encode(.{ .hid_report = r2 });
+    try testing.expectError(error.PayloadNotAllowed, checkRequest(&req, &r2));
+    try checkRequestWith(six, &req, &r2);
+    // The ledger: any slot is a held key.
+    var held = HidHeld{};
+    held.noteSent(keyReportMulti(0, &.{ 0x04, 0x05 }));
+    try testing.expect(held.key);
+    held.noteSent(keyReportMulti(0, &.{0x05}));
+    try testing.expect(held.key);
+    held.noteSent(HidHeld.key_release);
+    try testing.expect(!held.key);
+    held.noteSent([_]u8{ 2, 0, 0, 0, 0, 0, 0, 0x07 });
+    try testing.expect(held.key);
+    // debug hid key with several usages.
+    var out: [4]HidReport = undefined;
+    const rq = HidRequest{ .key = .{ .usage = 0x04, .more = .{ 0x05, 0x06, 0, 0, 0 }, .n_more = 2 } };
+    const rs = try rq.reports(&out);
+    try testing.expectEqualSlices(u8, &keyReportMulti(0, &.{ 0x04, 0x05, 0x06 }), &rs[0]);
+    try testing.expectEqualSlices(u8, &keyReport(0, 0), &rs[1]);
+    try testing.expectError(error.UsageNotAllowed, (HidRequest{ .key = .{ .usage = 0x04, .more = .{ 0x04, 0, 0, 0, 0 }, .n_more = 1 } }).reports(&out));
+    try testing.expectError(error.UsageNotAllowed, (HidRequest{ .key = .{ .usage = 0x04, .more = .{ 0xe0, 0, 0, 0, 0 }, .n_more = 1 } }).reports(&out));
 }
