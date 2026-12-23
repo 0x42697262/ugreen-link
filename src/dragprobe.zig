@@ -81,6 +81,8 @@ pub const read_deadline_ms: u64 = 5_000;
 /// How often the daemon's mouse state is polled in `overlay --on-capture`.
 pub const state_poll_ms: u64 = 20;
 pub const default_drop_seconds: u32 = 30;
+/// strip and overlay end after this long unless --seconds says otherwise (gate P3 r4 G4-D1).
+pub const default_sender_seconds: u32 = 120;
 pub const btn_left: u32 = 0x110;
 const max_objs = 128;
 
@@ -294,7 +296,7 @@ pub fn parseArgs(args: []const []const u8, err: *std.Io.Writer) error{ Usage, Wr
         try err.writeAll("dragprobe overlay: --socket goes with --on-capture\n");
         return error.Usage;
     }
-    if (o.mode == .drop and o.seconds == null) o.seconds = default_drop_seconds;
+    if (o.seconds == null) o.seconds = if (o.mode == .drop) default_drop_seconds else default_sender_seconds;
     return o;
 }
 
@@ -433,6 +435,23 @@ pub fn replyState(reply: []const u8) ?[]const u8 {
     return rest[0..end];
 }
 
+/// Longest wait for one daemon answer; the main loop keeps running between polls.
+pub const query_budget_ms: u64 = 100;
+
+/// A non-blocking connect to the daemon's socket, as `ipc.connect` checks it (same user).
+fn connectNonBlocking(path: []const u8) !posix.fd_t {
+    var addr = posix.sockaddr.un{ .family = posix.AF.UNIX, .path = undefined };
+    if (path.len >= addr.path.len) return error.NameTooLong;
+    @memset(&addr.path, 0);
+    @memcpy(addr.path[0..path.len], path);
+    const fd = try posix.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK, 0);
+    errdefer posix.close(fd);
+    try posix.connect(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.un));
+    const peer = ipc.peerUid(fd) orelse return error.Unexpected;
+    if (peer != linux.getuid()) return error.NotOurDaemon;
+    return fd;
+}
+
 /// Polls `{"id":1,"cmd":"mouse"}` on the daemon's control socket (reconnects as needed).
 pub const DaemonState = struct {
     path: []const u8,
@@ -455,29 +474,46 @@ pub const DaemonState = struct {
     /// One `mouse` request: the configured exit edge.
     pub fn edge(self: *DaemonState) ?Edge {
         defer self.close();
-        const fd = ipc.connect(self.path) catch return null;
-        self.fd = fd;
-        self.lr = .{ .fd = fd };
-        ipc.writeAll(fd, "{\"id\":1,\"cmd\":\"mouse\"}\n") catch return null;
-        var pfd = [1]posix.pollfd{.{ .fd = fd, .events = linux.POLL.IN, .revents = 0 }};
-        if ((posix.poll(&pfd, 500) catch 0) == 0) return null;
-        const line = (self.lr.next() catch return null) orelse return null;
+        const line = self.query() catch return null;
         return replyEdge(line);
     }
 
     fn poll(self: *DaemonState) !?[]const u8 {
-        if (self.fd == null) {
-            self.fd = try ipc.connect(self.path);
-            self.lr = .{ .fd = self.fd.? };
-        }
-        try ipc.writeAll(self.fd.?, "{\"id\":1,\"cmd\":\"mouse\"}\n");
-        var pfd = [1]posix.pollfd{.{ .fd = self.fd.?, .events = linux.POLL.IN, .revents = 0 }};
-        if (try posix.poll(&pfd, 500) == 0) return error.Timeout;
-        const line = (try self.lr.next()) orelse return error.Eof;
+        const line = try self.query();
         const st = replyState(line) orelse return null;
         const n = @min(st.len, self.name.len);
         @memcpy(self.name[0..n], st[0..n]);
         return self.name[0..n];
+    }
+
+    /// One `mouse` request and its reply line. Never blocks longer than `query_budget_ms` (gate P3
+    /// r4 G4-D1): a non-blocking connect (a full backlog fails at once instead of hanging) and
+    /// bounded waits for the reply.
+    fn query(self: *DaemonState) ![]const u8 {
+        if (self.fd == null) {
+            self.fd = try connectNonBlocking(self.path);
+            self.lr = .{ .fd = self.fd.? };
+        }
+        const fd = self.fd.?;
+        const req = "{\"id\":1,\"cmd\":\"mouse\"}\n";
+        const w = posix.write(fd, req) catch return error.Busy;
+        if (w != req.len) return error.Busy;
+        const t0 = monoMs();
+        while (true) {
+            if (std.mem.indexOfScalar(u8, self.lr.buf[self.lr.start..self.lr.end], '\n') != null) break;
+            const left = query_budget_ms -| (monoMs() - t0);
+            if (left == 0) return error.Timeout;
+            var pfd = [1]posix.pollfd{.{ .fd = fd, .events = linux.POLL.IN, .revents = 0 }};
+            if (try posix.poll(&pfd, @intCast(left)) == 0) return error.Timeout;
+            if (self.lr.end == self.lr.buf.len) return error.LineTooLong;
+            const k = posix.read(fd, self.lr.buf[self.lr.end..]) catch |e| switch (e) {
+                error.WouldBlock => continue,
+                else => return e,
+            };
+            if (k == 0) return error.Eof;
+            self.lr.end += k;
+        }
+        return (try self.lr.next()) orelse error.Eof;
     }
 
     pub fn close(self: *DaemonState) void {
@@ -598,6 +634,12 @@ pub const Probe = struct {
     staging_buf: [std.fs.max_path_bytes]u8 = undefined,
     staging_len: usize = 0,
     placeholder_fd: posix.fd_t = -1,
+    /// The probe folder, its parent (`drop`), the folder's name and the placeholder's dev/ino.
+    staging_fd: posix.fd_t = -1,
+    drop_fd: posix.fd_t = -1,
+    leaf_buf: [32]u8 = undefined,
+    leaf_len: usize = 0,
+    placeholder_ino: ?[2]u64 = null,
     uri_buf: [3 * std.fs.max_path_bytes + 16]u8 = undefined,
     uri_len: usize = 0,
     source: u32 = 0,
@@ -813,6 +855,8 @@ pub const Probe = struct {
         } else {
             self.state_len = null;
             self.log("daemon mouse state: unknown (no daemon answer, or crossing unavailable)", .{});
+            // Never keep the overlay without a known capture (gate P3 r4 G4-D1).
+            if (self.surface != 0) self.unmapSurface();
         }
     }
 
@@ -1189,18 +1233,37 @@ pub const Probe = struct {
             try mkdirOk(p);
             break :blk p;
         };
-        var p = try std.fmt.bufPrint(&self.staging_buf, "{s}/ugreen-link", .{root_copy});
-        try mkdirOk(p);
-        p = try std.fmt.bufPrint(&self.staging_buf, "{s}/ugreen-link/drop", .{root_copy});
-        try mkdirOk(p);
-        p = try std.fmt.bufPrint(&self.staging_buf, "{s}/ugreen-link/drop/probe-{d}", .{ root_copy, linux.getpid() });
-        try mkdirOk(p);
-        self.staging_len = p.len;
-        var dir = try std.fs.openDirAbsolute(p, .{});
-        defer dir.close();
-        const f = try dir.createFile(placeholder_name, .{ .mode = 0o644, .truncate = true });
-        f.close();
-        self.placeholder_fd = try posix.openat(dir.fd, placeholder_name, .{ .PATH = true, .CLOEXEC = true, .NOFOLLOW = true }, 0);
+        // Every level is opened without following a symlink; the probe folder must be new and the
+        // placeholder is created exclusively (gate P3 r4 G4-D3).
+        const nf: posix.O = .{ .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true };
+        var parent = try posix.open(root_copy, .{ .DIRECTORY = true, .CLOEXEC = true }, 0);
+        defer posix.close(parent);
+        for ([_][]const u8{ "ugreen-link", "drop" }) |c| {
+            posix.mkdirat(parent, c, 0o700) catch |e| if (e != error.PathAlreadyExists) return e;
+            const next = try posix.openat(parent, c, nf, 0);
+            posix.close(parent);
+            parent = next;
+        }
+        var nb: [32]u8 = undefined;
+        const leaf = try std.fmt.bufPrint(&nb, "probe-{d}", .{linux.getpid()});
+        try posix.mkdirat(parent, leaf, 0o700); // EEXIST: refused
+        self.drop_fd = try posix.dup(parent);
+        @memcpy(self.leaf_buf[0..leaf.len], leaf);
+        self.leaf_len = leaf.len;
+        self.staging_fd = try posix.openat(parent, leaf, nf, 0);
+        // The real path (a symlinked ~/.cache resolved), so the location report compares like with
+        // like (G4-D8).
+        var lb: [64]u8 = undefined;
+        const proc = try std.fmt.bufPrintZ(&lb, "/proc/self/fd/{d}", .{self.staging_fd});
+        const rc = linux.readlink(proc.ptr, &self.staging_buf, self.staging_buf.len);
+        if (sysErr(rc) != .SUCCESS or rc == self.staging_buf.len) return error.NameTooLong;
+        self.staging_len = rc;
+        const p = self.staging();
+        const f = try posix.openat(self.staging_fd, placeholder_name, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true }, 0o644);
+        posix.close(f);
+        self.placeholder_fd = try posix.openat(self.staging_fd, placeholder_name, .{ .PATH = true, .CLOEXEC = true, .NOFOLLOW = true }, 0);
+        var pst: linux.Stat = undefined;
+        if (sysErr(linux.fstat(self.placeholder_fd, &pst)) == .SUCCESS) self.placeholder_ino = .{ @intCast(pst.dev), @intCast(pst.ino) };
         var pb: [std.fs.max_path_bytes]u8 = undefined;
         const full = try std.fmt.bufPrint(&pb, "{s}/{s}", .{ p, placeholder_name });
         const uri = try fileUri(&self.uri_buf, full);
@@ -1224,11 +1287,21 @@ pub const Probe = struct {
     fn cleanupStaging(self: *Probe) void {
         closeFd(self.placeholder_fd);
         self.placeholder_fd = -1;
-        if (self.staging_len == 0) return;
-        var dir = std.fs.openDirAbsolute(self.staging(), .{}) catch return;
-        dir.deleteFile(placeholder_name) catch {};
-        dir.close();
-        std.fs.deleteDirAbsolute(self.staging()) catch |e| self.log("staging folder {s} not removed ({s})", .{ self.staging(), @errorName(e) });
+        if (self.staging_fd < 0) return;
+        // Only our own placeholder (same inode) and our own empty folder are removed (G4-D3).
+        if (self.placeholder_ino) |ino| {
+            var st: linux.Stat = undefined;
+            if (sysErr(linux.fstatat(self.staging_fd, placeholder_name, &st, linux.AT.SYMLINK_NOFOLLOW)) == .SUCCESS and
+                st.ino == ino[1] and st.dev == ino[0])
+            {
+                posix.unlinkat(self.staging_fd, placeholder_name, 0) catch {};
+            }
+        }
+        closeFd(self.staging_fd);
+        self.staging_fd = -1;
+        posix.unlinkat(self.drop_fd, self.leaf_buf[0..self.leaf_len], posix.AT.REMOVEDIR) catch |e| self.log("staging folder {s} not removed ({s})", .{ self.staging(), @errorName(e) });
+        closeFd(self.drop_fd);
+        self.drop_fd = -1;
         self.staging_len = 0;
     }
 
@@ -1399,12 +1472,14 @@ pub const Probe = struct {
         self.log("drag drop", .{});
         if (self.offer == 0) return;
         const o = self.find(self.offer) orelse return;
-        if (self.accepted and o.action != 0) {
+        // Finish only a copy: a move would tell the source to delete its files (gate P3 r4 G4-D2).
+        if (self.accepted and o.action == dnd_copy) {
             self.req(self.offer, op.offer.req_finish, &.{});
             var ab: [32]u8 = undefined;
             self.log("finish (action {s})", .{actionNames(&ab, o.action)});
         } else {
-            self.log("not calling finish (nothing accepted or no action from the compositor)", .{});
+            var ab2: [32]u8 = undefined;
+            self.log("not calling finish (accepted {}, action {s}; only a copy is finished)", .{ self.accepted, actionNames(&ab2, o.action) });
         }
         self.destroyOffer();
     }
@@ -1420,6 +1495,21 @@ pub const Probe = struct {
         self.accepted = false;
     }
 };
+
+/// The signals that end a probe cleanly.
+pub fn probeSignals() linux.sigset_t {
+    var set = linux.sigemptyset();
+    linux.sigaddset(&set, linux.SIG.INT);
+    linux.sigaddset(&set, linux.SIG.TERM);
+    linux.sigaddset(&set, linux.SIG.HUP);
+    return set;
+}
+
+/// A signalfd for `set`, or -1 (the signals then keep their default action).
+fn signalFd(set: *const linux.sigset_t) posix.fd_t {
+    const rc = linux.signalfd(-1, set, linux.SFD.CLOEXEC | linux.SFD.NONBLOCK);
+    return if (sysErr(rc) == .SUCCESS) @intCast(rc) else -1;
+}
 
 fn mkdirOk(path: []const u8) !void {
     posix.mkdir(path, 0o700) catch |e| switch (e) {
@@ -1468,16 +1558,17 @@ pub fn run(gpa: Allocator, args: []const []const u8, out: *std.Io.Writer, err: *
         try err.print("dragprobe: cannot connect to the Wayland compositor ({s}; check WAYLAND_DISPLAY and XDG_RUNTIME_DIR)\n", .{@errorName(e)});
         return 1;
     };
-    // Ctrl+C / SIGTERM end the probe cleanly through a signalfd.
-    var set = linux.sigemptyset();
-    linux.sigaddset(&set, linux.SIG.INT);
-    linux.sigaddset(&set, linux.SIG.TERM);
-    var old: linux.sigset_t = undefined;
-    _ = linux.sigprocmask(linux.SIG.BLOCK, &set, &old);
-    defer _ = linux.sigprocmask(linux.SIG.SETMASK, &old, null);
-    const src = linux.signalfd(-1, &set, linux.SFD.CLOEXEC | linux.SFD.NONBLOCK);
-    const sfd: posix.fd_t = if (sysErr(src) == .SUCCESS) @intCast(src) else -1;
+    // Ctrl+C, SIGTERM and SIGHUP (terminal closed) end the probe cleanly through a signalfd. They
+    // are blocked only once the signalfd exists: without it, their default action still ends the
+    // probe (gate P3 r4 G4-D4).
+    const set = probeSignals();
+    const sfd = signalFd(&set);
     defer closeFd(sfd);
+    var old: linux.sigset_t = undefined;
+    if (sfd >= 0) _ = linux.sigprocmask(linux.SIG.BLOCK, &set, &old);
+    defer if (sfd >= 0) {
+        _ = linux.sigprocmask(linux.SIG.SETMASK, &old, null);
+    };
 
     const p = gpa.create(Probe) catch {
         closeFd(fd);
@@ -2061,6 +2152,16 @@ test "overlay --on-capture: maps a full-output overlay on pending/crossing/forwa
     try h.pump();
     try h.expectLogged("daemon mouse state: unknown");
     try testing.expect(!h.probe.done);
+    // G4-D1: mapped while forwarding, then the daemon disappears: unmapped at once.
+    fs.state = "forwarding";
+    test_now += state_poll_ms;
+    try h.pump();
+    try testing.expect(h.probe.mapped);
+    fs.state = null;
+    test_now += state_poll_ms;
+    try h.pump();
+    try testing.expect(!h.probe.mapped and h.probe.surface == 0);
+    try testing.expectEqual(@as(usize, 3), std.mem.count(u8, h.fake.trace.items, "layer_surface.destroy"));
 }
 
 test "overlay --after-ms: maps once the time has passed; --seconds ends cleanly" {
@@ -2282,7 +2383,7 @@ test "parseArgs: modes, options, defaults and refusals" {
     const d = try parseArgs(&.{"strip"}, &ew);
     try testing.expectEqual(Edge.right, d.edge);
     try testing.expectEqual(@as(u32, 1), d.width);
-    try testing.expectEqual(@as(?u32, null), d.seconds);
+    try testing.expectEqual(@as(?u32, default_sender_seconds), d.seconds); // G4-D1: every mode ends on its own
     try testing.expectEqual(@as(?u32, default_drop_seconds), (try parseArgs(&.{"drop"}, &ew)).seconds);
     try testing.expectEqual(@as(?u32, 5), (try parseArgs(&.{ "drop", "--seconds", "5" }, &ew)).seconds);
     const o = try parseArgs(&.{ "overlay", "--on-capture", "--socket", "/x.sock" }, &ew);
@@ -2466,4 +2567,97 @@ test "strip uses the daemon's exit edge unless --edge is given (fix round 3)" {
     try testing.expectEqual(Edge.left, replyEdge("{\"id\":1,\"ok\":true,\"result\":{\"state\":\"armed\",\"edge\":\"left\"}}").?);
     try testing.expect(replyEdge("{\"id\":1,\"ok\":false,\"edge\":\"left\"}") == null);
     try testing.expect(replyEdge("{\"id\":1,\"ok\":true,\"edge\":\"middle\"}") == null);
+}
+
+test "DaemonState (gate P3 r4 G4-D1): a daemon that never accepts or never answers costs at most the query budget per poll" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var rb: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmp.dir.realpath(".", &rb);
+    var sb: [std.fs.max_path_bytes]u8 = undefined;
+    const sock = try std.fmt.bufPrint(&sb, "{s}/control.sock", .{root});
+    // A listener with backlog 1 that never accepts.
+    const lfd = try posix.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, 0);
+    defer posix.close(lfd);
+    var addr = posix.sockaddr.un{ .family = posix.AF.UNIX, .path = undefined };
+    @memset(&addr.path, 0);
+    @memcpy(addr.path[0..sock.len], sock);
+    try posix.bind(lfd, @ptrCast(&addr), @sizeOf(posix.sockaddr.un));
+    try posix.listen(lfd, 1);
+    var ds = DaemonState{ .path = sock };
+    defer ds.close();
+    // One poll on a connection nobody answers: about 100 ms, never more than 150.
+    const t1 = monoMs();
+    try testing.expectEqual(@as(?[]const u8, null), ds.source().poll());
+    try testing.expect(monoMs() - t1 <= 150);
+    const t0 = monoMs();
+    for (0..30) |_| try testing.expectEqual(@as(?[]const u8, null), ds.source().poll());
+    // 30 polls, each bounded (a blocking connect would hang here once the backlog is full).
+    try testing.expect(monoMs() - t0 < 30 * 150);
+    try testing.expect(ds.edge() == null);
+}
+
+test "strip (gate P3 r4 G4-D2): a drop the compositor calls a move is not finished" {
+    var h: Harness = undefined;
+    try h.init(.{ .mode = .strip }, true, true);
+    defer h.deinit();
+    try h.pump();
+    h.fake.offer_content = "file:///x/y\n";
+    const offer = try h.fake.dragEnter(&.{uri_mime}, dnd_copy | dnd_move);
+    try h.pump();
+    try h.fake.ev(offer, op.offer.ev_action, &.{dnd_move});
+    try h.pump();
+    try h.fake.ev(h.fake.device, op.device.ev_drop, &.{});
+    try h.pump();
+    try testing.expect(!h.fake.traceHas("offer.finish"));
+    try h.expectLogged("not calling finish (accepted true, action move");
+    try h.expectTrace("offer.destroy\n");
+}
+
+test "drop (gate P3 r4 G4-D3, G4-D8): a symlinked level or an existing probe folder is refused; a symlinked cache root reports NOT MOVED" {
+    var logb: [4096]u8 = undefined;
+    var logw = std.Io.Writer.fixed(&logb);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var rb: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmp.dir.realpath(".", &rb);
+    try tmp.dir.makeDir("real");
+    try tmp.dir.makeDir("victim");
+    // ugreen-link -> ../victim: refused (no file appears in victim).
+    try tmp.dir.makeDir("c1");
+    try tmp.dir.symLink("../victim", "c1/ugreen-link", .{ .is_directory = true });
+    var cb: [std.fs.max_path_bytes]u8 = undefined;
+    var p = Probe.init(testing.allocator, &logw, .{ .mode = .drop, .cache_dir = try std.fmt.bufPrint(&cb, "{s}/c1", .{root}) });
+    try testing.expectError(error.NotDir, p.setupStaging()); // O_DIRECTORY|O_NOFOLLOW on a symlink
+    p.cleanupStaging();
+    var vd = try tmp.dir.openDir("victim", .{ .iterate = true });
+    defer vd.close();
+    var it = vd.iterate();
+    try testing.expect((try it.next()) == null);
+    // An existing probe-<pid> folder: refused.
+    var nb: [64]u8 = undefined;
+    try tmp.dir.makePath(try std.fmt.bufPrint(&nb, "c2/ugreen-link/drop/probe-{d}", .{linux.getpid()}));
+    var p2 = Probe.init(testing.allocator, &logw, .{ .mode = .drop, .cache_dir = try std.fmt.bufPrint(&cb, "{s}/c2", .{root}) });
+    try testing.expectError(error.PathAlreadyExists, p2.setupStaging());
+    p2.cleanupStaging();
+    // A cache root reached through a symlink: the staging path is the real one, so an unmoved
+    // placeholder is NOT MOVED; cleanup removes our folder.
+    try tmp.dir.symLink("real", "link", .{ .is_directory = true });
+    logw.end = 0;
+    var p3 = Probe.init(testing.allocator, &logw, .{ .mode = .drop, .cache_dir = try std.fmt.bufPrint(&cb, "{s}/link", .{root}) });
+    try p3.setupStaging();
+    try testing.expect(std.mem.indexOf(u8, p3.staging(), "/real/") != null);
+    var lb: [std.fs.max_path_bytes]u8 = undefined;
+    try testing.expect(placeholderLocation(p3.placeholder_fd, p3.staging(), &lb) == .not_moved);
+    // A file swapped in under the placeholder's name is not deleted.
+    try tmp.dir.deleteFile(try std.fmt.bufPrint(&nb, "real/ugreen-link/drop/probe-{d}/" ++ placeholder_name, .{linux.getpid()}));
+    try tmp.dir.writeFile(.{ .sub_path = try std.fmt.bufPrint(&nb, "real/ugreen-link/drop/probe-{d}/" ++ placeholder_name, .{linux.getpid()}), .data = "keep" });
+    p3.cleanupStaging();
+    try testing.expectEqualStrings("keep", try tmp.dir.readFile(try std.fmt.bufPrint(&nb, "real/ugreen-link/drop/probe-{d}/" ++ placeholder_name, .{linux.getpid()}), &lb));
+}
+
+test "signals (gate P3 r4 G4-D4): Ctrl+C, SIGTERM and SIGHUP end a probe" {
+    const set = probeSignals();
+    for ([_]u6{ linux.SIG.INT, linux.SIG.TERM, linux.SIG.HUP }) |s| try testing.expect(linux.sigismember(&set, s));
+    try testing.expect(!linux.sigismember(&set, linux.SIG.QUIT));
 }
