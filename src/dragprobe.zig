@@ -208,6 +208,9 @@ pub const Edge = enum { left, right, top, bottom };
 pub const Options = struct {
     mode: Mode,
     edge: Edge = .right,
+    /// strip: `--edge` was given; else the daemon's configured exit edge is used (right without
+    /// a daemon answer).
+    edge_given: bool = false,
     width: u32 = 1,
     /// End after this many seconds (drop: default 30).
     seconds: ?u32 = null,
@@ -223,8 +226,9 @@ pub const Options = struct {
 
 pub const usage =
     \\usage: ugreen-link debug dragprobe <mode> [options]
-    \\  strip [--edge left|right|top|bottom] [--width N] [--seconds N]
-    \\        sender: a transparent N px (default 1) strip on that edge (default right) reads
+    \\  strip [--edge left|right|top|bottom] [--width N] [--seconds N] [--socket PATH]
+    \\        sender: a transparent N px (default 1) strip on that edge (default: the daemon's
+    \\        exit edge, as `ugreen-link mouse` shows it; right without a daemon) reads
     \\        the drags that reach it (text/uri-list, accepted with COPY only)
     \\  overlay (--on-capture [--socket PATH] | --after-ms N) [--seconds N]
     \\        sender (Hyprland): a full-output overlay mapped while the daemon's mouse state is
@@ -257,7 +261,7 @@ pub fn parseArgs(args: []const []const u8, err: *std.Io.Writer) error{ Usage, Wr
             continue;
         }
         const allowed = takes_value and switch (o.mode) {
-            .strip => std.mem.eql(u8, a, "--edge") or std.mem.eql(u8, a, "--width") or std.mem.eql(u8, a, "--seconds"),
+            .strip => std.mem.eql(u8, a, "--edge") or std.mem.eql(u8, a, "--width") or std.mem.eql(u8, a, "--seconds") or std.mem.eql(u8, a, "--socket"),
             .overlay => std.mem.eql(u8, a, "--after-ms") or std.mem.eql(u8, a, "--socket") or std.mem.eql(u8, a, "--seconds"),
             .drop => std.mem.eql(u8, a, "--seconds"),
         };
@@ -269,6 +273,7 @@ pub fn parseArgs(args: []const []const u8, err: *std.Io.Writer) error{ Usage, Wr
         i += 1;
         if (std.mem.eql(u8, a, "--edge")) {
             o.edge = std.meta.stringToEnum(Edge, v) orelse return badValue(err, a, v);
+            o.edge_given = true;
         } else if (std.mem.eql(u8, a, "--width")) {
             o.width = std.fmt.parseInt(u32, v, 10) catch return badValue(err, a, v);
             if (o.width == 0 or o.width > 4096) return badValue(err, a, v);
@@ -285,7 +290,7 @@ pub fn parseArgs(args: []const []const u8, err: *std.Io.Writer) error{ Usage, Wr
         try err.print("dragprobe overlay: give exactly one of --on-capture or --after-ms N\n{s}", .{usage});
         return error.Usage;
     }
-    if (o.socket != null and !o.on_capture) {
+    if (o.socket != null and !o.on_capture and o.mode != .strip) {
         try err.writeAll("dragprobe overlay: --socket goes with --on-capture\n");
         return error.Usage;
     }
@@ -409,6 +414,16 @@ pub fn stateActive(name: []const u8) bool {
 }
 
 /// The `"state"` string of the first object with one in a control socket reply.
+/// The `"edge"` of a `mouse` reply (the configured exit edge), or null.
+pub fn replyEdge(reply: []const u8) ?Edge {
+    if (std.mem.indexOf(u8, reply, "\"ok\":true") == null) return null;
+    const key = "\"edge\":\"";
+    const at = std.mem.indexOf(u8, reply, key) orelse return null;
+    const rest = reply[at + key.len ..];
+    const end = std.mem.indexOfScalar(u8, rest, '"') orelse return null;
+    return std.meta.stringToEnum(Edge, rest[0..end]);
+}
+
 pub fn replyState(reply: []const u8) ?[]const u8 {
     if (std.mem.indexOf(u8, reply, "\"ok\":true") == null) return null;
     const key = "\"state\":\"";
@@ -435,6 +450,19 @@ pub const DaemonState = struct {
             self.close();
             return null;
         };
+    }
+
+    /// One `mouse` request: the configured exit edge.
+    pub fn edge(self: *DaemonState) ?Edge {
+        defer self.close();
+        const fd = ipc.connect(self.path) catch return null;
+        self.fd = fd;
+        self.lr = .{ .fd = fd };
+        ipc.writeAll(fd, "{\"id\":1,\"cmd\":\"mouse\"}\n") catch return null;
+        var pfd = [1]posix.pollfd{.{ .fd = fd, .events = linux.POLL.IN, .revents = 0 }};
+        if ((posix.poll(&pfd, 500) catch 0) == 0) return null;
+        const line = (self.lr.next() catch return null) orelse return null;
+        return replyEdge(line);
     }
 
     fn poll(self: *DaemonState) !?[]const u8 {
@@ -1421,10 +1449,21 @@ fn connectWayland() !posix.fd_t {
 
 /// `ugreen-link debug dragprobe ...`: 0 on a clean end, 1 on errors, 2 on usage errors.
 pub fn run(gpa: Allocator, args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer) error{WriteFailed}!u8 {
-    const opts = parseArgs(args, err) catch |e| return switch (e) {
+    const opts_in = parseArgs(args, err) catch |e| return switch (e) {
         error.Usage => 2,
         error.WriteFailed => error.WriteFailed,
     };
+    var opts = opts_in;
+    if (opts.mode == .strip and !opts.edge_given) {
+        var eb: [std.fs.max_path_bytes]u8 = undefined;
+        if (ipc.socketPath(&eb, opts.socket)) |path| {
+            var q = DaemonState{ .path = path };
+            if (q.edge()) |e| {
+                opts.edge = e;
+                try out.print("dragprobe: using the daemon's exit edge: {s}\n", .{@tagName(e)});
+            } else try out.writeAll("dragprobe: no daemon answer; using the right edge (pass --edge)\n");
+        } else |_| {}
+    }
     const fd = connectWayland() catch |e| {
         try err.print("dragprobe: cannot connect to the Wayland compositor ({s}; check WAYLAND_DISPLAY and XDG_RUNTIME_DIR)\n", .{@errorName(e)});
         return 1;
@@ -2414,4 +2453,17 @@ test "DaemonState: sends {\"id\":1,\"cmd\":\"mouse\"} lines on the control socke
     // The daemon went away: unknown, and the connection is dropped.
     try testing.expectEqual(@as(?[]const u8, null), ds.source().poll());
     try testing.expectEqual(@as(?posix.fd_t, null), ds.fd);
+}
+
+test "strip uses the daemon's exit edge unless --edge is given (fix round 3)" {
+    var eb: [256]u8 = undefined;
+    var ew = std.Io.Writer.fixed(&eb);
+    const a = try parseArgs(&.{"strip"}, &ew);
+    try testing.expect(!a.edge_given);
+    const b = try parseArgs(&.{ "strip", "--edge", "left", "--socket", "/x" }, &ew);
+    try testing.expect(b.edge_given);
+    try testing.expectEqual(Edge.left, b.edge);
+    try testing.expectEqual(Edge.left, replyEdge("{\"id\":1,\"ok\":true,\"result\":{\"state\":\"armed\",\"edge\":\"left\"}}").?);
+    try testing.expect(replyEdge("{\"id\":1,\"ok\":false,\"edge\":\"left\"}") == null);
+    try testing.expect(replyEdge("{\"id\":1,\"ok\":true,\"edge\":\"middle\"}") == null);
 }
