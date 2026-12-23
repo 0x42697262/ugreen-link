@@ -352,7 +352,7 @@ disconnected, and dispatches 0x50 at @0x190c8.
 | Widening | Exact rule | Evidence | Why |
 |---|---|---|---|
 | Type 0 transmit of a 0x53 packet | header as the other 0x800-byte packets (flags 0x01, StreamId ≠ 0, RespCode 0, TxSeq 0); [0x10] ∈ 1..4 (arrangement + 1); [0x11] ∈ {0, 1} (clipboard); every other byte zero | `SendDpChgOrien` @0x16f91 (`movb $0x53, 0xc`), @0x16f95 (StreamId 0 → new), @0x16f9c (`movq $0x800`), @0x16fa3 (`orb $0x1, 0xe`), @0x16fae..0x16fbf (arrangement + 1, 1 if ≥ 4), @0x16fc7..0x16fd0 (clipboard bit from `s_cfg+4`) | tell the linked peer that the arrangement or the clipboard setting changed (`SetHbConfigOnDefaultValue` @0x1670e..0x1678b) |
-| Type 0 transmit of a 0x85 with RespCode 4 | header as above but RespCode = 4; [0x10] u32 = the acknowledged StreamId (≠ 0); every other byte zero. RespCodes 0..3 (resume, skip, cancel) stay refused | `ReceiveData` @0x19176..0x191bb (`movb $-0x7b` type, `movl $0x0` StreamId, `movl %eax` target, `movq $0x800`, `orb $0x1`, `movb $0x4` code), sent for every received packet with flags bits 0 and 1 set (@0x19154..0x19167) | the app's sender of a sequenced stream (clipboard, files) expects this ack |
+| Type 0 transmit of a 0x85 with RespCode 4 | header as above but RespCode = 4; [0x10] u32 = the acknowledged StreamId (≠ 0); every other byte zero. RespCodes 0..3 (resume, skip, cancel) stay refused here (code 2: phase 3c; code 0: "Receiver pacing") | `ReceiveData` @0x19176..0x191bb (`movb $-0x7b` type, `movl $0x0` StreamId, `movl %eax` target, `movq $0x800`, `orb $0x1`, `movb $0x4` code), sent for every received packet with flags bits 0 and 1 set (@0x19154..0x19167) | the app's sender of a sequenced stream (clipboard, files) expects this ack |
 
 Receiving 0x53 and 0x85 needs no widening (type-1 reads). Both are accepted only while linked.
 
@@ -393,7 +393,7 @@ is checked byte for byte by `packet.checkOutbound`; anything else stays refused.
 | 0x88 data | as for the clipboard, TxSeq ≥ 1 (a job's TxSeq wraps 255 → 1, @0x573e) | `MAC_sendFileDataPacket` @0x15dbd |
 | 0x07 FileEnd | 0x800, [0x04] 0, flags 0x03, TxSeq ≠ 0, [0x10] status 0..2, rest zero | `MAC_sendFileEndPacket` @0x1592f |
 | 0x84 StreamAnnounce | 0x800, [0x04] a longer valid read length, StreamId ≠ 0, flags 0x02, TxSeq 0, rest zero | `GlTransmitPacket` @0x18986..0x1899f |
-| 0x85 code 2 | as the code-4 ack, RespCode 2 (cancel a job we receive); codes 0, 1, 3 stay refused | `SendRespPacket` @0x4e25, `SendDpResponse` @0x172e2 |
+| 0x85 code 2 | as the code-4 ack, RespCode 2 (cancel a job we receive); codes 1 and 3 stay refused (code 0: "Receiver pacing: 0x85 code 0" below) | `SendRespPacket` @0x4e25, `SendDpResponse` @0x172e2 |
 | type 5 abort | CDB `F2 09 05 00…`, no data | `GlAbortTransfer` @0x19689 (@0x1973f..0x19760) |
 
 Resends (user decision P1 (a), app-exact; docs/protocol.md 12b): a job packet goes out a second
@@ -403,7 +403,7 @@ with retrans=1 @0x18dc3), after a new grant and with an 0x84 first when longer t
 3 tries; then the packet that was not taken. No resend without an 0x85; a packet not taken 3 times
 or 40 s without an 0x85 ends the job. No new packet shapes: the gate checks these packets like
 every other job packet. While a peer stream comes in, nothing but HID reports and (to end a job
-we cancel or refuse) the type 5 goes out from this PC.
+we cancel or refuse, or to pause it: "Receiver pacing" below) the type 5 goes out from this PC.
 
 What a peer can make us do: nothing new on the wire. A received 0x44 is accepted only after our
 own 0x42 (the app accepts any); a refused or cancelled job gets type 5 + 0x85 code 2. Received
@@ -434,3 +434,34 @@ format from `SendClipboardDataWithImage` @0x6c98..0x6caa (docs/clip-img-re.md 1.
 stays refused: the app receives it but never sends it (the format byte is written only at
 @0x176b9 and @0x1770f). The data packets are the existing 0x88 shape. Received images are decoded
 by `src/image.zig`, which bounds every size before allocating and is fuzz-tested.
+
+### Receiver pacing: 0x85 code 0
+
+User decision R5 (a): the receiver of a file job paces the sender as the app does
+(jobpace-findings section 1, `/var/tmp/jobpace-findings.md`; docs/files.md "How it works" 6).
+One new packet shape; the type 5 that comes before it was already allowed (phase 3c).
+
+| Widening | Exact rule | Evidence | Why |
+|---|---|---|---|
+| Type 0 transmit of a 0x85 with RespCode 0 | The bytes of the code-2 cancel with [0x0D] = 0: Length 0x800, [0x04] 0, StreamId ≠ 0 (a fresh one), type 0x85, RespCode 0, flags exactly 0x01, TxSeq 0; [0x10] u32 = the paused job's StreamId (≠ 0); every other byte zero (`packet.checkOutbound`). Codes 1 and 3 stay refused. | `SendRespPacket` @0x4e25, bytes @0x4e62..0x4e99: `ZeroMemory(0x800)`, `movb $-0x7b,0xc`, `movl $0,0x8`, `movl %ebx,0x10`, `movq $0x800,(%r15)` (so [0x04] = 0), `orb $1,0xe`, `movb %r14b,0xd`; sent with `GlTransmitPacket(pkt, retrans=0)` @0x4eae, flags&2 = 0 so no TxSeq (@0x18ad2). The code-0 sites: `ReceiveFileData` @0x4cbe (LastResponseCode 0 after a pause), `GlReceivePacket` @0x19b1d, the 0x89 handler @0x12e0e | resume the sender after our pause |
+| Order (transport, on top of the shape) | An 0x85 code 0 goes out only after our own type 5 **passed**, and only one per type 5; any 0x85 code 0 or code 2 (the abort's answer) uses the type 5 up, a code-4 ack does not. Otherwise the transport refuses it before the bus (`PacketNotAllowed`, counted as `refused`). | Every code-0 site comes after a `GlAbortTransfer` for the same stream: @0x542c → @0x4cbe (`GlReceiveAndWriteFile`, the pause every ~0.4 s), @0x5034 → @0x19b1d (`PauseFileStream`), @0x12dec → @0x12e0e (0x89). A failed type 5 sends no 0x85 (@0x5539: job error; @0x5034..0x503e) | a code 0 never goes out on its own |
+
+When the session sends them (src/session.zig `pauseIncoming`, the `job_resume` transmit):
+
+- Only for the job we receive (`job_in`), only before a read whose packet is that job's next
+  **0x88** (the app checks before every `ReceiveFileData`, @0x536b), and only when more than
+  `pace_ms` (400) passed since `CommandStartTime`: set on every command packet received (type &
+  0x40, @0x1940b) and, while unset, on the first 0x86..0x88 delivered (@0x19582..0x195ac); unset
+  at each pause (`ClearCmmandStartTime` @0x54ae). The app's other two pause reasons (writer ring
+  short of a free chunk, writer error) never happen here: the writes are synchronous.
+- The type 5 is the one thing of ours that goes out while the job's stream is mid-way: it is what
+  ends the stream (`GlAbortTransfer` sets TransferAbort, `ReceiveData` leaves @0x18fea). The 0x85
+  code 0 goes after it with a normal SendCmd and grant, once nothing is mid-way. Before it, other
+  queued packets of ours (0x50, acks, clipboard, 0x53) may use the pause.
+- A failed type 5 ends the job with an error and sends no 0x85 (`GlReceiveAndWriteFile` @0x5539).
+- `[ugreen-link] ReceiverPacing=0` turns it off (default 1): then nothing of this goes out and the
+  receiver never pauses a sender, as before.
+
+What a peer can make us do: nothing new. A pause is our own timer on a job we asked for (our 0x42);
+a peer cannot cause more than one type 5 + 0x85 code 0 per `pace_ms` of its own streaming, and the
+code 0 names only the stream we are receiving.

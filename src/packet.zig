@@ -273,8 +273,10 @@ pub fn checkOutbound(data: []const u8) OutboundError!void {
             break :blk 0x11;
         },
         .response => blk: {
-            // Code 4 end-of-stream ack (3a); code 2 cancel of a file job (3c, `SendRespPacket`).
-            if (h.resp != resp_end_of_stream and h.resp != resp_cancel) return error.PacketNotAllowed;
+            // Code 4 end-of-stream ack (3a); code 2 cancel of a file job (3c, `SendRespPacket`);
+            // code 0 resume after our own pause (R5, `SendRespPacket` @0x4e25 from @0x4cbe). Codes 1
+            // and 3 stay refused. The transport adds the order: code 0 only after our type 5.
+            if (h.resp != resp_end_of_stream and h.resp != resp_cancel and h.resp != resp_resume) return error.PacketNotAllowed;
             if (std.mem.readInt(u32, data[0x10..0x14], .little) == 0) return error.PacketNotAllowed;
             break :blk 0x14;
         },
@@ -406,6 +408,14 @@ pub fn dataPayload(buf: []const u8) ?[]const u8 {
 pub const clip_format_files: u8 = 1;
 /// 0x85 code 2: cancel the job (`RespCancel` @0x16e8c).
 pub const resp_cancel: u8 = 2;
+/// 0x85 code 0: resume a stream we paused with type 5 (receiver pacing, `GlReceiveAndWriteFile`
+/// @0x54ae -> `ReceiveFileData` @0x4cbe -> `SendRespPacket` @0x4e25, LastResponseCode 0).
+pub const resp_resume: u8 = 0;
+
+/// The packet is an 0x85 with code 0 (the transport lets it out only right after our type 5).
+pub fn isResume(data: []const u8) bool {
+    return data.len >= header_len and data[0x0C] == @intFromEnum(Type.response) and data[0x0D] == resp_resume;
+}
 /// [0x1C] of 0x44: UTF-16 units to skip at the start of every name (the leading `\`, @0x158b9).
 pub const name_skip: u16 = 1;
 /// [0x30] of 0x86: FILE_ATTRIBUTE_ARCHIVE (@0x15c96).
@@ -893,9 +903,9 @@ test "0x85 end-of-stream ack: ReceiveData @0x1918a layout; only code 4 with a ta
     for (p[0x14..]) |b| try testing.expectEqual(@as(u8, 0), b);
     try checkOutbound(&p);
     const E = error.PacketNotAllowed;
-    for ([_]u8{ 0, 1, 3, 5 }) |code| {
+    for ([_]u8{ 1, 3, 5 }) |code| {
         var q = p;
-        q[0x0D] = code; // resume, skip, error are not enabled (cancel: phase 3c)
+        q[0x0D] = code; // skip, error are not enabled (cancel: phase 3c; resume: R5)
         try testing.expectError(E, checkOutbound(&q));
     }
     var z = p;
@@ -911,6 +921,55 @@ test "0x85 end-of-stream ack: ReceiveData @0x1918a layout; only code 4 with a ta
     const r = parseResponse(&p).?;
     try testing.expectEqual(@as(u8, 4), r.code);
     try testing.expectEqual(@as(u32, 0x1234), r.target);
+}
+
+test "0x85 code 0 (receiver pacing R5): SendRespPacket @0x4e25 bytes @0x4e62..0x4e99; exactly that shape, every variation refused" {
+    // ZeroMemory(0x800); movb $-0x7b,0xc; movl $0,0x8 (new id); movl %ebx,0x10 (target);
+    // movq $0x800,(%r15) ([0x04] = 0); orb $1,0xe; movb %r14b,0xd (code 0). No TxSeq (flags&2 = 0).
+    const p = response(0x01020304, resp_resume, 0x0A0B0C0D);
+    try testing.expectEqualSlices(u8, &.{ 0x00, 0x08, 0, 0, 0, 0, 0, 0, 0x04, 0x03, 0x02, 0x01, 0x85, 0x00, 0x01, 0x00, 0x0D, 0x0C, 0x0B, 0x0A }, p[0..0x14]);
+    for (p[0x14..]) |b| try testing.expectEqual(@as(u8, 0), b);
+    try checkOutbound(&p);
+    try testing.expect(isResume(&p));
+    // The same bytes as the code-2 cancel except [0x0D].
+    var c2 = response(0x01020304, resp_cancel, 0x0A0B0C0D);
+    try testing.expect(!isResume(&c2));
+    c2[0x0D] = 0;
+    try testing.expectEqualSlices(u8, &p, &c2);
+    const E = error.PacketNotAllowed;
+    // Every byte outside the two ids and the code, changed in any of 4 ways, is refused (Length,
+    // [0x04], type, flags, TxSeq, every padding byte).
+    for (0..min_len) |i| {
+        if ((i >= 0x08 and i < 0x0C) or (i >= 0x10 and i < 0x14) or i == 0x0D) continue;
+        for ([_]u8{ 0x01, 0x02, 0x80, 0xFF }) |x| {
+            var q = p;
+            q[i] ^= x;
+            try testing.expectError(E, checkOutbound(&q));
+        }
+    }
+    // Codes other than 0, 2 (cancel) and 4 (ack).
+    for (1..256) |code| {
+        if (code == resp_cancel or code == resp_end_of_stream) continue;
+        var q = p;
+        q[0x0D] = @intCast(code);
+        try testing.expectError(E, checkOutbound(&q));
+    }
+    var z = p;
+    @memset(z[0x10..0x14], 0);
+    try testing.expectError(E, checkOutbound(&z));
+    var zi = p;
+    @memset(zi[0x08..0x0C], 0);
+    try testing.expectError(E, checkOutbound(&zi));
+    // As a sequenced packet (flags 0x03 with a TxSeq), longer or shorter than 0x800: refused.
+    var sq = p;
+    sq[0x0E] = 0x03;
+    sq[0x0F] = 1;
+    try testing.expectError(E, checkOutbound(&sq));
+    var long: [0x1000]u8 = [_]u8{0} ** 0x1000;
+    @memcpy(long[0..min_len], &p);
+    std.mem.writeInt(u32, long[0..4], 0x1000, .little);
+    try testing.expectError(E, checkOutbound(&long));
+    try testing.expectError(E, checkOutbound(p[0..0x7FF]));
 }
 
 test "clipboard 0x41 + 0x88: SendDpClipboard @0x17631 shapes; the allowlist takes exactly these" {
@@ -1014,7 +1073,7 @@ test "file job (SendfilesProcess @0x132d7): builders in the app's shapes; the al
     var drag = pf;
     drag[0x10] = 1; // drag-and-drop paste: not used
     try testing.expectError(E, checkOutbound(&drag));
-    // 0x85 cancel (code 2) for a target; never code 0, 1, 3.
+    // 0x85 cancel (code 2) for a target; never code 1 or 3 (code 0: see the receiver pacing test).
     const c = response(4, resp_cancel, 77);
     try testing.expectEqual(@as(u8, 2), c[0x0D]);
     try checkOutbound(&c);
