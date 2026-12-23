@@ -65,6 +65,7 @@ const usage =
     \\Wayland probe (no device I/O; see `debug dragprobe --help`):
     \\  dragprobe strip [--edge left|right|top|bottom] [--width N] [--seconds N]
     \\  dragprobe overlay --on-capture [--socket PATH] | --after-ms N
+    \\  dragprobe overlay --on-capture --hover-guard [--lock]   (KDE hover guard check)
     \\  dragprobe drop [--seconds N]
     \\                           file drag experiments with transparent layer-shell surfaces;
     \\                           logs pointer and drag-and-drop events (docs/file-drag.md 3.6)
@@ -243,7 +244,13 @@ fn runDaemon(comptime P: type, provider: *P, g: cli.Global, args: []const []cons
     var tok_buf: [std.fs.max_path_bytes]u8 = undefined;
     var pbk = portal.PortalBackend.init(std.heap.page_allocator, .{ .token_path = tokenPath(&tok_buf) });
     defer pbk.deinit();
-    opts.mouse_backend = pbk.backend();
+    // KDE hover guard (`HoverGuard=1`): between the capture and the portal, it maps a locked
+    // overlay while the cursor is on the other PC and drops it before every Release.
+    var hguard = ugreen.hoverguard.HoverGuard.init(std.heap.page_allocator, .{});
+    defer hguard.deinit();
+    var gbk = ugreen.hoverguard.GuardedBackend{ .inner = pbk.backend(), .guard = &hguard };
+    opts.mouse_backend = gbk.backend();
+    opts.hover_guard = &gbk;
     // Clipboard sharing through the Wayland compositor (ClipboardBackend auto / wayland).
     opts.clipboard_wayland = true;
     if (@hasField(P, "reattach")) provider.reattach = opts.reattach;

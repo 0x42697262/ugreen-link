@@ -19,6 +19,7 @@ const ipc = @import("ipc.zig");
 const bot = @import("bot.zig");
 const capture = @import("capture.zig");
 const capture_backend = @import("capture_backend.zig");
+const hoverguard = @import("hoverguard.zig");
 const clipboard = @import("clipboard.zig");
 const files = @import("files.zig");
 const image = @import("image.zig");
@@ -40,6 +41,8 @@ pub const Options = struct {
     quiet: bool = false,
     /// Input capture for mouse crossing (the portal backend); null = no crossing in this run.
     mouse_backend: ?capture_backend.CaptureBackend = null,
+    /// KDE hover guard between the capture and the portal backend (`HoverGuard=1`); null = none.
+    hover_guard: ?*hoverguard.GuardedBackend = null,
     /// Connect to the Wayland compositor for clipboard sharing (ClipboardBackend auto / wayland).
     clipboard_wayland: bool = false,
 };
@@ -329,6 +332,11 @@ pub fn Daemon(comptime Provider: type) type {
                 self.mouse.?.log_fn = sessLog;
                 applyMouseOut(&self.mouse.?, cfg);
             }
+            if (opts.hover_guard) |gb| {
+                gb.guard.log_ctx = self;
+                gb.guard.log_fn = sessLog;
+                self.applyHoverGuard();
+            }
             return self;
         }
 
@@ -476,6 +484,7 @@ pub fn Daemon(comptime Provider: type) type {
                 }
                 wake = @min(wake, m.tick(now));
             }
+            if (self.hoverGuardWork()) |w| wake = @min(wake, @max(w, now));
             if (!self.sess.hasDevice()) wake = @min(wake, @max(self.next_open, now));
             // Done once the session is: never with HID releases still queued, unless the device is
             // gone or the 5 s stop limit passed.
@@ -583,6 +592,28 @@ pub fn Daemon(comptime Provider: type) type {
         }
 
         /// Let the capture backend read what arrived, then feed its events to the state machine.
+        /// `HoverGuard`: on = connect the guard (once) and let the wrapper map it on activation.
+        fn applyHoverGuard(self: *Self) void {
+            const gb = self.opts.hover_guard orelse return;
+            gb.setEnabled(self.cfg.hover_guard);
+            if (!self.cfg.hover_guard) return;
+            if (gb.guard.state == .off) gb.guard.connect() catch |e| self.log("hover guard: cannot connect to the compositor ({s}); crossing works without it", .{@errorName(e)});
+        }
+
+        /// The guard's deferred Release, and its belt and braces: the overlay is never up unless
+        /// the capture is pending, crossing or forwarding.
+        fn hoverGuardWork(self: *Self) ?u64 {
+            const gb = self.opts.hover_guard orelse return null;
+            gb.clock_ctx = self.clock.ctx;
+            gb.clock_fn = self.clock.func;
+            if (gb.guard.engaged()) {
+                const active = if (self.mouse) |*m| (m.state == .pending or m.state == .crossing or m.state == .forwarding) else false;
+                if (!active) gb.guard.disengage();
+            }
+            gb.tick();
+            return gb.wakeAt();
+        }
+
         fn pumpMouse(self: *Self, readable: bool) void {
             const m = if (self.mouse) |*x| x else return;
             if (readable) m.backend.dispatch();
@@ -847,6 +878,7 @@ pub fn Daemon(comptime Provider: type) type {
             self.cfg = p.config;
             self.sess.applySettings(settingsFrom(p.config));
             self.applyMouseConfig(old);
+            self.applyHoverGuard();
             self.replyOk(cl, id, "{\"reloaded\":true}");
             self.broadcastConfig();
         }
@@ -1999,6 +2031,21 @@ pub fn Daemon(comptime Provider: type) type {
             try s.write(m.backend.name());
             try s.objectField("edge");
             try s.write(@tagName(m.cfg.edge));
+            if (self.opts.hover_guard) |gb| {
+                try s.objectField("hover_guard");
+                try s.beginObject();
+                try s.objectField("enabled");
+                try s.write(gb.enabled);
+                try s.objectField("state");
+                try s.write(@tagName(gb.guard.state));
+                try s.objectField("locked");
+                try s.write(gb.guard.locked());
+                inline for (@typeInfo(@TypeOf(gb.guard.counters)).@"struct".fields) |f| {
+                    try s.objectField(f.name);
+                    try s.write(@field(gb.guard.counters, f.name));
+                }
+                try s.endObject();
+            }
             try s.objectField("permission");
             try s.beginObject();
             try s.objectField("restored");
@@ -4085,4 +4132,87 @@ test "KeyRollover (6KRO): reaches the session gate and the report builder; a rel
     try testing.expectEqual(@as(u8, 6), m.out.rollover); // a key is held
     m.out.reset();
     try testing.expectEqual(@as(u8, 1), m.out.rollover);
+}
+
+test "mouse + HoverGuard=1: the overlay maps and locks on crossing; on return the lock goes, then the Release; never up while armed" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    var fb = capture.FakeBackend{};
+    const sp = try wayland_clip.FakeCompositor.socketPair();
+    var fake = hoverguard.TestCompositor.init(testing.allocator, sp[1]);
+    defer fake.deinit();
+    var guard = hoverguard.HoverGuard.init(testing.allocator, .{});
+    defer guard.deinit();
+    guard.connectFd(sp[0]);
+    var gb = hoverguard.GuardedBackend{ .inner = fb.backend(), .guard = &guard };
+    const d = r.d[0];
+    const D = Daemon(SimProvider);
+    d.mouse = capture.Capture.init(gb.backend(), .{ .ctx = d, .attach = D.mouseAttach, .detach = D.mouseDetach, .cross = D.mouseCross, .cancel_cross = D.mouseCancelCross }, .{ .cross_grace_ms = 0 });
+    d.cfg.mouse_crossing = true;
+    d.mouse_started = false;
+    d.opts.hover_guard = &gb;
+    d.cfg.hover_guard = true;
+    guard.log_ctx = d;
+    guard.log_fn = D.sessLog;
+    d.applyHoverGuard();
+    for (0..12) |_| {
+        try fake.serve();
+        guard.dispatch();
+    }
+    try testing.expectEqual(hoverguard.State.ready, guard.state);
+    const m = &d.mouse.?;
+    try armMouse(r, &fb, m);
+    try crossMouse(r, &fb, m, 1);
+    for (0..20) |_| {
+        try fake.serve();
+        r.runUntil(r.bridge.now + 1);
+    }
+    try testing.expectEqual(hoverguard.State.mapped, guard.state);
+    try testing.expect(guard.locked());
+    var buf: [8192]u8 = undefined;
+    const st = try r.request(0, "{\"id\":1,\"cmd\":\"mouse\"}", 100, &buf);
+    try testing.expect(has(st, "\"hover_guard\":{\"enabled\":true,\"state\":\"mapped\",\"locked\":true"));
+    // Return with the hotkey: the capture releases; the Release waits for the guard's sync.
+    fake.hold_sync = true;
+    const rel0 = fb.count(.release);
+    fb.push(.{ .key = .{ .code = 54, .pressed = true } });
+    fb.push(.{ .key = .{ .code = 100, .pressed = true } });
+    for (0..10) |_| {
+        try fake.serve();
+        r.runUntil(r.bridge.now + 1);
+    }
+    try testing.expectEqual(capture.State.armed, m.state);
+    try testing.expectEqual(rel0, fb.count(.release)); // still waiting for the sync
+    try testing.expect(gb.pendingRelease());
+    try testing.expect(fake.traceHas("locked_pointer.destroy\n"));
+    // The compositor never answers: after 150 ms the loop sends the Release anyway (the unit
+    // tests in hoverguard.zig cover the answered path).
+    r.runUntil(r.bridge.now + 200);
+    try testing.expectEqual(rel0 + 1, fb.count(.release));
+    try testing.expectEqual(@as(u32, 1), fb.last().release.id);
+    try testing.expectEqual(@as(u64, 1), guard.counters.released_late);
+    try fake.releaseSyncs();
+    for (0..10) |_| {
+        try fake.serve();
+        r.runUntil(r.bridge.now + 1);
+    }
+    try testing.expectEqual(hoverguard.State.ready, guard.state);
+    try testing.expectEqual(rel0 + 1, fb.count(.release)); // not twice
+    // Belt and braces: an overlay up while the capture is armed is taken down by the loop.
+    fake.hold_sync = false;
+    guard.engage();
+    for (0..10) |_| {
+        try fake.serve();
+        r.runUntil(r.bridge.now + 1);
+    }
+    try testing.expect(!guard.engaged());
+    // HoverGuard=0 on reload: off, nothing maps on the next crossing.
+    d.cfg.hover_guard = false;
+    d.applyHoverGuard();
+    fb.push(.{ .activated = .{ .activation_id = 2, .cursor = .{ .x = 1920, .y = 500 }, .barrier_id = 1 } });
+    for (0..10) |_| {
+        try fake.serve();
+        r.runUntil(r.bridge.now + 1);
+    }
+    try testing.expect(!guard.engaged());
 }

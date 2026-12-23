@@ -52,6 +52,10 @@ pub const Config = struct {
     /// Keys per keyboard report while crossed: 1 (the app's one slot) or 6 (the descriptor's six
     /// slots; not app-evidenced, docs/safety.md "6-key rollover").
     key_rollover: u8 = 1,
+    /// KDE: while the cursor is on the other PC, a transparent overlay with the pointer locked keeps
+    /// the hidden local pointer from hovering windows (docs/kwin-hover-re.md option d). Off until
+    /// checked on hardware.
+    hover_guard: bool = false,
     /// Unlinked edge return: the other PC's screen size (0 x 0 = off).
     peer_w: u32 = 0,
     peer_h: u32 = 0,
@@ -106,6 +110,7 @@ pub const Key = enum {
     IdleReleaseS,
     MouseReportMs,
     KeyRollover,
+    HoverGuard,
     PeerScreen,
     PeerPointerGain,
     LogLevel,
@@ -146,6 +151,7 @@ pub const Key = enum {
             .IdleReleaseS => "0",
             .MouseReportMs => "10",
             .KeyRollover => "1",
+            .HoverGuard => "0",
             .PeerScreen => "",
             .PeerPointerGain => "1.0",
             .LogLevel => "info",
@@ -219,7 +225,7 @@ pub fn normalize(key: Key, v: []const u8) ?Value {
             out.len = s.len;
             out.static_name = @tagName(k);
         },
-        .AllowExtendedKmKeys, .AllowSocketHid, .AllowPeerCtrlAltDel, .MouseCrossing, .MouseCrossingUnlinked, .AppReturnHotkey => {
+        .AllowExtendedKmKeys, .AllowSocketHid, .AllowPeerCtrlAltDel, .MouseCrossing, .MouseCrossingUnlinked, .AppReturnHotkey, .HoverGuard => {
             const b = parseBool(t) orelse return null;
             out.set(if (b) "1" else "0", if (b) "on" else "off");
         },
@@ -395,6 +401,7 @@ pub fn parse(text: []const u8) Parsed {
             .IdleReleaseS => out.config.idle_release_s = std.fmt.parseInt(u32, f, 10) catch 0,
             .MouseReportMs => out.config.mouse_report_ms = std.fmt.parseInt(u32, f, 10) catch 10,
             .KeyRollover => out.config.key_rollover = if (std.mem.eql(u8, f, "6")) 6 else 1,
+            .HoverGuard => out.config.hover_guard = f[0] == '1',
             .PointerScale => out.config.pointer_scale_pct = parseScalePct(f) orelse 100,
             .PeerPointerGain => out.config.peer_gain_pct = parseScalePct(f) orelse 100,
             .PeerScreen => {
@@ -729,6 +736,7 @@ test "Value: the display name survives the copy for every key (no slice into a d
         .{ .IdleReleaseS, "600", "600" },
         .{ .MouseReportMs, "5", "5" },
         .{ .KeyRollover, "6", "6" },
+        .{ .HoverGuard, "1", "on" },
         .{ .PeerScreen, "2560 x 1440", "2560x1440" },
         .{ .PeerScreen, "off", "off" },
         .{ .PeerPointerGain, "0.8", "0.80" },
@@ -811,4 +819,11 @@ test "KeyRollover: 1 or 6, default 1" {
     try testing.expectEqual(@as(u8, 1), parse("KeyRollover=6\n").config.key_rollover); // wrong section
     try testing.expect(normalize(.KeyRollover, "2") == null);
     try testing.expectEqualStrings("6", normalize(.KeyRollover, "6").?.file());
+}
+
+test "HoverGuard: off by default" {
+    try testing.expect(!parse("").config.hover_guard);
+    try testing.expect(parse("[ugreen-link]\nHoverGuard=1\n").config.hover_guard);
+    try testing.expect(!parse("HoverGuard=1\n").config.hover_guard); // wrong section
+    try testing.expectEqualStrings("0", Key.HoverGuard.default());
 }
