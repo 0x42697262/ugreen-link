@@ -50,7 +50,7 @@ pub const Config = struct {
     /// about 10 ms; 4..20 allowed). Lower = smoother remote cursor, more USB commands.
     mouse_report_ms: u32 = 10,
     /// Keys per keyboard report while crossed: 1 (the app's one slot) or 6 (the descriptor's six
-    /// slots; not app-evidenced, docs/safety.md "6-key rollover").
+    /// slots; not app-evidenced, OBSERVED working on the hardware; docs/safety.md "6-key rollover").
     key_rollover: u8 = 1,
     /// KDE: while the cursor is on the other PC, a transparent overlay with the pointer locked keeps
     /// the hidden local pointer from hovering windows (docs/kwin-hover-re.md option d). Off until

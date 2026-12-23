@@ -248,14 +248,16 @@ which sends its keyboard sequence when the 0x52 packet arrives. `debug hid` send
 link or cursor state: the shapes are the app's exactly, the timing is wider, which is acceptable
 for a command typed on purpose. Phase-3 mouse crossing must mirror the `MousePosition == 3` gate.
 
-### 6-key rollover: opt-in, NOT app-evidenced (descriptor only)
+### 6-key rollover: opt-in, NOT app-evidenced (descriptor + hardware)
 
 The app fills only the first key slot (`SendKeyboardCommand` @0x10b57), so by default the gate
 allows only that shape and the peer gets 1-key rollover: of two overlapping keys only the newer
 one is held. The bridge's HID descriptor (interface 1, boot keyboard, report ID 2; OBSERVED on the
 hardware) has **6 key slots** (6 x u8 usages, logical max 0x65). Reports with 2..6 keys use that
-descriptor shape, but no app code ever sends one, so whether the CM691 firmware forwards them
-unchanged is **unverified until the hardware probe** (reports/p3-6kro.md).
+descriptor shape, but no app code ever sends one. **OBSERVED on the hardware** (reports/p3-6kro.md):
+with `KeyRollover=6`, NixOS crossed into CachyOS, the CM691 forwarded multi-key reports
+unchanged; held diagonals (A+W, S+D) worked in a game on CachyOS. The default stays 1 (the app's
+shape) until the user decides; the gate keeps the opt-in.
 
 The wider shape is allowed only with an explicit opt-in (`protocol.Policy.key_rollover`):
 - `ugreen-link debug hid key <usage> <usage>.. --multi-key` (one press report with all keys held,

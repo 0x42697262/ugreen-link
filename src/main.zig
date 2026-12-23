@@ -57,7 +57,7 @@ const usage =
     \\                           the OTHER PC's bridge mouse. Moves over 127 are split.
     \\  hid key <usage> [--mod MASK]
     \\  hid key <usage> <usage>.. --multi-key   (2..6 keys held in one report: a hardware probe,
-    \\                                          not app-evidenced; docs/safety.md "6-key rollover")
+    \\                                          not app-evidenced, OBSERVED forwarded; docs/safety.md)
     \\                           keyboard press + release (HID usage from the app's KeyCodeTable,
     \\                           e.g. 0x04 = A; modifier bits 01 LCtrl 02 LShift 04 LAlt 08 LGUI ...)
     \\                           With a daemon running, `hid` goes through it instead of the device.

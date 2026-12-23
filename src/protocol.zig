@@ -75,7 +75,8 @@ pub fn isAllowedHidReport(r: []const u8) bool {
 }
 
 /// `isAllowedHidReport` with an opt-in policy: `key_rollover` > 1 also allows keyboard reports
-/// with 2..key_rollover keys held. Not app-evidenced; descriptor-evidenced only (docs/safety.md):
+/// with 2..key_rollover keys held. Not app-evidenced; descriptor shape, OBSERVED forwarded by the
+/// CM691 on the hardware (docs/safety.md "6-key rollover", reports/p3-6kro.md):
 /// the usages packed from slot 1, distinct, each in `key_usages` and at most 0x65, the rest zero.
 pub fn isAllowedHidReportWith(policy: Policy, r: []const u8) bool {
     if (r.len == hid_report_len and r[0] == hid_report_id_keyboard and r[3] != 0) {
@@ -508,7 +509,7 @@ pub const Policy = struct {
     /// Enabled by `[ugreen-link] AllowExtendedKmKeys=1` or `debug kmkey --extended`.
     extended_km_keys: bool = false,
     /// Keys per keyboard report: 1 (the app) or up to 6 (`[ugreen-link] KeyRollover=6`, or
-    /// `debug hid key --multi-key`). Descriptor-evidenced only (docs/safety.md).
+    /// `debug hid key --multi-key`). Not app-evidenced; OBSERVED on the hardware (docs/safety.md).
     key_rollover: u8 = 1,
 };
 

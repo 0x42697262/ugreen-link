@@ -467,7 +467,7 @@ from a single `debug hid` batch to the crossing stream.
 | `ScrollStep` | 15 | smooth-scroll units per wheel click |
 | `IdleReleaseS` | 0 | return after N s without input while forwarding (0 = off) |
 | `HoverGuard` | 0 | KDE: overlay + pointer lock while on the other PC, so the hidden pointer hovers nothing (section 15.2b; turn on after the hardware check) |
-| `KeyRollover` | 1 | keys held per report: 1 = the app (only the newest of overlapping keys is held on the peer), 6 = the bridge descriptor's six slots (opt-in, not app-evidenced; docs/safety.md "6-key rollover"; enable only after the p3-6kro probe passes) |
+| `KeyRollover` | 1 | keys held per report: 1 = the app (only the newest of overlapping keys is held on the peer), 6 = the bridge descriptor's six slots (opt-in, not app-evidenced; OBSERVED working on the hardware: the CM691 forwards multi-key reports, game diagonals A+W and S+D held; docs/safety.md "6-key rollover") |
 | `PeerScreen`, `PeerPointerGain` | empty, 1.0 | unlinked edge return (M5) |
 
 CLI (cli-spec 3.12, updated with the implementation):
