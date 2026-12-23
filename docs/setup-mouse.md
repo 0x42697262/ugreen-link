@@ -110,4 +110,7 @@ In this order:
 | `off (reason: capture_stuck)` | input kept arriving after a release | reopens by itself after 5 s; send the log |
 | `idle` | no device, or not linked and `MouseCrossingUnlinked=0` | check `ugreen-link status` |
 | `starting` for more than 30 s | the portal does not answer | `ugreen-link mouse disable`, send the log |
+
+The bridge missing on both PCs after a switch press (`device: 05e3:0627 not present`): press the
+switch button twice more, or replug the switch; see docs/known-issues.md.
 | last return `cross_failed` | the 0x50 could not be sent (link trouble) | check `ugreen-link status` |
