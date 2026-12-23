@@ -834,6 +834,10 @@ mid-forwarding).
     after each Release of ours (r2 X2-1).
   - Guard: more than 20 activations within a second close the session (`off (activation_loop)`),
     reopened after 5 s; three such loops within a minute leave crossing off until `mouse enable`.
+  - A stray key or button **press** releases at once (switch-twice-2: after a bridge re-enumeration
+    a hidden capture ate typing until the mouse moved; now one key is lost at most). Key-ups,
+    motion and scrolls keep the run rules above. Each stray release logs which input came without
+    an Activated.
   - Stray input in one millisecond counts as one run (gate P3 r3 G3-X1). Known limit: a key pressed
     every 1.5 s or more slowly into a frozen screen is never released by this rule; use the return
     chord (G3-X6).

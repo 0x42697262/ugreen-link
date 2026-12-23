@@ -646,7 +646,7 @@ pub const Capture = struct {
                 self.forwardMotion(dx, dy);
             },
             .crossing => {},
-            else => self.strayInput(now),
+            else => self.strayInput(now, "motion"),
         }
     }
 
@@ -691,7 +691,17 @@ pub const Capture = struct {
                 }
                 if (self.out.overflowed) self.returnHome(.overflow);
             },
-            else => self.strayInput(now),
+            else => {
+                // A key or button press while we do not capture: a hidden capture eats the user's
+                // typing; give it back at once (switch-twice-2: keyboard-only input resumes after
+                // one lost key, no mouse move needed). Releases and scrolls count as stray input.
+                const press = switch (in) {
+                    .key => |k| k.pressed,
+                    .button => |b| b.pressed,
+                    else => false,
+                };
+                self.strayInputWith(now, @tagName(in), press);
+            },
         }
     }
 
@@ -713,7 +723,12 @@ pub const Capture = struct {
 
     /// Input while we do not capture. A few events in flight right after a release, or just
     /// before an Activated signal, are normal; a continuous stream for `stuck_ms` is not.
-    fn strayInput(self: *Capture, now: u64) void {
+    fn strayInput(self: *Capture, now: u64, kind: []const u8) void {
+        self.strayInputWith(now, kind, false);
+    }
+
+    /// `urgent`: release at once (a key or button press), rate-limited like the rest.
+    fn strayInputWith(self: *Capture, now: u64, kind: []const u8, urgent: bool) void {
         if (self.state == .off or self.state == .starting) return;
         // A new run only after a gap: events in the same millisecond are one run (gate P3 r3 G3-X1).
         const new_run = self.stray_since == null or now -| self.last_stray > stray_gap_ms;
@@ -734,14 +749,17 @@ pub const Capture = struct {
         // The compositor captures although we think it does not (KDE: an Activated the portal
         // frontend dropped after our Disable, gate N1): give the cursor back, at most every 50 ms,
         // once the stray input lasts `stray_release_ms` (its Activated may just be on its way).
-        if ((now -| self.stray_since.? >= self.cfg.stray_release_ms or sparse_stuck) and
+        if ((now -| self.stray_since.? >= self.cfg.stray_release_ms or sparse_stuck or urgent) and
             (self.stray_release_at == null or now -| self.stray_release_at.? >= 50))
         {
+            // One line per run: which input came without an Activated (diagnosis, switch-twice-2).
+            if (self.stray_release_at == null or self.stray_release_at.? < self.stray_since.?)
+                self.log("{s} input arrives without an Activated from the portal ({s}); releasing", .{ kind, self.state.name() });
             self.stray_release_at = now;
             self.backend.release(self.activation_id, self.releasePoint(2));
         }
         if (now -| self.stray_since.? < self.cfg.stuck_ms) return;
-        self.log("input still arrives {d} ms after the capture was released: closing the session", .{now -| self.stray_since.?});
+        self.log("input still arrives {d} ms after the capture was released (last: {s}): closing the session", .{ now -| self.stray_since.?, kind });
         self.stray_since = null;
         self.backend.stop();
         self.goOff(.capture_stuck);
@@ -2506,17 +2524,18 @@ test "capture (gate P3 X-1, r2 X2-1, X2-2): sparse stray input is released after
     var r = Rig{};
     try r.arm(.{});
     const before = r.fb.count(.release);
-    // Slow typing (a key every 1.1 s, each its own run): the third run releases.
-    r.cap.onEvent(1000, .{ .key = .{ .code = 30, .pressed = true } });
-    r.cap.onEvent(2100, .{ .key = .{ .code = 30, .pressed = true } });
+    // Sparse input (a nudge every 1.1 s, each its own run; key presses release at once, below):
+    // the third run releases.
+    r.cap.onEvent(1000, .{ .motion = .{ .dx = 1, .dy = 0 } });
+    r.cap.onEvent(2100, .{ .motion = .{ .dx = 1, .dy = 0 } });
     try testing.expectEqual(before, r.fb.count(.release));
-    r.cap.onEvent(3200, .{ .key = .{ .code = 30, .pressed = true } });
+    r.cap.onEvent(3200, .{ .motion = .{ .dx = 1, .dy = 0 } });
     try testing.expectEqual(before + 1, r.fb.count(.release));
     // Runs further apart than 3 s for three: none.
     var q = Rig{};
     try q.arm(.{});
     const b2 = q.fb.count(.release);
-    for (0..6) |i| q.cap.onEvent(1000 + i * 1600, .{ .key = .{ .code = 30, .pressed = true } });
+    for (0..6) |i| q.cap.onEvent(1000 + i * 1600, .{ .motion = .{ .dx = 1, .dy = 0 } });
     try testing.expectEqual(b2, q.fb.count(.release));
     // A quick burst is one run.
     var b = Rig{};
@@ -2585,4 +2604,28 @@ test "capture (gate P3 r3 G3-X1, G3-X2): stray events in one millisecond are one
     p.cap.onEvent(2001, .{ .motion = .{ .dx = 50, .dy = 0 } });
     try testing.expect(p.cap.state != .forwarding);
     try testing.expectEqual(@as(usize, 0), p.fs.attaches);
+}
+
+test "capture (switch-twice-2): a key or button press under a hidden capture releases at once; key-ups and scrolls do not" {
+    var r = Rig{};
+    try r.arm(.{});
+    const before = r.fb.count(.release);
+    // One key-up, one scroll (single runs, far apart): nothing.
+    r.cap.onEvent(1000, .{ .key = .{ .code = 30, .pressed = false } });
+    r.cap.onEvent(5000, .{ .scroll_discrete = .{ .dx = 0, .dy = 120 } });
+    try testing.expectEqual(before, r.fb.count(.release));
+    // The first stray key press (its own first run): released at once.
+    var k = Rig{};
+    try k.arm(.{});
+    const k0 = k.fb.count(.release);
+    k.cap.onEvent(1000, .{ .key = .{ .code = 30, .pressed = true } });
+    try testing.expectEqual(k0 + 1, k.fb.count(.release));
+    // Rate-limited: a second press within 50 ms does not release again.
+    k.cap.onEvent(1020, .{ .key = .{ .code = 31, .pressed = true } });
+    try testing.expectEqual(k0 + 1, k.fb.count(.release));
+    var b = Rig{};
+    try b.arm(.{});
+    const b0 = b.fb.count(.release);
+    b.cap.onEvent(1000, .{ .button = .{ .code = 0x110, .pressed = true } });
+    try testing.expectEqual(b0 + 1, b.fb.count(.release));
 }

@@ -52,3 +52,37 @@ demand):**
 recovery` lines just before `device gone`) and `journalctl -k` from both PCs, then press the button
 twice. Pressing the button while the cursor is on this PC (not forwarding) is the conservative
 habit until we know more.
+
+## Typing freezes for a moment after a switch press while crossed (KDE)
+
+**Symptom:** crossed from NixOS into CachyOS, then the switch button pressed (twice): afterwards
+typing on NixOS did nothing for a moment; moving the mouse made everything work again.
+
+**Cause (same family as gate X-1):** around the bridge re-enumeration KWin can keep (or start) an
+input capture our daemon does not know about (a hidden capture: the Activated never reaches us, or
+our Release crossed it). Its input arrives as "stray" input. Continuous motion released it after
+100 ms; sparse key presses needed three runs within 3 s, so a few keys were lost.
+
+**Fixed (this round):** a stray key or button press now releases at once; at most the first key
+is lost. The daemon logs `key input arrives without an Activated from the portal (armed);
+releasing`, which tells this case apart in future logs.
+
+## The receiving PC closes its capture session (`capture_stuck`) while the other PC forwards
+
+**Seen once** (CachyOS, 2026-12-23 19:47:43Z, `captures/switch-twice-2/`): NixOS forwarded into
+CachyOS; CachyOS (not capturing) logged `input still arrives 305 ms after the capture was released:
+closing the session (capture_stuck)`, then reopened its session 5 s later. No Activated was logged.
+
+**Analysis:** Hyprland sends EIS input only while one of its capture sessions is active, and it
+activates only when the pointer crosses a barrier (`CInputCaptureProtocol::motion`,
+`InputCapture.cpp:376-392`): the bridge-driven CachyOS pointer most likely pushed into CachyOS's
+own exit edge. xdph always emits the Activated signal (`InputCapture.cpp:546`), but the portal
+frontend passes it only in its ENABLED state (`input-capture.c:1516-1543`), so the daemon saw input
+without an activation, released (Hyprland ends the capture on any id, `InputCapture.cpp:196-206`),
+and Hyprland activated again at the next push into the edge; after 300 ms of that the safety net
+closed the session. Why the frontend was not ENABLED could not be determined from the daemon logs.
+
+**Impact:** CachyOS's crossing is off for 5 s; the NixOS → CachyOS input is not affected.
+**If it happens again:** keep the daemon log (it now says which input arrived) and Hyprland's
+`[input-capture]` lines (`hyprctl rollinglog`, or the hyprland.log of the session) and the
+`xdg-desktop-portal-hyprland` journal from the same minute.
