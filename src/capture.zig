@@ -715,12 +715,14 @@ pub const Capture = struct {
     /// before an Activated signal, are normal; a continuous stream for `stuck_ms` is not.
     fn strayInput(self: *Capture, now: u64) void {
         if (self.state == .off or self.state == .starting) return;
-        if (self.stray_since == null or now -| self.last_stray > stray_gap_ms) self.stray_since = now;
+        // A new run only after a gap: events in the same millisecond are one run (gate P3 r3 G3-X1).
+        const new_run = self.stray_since == null or now -| self.last_stray > stray_gap_ms;
+        if (new_run) self.stray_since = now;
         self.last_stray = now;
         // Sparse input (slow typing) never makes a continuous run: count runs, the last
         // `stray_sparse_runs` within `stray_sparse_ms` (a sliding window; gate P3 X-1, r2 X2-2).
         // Our own releases start the count afresh (their in-flight events are one run; r2 X2-1).
-        if (self.stray_since.? == now) {
+        if (new_run) {
             if (self.n_runs == self.stray_runs.len) {
                 std.mem.copyForwards(u64, self.stray_runs[0 .. self.stray_runs.len - 1], self.stray_runs[1..]);
                 self.n_runs -= 1;
@@ -778,6 +780,8 @@ pub const Capture = struct {
     /// the app forwards only after `SendDpMouseCross` succeeded). Unlinked (opt-in): forward at
     /// once, the ForceConnected way (`GlCursorJumpToOtherPC` @0x16d47).
     fn beginCross(self: *Capture, now: u64) void {
+        // Never cross when policy forbids it (gate P3 r3 G3-X2: applyPolicy alone guarded this).
+        if (!self.allowed()) return self.releaseTo(.link_lost, 1);
         if (!self.linked) return self.cross(now);
         const e = self.entryPoint();
         // State first: a sink may answer at once (crossResult).
@@ -2563,4 +2567,22 @@ test "capture (gate P3 r2 X2-3): the loop guard trips on the 21st activation wit
     }
     q.cap.onEvent(1111, .{ .activated = .{ .activation_id = id + 5, .cursor = null, .barrier_id = 1 } });
     try testing.expectEqual(State.forwarding, q.cap.state);
+}
+
+test "capture (gate P3 r3 G3-X1, G3-X2): stray events in one millisecond are one run; a pending crossing is not made when policy forbids it" {
+    var r = Rig{};
+    try r.arm(.{});
+    const before = r.fb.count(.release);
+    for (0..5) |_| r.cap.onEvent(1000, .{ .motion = .{ .dx = 1, .dy = 0 } });
+    try testing.expectEqual(before, r.fb.count(.release));
+    try testing.expectEqual(@as(usize, 1), r.cap.n_runs);
+    // G3-X2: pending, the link drops before the push completes (applyPolicy not run yet).
+    var p = Rig{};
+    try p.arm(.{});
+    p.cap.onEvent(2000, .{ .activated = .{ .activation_id = 5, .cursor = null, .barrier_id = 1 } });
+    p.cap.linked = false;
+    p.cap.has_device = false;
+    p.cap.onEvent(2001, .{ .motion = .{ .dx = 50, .dy = 0 } });
+    try testing.expect(p.cap.state != .forwarding);
+    try testing.expectEqual(@as(usize, 0), p.fs.attaches);
 }

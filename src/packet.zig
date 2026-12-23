@@ -362,6 +362,9 @@ fn checkClipboardOutbound(data: []const u8, h: Header) OutboundError!void {
                 else => return error.PacketNotAllowed,
             };
             if (total == 0 or total > cap) return error.PacketNotAllowed;
+            // A DIB is at least a 40-byte header and a pixel (gate P3 r3 G3-W3; the Mac receiver reads
+            // biSize unchecked, @0x7250).
+            if (data[0x18] == clip_format_dib and total < 44) return error.PacketNotAllowed;
             // [0x04] is the first data packet: never longer than the data needs (@0x176df..0x17708,
             // gate P3 W-4).
             if (h.next_size > roundUp(@intCast(@min(total, max_len - data_offset) + data_offset))) return error.PacketNotAllowed;
@@ -1309,4 +1312,17 @@ test "gate P3 r2: filetime saturates; bidi names refused; the test gaps M19, E07
         std.mem.writeInt(u32, h[4..8], nx, .little);
         try testing.expectError(E, checkOutbound(&h));
     }
+}
+
+test "gate P3 r3 G3-W3, G3-W4, X09: DIB at least 44 bytes; folder names of 1 or 2 units; format 1 with flags 0x03" {
+    const E = error.PacketNotAllowed;
+    try testing.expectError(E, checkOutbound(&clipHeaderFormat(5, 43, 43, clip_format_dib)));
+    try checkOutbound(&clipHeaderFormat(5, 44, 44, clip_format_dib));
+    const one = [_]u16{'\\'};
+    try testing.expectError(E, checkOutbound(&folderInfo(5, 2, &one, false)));
+    const two = [_]u16{ '\\', '\\' };
+    try testing.expectError(E, checkOutbound(&folderInfo(5, 2, &two, false)));
+    var f1 = clipFiles(5);
+    f1[0x0E] = 0x03;
+    try testing.expectError(E, checkOutbound(&f1));
 }

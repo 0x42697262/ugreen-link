@@ -499,6 +499,15 @@ pub fn Session(comptime Bus: type) type {
             if (!self.rejected) self.inquiry_len = 0;
             self.reinit_switch_at = null;
             self.resetLink();
+            // A job does not outlive its device (gate P3 r3 G3-F1): end it now, nothing of it goes out
+            // on the next link.
+            self.cancel_in = null;
+            self.job_refused = null;
+            if (self.job_in != null) {
+                self.job_in = null;
+                self.push(.{ .job_end = .{ .incoming = true, .err = error.DeviceLost } });
+            }
+            if (self.job_out != null) self.finishJob(error.DeviceLost);
             if (self.switch_req == .pending) self.finishSwitch(error.DeviceLost);
             if (self.km_req == .pending) self.finishKm(error.DeviceLost);
             if (self.cross_req == .pending) self.finishCross(error.DeviceLost);
@@ -777,6 +786,8 @@ pub fn Session(comptime Bus: type) type {
         /// `packet.max_clip_image`. Not to a peer whose ConnectType is 4 (`GetClipboardData`
         /// @0x701a: no image sends).
         pub fn requestClipboardFormat(self: *Self, data: []const u8, format: u8) error{ NotLinked, Busy, NoBuffer, TooLarge }!void {
+            // Only the formats we send (gate P3 r3 G3-W6).
+            if (format != packet.clip_format_text and format != packet.clip_format_dib) return error.TooLarge;
             if (self.t == null or !self.connected) return error.NotLinked;
             if (self.clip_req == .pending) return error.Busy;
             if (self.clip_buf == null) return error.NoBuffer;
@@ -828,6 +839,9 @@ pub fn Session(comptime Bus: type) type {
                 return;
             };
             self.counters.packets_out += 1;
+            // Traffic: the link stays up during a long stream (as `GlTransmitPacket` refreshes
+            // AliveTime, @0x18b14..0x18b21; gate P3 r3 G3-W1).
+            self.alive_time = now;
             s.pos += n;
             self.clip_next_at = now + self.timing.job_gap;
             s.seq +%= 1;

@@ -587,6 +587,9 @@ pub const PortalBackend = struct {
             .connect_eis => {
                 if (m.n_fds == 0) return error.NoFd;
                 const fd = m.takeFd(0) orelse return error.NoFd;
+                // A second answer replaces the first receiver (gate P3 r3 G3-X4: no fd leak).
+                if (self.receiver) |*old| old.deinit();
+                self.receiver = null;
                 setNonBlock(fd) catch {
                     posix.close(fd);
                     return error.BadFd;

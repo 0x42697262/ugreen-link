@@ -263,7 +263,13 @@ fn createStatfs(fd: fd_t, out: *Statfs) linux.E {
 /// A filesystem that reports no inode count (f_files 0: btrfs, vfat, many FUSE filesystems)
 /// allocates inodes as it goes and passes; its free space is checked instead.
 fn enoughInodes(st: *const Statfs) bool {
-    return st.f_files == 0 or st.f_ffree > inode_margin;
+    return enoughInodesPct(st, 0);
+}
+
+/// The same with a reserve of `pct` percent of all inodes (automatic pastes, gate P3 r3 G3-F3).
+fn enoughInodesPct(st: *const Statfs, pct: u8) bool {
+    if (st.f_files == 0) return true;
+    return st.f_ffree > @max(inode_margin, st.f_files / 100 * pct);
 }
 
 /// Free bytes for an unprivileged writer: f_bavail * f_frsize (`getFileSysInfo` @0x13741 uses
@@ -907,6 +913,8 @@ pub const Receiver = struct {
     /// gate P3 F2-3): the job needs free > total + min_free, each file free > size + 1 MiB +
     /// min_free.
     min_free: u64 = 0,
+    /// Keep this percentage of the filesystem's inodes free (automatic pastes: 5).
+    inode_reserve_pct: u8 = 0,
     /// `sync_file_range` calls issued (one per `range_sync_step` of a file), and whether the
     /// kernel or filesystem refused it (ENOSYS / EINVAL / ESPIPE: not tried again in this job).
     range_syncs: u32 = 0,
@@ -1263,9 +1271,9 @@ pub const Receiver = struct {
     }
 
     /// The free space and inodes of `dir`, where one file or folder is about to be created.
-    fn creatable(dir: fd_t, out: *Statfs) Fail!void {
+    fn creatable(dir: fd_t, out: *Statfs, pct: u8) Fail!void {
         if (createStatfs(dir, out) != .SUCCESS) return error.open_error;
-        if (!enoughInodes(out)) return error.no_space;
+        if (!enoughInodesPct(out, pct)) return error.no_space;
     }
 
     /// The existing directory `parent` (components joined by `/`) below the root, as an owned fd
@@ -1295,7 +1303,7 @@ pub const Receiver = struct {
         const dir = try self.walk(s.parent);
         defer closeFd(dir);
         var sf: Statfs = undefined;
-        try creatable(dir, &sf);
+        try creatable(dir, &sf, self.inode_reserve_pct);
         var zb: [name_max + 1]u8 = undefined;
         const z = zName(&zb, s.last);
         switch (errno(linux.mkdirat(dir, z, 0o755))) {
@@ -1376,7 +1384,7 @@ pub const Receiver = struct {
         }
         // The filesystem of this folder (a mount below the target may differ).
         var sf: Statfs = undefined;
-        try creatable(dir, &sf);
+        try creatable(dir, &sf, self.inode_reserve_pct);
         if (sf.f_type == msdos_magic and e.size >= fat_limit) return error.too_large;
         if (!fileFits(freeBytes(&sf), e.size, self.min_free)) return error.no_space;
         var f: OpenFile = .{
@@ -3283,4 +3291,16 @@ test "openBeneath: the O_NOFOLLOW walk is used when openat2 fails with ENOSYS, E
     test_openat2_errno = .NOSYS;
     try testing.expectEqual(linux.E.SUCCESS, openBeneath(root, "moved/f", .{}, &fd));
     closeFd(fd);
+}
+
+test "inode reserve (gate P3 r3 G3-F3): a percentage of all inodes stays free when asked" {
+    var st = std.mem.zeroes(Statfs);
+    st.f_files = 1_000_000;
+    st.f_ffree = 40_000;
+    try testing.expect(enoughInodesPct(&st, 0));
+    try testing.expect(!enoughInodesPct(&st, 5)); // 50 000 must stay free
+    st.f_ffree = 50_001;
+    try testing.expect(enoughInodesPct(&st, 5));
+    st.f_files = 0; // no inode count: passes
+    try testing.expect(enoughInodesPct(&st, 5));
 }

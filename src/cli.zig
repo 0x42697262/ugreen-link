@@ -592,8 +592,8 @@ fn printFilesStatus(body: std.json.Value, out: *std.Io.Writer) !void {
     if (msg.len > 0 and !std.mem.eql(u8, msg, "-")) try out.print("{s}\n", .{msg});
 }
 
-/// Largest text `clipboard send` puts on the command socket (lines are at most 16 KiB; JSON
-/// escaping can nearly double a text).
+/// Largest text `clipboard send` puts on the command socket, measured as JSON (`ipc.jsonStringLen`;
+/// lines are at most 16 KiB).
 pub const max_socket_text: usize = ipc.max_text_json;
 
 /// `clipboard [status] | share on|off | send --text TEXT | send --stdin | recv` (cli-spec 3.9).
@@ -637,6 +637,11 @@ fn cmdClipboard(alloc: std.mem.Allocator, g: Global, args: []const []const u8, o
             fr.interface.appendRemaining(alloc, &stdin_buf, .limited(ipc.max_text_json + 1)) catch {};
             break :blk stdin_buf.items;
         } else "";
+        // Text only (gate P3 r3 G3-C2: std.json writes other bytes as a number array).
+        if (!std.unicode.utf8ValidateSlice(text)) {
+            try err.writeAll("clipboard send: the text is not valid UTF-8\n");
+            return Exit.usage;
+        }
         // Counted as JSON: control bytes take 6 (gate P3 r2 C2-2).
         if (ipc.jsonStringLen(text) > ipc.max_text_json) {
             try err.print("clipboard send: at most {d} KiB (as JSON) through the command; copy larger texts on the desktop\n", .{ipc.max_text_json / 1024});
@@ -1066,6 +1071,8 @@ test "clipboard command: share writes ClipboardMode offline; usage errors; no da
     // Counted as JSON (gate P3 r2 C2-2): 3 KiB of control bytes is 18 KiB escaped.
     const ctl = [_]u8{0x01} ** (3 * 1024);
     try testing.expectEqual(Exit.usage, try run(testing.allocator, g, "clipboard", &.{ "send", "--text", &ctl }, &o, &e));
+    const bad = [_]u8{ 0xff, 0xfe, 'a' };
+    try testing.expectEqual(Exit.usage, try run(testing.allocator, g, "clipboard", &.{ "send", "--text", &bad }, &o, &e));
     const ok = [_]u8{'a'} ** (7 * 1024);
     try testing.expectEqual(Exit.no_daemon, try run(testing.allocator, g, "clipboard", &.{ "send", "--text", &ok }, &o, &e));
 }

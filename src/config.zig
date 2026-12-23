@@ -772,6 +772,7 @@ test "MouseReportMs: 4..20, default 10" {
 }
 
 test "AllowPeerCtrlAltDel: off by default" {
+    try testing.expect(!parse("[ugreen-link]\nAllowPeerCtrlAltDel=0\n").config.allow_peer_cad);
     try testing.expectEqualStrings("0", Key.AllowPeerCtrlAltDel.default());
     try testing.expect(!parse("").config.allow_peer_cad);
     try testing.expect(parse("[ugreen-link]\nAllowPeerCtrlAltDel=1\n").config.allow_peer_cad);
