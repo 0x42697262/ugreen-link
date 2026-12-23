@@ -15,7 +15,8 @@ ugreen-link files send ~/Pictures/trip ~/notes.txt    # offer them (0x41 format 
 On the other PC:
 
 ```sh
-ugreen-link files paste ~/Downloads                   # 0x42: "send me your files"; shows progress
+ugreen-link files paste                              # into a new folder under PasteDir (printed)
+ugreen-link files paste ~/in --policy rename          # 0x42: "send me your files" into ~/in; shows progress
 ugreen-link files paste . --policy rename --no-wait   # rename copies; do not wait
 ugreen-link files status                              # what is offered, the running job, its progress
 ugreen-link files cancel                              # stop the running job (either side)
@@ -141,8 +142,14 @@ ugreen-link files policy rename                       # = config set FileMode (i
 - Automatic pastes: at most 50 per armed link and 20 GiB in all (a paste's declared size counts at
   its start), 100 000 entries each, 1 GiB and 5 % of the inodes kept free. AutoPasteDir must be
   private (only you can write to it).
-- `files paste` without DIR pastes into the current folder with the configured policy (default
-  overwrite): the peer chooses the names, so never run it in `$HOME`; pass a fresh DIR.
+- `files paste` without DIR (user decision G3-F4) pastes into a **new private folder per paste**:
+  `<PasteDir>/<YYYYmmdd-HHMMSS>/` (0700, created exclusively; a second one in the same second gets
+  `-2`), with the rename policy forced and the 1 GiB / 5 % inode reserve. The folder is printed.
+  `PasteDir` defaults to `$XDG_DOWNLOAD_DIR/ugreen-link` (xdg-user-dirs; fallback
+  `~/Downloads/ugreen-link`, created 0700). A PasteDir under /tmp, /run or /dev/shm (also through
+  a symlink) is refused unless `AllowVolatilePasteDir=1`: those are RAM and lost at reboot. With an
+  explicit DIR nothing changes: that folder, the configured policy (the peer chooses the names, so
+  don't pass `$HOME`).
 - Temporary files are 0644 while they arrive.
 - If the bridge is unplugged or re-enumerates during a transfer, the job ends at once on both sides;
   nothing of it goes out on the next link.

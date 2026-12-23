@@ -113,7 +113,8 @@ consequences:
 Only after a real drop (dnd_drop_performed) whose destination can't be resolved (a move across
 filesystems, a target that copies). A cancelled drag (Esc, a drop on nothing, a refusing target)
 asks for nothing (gate P3 r3 E-2). Then ask for the files (0x42 drag=1) and save them into a new
-0700 folder `~/Downloads/<UTC time>` under the automatic-paste caps and reserve (50 pastes, 20 GiB,
+0700 folder `<PasteDir>/<YYYYmmdd-HHMMSS>/` (the same base as `files paste` without DIR: default
+`$XDG_DOWNLOAD_DIR/ugreen-link`, user decision G3-F4) under the automatic-paste caps and reserve (50 pastes, 20 GiB,
 100 000 entries, 1 GiB and 5 % of the inodes free). This is the same safe path as AutoPasteDir: a
 new folder, never an overwrite. Then show a desktop notification ("12 files from the other PC: Open folder").
 

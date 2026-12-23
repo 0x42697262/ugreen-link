@@ -319,7 +319,9 @@ Packets 0x42 PasteFiles, 0x43 AbortFiles, 0x44 SendFiles (protocol.md).
 
 - `send` offers the paths to the peer and streams them when the peer pastes (or immediately, if the
   peer daemon runs `files paste` with auto-accept; see `[ugreen-link] AutoPasteDir`).
-- `paste` asks the peer to send its currently copied files into DIR (default: current directory).
+- `paste` asks the peer to send its currently copied files into DIR. Without DIR: a new private
+  folder per paste, `<PasteDir>/<YYYYmmdd-HHMMSS>/` (0700, rename forced, 1 GiB reserve; printed;
+  PasteDir default `$XDG_DOWNLOAD_DIR/ugreen-link`, fallback `~/Downloads/ugreen-link`).
 - `cancel` = the **Cancel** button of the "Copy Files" window (`cancel:` → `SetPasteCancelStatus`),
   sends AbortFiles.
 - `--policy` overrides `FileMode` for this transfer only.
@@ -427,6 +429,11 @@ AllowSocketHid=0
 ClipboardBackend=auto
 # directory for incoming files when the peer pushes without an explicit paste
 AutoPasteDir=
+# base folder for `files paste` without DIR and the drag-and-drop fallback (absolute; empty =
+# $XDG_DOWNLOAD_DIR/ugreen-link, fallback ~/Downloads/ugreen-link)
+PasteDir=
+# 0 | 1: allow a PasteDir under /tmp, /run or /dev/shm (RAM: lost at reboot)
+AllowVolatilePasteDir=0
 # 0 | 1: mouse crossing (phase 3b, docs/mouse-crossing.md); `ugreen-link mouse enable` sets it
 MouseCrossing=0
 # 0 | 1: also cross into a peer that does not run ugreen-link (ForceConnected)
