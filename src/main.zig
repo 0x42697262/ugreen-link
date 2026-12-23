@@ -56,6 +56,8 @@ const usage =
     \\                           mouse report(s) through IssueHidCmd (type 2): they appear on
     \\                           the OTHER PC's bridge mouse. Moves over 127 are split.
     \\  hid key <usage> [--mod MASK]
+    \\  hid key <usage> <usage>.. --multi-key   (2..6 keys held in one report: a hardware probe,
+    \\                                          not app-evidenced; docs/safety.md "6-key rollover")
     \\                           keyboard press + release (HID usage from the app's KeyCodeTable,
     \\                           e.g. 0x04 = A; modifier bits 01 LCtrl 02 LShift 04 LAlt 08 LGUI ...)
     \\                           With a daemon running, `hid` goes through it instead of the device.
@@ -406,14 +408,16 @@ fn parseInt(comptime T: type, s: []const u8) ?T {
     return std.fmt.parseInt(T, s, 0) catch null;
 }
 
-/// `debug hid mouse <dx> <dy> [--buttons N] [--wheel N]` / `debug hid key <usage> [--mod MASK]`.
+/// `debug hid mouse <dx> <dy> [--buttons N] [--wheel N]` / `debug hid key <usage> [--mod MASK]` /
+/// `debug hid key <usage> <usage>.. --multi-key` (up to 6, held together in one report).
 fn parseHid(args: []const []const u8, err: *std.Io.Writer) error{ WriteFailed, Usage }!protocol.HidRequest {
-    const bad = "usage: ugreen-link debug hid mouse <dx> <dy> [--buttons 0|1|2|4] [--wheel N] | hid key <usage> [--mod MASK]\n";
+    const bad = "usage: ugreen-link debug hid mouse <dx> <dy> [--buttons 0|1|2|4] [--wheel N] | hid key <usage> [--mod MASK] | hid key <usage> <usage>.. --multi-key (up to 6)\n";
     if (args.len == 0) {
         try err.writeAll(bad);
         return error.Usage;
     }
-    var pos: [2][]const u8 = undefined;
+    var pos: [protocol.key_slots][]const u8 = undefined;
+    var multi = false;
     var npos: usize = 0;
     var buttons: u8 = 0;
     var wheel: i8 = 0;
@@ -421,6 +425,10 @@ fn parseHid(args: []const []const u8, err: *std.Io.Writer) error{ WriteFailed, U
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const a = args[i];
+        if (std.mem.eql(u8, a, "--multi-key")) {
+            multi = true;
+            continue;
+        }
         const flag = std.mem.eql(u8, a, "--buttons") or std.mem.eql(u8, a, "--wheel") or std.mem.eql(u8, a, "--mod");
         if (flag) {
             if (i + 1 >= args.len) break;
@@ -430,19 +438,26 @@ fn parseHid(args: []const []const u8, err: *std.Io.Writer) error{ WriteFailed, U
             if (a[2] == 'w') wheel = parseInt(i8, v) orelse break;
             if (a[2] == 'm') mods = parseInt(u8, v) orelse break;
             if (a[2] == 'w' and wheel == -128) break;
-        } else if (npos < 2 and (a.len == 0 or a[0] != '-' or (a.len > 1 and std.ascii.isDigit(a[1])))) {
+        } else if (npos < pos.len and (a.len == 0 or a[0] != '-' or (a.len > 1 and std.ascii.isDigit(a[1])))) {
             pos[npos] = a;
             npos += 1;
         } else break;
     } else {
-        if (std.mem.eql(u8, args[0], "mouse") and npos == 2 and mods == 0) {
+        if (std.mem.eql(u8, args[0], "mouse") and npos == 2 and mods == 0 and !multi) {
             const dx = parseInt(i32, pos[0]);
             const dy = parseInt(i32, pos[1]);
             if (dx != null and dy != null and @abs(dx.?) <= 32767 and @abs(dy.?) <= 32767)
                 return .{ .mouse = .{ .dx = dx.?, .dy = dy.?, .buttons = buttons, .wheel = wheel } };
         }
-        if (std.mem.eql(u8, args[0], "key") and npos == 1 and buttons == 0 and wheel == 0) {
+        if (std.mem.eql(u8, args[0], "key") and npos == 1 and buttons == 0 and wheel == 0 and !multi) {
             if (parseInt(u8, pos[0])) |u| return .{ .key = .{ .usage = u, .modifiers = mods } };
+        }
+        // Several keys only with the explicit flag (a hardware probe; the gate needs it too).
+        if (std.mem.eql(u8, args[0], "key") and npos >= 2 and multi and buttons == 0 and wheel == 0) multi: {
+            var r: protocol.HidRequest = .{ .key = .{ .usage = parseInt(u8, pos[0]) orelse break :multi, .modifiers = mods } };
+            for (pos[1..npos], 0..) |p, j| r.key.more[j] = parseInt(u8, p) orelse break :multi;
+            r.key.n_more = @intCast(npos - 1);
+            return r;
         }
     }
     try err.writeAll(bad);
@@ -451,6 +466,14 @@ fn parseHid(args: []const []const u8, err: *std.Io.Writer) error{ WriteFailed, U
 
 /// With a daemon running, send the request over its socket (it owns the device). Returns null
 /// when no daemon answers (the caller opens the device itself).
+/// `1,2,3` for the JSON array of extra usages.
+const Usages = struct {
+    u: []const u8,
+    pub fn format(self: Usages, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        for (self.u, 0..) |x, i| try w.print("{s}{d}", .{ if (i == 0) "" else ",", x });
+    }
+};
+
 fn hidViaDaemon(req: protocol.HidRequest, out: *std.Io.Writer, err: *std.Io.Writer, env: Env) error{WriteFailed}!?ExitCode {
     var pb: [std.fs.max_path_bytes]u8 = undefined;
     const path = ipc.socketPath(&pb, env.socket) catch return null;
@@ -466,7 +489,10 @@ fn hidViaDaemon(req: protocol.HidRequest, out: *std.Io.Writer, err: *std.Io.Writ
     var rb: [256]u8 = undefined;
     const line = switch (req) {
         .mouse => |m| std.fmt.bufPrint(&rb, "{{\"id\":1,\"cmd\":\"hid\",\"args\":{{\"kind\":\"mouse\",\"dx\":{d},\"dy\":{d},\"buttons\":{d},\"wheel\":{d}}}}}\n", .{ m.dx, m.dy, m.buttons, m.wheel }),
-        .key => |k| std.fmt.bufPrint(&rb, "{{\"id\":1,\"cmd\":\"hid\",\"args\":{{\"kind\":\"key\",\"usage\":{d},\"mod\":{d}}}}}\n", .{ k.usage, k.modifiers }),
+        .key => |k| if (k.n_more == 0)
+            std.fmt.bufPrint(&rb, "{{\"id\":1,\"cmd\":\"hid\",\"args\":{{\"kind\":\"key\",\"usage\":{d},\"mod\":{d}}}}}\n", .{ k.usage, k.modifiers })
+        else
+            std.fmt.bufPrint(&rb, "{{\"id\":1,\"cmd\":\"hid\",\"args\":{{\"kind\":\"key\",\"usage\":{d},\"mod\":{d},\"more\":[{f}]}}}}\n", .{ k.usage, k.modifiers, Usages{ .u = k.more[0..k.n_more] } }),
     } catch unreachable;
     ipc.writeAll(fd, line) catch {
         try err.writeAll("error: cannot talk to the daemon\n");
@@ -862,6 +888,8 @@ fn perform(dev: *transport.Device, action: Action, out: *std.Io.Writer) (transpo
             if (!(info.matchesApp() and info.gene_offset.? == 0x28)) return error.InquiryCheckFailed;
             var rb: [32]protocol.HidReport = undefined;
             const reports = req.reports(&rb) catch unreachable; // checked before the open
+            // `--multi-key`: this batch may hold several keys (descriptor-evidenced only).
+            if (req == .key and req.key.n_more > 0) t.policy.key_rollover = protocol.key_slots;
             var held = protocol.HidHeld{};
             for (reports, 0..) |r, i| {
                 if (i > 0) std.Thread.sleep(ugreen.session.hid_gap_ms * std.time.ns_per_ms);
@@ -1818,4 +1846,102 @@ fn tokenPath(buf: []u8) ?[]const u8 {
     const home = std.posix.getenv("HOME") orelse return null;
     if (home.len == 0) return null;
     return std.fmt.bufPrint(buf, "{s}/.local/state/ugreen-link/inputcapture.token", .{home}) catch null;
+}
+
+test "debug hid key --multi-key via the daemon: one report with all keys held, then all up (6KRO probe)" {
+    const bridge = try std.testing.allocator.create(ugreen.bridge_sim.Bridge);
+    defer std.testing.allocator.destroy(bridge);
+    bridge.* = .{};
+    var prov = daemon_mod.SimProvider{ .bridge = bridge, .side = 0 };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmp.dir.realpath(".", &pb);
+    var sb: [std.fs.max_path_bytes]u8 = undefined;
+    const sock = try std.fmt.bufPrint(&sb, "{s}/run/control.sock", .{root});
+    const D = daemon_mod.Daemon(daemon_mod.SimProvider);
+    const d = try D.create(std.testing.allocator, &prov, .{ .socket_path = sock, .quiet = true }, .{ .allow_socket_hid = true });
+    defer d.destroy();
+    const Clk = struct {
+        fn f(ctx: ?*anyopaque) u64 {
+            const b: *ugreen.bridge_sim.Bridge = @ptrCast(@alignCast(ctx.?));
+            return b.now;
+        }
+    };
+    d.clock = .{ .ctx = bridge, .func = Clk.f };
+    try d.listen();
+    try d.openFirst();
+    while (bridge.now < 700) bridge.setTime(@max(d.iterate(bridge.now), bridge.now + 1));
+
+    const Cli = struct {
+        code: ExitCode = .failed,
+        done: std.atomic.Value(bool) = .init(false),
+        out: [4096]u8 = undefined,
+        out_len: usize = 0,
+        sock: []const u8,
+        fn go(self: *@This()) void {
+            var o = std.Io.Writer.fixed(&self.out);
+            var eb: [4096]u8 = undefined;
+            var e = std.Io.Writer.fixed(&eb);
+            const env = Env{ .open = struct {
+                fn f(_: ?*anyopaque) transport.OpenError!transport.Device {
+                    @panic("the device must not be opened while a daemon runs");
+                }
+            }.f, .config = .{}, .socket = self.sock };
+            self.code = run(&.{ "debug", "hid", "key", "4", "5", "6", "--multi-key" }, &o, &e, env) catch .failed;
+            self.out_len = o.buffered().len;
+            self.done.store(true, .release);
+        }
+    };
+    var cli_state = Cli{ .sock = sock };
+    const th = try std.Thread.spawn(.{}, Cli.go, .{&cli_state});
+    var spins: usize = 0;
+    while (!cli_state.done.load(.acquire) and spins < 20_000) : (spins += 1) {
+        bridge.setTime(@max(d.iterate(bridge.now), bridge.now + 1));
+        std.Thread.sleep(50 * std.time.ns_per_us);
+    }
+    th.join();
+    try std.testing.expectEqual(ExitCode.ok, cli_state.code);
+    try std.testing.expect(std.mem.indexOf(u8, cli_state.out[0..cli_state.out_len], "\"reports\":[\"0200040506000000\",\"0200000000000000\"]") != null);
+    try std.testing.expectEqual(@as(usize, 2), bridge.sides[0].n_hid);
+    try std.testing.expectEqualSlices(u8, &.{ 2, 0, 4, 5, 6, 0, 0, 0 }, &bridge.sides[0].hid_reports[0]);
+    d.shutdown();
+}
+
+test "debug hid key --multi-key: parsing, refusals, and the direct route with the opt-in" {
+    var eb: [1024]u8 = undefined;
+    var w = std.Io.Writer.fixed(&eb);
+    const k = try parseHid(&.{ "key", "4", "5", "0x06", "--multi-key", "--mod", "2" }, &w);
+    try std.testing.expectEqual(@as(u8, 4), k.key.usage);
+    try std.testing.expectEqual(@as(u8, 2), k.key.n_more);
+    try std.testing.expectEqualSlices(u8, &.{ 5, 6 }, k.key.more[0..2]);
+    try std.testing.expectEqual(@as(u8, 2), k.key.modifiers);
+    // Two keys without the flag, seven keys, the flag with one key or with mouse: usage errors.
+    try std.testing.expectError(error.Usage, parseHid(&.{ "key", "4", "5" }, &w));
+    try std.testing.expectError(error.Usage, parseHid(&.{ "key", "4", "5", "6", "7", "8", "9", "10", "--multi-key" }, &w));
+    try std.testing.expectError(error.Usage, parseHid(&.{ "key", "4", "--multi-key" }, &w));
+    try std.testing.expectError(error.Usage, parseHid(&.{ "mouse", "1", "1", "--multi-key" }, &w));
+    // A duplicate or a usage over 0x65: refused before any device access.
+    var ob: [2048]u8 = undefined;
+    var o = std.Io.Writer.fixed(&ob);
+    var e = std.Io.Writer.fixed(&eb);
+    const no_device = Env{ .open = struct {
+        fn f(_: ?*anyopaque) transport.OpenError!transport.Device {
+            @panic("no device access");
+        }
+    }.f, .config = .{}, .socket = "/nonexistent/ugreen-link.sock" };
+    try std.testing.expectEqual(ExitCode.refused, try run(&.{ "debug", "hid", "key", "4", "4", "--multi-key" }, &o, &e, no_device));
+    try std.testing.expectEqual(ExitCode.refused, try run(&.{ "debug", "hid", "key", "4", "0x6b", "--multi-key" }, &o, &e, no_device));
+    // Direct: the multi-key report passes the gate with the opt-in and reaches the device.
+    var fe: FakeEnv = undefined;
+    fe.f = .{};
+    fe.csw = ugreen.bot.encodeCsw(.{ .tag = 2, .residue = 0, .status = .passed });
+    var csw2 = ugreen.bot.encodeCsw(.{ .tag = 3, .residue = 0, .status = .passed });
+    var replies = inquiryReplies(&ugreen.bridge_sim.inquiry_template) ++ [_]ugreen.usbfs.FakeSys.UrbReply{ .{}, .{}, .{ .data = &fe.csw }, .{}, .{}, .{ .data = &csw2 } };
+    fe.f.replies = &replies;
+    var env = fe.env();
+    env.socket = "/nonexistent/ugreen-link.sock";
+    try std.testing.expectEqual(ExitCode.ok, try run(&.{ "debug", "hid", "key", "4", "5", "--multi-key" }, &o, &e, env));
+    try std.testing.expectEqualSlices(u8, &.{ 2, 0, 4, 5, 0, 0, 0, 0 }, nthSubmit(&fe.f, 4).data[0..8]);
+    try std.testing.expectEqualSlices(u8, &.{ 2, 0, 0, 0, 0, 0, 0, 0 }, nthSubmit(&fe.f, 7).data[0..8]);
 }
