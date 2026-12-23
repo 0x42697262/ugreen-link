@@ -52,14 +52,13 @@ pub const Timing = struct {
     job_gap: u64 = 0,
     /// File job: a failed packet waits for the peer's 0x85 (code 0 resend, 1 skip the file, 2
     /// cancel) for `job_tries` x `job_retry` (40 s: `GlTransmitPacketEnd` @0x18ca8..0x18d61 waits up
-    /// to 40 rounds for it). Our own resends without an 0x85 are not the app's (it retries at most
-    /// 3 times, `TransmitDataWithResp` @0x16dc5, gate P3 W-6): 3 at `job_retry`, then one every
-    /// 5 x `job_retry`.
-    /// Pending (user decision P1, docs/files.md): after the file hardware test, no own resends.
+    /// to 40 rounds of about 1 s for it), then the job ends. No resend of our own without an 0x85
+    /// (user decision P1 (a), app-exact; jobpace-findings 2.2).
     job_retry: u64 = 1000,
     job_tries: u32 = 40,
-    /// Packets one receive call reads at most before polling again (a stream goes on at its
-    /// announced length next time).
+    /// Packets one receive call reads at most. A peer stream still going on after that is read
+    /// on at its announced length in the very next step, without a GetState in between, and
+    /// nothing of ours is transmitted until it ends (filetest-1 wedge; jobpace-findings R1, R3).
     rx_rounds: usize = 64,
 };
 
@@ -147,8 +146,15 @@ pub const Counters = struct {
     jobs_refused: u64 = 0,
     paste_out: u64 = 0,
     paste_in: u64 = 0,
-    /// Job packets sent again after the peer did not take them.
+    /// Job packets sent again after the peer's 0x85 code 0 (the backup, then the failed one).
     job_resends: u64 = 0,
+    /// Received job packets dropped as duplicates ((int8)(TxSeq - expected) < 0: the sender's
+    /// backup resent, `ReceiveData` @0x1922f..0x1924c).
+    job_dups: u64 = 0,
+    /// Bulk-Only Reset Recoveries the transport did not send (rate limit, or the last one failed).
+    resets_skipped: u64 = 0,
+    /// Steps that read on in a peer stream left after `rx_rounds` (no GetState in between).
+    chain_resumes: u64 = 0,
 };
 
 pub const Peer = struct {
@@ -215,18 +221,16 @@ pub const TxKind = enum {
     }
 };
 
-/// Wait before trying a refused job packet again: 3 times `job_retry`, then 5 x (gate P3 W-6).
-pub fn jobRetryDelay(t: Timing, tries: u32) u64 {
-    return t.job_retry * (if (tries < 3) @as(u64, 1) else 5);
+/// TxSeq after `s`: 1..255, 0 skipped (`BackupPacketAndIncreaseTxSeqByStreamId` @0x573e,
+/// `UpdateRxSeqByStreamId` @0x585e).
+pub fn nextSeq(s: u8) u8 {
+    return if (s == 255) 1 else s + 1;
 }
 
-test "jobRetryDelay: 3 quick tries, then slower (the app retries 3 times, then only waits)" {
-    const t = Timing{};
-    try std.testing.expectEqual(@as(u64, 1000), jobRetryDelay(t, 0));
-    try std.testing.expectEqual(@as(u64, 1000), jobRetryDelay(t, 2));
-    try std.testing.expectEqual(@as(u64, 5000), jobRetryDelay(t, 3));
-    try std.testing.expectEqual(@as(u64, 5000), jobRetryDelay(t, 39));
-}
+/// Backup resends after an 0x85 code 0 (`GlTransmitPacketEnd` @0x18dc3..0x18dde: 3 tries), and
+/// transmits of one job packet before the job ends (`TransmitDataWithResp` @0x16dc5: 3 rounds).
+pub const backup_tries: u8 = 3;
+pub const job_rounds: u8 = 3;
 
 pub const Tx = struct {
     kind: TxKind,
@@ -295,7 +299,8 @@ pub const JobSource = struct {
     ctx: *anyopaque,
     /// Build the next packet into `buf` with this StreamId and TxSeq; null when the job is over.
     next: *const fn (ctx: *anyopaque, buf: []u8, stream: u32, seq: u8) ?[]u8,
-    /// Build the previous packet again (resend after a failed transmit).
+    /// Build the previous packet again. Not called any more: a packet not taken stays built in
+    /// `job_buf` until it goes out, and the last one that went out is kept in `job_backup` (S2).
     again: *const fn (ctx: *anyopaque, buf: []u8) ?[]u8,
     /// The peer skips the current file (0x85 code 1).
     skip: *const fn (ctx: *anyopaque) void,
@@ -323,10 +328,15 @@ pub const JobOut = struct {
     pending: ?[]u8 = null,
     /// The stream is active: the next packet goes without SendCmd (@0x189cb).
     active: bool = false,
-    /// A transmit failed: since when, the next try, how many.
+    /// The pending packet's transmit failed: we wait for the peer's 0x85 since then (S1).
     paused_since: ?u64 = null,
-    retry_at: u64 = 0,
-    tries: u32 = 0,
+    /// Failed transmits of the pending packet (`TransmitDataWithResp` @0x16dc5: 3 rounds).
+    fails: u8 = 0,
+    /// Backup resend tries left (an 0x85 code 0 asked for it; 0 = none going on).
+    resend_backup: u8 = 0,
+    /// The last packet whose transmit succeeded (`BackupPacketAndIncreaseTxSeqByStreamId`
+    /// @0x573e), in `job_backup`: its length (0 = none yet). It carries its own TxSeq.
+    backup_len: usize = 0,
 };
 
 /// A stream of HID reports (mouse crossing): the session pulls one report per slot, after any
@@ -459,6 +469,11 @@ pub fn Session(comptime Bus: type) type {
         clip_sink: ?ClipSink = null,
         /// File jobs (phase 3c). `job_buf`: where our packets are built (the caller's, 0x80000).
         job_buf: ?[]u8 = null,
+        /// A copy of the last job packet that went out (the caller's, as large as `job_buf`): resent
+        /// first after an 0x85 code 0. Null: no backup resends.
+        job_backup: ?[]u8 = null,
+        /// Wall time for stamps taken after a long synchronous read loop (null: the step's `now`).
+        clock: ?transport.Clock = null,
         job_req: RequestState = .idle,
         job_err: ?anyerror = null,
         job_out: ?JobOut = null,
@@ -467,14 +482,25 @@ pub fn Session(comptime Bus: type) type {
         /// The job stream we receive, and one we refused or cancelled (its packets are dropped).
         job_in: ?u32 = null,
         job_refused: ?u32 = null,
+        /// The TxSeq expected next on `job_in` (R4; `GetRxSeqNumByStreamId` @0x5838: from 1).
+        job_rx_seq: u8 = 1,
         /// Cancel a received job: type 5 abort, then 0x85 code 2 to this stream.
         cancel_in: ?u32 = null,
+        /// The type 5 for `cancel_in` went out already (it ended the stream we were reading).
+        cancel_aborted: bool = false,
         paste_req: RequestState = .idle,
         paste_err: ?anyerror = null,
         announce_req: RequestState = .idle,
         announce_err: ?anyerror = null,
-        /// The next type-1 read length: a stream's announced size, kept across polls.
-        rx_expect: u32 = packet.min_len,
+        /// A peer stream is mid-way (the last packet read had [0x04] != 0 and no last flag) and
+        /// `receive` left it after `rx_rounds`: the length of its next packet, read first in the
+        /// next step. Null otherwise: every new read starts at 0x800 (@0x18fd0), also after a failed
+        /// one (R2).
+        rx_chain: ?u32 = null,
+        /// StreamId of the packet that announced `rx_chain`.
+        rx_chain_stream: u32 = 0,
+        /// Data arrived during the chain (`SetDataReceived`): a waiting transmit is woken at its end.
+        chain_got: bool = false,
         /// A 0x53 ChgOrien to send (local arrangement / clipboard change while linked).
         orien_pending: bool = false,
         /// End-of-stream acks (0x85 code 4) to send, by the StreamId they answer.
@@ -521,7 +547,7 @@ pub fn Session(comptime Bus: type) type {
             self.resetLink();
             // A job does not outlive its device (gate P3 r3 G3-F1): end it now, nothing of it goes out
             // on the next link.
-            self.cancel_in = null;
+            self.clearCancel();
             self.job_refused = null;
             if (self.job_in != null) {
                 self.job_in = null;
@@ -546,8 +572,9 @@ pub fn Session(comptime Bus: type) type {
             self.connected = false;
             self.n_acks = 0;
             self.orien_pending = false;
-            self.rx_expect = packet.min_len;
-            self.cancel_in = null;
+            self.rx_chain = null;
+            self.chain_got = false;
+            self.clearCancel();
             self.job_refused = null;
             if (self.job_in != null) {
                 self.job_in = null;
@@ -558,6 +585,8 @@ pub fn Session(comptime Bus: type) type {
 
         fn resetLink(self: *Self) void {
             self.connected = false;
+            self.rx_chain = null;
+            self.chain_got = false;
             self.tx = null;
             self.grant = false;
             self.hid_pending = false;
@@ -905,10 +934,12 @@ pub fn Session(comptime Bus: type) type {
             const j = &(self.job_out orelse return);
             if (j.stream == 0) return self.finishJob(error.Canceled);
             j.src.cancel(j.src.ctx);
-            if (j.paused_since != null) {
+            if (j.paused_since != null or j.resend_backup > 0) {
                 // The failed packet is not sent again: the cancelled one replaces it.
                 j.pending = null;
                 j.paused_since = null;
+                j.resend_backup = 0;
+                j.fails = 0;
                 j.active = false;
             }
         }
@@ -948,9 +979,13 @@ pub fn Session(comptime Bus: type) type {
         /// Cancel the job we receive (the Cancel button, `-[PasteWindowController cancel:]`):
         /// type 5, then 0x85 code 2; the rest of its packets is dropped.
         pub fn cancelIncoming(self: *Self) void {
+            self.cancelIncomingWith(error.Canceled);
+        }
+
+        fn cancelIncomingWith(self: *Self, why: anyerror) void {
             const s = self.job_in orelse return;
             self.refuseJob(s);
-            self.push(.{ .job_end = .{ .incoming = true, .err = error.Canceled } });
+            self.push(.{ .job_end = .{ .incoming = true, .err = why } });
         }
 
         fn refuseJob(self: *Self, s: u32) void {
@@ -958,22 +993,29 @@ pub fn Session(comptime Bus: type) type {
             if (self.job_in == s) self.job_in = null;
             self.job_refused = s;
             self.cancel_in = s;
+            self.cancel_aborted = false;
         }
 
+        fn clearCancel(self: *Self) void {
+            self.cancel_in = null;
+            self.cancel_aborted = false;
+        }
+
+        /// Our job (`SendfilesProcess` @0x132d7 with `TransmitDataWithResp` @0x16dc5 per packet).
         fn jobWork(self: *Self, now: u64) void {
             const j = &(self.job_out orelse return);
             if (!self.connected) return self.finishJob(error.NotLinked);
+            // An 0x85 code 0 asked for the backup: it goes first, with a new grant (S2).
+            if (j.resend_backup > 0) return self.startTx(.job, now);
             if (j.paused_since) |p| {
+                // A packet was not taken: no resend of our own (S1, `GlTransmitPacketEnd`
+                // @0x18ca8..0x18d61); only the peer's 0x85 goes on, else the job ends.
                 if (now -| p >= self.timing.job_retry * self.timing.job_tries) {
                     self.log("file job: no answer from the other PC for {d} ms; job ended", .{now -| p});
                     self.finishJob(error.Timeout);
                     self.cmdFlush() catch {};
-                    return;
                 }
-                if (now < j.retry_at) return;
-                j.pending = j.src.again(j.src.ctx, self.job_buf.?);
-                self.counters.job_resends += 1;
-                j.retry_at = now + jobRetryDelay(self.timing, j.tries);
+                return;
             }
             if (now < self.job_next_at) return;
             if (j.pending == null and j.stream != 0) {
@@ -994,6 +1036,7 @@ pub fn Session(comptime Bus: type) type {
                 self.cmdFlush() catch {};
                 return;
             });
+            if (j.resend_backup > 0) return self.sendBackup(now);
             if (j.stream == 0) {
                 j.stream = self.stream_ids.next();
                 j.seq = 1;
@@ -1009,11 +1052,7 @@ pub fn Session(comptime Bus: type) type {
                 const a = packet.streamAnnounce(j.stream, @intCast(p.len));
                 self.t.?.transmitPacket(&a) catch |e| {
                     self.cmdError("transmit (0x84)", e);
-                    if (self.lost) return;
-                    if (j.paused_since == null) j.paused_since = now;
-                    j.tries += 1;
-                    j.retry_at = now + jobRetryDelay(self.timing, j.tries);
-                    return;
+                    return self.jobFailed(e, now);
                 };
                 self.counters.packets_out += 1;
             }
@@ -1028,44 +1067,122 @@ pub fn Session(comptime Bus: type) type {
             const sent = if (p.len == packet.min_len) t.transmitPacket(p[0..packet.min_len]) else t.transmitLong(p);
             sent catch |e| {
                 self.cmdError("transmit (file job)", e);
-                if (self.lost) return;
-                // The gate refused it: it never will take it (gate P3 r2 W2-9).
-                if (isRefusal(e)) {
-                    self.finishJob(e);
-                    self.cmdFlush() catch {};
-                    return;
-                }
-                j.active = false;
-                j.tries += 1;
-                if (j.paused_since == null) {
-                    j.paused_since = now;
-                    self.log("file job: packet {d} not taken; waiting for the other PC", .{j.seq});
-                }
-                j.retry_at = now + jobRetryDelay(self.timing, j.tries);
-                return;
+                return self.jobFailed(e, now);
             };
             const h = packet.parseHeader(p).?;
             self.counters.packets_out += 1;
             self.counters.job_packets_out += 1;
             self.alive_time = now;
+            if (j.fails > 0) self.counters.job_resends += 1;
+            // The backup: a copy of the last packet that went out, with its TxSeq (@0x18e1e..0x18e3a).
+            if (self.job_backup) |b| if (b.len >= p.len) {
+                @memcpy(b[0..p.len], p);
+                j.backup_len = p.len;
+            };
             j.pending = null;
             j.paused_since = null;
-            j.tries = 0;
+            j.fails = 0;
             j.active = h.next_size != 0 and !h.last();
-            j.seq +%= 1;
-            if (j.seq == 0) j.seq = 1;
+            j.seq = nextSeq(j.seq);
             self.job_next_at = now + self.timing.job_gap;
             if (h.last()) self.finishJob(if (h.ty == .file_end) null else error.Canceled);
         }
 
+        /// The pending packet (or its 0x84) was not taken: the stream is no longer active; wait for
+        /// the peer's 0x85 (`GlTransmitPacketEnd` @0x18c5a..0x18d61). After `job_rounds` failed
+        /// transmits of the same packet the job ends (`TransmitDataWithResp` @0x16dc5: code 3).
+        fn jobFailed(self: *Self, e: anyerror, now: u64) void {
+            if (self.lost) return;
+            const j = &self.job_out.?;
+            // The gate refused it: it never will take it (gate P3 r2 W2-9).
+            if (isRefusal(e)) {
+                self.finishJob(e);
+                self.cmdFlush() catch {};
+                return;
+            }
+            j.active = false;
+            j.fails += 1;
+            if (j.fails >= job_rounds) {
+                self.log("file job: packet {d} not taken {d} times; job ended", .{ j.seq, j.fails });
+                self.finishJob(error.Timeout);
+                self.cmdFlush() catch {};
+                return;
+            }
+            j.paused_since = now;
+            self.log("file job: packet {d} not taken; waiting for the other PC (0x85)", .{j.seq});
+        }
+
+        /// Resend the backup after an 0x85 code 0 (`GlTransmitPacket(backup, retrans=1)`
+        /// @0x18dc3): 0x84 first when it is longer than 0x800, then the backup as it was (its TxSeq,
+        /// nothing advanced). Then, 1 ms later, the pending packet on the stream it opened
+        /// (`TransmitDataWithResp` @0x16e48).
+        fn sendBackup(self: *Self, now: u64) void {
+            const t = self.t.?;
+            const j = &self.job_out.?;
+            const b = self.job_backup.?[0..j.backup_len];
+            if (b.len != packet.min_len) {
+                const a = packet.streamAnnounce(j.stream, @intCast(b.len));
+                t.transmitPacket(&a) catch |e| {
+                    self.cmdError("transmit (0x84 of the backup)", e);
+                    return self.backupFailed(e, now);
+                };
+                self.counters.packets_out += 1;
+            }
+            const sent = if (b.len == packet.min_len) t.transmitPacket(b[0..packet.min_len]) else t.transmitLong(b);
+            sent catch |e| {
+                self.cmdError("transmit (file job backup)", e);
+                return self.backupFailed(e, now);
+            };
+            const h = packet.parseHeader(b).?;
+            self.counters.packets_out += 1;
+            self.counters.job_resends += 1;
+            self.alive_time = now;
+            self.log("file job: packet {d} sent again (the other PC asked for it)", .{h.tx_seq});
+            j.resend_backup = 0;
+            j.active = h.next_size != 0 and !h.last();
+            self.job_next_at = now + 1;
+        }
+
+        fn backupFailed(self: *Self, e: anyerror, now: u64) void {
+            if (self.lost) return;
+            const j = &self.job_out.?;
+            if (isRefusal(e)) {
+                self.finishJob(e);
+                self.cmdFlush() catch {};
+                return;
+            }
+            j.active = false;
+            j.resend_backup -= 1;
+            // After the last try the pending packet goes anyway (a new grant).
+            if (j.resend_backup == 0) self.job_next_at = now + 1;
+        }
+
+        /// An 0x85 code 0 (or code 1 when the backup is no 0x88): resend the backup, then the
+        /// pending packet (S2). Nothing pending: only the backup (`ReceiveData` @0x195b6).
+        fn jobResend(self: *Self, code: u8) void {
+            const j = &self.job_out.?;
+            if (j.resend_backup > 0) return;
+            j.paused_since = null;
+            j.active = false;
+            if (j.backup_len == 0) {
+                self.log("file job: the other PC asks for a resend (code {d}); no packet went out yet", .{code});
+                return;
+            }
+            self.log("file job: the other PC asks for a resend (code {d}): the last packet it got first", .{code});
+            j.resend_backup = backup_tries;
+        }
+
         /// A 0x85 for our job (`GlTransmitPacketEnd` @0x18c9f, `TransmitDataWithResp` @0x16dc5).
         fn jobResponse(self: *Self, code: u8, now: u64) void {
+            _ = now;
             const j = &(self.job_out orelse return);
+            const backup_not_data = j.backup_len != 0 and self.job_backup.?[0x0C] != @intFromEnum(packet.Type.data);
             switch (code) {
-                0 => if (j.paused_since != null) {
-                    j.retry_at = now;
-                },
-                1 => {
+                0 => self.jobResend(code),
+                1 => if (j.paused_since != null and backup_not_data) {
+                    // Code 1 with a backup that is no 0x88 resends like code 0 (@0x18d87..0x18da6).
+                    self.jobResend(code);
+                } else {
                     j.src.skip(j.src.ctx);
                     // A built data packet of the skipped file is not sent.
                     if (j.pending) |p| if (p[0x0C] == @intFromEnum(packet.Type.data)) {
@@ -1133,6 +1250,9 @@ pub fn Session(comptime Bus: type) type {
                 self.abortHid(error.Canceled);
             } else if (self.hid_req != .pending and self.hid_held.any() and self.stream == null) self.abortHid(error.Canceled);
             self.endStream(error.Canceled);
+            // A job coming in mid-way: nothing of ours (the 0xC2) can go out before its stream
+            // ends, so it is cancelled (type 5 ends the stream, `abortIncoming`).
+            if (self.rx_chain != null) if (self.job_in) |s| if (s == self.rx_chain_stream) self.cancelIncoming();
             if (self.t == null or !self.connected) {
                 // Nothing to tell the peer; a pending DpConnect attempt is abandoned.
                 self.tx = null;
@@ -1159,7 +1279,8 @@ pub fn Session(comptime Bus: type) type {
             return self.nextWake(now);
         }
 
-        fn stepInner(self: *Self, now: u64) void {
+        fn stepInner(self: *Self, step_now: u64) void {
+            var now = step_now;
             if (self.t == null or self.lost or self.release) return;
             switch (self.phase) {
                 .idle => return,
@@ -1191,6 +1312,19 @@ pub fn Session(comptime Bus: type) type {
                 },
                 .running => {},
             }
+            if (self.rx_chain != null) {
+                // A peer stream is mid-way (R1, R3): its next packet is read now, without a
+                // GetState, and nothing of ours is transmitted until it ends (a SendCmd while the
+                // peer's next packet is pending fails it, filetest-1). HID reports may go.
+                self.continueChain(now);
+                if (self.lost) return;
+                // The reads may have taken a while (each waits for its packet; writes are synchronous).
+                now = self.freshNow(now);
+                if (self.rx_chain != null) {
+                    self.sendHid(now);
+                    return;
+                }
+            }
             if (self.tx) |tx| if (tx.retry_cmd_at) |at| if (now >= at) {
                 self.tx.?.retry_cmd_at = null;
                 self.issueSendCmd(now);
@@ -1206,10 +1340,58 @@ pub fn Session(comptime Bus: type) type {
             if (now >= self.next_poll) {
                 self.poll(now);
                 if (self.lost) return;
+                now = self.freshNow(now);
             }
             self.sendHid(now);
             if (self.lost) return;
+            // A peer stream started in this poll and is still going on: nothing of ours goes out.
+            if (self.rx_chain != null) return;
             self.aliveProc(now);
+        }
+
+        /// The next packets of a peer stream left after `rx_rounds` (or a cancel ends it first).
+        fn continueChain(self: *Self, now: u64) void {
+            if (self.cancel_in) |c| if (c == self.rx_chain_stream and !self.cancel_aborted) {
+                self.abortIncoming(now);
+            };
+            if (self.rx_chain != null) {
+                self.counters.chain_resumes += 1;
+                const got = self.receive(now);
+                self.chain_got = self.chain_got or got;
+                if (self.lost or self.rx_chain != null) return;
+            }
+            const got = self.chain_got;
+            self.chain_got = false;
+            self.wokenByData(now, got);
+        }
+
+        /// Type 5 for the job we cancel or refuse while its stream comes in: the peer's packet on
+        /// its way fails, and we leave the stream (`GlAbortTransfer` @0x19689 sets TransferAbort,
+        /// `ReceiveData` leaves @0x18fea). The 0x85 code 2 follows once nothing is mid-way.
+        fn abortIncoming(self: *Self, now: u64) void {
+            const s = self.cancel_in.?;
+            self.rx_chain = null;
+            self.chainEnded(now);
+            self.t.?.abortTransfer() catch |e| {
+                self.cmdError("AbortTransfer", e);
+                // The app sends no 0x85 when its abort fails (@0x5034..0x503e; gate P3 r2 W2-7).
+                self.clearCancel();
+                return;
+            };
+            self.cancel_aborted = true;
+            self.log("file job: cancelling the received stream {d}", .{s});
+        }
+
+        /// A peer stream ended (last packet, [0x04] == 0, a failed read, or our abort): traffic
+        /// until now (R3: a long read loop must not leave a stale stamp behind and set off 0xC3s).
+        fn chainEnded(self: *Self, now: u64) void {
+            if (!self.connected) return;
+            self.alive_time = @max(self.alive_time, self.freshNow(now));
+        }
+
+        fn freshNow(self: *const Self, now: u64) u64 {
+            const c = self.clock orelse return now;
+            return @max(now, c.now());
         }
 
         fn nextWake(self: *const Self, now: u64) u64 {
@@ -1219,6 +1401,8 @@ pub fn Session(comptime Bus: type) type {
                 .inquiry, .init_switch, .init_flush => self.deadline,
                 .running => self.next_poll,
             };
+            // Mid-way through a peer stream: its next packet is read at once.
+            if (self.phase == .running and self.rx_chain != null) return now;
             if (self.phase == .running) {
                 if (self.tx) |tx| w = @min(w, tx.deadline);
                 if (self.tx) |tx| if (tx.retry_cmd_at) |at| {
@@ -1231,7 +1415,9 @@ pub fn Session(comptime Bus: type) type {
                 if (self.cad_pos != null) w = @min(w, self.hid_next_at);
                 if (self.clip_send != null and self.tx == null) w = @min(w, self.clip_next_at);
                 if (self.job_out) |j| {
-                    if (j.paused_since != null) w = @min(w, j.retry_at) else if (self.tx == null) w = @min(w, self.job_next_at);
+                    if (j.paused_since) |p| {
+                        w = @min(w, p + self.timing.job_retry * self.timing.job_tries);
+                    } else if (self.tx == null) w = @min(w, self.job_next_at);
                 }
                 if (self.stream) |s| if (s.pending(s.ctx)) {
                     w = @min(w, self.hid_next_at);
@@ -1357,17 +1543,20 @@ pub fn Session(comptime Bus: type) type {
             }
             if (self.cancel_in) |s| {
                 if (!self.connected) {
-                    self.cancel_in = null;
+                    self.clearCancel();
                 } else {
                     // `PauseFileStream` @0x4fa2 / `MAC_pasteJobCancelHandle` @0x151c5: abort the
                     // packet on its way, then 0x85 code 2.
                     // The app sends no 0x85 when its abort fails (@0x5034..0x503e; gate P3 r2 W2-7).
-                    self.t.?.abortTransfer() catch |e| {
-                        self.cmdError("AbortTransfer", e);
-                        self.cancel_in = null;
-                        return;
-                    };
-                    self.log("file job: cancelling the received stream {d}", .{s});
+                    // Done already when it ended the stream we were reading (`abortIncoming`).
+                    if (!self.cancel_aborted) {
+                        self.t.?.abortTransfer() catch |e| {
+                            self.cmdError("AbortTransfer", e);
+                            self.clearCancel();
+                            return;
+                        };
+                        self.log("file job: cancelling the received stream {d}", .{s});
+                    }
                     self.startTx(.job_cancel, now);
                     return;
                 }
@@ -1491,7 +1680,7 @@ pub fn Session(comptime Bus: type) type {
                     self.announce_req = .failed;
                     self.announce_err = error.NoGrant;
                 },
-                .job_cancel => self.cancel_in = null,
+                .job_cancel => self.clearCancel(),
                 else => {},
             }
         }
@@ -1568,7 +1757,7 @@ pub fn Session(comptime Bus: type) type {
                     self.paste_req = .sent;
                     self.counters.paste_out += 1;
                 },
-                .job_cancel => self.cancel_in = null,
+                .job_cancel => self.clearCancel(),
                 .job => unreachable,
                 .ack => {
                     self.counters.acks_out += 1;
@@ -1606,20 +1795,13 @@ pub fn Session(comptime Bus: type) type {
             } else if (st.peerData()) {
                 self.poll_interval = self.timing.poll_busy;
                 self.quiet_polls = 0;
+                self.chain_got = false;
                 const got = self.receive(now);
                 if (self.lost) return;
-                // The waiting transmit was woken without a grant (@0x187c7..0x187e9):
-                // (!Connected && DataReceived) fails it, otherwise SendCmd is issued again.
-                if (self.tx) |tx| {
-                    if (!self.connected and got) {
-                        self.log("transmit request dropped: data from the peer while not linked", .{});
-                        self.txFailed(now);
-                    } else if (tx.send_cmds < self.timing.max_send_cmds) {
-                        self.issueSendCmd(now);
-                    } else {
-                        self.txFailed(now);
-                    }
-                }
+                if (self.rx_chain != null) {
+                    // A stream still going on: the woken transmit waits for its end (R3).
+                    self.chain_got = got;
+                } else self.wokenByData(now, got);
             } else if (self.poll_interval < self.timing.poll_idle) {
                 self.quiet_polls += 1;
                 if (self.quiet_polls > self.timing.busy_polls) self.poll_interval = self.timing.poll_idle;
@@ -1628,30 +1810,51 @@ pub fn Session(comptime Bus: type) type {
             self.next_poll = if (self.hid_pending) now else now + self.poll_interval;
         }
 
+        /// The waiting transmit was woken without a grant (@0x187c7..0x187e9):
+        /// (!Connected && DataReceived) fails it, otherwise SendCmd is issued again.
+        fn wokenByData(self: *Self, now: u64, got: bool) void {
+            const tx = self.tx orelse return;
+            if (!self.connected and got) {
+                self.log("transmit request dropped: data from the peer while not linked", .{});
+                self.txFailed(now);
+            } else if (tx.send_cmds < self.timing.max_send_cmds) {
+                self.issueSendCmd(now);
+            } else {
+                self.txFailed(now);
+            }
+        }
+
         /// `ReceiveData` @0x18f6c. Returns true when `SetDataReceived(1)` would be set.
+        /// The first read is 0x800 (@0x18fd0); inside a stream it reads exactly [0x04] next
+        /// (@0x191ed..0x19210) until the last packet, [0x04] == 0 or a failed read (@0x1906e). A
+        /// stream still going on after `rx_rounds` packets is kept in `rx_chain` and read on in the
+        /// very next step (R1).
         fn receive(self: *Self, now: u64) bool {
             const t = self.t.?;
-            // Inside a stream the next read is its announced length, also after leaving the loop.
-            var len: u32 = self.rx_expect;
-            self.rx_expect = packet.min_len;
+            var len: u32 = self.rx_chain orelse packet.min_len;
+            var chained = self.rx_chain != null;
+            self.rx_chain = null;
             var rounds: usize = 0;
             var data_received = false;
             while (rounds < self.timing.rx_rounds) : (rounds += 1) {
                 if (len > self.rx_buf.len) {
                     self.log("peer stream packet of {d} bytes is larger than the receive buffer; dropped", .{len});
                     self.counters.dropped += 1;
+                    if (chained) self.chainEnded(now);
                     return data_received;
                 }
                 const buf = self.rx_buf[0..len];
                 const n = t.receiveData(buf) catch |e| {
                     self.cmdError("ReceiveData", e);
-                    // Mid-stream: the packet is not there yet; read the same length next time.
-                    if (!self.lost) self.rx_expect = len;
+                    // A failed read ends the stream: the next read starts at 0x800 (R2; the
+                    // filetest-1 wedge read the old long length against the peer's next 0x84).
+                    if (chained) self.chainEnded(now);
                     return data_received;
                 };
                 if (n < packet.header_len) {
                     self.counters.errors += 1;
                     self.log("ReceiveData: short read ({d} bytes)", .{n});
+                    if (chained) self.chainEnded(now);
                     return data_received;
                 }
                 self.counters.packets_in += 1;
@@ -1662,11 +1865,22 @@ pub fn Session(comptime Bus: type) type {
                 // (@0x190af -> @0x1960a): the rest of that stream is not read here.
                 if (!was_linked and h.ty != .dp_connect) return data_received;
                 if (self.lost) return data_received;
-                // Inside a stream, read exactly [0x04] next (@0x191ed..0x19210).
-                if (h.next_size == 0 or h.last() or !packet.validReadLength(h.next_size)) return data_received;
+                if (h.next_size == 0 or h.last() or !packet.validReadLength(h.next_size)) {
+                    if (chained) self.chainEnded(now);
+                    return data_received;
+                }
+                // A job we cancel or refuse: type 5 ends its stream here (`ReceiveData` checks
+                // TransferAbort before each read, @0x18fea).
+                if (self.cancel_in) |c| if (c == h.stream_id and !self.cancel_aborted) {
+                    self.abortIncoming(now);
+                    return data_received;
+                };
                 len = h.next_size;
+                chained = true;
+                self.rx_chain_stream = h.stream_id;
             }
-            self.rx_expect = len;
+            // Left on purpose (the loop breathes); the next step reads on at this length.
+            self.rx_chain = len;
             return data_received;
         }
 
@@ -1791,10 +2005,22 @@ pub fn Session(comptime Bus: type) type {
                         self.counters.dropped += 1;
                         return true;
                     }
+                    // The 0x44 of the job we receive, again: the sender's backup resent (dropped as a
+                    // duplicate, R4); anything else on that stream ends the job.
+                    if (self.job_in) |s| if (s == h.stream_id) {
+                        if (self.jobSeqOk(h)) {
+                            self.log("file job: a second 0x44 on stream {d}; cancelling the job", .{s});
+                            self.cancelIncomingWith(error.PeerError);
+                        }
+                        return true;
+                    };
+                    // A refused or cancelled job's 0x44 resent: still refused.
+                    if (self.job_refused) |s| if (s == h.stream_id) return true;
                     const ok = self.job_in == null and self.job_sink != null and
                         self.job_sink.?.begin(self.job_sink.?.ctx, h.stream_id, buf);
                     if (ok) {
                         self.job_in = h.stream_id;
+                        self.job_rx_seq = nextSeq(h.tx_seq);
                         self.paste_req = .idle;
                         self.counters.jobs_in += 1;
                         self.log("file job: receiving stream {d}", .{h.stream_id});
@@ -1835,6 +2061,7 @@ pub fn Session(comptime Bus: type) type {
         fn jobPacket(self: *Self, buf: []const u8, h: packet.Header) bool {
             if (h.stream_id == 0) return false;
             if (self.job_in == h.stream_id) {
+                if (!self.jobSeqOk(h)) return true;
                 self.counters.job_packets_in += 1;
                 if (self.job_sink) |s| s.packet(s.ctx, h.stream_id, buf);
                 if (h.last()) {
@@ -1848,6 +2075,28 @@ pub fn Session(comptime Bus: type) type {
                 return true;
             }
             return false;
+        }
+
+        /// The TxSeq check of the job we receive (R4, `ReceiveData` @0x1922f..0x1924c): a packet with
+        /// (int8)(TxSeq - expected) < 0 is a duplicate (the sender resent its backup after an 0x85
+        /// code 0) and is dropped; its [0x04] is still followed. Delivered: expected = TxSeq + 1
+        /// (255 -> 1). A gap means packets are missing: unlike the app (it accepts gaps), the job
+        /// is cancelled. False: the packet is not delivered.
+        fn jobSeqOk(self: *Self, h: packet.Header) bool {
+            if (h.flags & packet.flag_sequenced == 0) return true;
+            const d: i8 = @bitCast(h.tx_seq -% self.job_rx_seq);
+            if (d < 0) {
+                self.counters.job_dups += 1;
+                self.log("file job: packet with TxSeq {d} dropped (sent again; {d} expected)", .{ h.tx_seq, self.job_rx_seq });
+                return false;
+            }
+            if (d > 0) {
+                self.log("file job: TxSeq {d} where {d} was expected: packets are missing; cancelling the job", .{ h.tx_seq, self.job_rx_seq });
+                self.cancelIncomingWith(error.PacketsMissing);
+                return false;
+            }
+            self.job_rx_seq = nextSeq(h.tx_seq);
+            return true;
         }
 
         /// `RecieveDpConnect` @0x17134.
@@ -1928,6 +2177,10 @@ pub fn Session(comptime Bus: type) type {
             if (@hasField(T, "recoveries")) if (self.t) |t| if (t.recoveries != self.counters.bot_resets) {
                 self.counters.bot_resets = t.recoveries;
                 self.log("{s}: Bulk-Only reset recovery sent to the bridge (after {s}; {d} so far)", .{ what, if (t.recovery_cause) |c| @errorName(c) else "a protocol error", t.recoveries });
+            };
+            if (@hasField(T, "resets_skipped")) if (self.t) |t| if (t.resets_skipped != self.counters.resets_skipped) {
+                self.counters.resets_skipped = t.resets_skipped;
+                self.log("{s}: no Bulk-Only reset recovery ({s}; {d} skipped so far)", .{ what, if (t.reset_failed) "the last one failed" else "at most one per 10 s", t.resets_skipped });
             };
             switch (e) {
                 error.DeviceLost, error.Poisoned => {

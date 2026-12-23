@@ -290,6 +290,8 @@ pub fn Daemon(comptime Provider: type) type {
         clip_read_errors: u64 = 0,
         /// File transfer (phase 3c): our offer, the running job, its progress.
         job_buf: []u8 = &.{},
+        /// The copy of the last job packet sent (resent first after the peer's 0x85 code 0).
+        job_backup: []u8 = &.{},
         offer: ?files.Offer = null,
         empty_offer: ?files.Offer = null,
         sender: ?files.Sender = null,
@@ -327,6 +329,8 @@ pub fn Daemon(comptime Provider: type) type {
             self.sess.clip_sink = .{ .ctx = self, .begin = clipBegin, .data = clipData };
             self.job_buf = try alloc.alloc(u8, packet.max_len);
             self.sess.job_buf = self.job_buf;
+            self.job_backup = try alloc.alloc(u8, packet.max_len);
+            self.sess.job_backup = self.job_backup;
             self.sess.job_sink = .{ .ctx = self, .begin = sinkBegin, .packet = sinkPacket };
             if (opts.mouse_backend) |b| {
                 self.mouse = capture.Capture.init(b, .{ .ctx = self, .attach = mouseAttach, .detach = mouseDetach, .cross = mouseCross, .cancel_cross = mouseCancelCross }, mouseConfig(cfg, edgeFor(cfg.boundary_mode)));
@@ -352,6 +356,7 @@ pub fn Daemon(comptime Provider: type) type {
             if (self.offer) |*x| x.deinit();
             if (self.empty_offer) |*x| x.deinit();
             self.alloc.free(self.job_buf);
+            self.alloc.free(self.job_backup);
             for (&self.clients) |*c| if (c.*) |cl| self.dropClient(c, cl);
             if (self.listen_fd >= 0) posix.close(self.listen_fd);
             if (self.uevent_fd) |f| posix.close(f);
@@ -449,6 +454,8 @@ pub fn Daemon(comptime Provider: type) type {
                     self.next_open = now + rescan_ms;
                 };
             }
+            // Fresh stamps after a long read loop (the tests swap the clock after create).
+            self.sess.clock = .{ .ctx = self.clock.ctx, .func = self.clock.func };
             var wake = self.sess.step(now);
             if (self.sess.lost) {
                 self.provider.close();
@@ -2381,7 +2388,7 @@ pub const SimProvider = struct {
     rejected_gen: ?u32 = null,
 
     pub fn open(self: *SimProvider) !*transport.Transport(Bus) {
-        if (self.rejected_gen) |g| if (g == self.bridge.sides[self.side].generation) return error.DeviceRejected;
+        if (self.rejected_gen) |g| if (g == (&self.bridge.sides[self.side]).generation) return error.DeviceRejected;
         const b = try self.bridge.open(self.side);
         self.t = .{ .bus = b, .ep_in = 0x81, .ep_out = 0x02 };
         self.open_now = true;
@@ -2394,13 +2401,15 @@ pub const SimProvider = struct {
     }
 
     pub fn reject(self: *SimProvider) void {
-        self.rejected_gen = self.bridge.sides[self.side].generation;
+        self.rejected_gen = (&self.bridge.sides[self.side]).generation;
         self.close();
     }
 };
 
 pub const TestRig = struct {
-    bridge: bridge_sim.Bridge = .{},
+    /// On the heap: `r.bridge.x` on an embedded Bridge copies all of it to the stack in a Debug
+    /// build, once per use.
+    bridge: *bridge_sim.Bridge,
     prov: [2]SimProvider = undefined,
     d: [2]*Daemon(SimProvider) = undefined,
     tmp: std.testing.TmpDir,
@@ -2415,19 +2424,37 @@ pub const TestRig = struct {
 
     pub fn create() !*TestRig {
         const r = try testing.allocator.create(TestRig);
-        r.* = .{ .tmp = testing.tmpDir(.{}) };
+        const br = try testing.allocator.create(bridge_sim.Bridge);
+        br.* = .{};
+        r.* = .{ .tmp = testing.tmpDir(.{}), .bridge = br };
         var pbuf: [std.fs.max_path_bytes]u8 = undefined;
         const root = try r.tmp.dir.realpath(".", &pbuf);
         for (0..2) |i| {
             const p = try std.fmt.bufPrint(&r.paths[i], "{s}/s{d}/control.sock", .{ root, i });
             r.path_len[i] = p.len;
-            r.prov[i] = .{ .bridge = &r.bridge, .side = @intCast(i) };
+            r.prov[i] = .{ .bridge = r.bridge, .side = @intCast(i) };
             r.d[i] = try Daemon(SimProvider).create(testing.allocator, &r.prov[i], .{ .socket_path = r.path(i), .quiet = true }, .{});
-            r.d[i].clock = .{ .ctx = &r.bridge, .func = clockFn };
+            r.d[i].clock = .{ .ctx = r.bridge, .func = clockFn };
             try r.d[i].listen();
             try r.d[i].openFirst();
         }
+        r.bridge.pump = .{ .ctx = r, .func = pumpFn };
         return r;
+    }
+
+    /// A read mid-way through a peer stream waits for the other daemon's next packet
+    /// (`bridge_sim.Bridge.pump`): run that daemon meanwhile.
+    fn pumpFn(ctx: *anyopaque, waiter: u1) void {
+        const self: *TestRig = @ptrCast(@alignCast(ctx));
+        const other: u1 = waiter ^ 1;
+        const d = self.d[other];
+        const end = self.bridge.now + self.bridge.read_wait_ms;
+        while (!self.bridge.waitOver(waiter)) {
+            if (!self.running[other] or d.done) return;
+            _ = d.iterate(self.bridge.now);
+            if (self.bridge.waitOver(waiter) or self.bridge.now >= end) return;
+            self.bridge.setTime(self.bridge.now + 1);
+        }
     }
 
     pub fn path(self: *TestRig, i: usize) []const u8 {
@@ -2440,6 +2467,7 @@ pub const TestRig = struct {
             d.destroy();
         }
         self.tmp.cleanup();
+        testing.allocator.destroy(self.bridge);
         testing.allocator.destroy(self);
     }
 
@@ -3425,7 +3453,12 @@ test "clipboard over the socket: send, recv on the other side, status; refused w
 // ---- file transfer ---------------------------------------------------------------------------
 
 fn fileRig(r: *TestRig) void {
-    for (&r.d) |d| d.sess.timing.max_packet = bridge_sim.long_max;
+    for (&r.d) |d| {
+        d.sess.timing.max_packet = bridge_sim.long_max;
+        // The reading side takes a stream back to back (its reads wait for the next packet): a few
+        // packets per iteration, so a test can look at a job while it runs.
+        d.sess.timing.rx_rounds = 4;
+    }
 }
 
 test "files: send on one PC, paste on the other: the tree arrives; status, events and refusals" {
@@ -3489,6 +3522,11 @@ test "files: send on one PC, paste on the other: the tree arrives; status, event
     // A job nobody here asked for is refused: nothing is written.
     var dst2 = testing.tmpDir(.{});
     defer dst2.cleanup();
+    // The real bridge holds the sender's next packet until it is read; the model buffers: keep it
+    // to 2 so the small job cannot be all sent before the refusal (the sender then waits for the
+    // 0x85, as it no longer resends on its own).
+    r.bridge.inbox_limit = 2;
+    defer r.bridge.inbox_limit = bridge_sim.inbox_depth;
     r.d[1].startSend();
     r.runUntil(r.bridge.now + 3_000);
     try testing.expect(r.d[0].receiver == null);
@@ -4431,4 +4469,20 @@ test "hid socket (gate P3 r5 G5-K2 K13): six extra usages are a usage error (5 a
     var p5 = try std.json.parseFromSlice(std.json.Value, testing.allocator, "{\"kind\":\"key\",\"usage\":4,\"more\":[5,6,7,8,9]}", .{});
     defer p5.deinit();
     try testing.expectEqual(@as(u8, 5), hidRequestFromArgs(p5.value.object).?.key.n_more);
+}
+
+test "files (S2, R3): the session gets a backup buffer as large as the build buffer, and the daemon's clock for stamps after a long read" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    for (r.d) |d| {
+        const b = d.sess.job_backup orelse return error.TestNoBackup;
+        try testing.expectEqual(d.job_buf.len, b.len);
+        try testing.expect(b.ptr != d.job_buf.ptr);
+    }
+    r.runUntil(r.bridge.now + 10);
+    for (r.d) |d| {
+        const c = d.sess.clock orelse return error.TestNoClock;
+        try testing.expectEqual(d.clock.ctx, c.ctx);
+        try testing.expectEqual(c.now(), r.bridge.now);
+    }
 }

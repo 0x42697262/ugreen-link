@@ -16,6 +16,12 @@
 //!   - Type 0 with a grant moves the packet into the other side's inbox; GetState bit 4 is set
 //!     while the inbox is not empty; type 1 pops it. Type 0 without a grant fails (CSW 1).
 //!   - FlushCmdReq drops a pending request and grant.
+//!   - Streams (filetest-1 wedge, INFERRED): a type 1 mid-way through the peer's open stream waits
+//!     for its next packet (a rig's `pump` runs the other host meanwhile); a type 1 of another
+//!     length than the waiting packet fails (CSW 1) and leaves it there; a SendCmd from a side
+//!     mid-way through the peer's stream fails the peer's next type 0; a type 5 also drops the
+//!     stream's packets still waiting. Optionally (`hide_chain_bit4`) GetState bit 4 does not show
+//!     a stream's next packet.
 //!   - SwitchUFP(0x80) moves the KM only once packets went both ways since the last
 //!     enumeration (`switch_needs_link`; the open question this phase answers on hardware).
 //!     Then both sides disappear (every command fails with DeviceLost) and come back after
@@ -32,6 +38,10 @@ const hidout = @import("hidout.zig");
 
 /// The longest packet the model carries (clipboard tests cap their packets at this).
 pub const long_max: usize = 0x2000;
+/// Packets one side holds for its reader. Deep enough that a sender running ahead of a reader that
+/// polls every 20 ms before a stream starts does not fill it (the real bridge holds a type 0 until
+/// it is read; with no resends of our own a full inbox would end a job).
+pub const inbox_depth: usize = 32;
 
 pub const inquiry_template = [_]u8{ 0x05, 0x80, 0x00, 0x21, 0x32, 0, 0, 0 } ++ "Virtual CD-ROM DEVICE   0000".* ++
     [_]u8{ 0x05, 0xe3, 0x06, 0x27 } ++ "GENE".* ++ [_]u8{ 0x00, 0x2a, 'H', 0x02, 0x4a, 0x02, 0x78, 0, 0, 0, 0 };
@@ -45,6 +55,8 @@ pub const Cmd = struct {
     piggyback: bool = false,
     /// Type 0: packet type; type 8: first payload byte.
     detail: u8 = 0,
+    /// Type 1: the read length.
+    len: u32 = 0,
 };
 
 pub const Side = struct {
@@ -69,12 +81,12 @@ pub const Side = struct {
     // Firmware.
     request: bool = false,
     granted: bool = false,
-    inbox: [8]packet.Packet = undefined,
+    inbox: [inbox_depth]packet.Packet = undefined,
     /// Per inbox entry: 0xFF = an 0x800 packet in `inbox`, else the `long` slot holding it.
-    inbox_kind: [8]u8 = [_]u8{0xFF} ** 8,
+    inbox_kind: [inbox_depth]u8 = [_]u8{0xFF} ** inbox_depth,
     /// Packets longer than 0x800 (clipboard and file data), up to `long_max`, one per inbox slot.
-    long: [8][long_max]u8 = undefined,
-    long_len: [8]u32 = undefined,
+    long: [inbox_depth][long_max]u8 = undefined,
+    long_len: [inbox_depth]u32 = undefined,
     /// The peer sent a type 5 abort: this side's next type-0 fails (`GlAbortTransfer` @0x19689;
     /// how the bridge does it is not known, files-re UNKNOWN a).
     abort_next: bool = false,
@@ -82,6 +94,10 @@ pub const Side = struct {
     aborts: usize = 0,
     /// The next `fail_type0` type-0 transmits fail after their grant (a peer that does not take them).
     fail_type0: usize = 0,
+    /// With `fail_type0`: only type-0s of this packet type count (0: any), and the first
+    /// `fail_type0_after` of them still go through.
+    fail_type0_type: u8 = 0,
+    fail_type0_after: usize = 0,
     /// A granted stream packet with [0x04] != 0 and no last flag keeps the stream open: its
     /// next packets go out without SendCmd and grant (`GlTransmitPacket` @0x189cb).
     stream_open: bool = false,
@@ -96,6 +112,8 @@ pub const Side = struct {
     n_log: usize = 0,
     /// Every packet this side transmitted, in order (type byte), and the full DpConnects.
     sent_types: [256]u8 = undefined,
+    /// TxSeq ([0x0F]) of each packet in `sent_types`.
+    sent_seqs: [256]u8 = undefined,
     n_sent: usize = 0,
     last_connect: packet.Packet = undefined,
     /// The last packet sent with a grant (any type).
@@ -116,6 +134,29 @@ pub const Side = struct {
     /// CommandFailed while the peer transmits).
     fail_send_cmd_csw: usize = 0,
 
+    // Peer streams (the filetest-1 wedge, jobpace-findings 0 and 6).
+    /// The last packet this side read had [0x04] != 0 and no last flag: it is mid-way through the
+    /// peer's stream `chain_stream`. Cleared by a failed read and by this side's type 5.
+    mid_chain: bool = false,
+    chain_stream: u32 = 0,
+    /// This side waits in a type-1 read for the peer's next packet (it counts as active).
+    blocked: bool = false,
+    /// SendCmds / type-0s this side issued while mid-way through a peer stream. A SendCmd with
+    /// the peer's next packet unread or still coming fails the peer's next type 0 (`cut_next`):
+    /// the incident model (filetest-1: the receiver's 0xC3 SendCmd, the sender's packet 65 failed).
+    mid_chain_send_cmds: usize = 0,
+    mid_chain_type0: usize = 0,
+    /// GetStates this side issued while mid-way through a peer stream (the app reads a stream
+    /// back to back, without polling: `ReceiveData` runs inside `ReceiveCmdProc`).
+    mid_chain_polls: usize = 0,
+    /// The next type 0 of this side fails (its peer sent a SendCmd mid-way through our stream).
+    cut_next: bool = false,
+    /// Type-1 reads that failed because their length was not the waiting packet's (the wedge's
+    /// 0x80000 read against an 0x800 0x84). The packet stays.
+    wrong_len_reads: usize = 0,
+    /// Type-1 reads that failed (nothing there, or the wrong length).
+    failed_reads: usize = 0,
+
     /// A packet from a peer that is not one of our sessions (an app build, for example the
     /// Windows one): it waits in the inbox as if the other side had sent it.
     pub fn deliver(self: *Side, p: packet.Packet) void {
@@ -124,6 +165,17 @@ pub const Side = struct {
         self.inbox[slot] = p;
         self.inbox_kind[slot] = 0xFF;
         self.inbox_len += 1;
+    }
+
+    /// A type 0 of this packet type is to fail (`fail_type0`).
+    fn failThis(self: *const Side, ty: u8) bool {
+        return self.fail_type0 > 0 and (self.fail_type0_type == 0 or self.fail_type0_type == ty);
+    }
+
+    fn passOne(self: *Side) bool {
+        if (self.fail_type0_after == 0) return false;
+        self.fail_type0_after -= 1;
+        return true;
     }
 
     fn record(self: *Side, c: Cmd) void {
@@ -150,6 +202,13 @@ pub const Side = struct {
     }
 };
 
+pub const Pump = struct {
+    ctx: *anyopaque,
+    /// Run the side other than `waiter` until `Bridge.waitOver(waiter)` or `read_wait_ms` passed
+    /// (advancing the clock).
+    func: *const fn (ctx: *anyopaque, waiter: u1) void,
+};
+
 pub const Bridge = struct {
     sides: [2]Side = .{ .{}, .{} },
     /// Side that owns the keyboard and mouse ('H').
@@ -158,6 +217,10 @@ pub const Bridge = struct {
     grant_needs_peer: bool = true,
     /// A type-0 to a peer whose inbox is full fails (else the packet is dropped silently).
     full_fails: bool = true,
+    /// Packets a side holds for its reader before it counts as full (at most `inbox_depth`). The
+    /// real bridge holds a type 0 until it is read; tests that need the sender stopped early
+    /// lower this.
+    inbox_limit: usize = inbox_depth,
     peer_active_ms: u64 = 200,
     switch_needs_link: bool = true,
     /// INQUIRY byte 0x2f (the app requires 2).
@@ -166,11 +229,25 @@ pub const Bridge = struct {
     back_at: ?u64 = null,
     /// KM moves done (SwitchUFP 0x80 that took effect).
     switches: usize = 0,
+    /// GetState bit 4 stays clear for a packet that continues a stream the side is mid-way
+    /// through (INFERRED from filetest-1: nothing was read for 5.5 s after the receiver left the
+    /// stream; jobpace-findings 6 #1). Off by default.
+    hide_chain_bit4: bool = false,
+    /// A type-1 read mid-way through a peer stream with nothing there yet waits for the peer
+    /// (the real bridge holds the read; the app reads a stream back to back, @0x18fd0..0x1921a).
+    /// The test rig runs the other host meanwhile, for at most `read_wait_ms`. Without a pump
+    /// such a read fails at once.
+    pump: ?Pump = null,
+    pumping: bool = false,
+    read_wait_ms: u64 = 6000,
 
     pub fn open(self: *Bridge, side: u1) error{DeviceNotFound}!SimBus {
-        if (!self.sides[side].present) return error.DeviceNotFound;
-        self.sides[side].stage = .cbw;
-        return .{ .bridge = self, .side = side, .generation = self.sides[side].generation };
+        // Through a pointer: `self.sides[side].x` with a runtime index copies the whole Side in a
+        // Debug build (hundreds of KiB of stack per use).
+        const s = &self.sides[side];
+        if (!s.present) return error.DeviceNotFound;
+        s.stage = .cbw;
+        return .{ .bridge = self, .side = side, .generation = s.generation };
     }
 
     /// Advance the clock: finishes a pending re-enumeration.
@@ -191,6 +268,9 @@ pub const Bridge = struct {
             s.granted = false;
             s.inbox_len = 0;
             s.stream_open = false;
+            s.mid_chain = false;
+            s.cut_next = false;
+            s.blocked = false;
             s.delivered = false;
             s.last_poll = null;
             s.stage = .cbw;
@@ -201,6 +281,7 @@ pub const Bridge = struct {
     fn peerActive(self: *const Bridge, side: u1) bool {
         const p = &self.sides[side ^ 1];
         if (!p.present) return false;
+        if (p.blocked) return true;
         const lp = p.last_poll orelse return false;
         return self.now -| lp <= self.peer_active_ms;
     }
@@ -232,13 +313,20 @@ pub const Bridge = struct {
             4 => {
                 c.piggyback = cb[3] == 8;
                 c.arg = 0;
+                if (s.mid_chain) s.mid_chain_polls += 1;
                 if (s.request and !s.granted and (!self.grant_needs_peer or self.peerActive(side))) s.granted = true;
                 s.last_poll = self.now;
-                s.in_data[0] = (if (s.granted) @as(u8, 0x80) else 0) | (if (s.inbox_len > 0) @as(u8, 0x10) else 0) | s.leds;
+                const data = s.inbox_len > 0 and !(self.hide_chain_bit4 and s.mid_chain);
+                s.in_data[0] = (if (s.granted) @as(u8, 0x80) else 0) | (if (data) @as(u8, 0x10) else 0) | s.leds;
                 s.in_len = 1;
             },
             3 => {
                 if (out.len != 1 or out[0] != 0x10) @panic("bridge sim: SendCmd payload");
+                if (s.mid_chain) {
+                    s.mid_chain_send_cmds += 1;
+                    const p = &self.sides[side ^ 1];
+                    if (s.inbox_len > 0 or p.stream_open) p.cut_next = true;
+                }
                 if (s.fail_send_cmd_csw > 0) {
                     s.fail_send_cmd_csw -= 1;
                     s.status = .failed;
@@ -249,14 +337,18 @@ pub const Bridge = struct {
             },
             0 => {
                 c.detail = out[0x0C];
-                const peer_full = self.full_fails and self.sides[side ^ 1].present and self.sides[side ^ 1].inbox_len == self.sides[side ^ 1].inbox.len;
+                if (s.mid_chain) s.mid_chain_type0 += 1;
+                const fail_it = (s.granted or s.stream_open) and s.failThis(out[0x0C]) and !s.passOne();
+                const peer = &self.sides[side ^ 1];
+                const peer_full = self.full_fails and peer.present and peer.inbox_len >= self.inbox_limit;
                 if (!s.granted and !s.stream_open) {
                     s.status = .failed;
-                } else if (s.abort_next or peer_full or s.fail_type0 > 0) {
-                    if (s.fail_type0 > 0) s.fail_type0 -= 1;
-                    // Not taken: the peer aborted it, or its buffer is full. The stream is no
-                    // longer active; the grant is used up.
+                } else if (s.abort_next or s.cut_next or peer_full or fail_it) {
+                    if (fail_it) s.fail_type0 -= 1;
+                    // Not taken: the peer aborted it, its SendCmd cut our stream, or its buffer
+                    // is full. The stream is no longer active; the grant is used up.
                     s.abort_next = false;
+                    s.cut_next = false;
                     s.status = .failed;
                     s.stream_open = false;
                     s.granted = false;
@@ -269,14 +361,16 @@ pub const Bridge = struct {
                     // Long runs keep the latest 128 packet types.
                     if (s.n_sent == s.sent_types.len) {
                         std.mem.copyForwards(u8, s.sent_types[0 .. s.sent_types.len - 128], s.sent_types[128..]);
+                        std.mem.copyForwards(u8, s.sent_seqs[0 .. s.sent_seqs.len - 128], s.sent_seqs[128..]);
                         s.n_sent -= 128;
                     }
                     s.sent_types[s.n_sent] = out[0x0C];
+                    s.sent_seqs[s.n_sent] = out[0x0F];
                     s.n_sent += 1;
                     if (out[0x0C] == 0xC1) @memcpy(&s.last_connect, out[0..packet.min_len]);
                     @memcpy(&s.last_sent, out[0..packet.min_len]);
                     const p = &self.sides[side ^ 1];
-                    if (p.present and p.inbox_len < p.inbox.len) {
+                    if (p.present and p.inbox_len < @min(self.inbox_limit, p.inbox.len)) {
                         const slot = (p.inbox_head + p.inbox_len) % p.inbox.len;
                         @memcpy(&p.inbox[slot], out[0..packet.min_len]);
                         p.inbox_kind[slot] = 0xFF;
@@ -294,13 +388,27 @@ pub const Bridge = struct {
             },
             1 => {
                 const len = std.mem.readInt(u32, cb[4..8], .big);
+                c.len = len;
                 if (len > s.in_data.len) @panic("bridge sim: read larger than the model supports");
-                if (s.inbox_len == 0) {
+                s.last_poll = self.now;
+                if (s.inbox_len == 0 and (&self.sides[side ^ 1]).stream_open) {
+                    self.waitForPacket(side);
+                    c.t = self.now;
+                }
+                const real: u32 = if (s.inbox_len == 0) 0 else if (s.inbox_kind[s.inbox_head] == 0xFF) packet.min_len else s.long_len[s.inbox_kind[s.inbox_head]];
+                if (s.inbox_len == 0 or len != real) {
+                    // Nothing there, or a read of another length than the packet's: CSW 1, the
+                    // packet stays (filetest-1 48.657: the long read against the 0x84).
+                    if (s.inbox_len != 0) s.wrong_len_reads += 1;
+                    s.failed_reads += 1;
                     s.status = .failed;
                     s.in_stall = true;
+                    s.mid_chain = false;
                 } else {
                     const kind = s.inbox_kind[s.inbox_head];
                     const pk: []const u8 = if (kind == 0xFF) &s.inbox[s.inbox_head] else s.long[kind][0..s.long_len[kind]];
+                    s.mid_chain = std.mem.readInt(u32, pk[4..8], .little) != 0 and pk[0x0E] & packet.flag_last == 0;
+                    s.chain_stream = std.mem.readInt(u32, pk[8..12], .little);
                     s.inbox_kind[s.inbox_head] = 0xFF;
                     s.inbox_head = (s.inbox_head + 1) % s.inbox.len;
                     s.inbox_len -= 1;
@@ -315,7 +423,7 @@ pub const Bridge = struct {
                 s.granted = false;
             },
             7 => if (cb[3] == 0x80) {
-                const linked = self.sides[0].delivered and self.sides[1].delivered;
+                const linked = (&self.sides[0]).delivered and (&self.sides[1]).delivered;
                 if (!self.switch_needs_link or linked) s.reenum_after_csw = true;
             },
             8 => c.detail = out[0],
@@ -331,10 +439,40 @@ pub const Bridge = struct {
             5 => {
                 s.aborts += 1;
                 self.sides[side ^ 1].abort_next = true;
+                // This side leaves the stream: the packets of it on their way fail (the abort
+                // also drops a buffered one, `GlAbortTransfer` @0x1977c..0x1979b).
+                s.mid_chain = false;
+                while (s.inbox_len > 0 and s.chain_stream != 0) {
+                    const kind = s.inbox_kind[s.inbox_head];
+                    const pk: []const u8 = if (kind == 0xFF) &s.inbox[s.inbox_head] else s.long[kind][0..s.long_len[kind]];
+                    if (std.mem.readInt(u32, pk[8..12], .little) != s.chain_stream) break;
+                    s.inbox_kind[s.inbox_head] = 0xFF;
+                    s.inbox_head = (s.inbox_head + 1) % s.inbox.len;
+                    s.inbox_len -= 1;
+                }
             },
             else => @panic("bridge sim: command type the gate should have refused"),
         }
         s.record(c);
+    }
+
+    /// A read of `side` waits for the other side's next packet (a pump runs it meanwhile).
+    fn waitForPacket(self: *Bridge, side: u1) void {
+        if (self.pumping) return;
+        const p = self.pump orelse return;
+        const s = &self.sides[side];
+        s.blocked = true;
+        self.pumping = true;
+        p.func(p.ctx, side);
+        self.pumping = false;
+        s.blocked = false;
+    }
+
+    /// What `waiter` waits for is there: a packet, or the peer's stream ended.
+    pub fn waitOver(self: *const Bridge, waiter: u1) bool {
+        const s = &self.sides[waiter];
+        const o = &self.sides[waiter ^ 1];
+        return s.inbox_len > 0 or !o.stream_open or !s.present;
     }
 
     fn doSwitch(self: *Bridge) void {
@@ -451,7 +589,9 @@ pub const Host = struct {
 };
 
 pub const Harness = struct {
-    bridge: Bridge = .{},
+    /// On the heap: `h.bridge.x` on an embedded Bridge copies all of it (both sides' buffers) to
+    /// the stack in a Debug build, once per use.
+    bridge: *Bridge,
     hosts: [2]Host,
     rx: [2][]u8,
     alloc: std.mem.Allocator,
@@ -466,18 +606,45 @@ pub const Harness = struct {
         const rx0 = try alloc.alloc(u8, packet.max_len);
         errdefer alloc.free(rx0);
         const rx1 = try alloc.alloc(u8, packet.max_len);
+        errdefer alloc.free(rx1);
+        const br = try alloc.create(Bridge);
+        br.* = .{};
         h.* = .{
+            .bridge = br,
             .hosts = .{ .{ .sess = S.init(settings[0], rx0) }, .{ .sess = S.init(settings[1], rx1) } },
             .rx = .{ rx0, rx1 },
             .alloc = alloc,
         };
-        for (&h.hosts) |*host| host.sess.logger = .{ .ctx = h, .func = logFn };
+        for (&h.hosts) |*host| {
+            host.sess.logger = .{ .ctx = h, .func = logFn };
+            host.sess.clock = .{ .ctx = h.bridge, .func = bridgeNow };
+        }
+        h.bridge.pump = .{ .ctx = h, .func = pumpFn };
         return h;
+    }
+
+    fn bridgeNow(ctx: ?*anyopaque) u64 {
+        const b: *Bridge = @ptrCast(@alignCast(ctx.?));
+        return b.now;
+    }
+
+    /// A read waits for the other host's next packet: run that host meanwhile.
+    fn pumpFn(ctx: *anyopaque, waiter: u1) void {
+        const self: *Harness = @ptrCast(@alignCast(ctx));
+        const host = &self.hosts[waiter ^ 1];
+        const end = self.bridge.now + self.bridge.read_wait_ms;
+        while (!self.bridge.waitOver(waiter)) {
+            if (!host.running or !host.sess.hasDevice() or host.sess.lost or host.sess.release) return;
+            _ = host.sess.step(self.bridge.now);
+            if (self.bridge.waitOver(waiter) or self.bridge.now >= end) return;
+            self.bridge.setTime(self.bridge.now + 1);
+        }
     }
 
     pub fn destroy(self: *Harness) void {
         self.alloc.free(self.rx[0]);
         self.alloc.free(self.rx[1]);
+        self.alloc.destroy(self.bridge);
         self.alloc.destroy(self);
     }
 
@@ -497,15 +664,17 @@ pub const Harness = struct {
     /// Run both hosts until virtual time `until` (ms).
     pub fn runUntil(self: *Harness, until: u64) void {
         while (self.bridge.now < until) {
-            const now = self.bridge.now;
+            const start = self.bridge.now;
             var wake: u64 = until;
             for (&self.hosts, 0..) |*h, i| {
                 if (!h.running) continue;
+                // A read that waited for the other host may have moved the clock on.
+                const now = self.bridge.now;
                 const sd: u1 = @intCast(i);
-                const same_rejected = if (h.rejected_gen) |g| g == self.bridge.sides[sd].generation else false;
+                const same_rejected = if (h.rejected_gen) |g| g == (&self.bridge.sides[sd]).generation else false;
                 if (!h.sess.hasDevice() and now >= h.next_open and !same_rejected) {
                     if (self.bridge.open(sd)) |b| {
-                        h.t = .{ .bus = b, .ep_in = 0x81, .ep_out = 0x02 };
+                        h.t = .{ .bus = b, .ep_in = 0x81, .ep_out = 0x02, .clock = .{ .ctx = self.bridge, .func = bridgeNow } };
                         h.sess.attach(&h.t, now);
                     } else |_| h.next_open = now + self.reopen_ms;
                 }
@@ -515,7 +684,7 @@ pub const Harness = struct {
                     h.next_open = now + self.reopen_ms;
                     w = now;
                 } else if (h.sess.release) {
-                    h.rejected_gen = self.bridge.sides[sd].generation;
+                    h.rejected_gen = (&self.bridge.sides[sd]).generation;
                     h.releases += 1;
                     h.sess.detach();
                     h.next_open = now + self.reopen_ms;
@@ -525,7 +694,7 @@ pub const Harness = struct {
                 wake = @min(wake, w);
             }
             if (self.bridge.back_at) |b| wake = @min(wake, b);
-            self.bridge.setTime(@max(wake, now + 1));
+            self.bridge.setTime(@max(@max(wake, start + 1), self.bridge.now));
         }
     }
 
@@ -1756,6 +1925,8 @@ const FakeJob = struct {
     cancelled: bool = false,
     built: usize = 0,
     ended: bool = false,
+    /// Spoil the packet of this step so the gate refuses it.
+    corrupt_step: ?u32 = null,
 
     fn source(self: *FakeJob) session.JobSource {
         return .{ .ctx = self, .next = nextFn, .again = againFn, .skip = skipFn, .cancel = cancelFn };
@@ -1803,6 +1974,7 @@ const FakeJob = struct {
         const self = cast(p);
         if (self.ended) return null;
         const out = self.build(buf, self.step, stream, seq) orelse return null;
+        if (self.corrupt_step == self.step) out[0x7F0] = 1;
         self.last_step = self.step;
         self.last_stream = stream;
         self.last_seq = seq;
@@ -1832,6 +2004,14 @@ const JobRecorder = struct {
     seqs: [64]u8 = undefined,
     n: usize = 0,
     bytes: usize = 0,
+    /// 0x88 packets seen, and those whose bytes are not `FakeJob`'s (byte-exact check).
+    data_seen: usize = 0,
+    bad: usize = 0,
+    /// A slow disk: each packet takes this long to write (the clock moves on inside the read
+    /// loop, as the daemon's synchronous writes do), the 0x07 (sync and rename) `end_delay_ms`.
+    bridge: ?*Bridge = null,
+    delay_ms: u64 = 0,
+    end_delay_ms: u64 = 0,
 
     fn sink(self: *JobRecorder) session.JobSink {
         return .{ .ctx = self, .begin = beginFn, .packet = packetFn };
@@ -1856,7 +2036,17 @@ const JobRecorder = struct {
             self.seqs[self.n] = pkt[0x0F];
             self.n += 1;
         }
-        if (pkt[0x0C] == 0x88) self.bytes += packet.dataPayload(pkt).?.len;
+        if (pkt[0x0C] == 0x88) {
+            const d = packet.dataPayload(pkt).?;
+            self.bytes += d.len;
+            const step: u32 = @intCast(3 + self.data_seen);
+            for (d, 0..) |b, i| if (b != @as(u8, @truncate(step * 31 + i))) {
+                self.bad += 1;
+                break;
+            };
+            self.data_seen += 1;
+        }
+        if (self.bridge) |b| b.setTime(b.now + (if (pkt[0x0C] == 0x07) self.end_delay_ms else self.delay_ms));
     }
 };
 
@@ -1864,8 +2054,12 @@ fn jobRig(h: *Harness, job_buf: []u8) void {
     for (0..2) |i| {
         const s = h.sess(@intCast(i));
         s.job_buf = job_buf[i * long_max ..][0..long_max];
+        s.job_backup = job_buf[(2 + i) * long_max ..][0..long_max];
         s.timing.max_packet = long_max;
         s.timing.job_retry = 20;
+        // The receiver reads a stream back to back (its reads wait for the next packet): a few per
+        // step, so a test can act between packets.
+        s.timing.rx_rounds = 4;
     }
 }
 
@@ -1880,7 +2074,7 @@ fn countEvents(s: *S, tag: std.meta.Tag(session.Event)) usize {
 test "file job: PasteFiles, the job on one stream with TxSeq 1.., data in the open stream, FileEnd acked" {
     const h = try Harness.create(testing.allocator, .{ .{}, .{} });
     defer h.destroy();
-    const jb = try testing.allocator.alloc(u8, 2 * long_max);
+    const jb = try testing.allocator.alloc(u8, 4 * long_max);
     defer testing.allocator.free(jb);
     jobRig(h, jb);
     // Two packets per receive call: the stream goes on at its announced length across polls.
@@ -1920,7 +2114,7 @@ test "file job: PasteFiles, the job on one stream with TxSeq 1.., data in the op
 test "file job: a 0x44 nobody asked for is refused with abort + 0x85 code 2; its packets are dropped" {
     const h = try Harness.create(testing.allocator, .{ .{}, .{} });
     defer h.destroy();
-    const jb = try testing.allocator.alloc(u8, 2 * long_max);
+    const jb = try testing.allocator.alloc(u8, 4 * long_max);
     defer testing.allocator.free(jb);
     jobRig(h, jb);
     var rec = JobRecorder{ .accept = false };
@@ -1950,7 +2144,7 @@ test "file job: a 0x44 nobody asked for is refused with abort + 0x85 code 2; its
 test "file job: the receiver cancels mid-job; the sender cancels mid-job (flags 0x03, no FileEnd)" {
     const h = try Harness.create(testing.allocator, .{ .{}, .{} });
     defer h.destroy();
-    const jb = try testing.allocator.alloc(u8, 2 * long_max);
+    const jb = try testing.allocator.alloc(u8, 4 * long_max);
     defer testing.allocator.free(jb);
     jobRig(h, jb);
     var rec = JobRecorder{};
@@ -1959,8 +2153,14 @@ test "file job: the receiver cancels mid-job; the sender cancels mid-job (flags 
     var job = FakeJob{ .chunks = 200 };
     try h.sess(1).requestJob(job.source());
     while (rec.n < 6) h.runUntil(h.bridge.now + 1);
+    // Mid-way through the stream (R3): the cancel's type 5 goes before any further read.
+    try testing.expect(h.sess(0).rx_chain != null);
+    const pin = h.sess(0).counters.packets_in;
     h.sess(0).cancelIncoming();
     try testing.expectEqual(@as(usize, 1), countEvents(h.sess(0), .job_end));
+    h.runUntil(h.bridge.now + 50);
+    try testing.expectEqual(pin, h.sess(0).counters.packets_in);
+    try testing.expectEqual(@as(usize, 1), h.side(0).aborts);
     h.runUntil(h.bridge.now + 2_000);
     try testing.expectEqual(@as(?anyerror, error.PeerCanceled), h.sess(1).job_err);
     try testing.expect(job.built < 100);
@@ -1985,7 +2185,7 @@ test "file job: the receiver cancels mid-job; the sender cancels mid-job (flags 
 test "file job: other packets go between job packets; the job goes on with a grant and 0x84 for a long packet" {
     const h = try Harness.create(testing.allocator, .{ .{}, .{} });
     defer h.destroy();
-    const jb = try testing.allocator.alloc(u8, 2 * long_max);
+    const jb = try testing.allocator.alloc(u8, 4 * long_max);
     defer testing.allocator.free(jb);
     jobRig(h, jb);
     var rec = JobRecorder{};
@@ -2020,30 +2220,72 @@ test "file job: other packets go between job packets; the job goes on with a gra
     try testing.expectEqual(@as(u8, 0x88), sent[x + 2]);
 }
 
-test "file job: packets the peer does not take are sent again with the same TxSeq; 0x85 code 1 skips the file" {
+/// Packets of `side` sent since index `from` of `sent()` (type, TxSeq), while the log has not wrapped.
+fn sentSince(side: *const Side, from: usize, types: []u8, seqs: []u8) usize {
+    var n: usize = 0;
+    for (side.sent_types[from..side.n_sent], side.sent_seqs[from..side.n_sent]) |t, s| {
+        if (n == types.len) break;
+        types[n] = t;
+        seqs[n] = s;
+        n += 1;
+    }
+    return n;
+}
+
+// Replaces "packets the peer does not take are sent again with the same TxSeq" (our own resends,
+// 3 at 1 s then every 5 s): user decision P1 (a) makes the sender app-exact, so a packet that is
+// not taken is only sent again after the peer's 0x85 (S1), and then the backup goes first (S2).
+test "file job (S1, S2): a packet not taken is not sent again on our own; 0x85 code 0 resends the backup (0x84 first, its TxSeq, dropped as a duplicate), then the failed one; code 1 on a 0x88 skips the file" {
     const h = try Harness.create(testing.allocator, .{ .{}, .{} });
     defer h.destroy();
-    const jb = try testing.allocator.alloc(u8, 2 * long_max);
+    const jb = try testing.allocator.alloc(u8, 4 * long_max);
     defer testing.allocator.free(jb);
     jobRig(h, jb);
+    h.sess(1).timing.job_retry = 1000; // waits up to 40 s for the 0x85
     var rec = JobRecorder{};
     h.sess(0).job_sink = rec.sink();
     try testing.expect(h.runFor(5_000, bothConnected));
-    var job = FakeJob{ .chunks = 30 };
+    var job = FakeJob{ .chunks = 50 };
     try h.sess(1).requestJob(job.source());
-    while (rec.n < 4) h.runUntil(h.bridge.now + 1);
-    // The receiver stops reading for a while: its buffer fills, the sender's packets fail.
+    while (rec.n < 6) h.runUntil(h.bridge.now + 1);
+    // The receiver stops reading for a while: its buffer fills, the sender's packet fails.
     h.hosts[0].running = false;
-    h.runUntil(h.bridge.now + 500);
-    try testing.expect(h.sess(1).job_out.?.paused_since != null);
-    // Without an 0x85 the packet is tried again 3 times quickly, then only every 5 rounds (gate P3 W-6).
-    try testing.expect(h.sess(1).counters.job_resends <= 10);
+    h.runUntil(h.bridge.now + 300);
+    const j = &h.sess(1).job_out.?;
+    try testing.expect(j.paused_since != null);
+    const failed_seq = j.seq;
+    const n0 = h.side(1).n_sent;
+    const c0 = h.side(1).count(0, null);
+    // No 0x85 comes: nothing is sent again (the receiver reads what it has meanwhile).
     h.hosts[0].running = true;
+    h.runUntil(h.bridge.now + 500);
+    try testing.expectEqual(@as(u64, 0), h.sess(1).counters.job_resends);
+    try testing.expectEqual(c0, h.side(1).count(0, null));
+    try testing.expectEqual(n0, h.side(1).n_sent);
+    try testing.expectEqual(session.RequestState.pending, h.sess(1).job_req);
+    // An app receiver's 0x85 code 0: the backup (the last packet taken) goes first with a new grant,
+    // its 0x84 before it (0x2000 bytes) and its own TxSeq; then the failed packet on the open stream.
+    const sc = h.side(1).count(3, null);
+    h.side(1).deliver(packet.response(900, 0, j.stream));
     h.runUntil(h.bridge.now + 2_000);
     try testing.expectEqual(session.RequestState.sent, h.sess(1).job_req);
-    try testing.expectEqual(@as(usize, 34), rec.n);
+    var ty: [8]u8 = undefined;
+    var sq: [8]u8 = undefined;
+    const k = sentSince(h.side(1), n0, &ty, &sq);
+    try testing.expect(k >= 3);
+    try testing.expectEqualSlices(u8, &.{ 0x84, 0x88, 0x88 }, ty[0..3]);
+    try testing.expectEqualSlices(u8, &.{ 0, failed_seq - 1, failed_seq }, sq[0..3]);
+    // One SendCmd for the backup; the failed packet went on the stream it opened.
+    try testing.expect(h.side(1).count(3, null) - sc <= 2);
+    try testing.expectEqual(@as(u64, 2), h.sess(1).counters.job_resends);
+    // The receiver dropped the backup as a duplicate; it got every packet once, in order.
+    try testing.expectEqual(@as(u64, 1), h.sess(0).counters.job_dups);
+    try testing.expectEqual(@as(usize, 54), rec.n);
     for (rec.seqs[0..rec.n], 1..) |s, i| try testing.expectEqual(@as(u8, @intCast(i)), s);
-    // Code 1 from an app receiver (Ignore policy): the rest of the file is skipped.
+    try testing.expectEqual(@as(usize, 50 * job.chunk), rec.bytes);
+    try testing.expectEqual(@as(usize, 0), rec.bad);
+    // Code 1 from an app receiver (Ignore policy) with a 0x88 as the backup: the rest of the file
+    // is skipped (unchanged).
     var rec2 = JobRecorder{};
     h.sess(0).job_sink = rec2.sink();
     var job2 = FakeJob{ .chunks = 200 };
@@ -2054,13 +2296,15 @@ test "file job: packets the peer does not take are sent again with the same TxSe
     try testing.expectEqual(@as(usize, 1), job2.skipped);
     try testing.expectEqual(session.RequestState.sent, h.sess(1).job_req);
     try testing.expectEqual(@as(u8, 0x07), rec2.types[rec2.n - 1]);
-    try testing.expect(rec2.n < 30);
+    // The receiver now drains the stream as it comes (R1), so more packets pass before the sender
+    // reads the 0x85 than with the old poll-paced reads: far fewer than the 200 of the file.
+    try testing.expect(job2.built < 60);
 }
 
 test "file job: the link drops mid-job: both sides end it" {
     const h = try Harness.create(testing.allocator, .{ .{}, .{} });
     defer h.destroy();
-    const jb = try testing.allocator.alloc(u8, 2 * long_max);
+    const jb = try testing.allocator.alloc(u8, 4 * long_max);
     defer testing.allocator.free(jb);
     jobRig(h, jb);
     var rec = JobRecorder{};
@@ -2078,7 +2322,7 @@ test "file job: the link drops mid-job: both sides end it" {
 test "file job: TxSeq wraps 255 -> 1 (never 0); a 0x85 for another stream does not touch the job; long streams survive the read loop limit" {
     const h = try Harness.create(testing.allocator, .{ .{}, .{} });
     defer h.destroy();
-    const jb = try testing.allocator.alloc(u8, 2 * long_max);
+    const jb = try testing.allocator.alloc(u8, 4 * long_max);
     defer testing.allocator.free(jb);
     jobRig(h, jb);
     h.sess(0).timing.rx_rounds = 2;
@@ -2232,40 +2476,52 @@ test "clipboard: text keeps its own cap (4 MiB of UTF-16), an image the larger o
     try testing.expectEqual(session.RequestState.pending, h.sess(0).clip_req);
 }
 
-test "file job (gate P3 r2 W2-1): a packet the peer does not take is tried 3 times quickly, then every 5 rounds" {
-    // Long packets (the resend goes with a 0x84) and 0x800 packets (no 0x84).
-    for ([_]u32{ long_max - packet.data_offset, 16 }) |chunk| try w21Case(chunk);
+// Replaces "a packet the peer does not take is tried 3 times quickly, then every 5 rounds" (gate P3
+// r2 W2-1): no own resends at all now (user decision P1 (a), S1).
+test "file job (S1): without an 0x85 a packet not taken is never sent again; the job ends after job_tries x job_retry (40 s)" {
+    // Long packets (an 0x84 before each grant) and 0x800 packets.
+    for ([_]u32{ long_max - packet.data_offset, 16 }) |chunk| try s1Case(chunk);
 }
 
-fn w21Case(chunk: u32) !void {
+fn s1Case(chunk: u32) !void {
     const h = try Harness.create(testing.allocator, .{ .{}, .{} });
     defer h.destroy();
-    const jb = try testing.allocator.alloc(u8, 2 * long_max);
+    const jb = try testing.allocator.alloc(u8, 4 * long_max);
     defer testing.allocator.free(jb);
     jobRig(h, jb);
+    h.sess(1).timing.job_retry = 1000; // the app's 40 x 1 s
     var rec = JobRecorder{};
     h.sess(0).job_sink = rec.sink();
     try testing.expect(h.runFor(5_000, bothConnected));
     var job = FakeJob{ .chunks = 30, .chunk = chunk };
     try h.sess(1).requestJob(job.source());
     while (rec.n < 4) h.runUntil(h.bridge.now + 1);
-    // Every transmit fails for a while (grants still come).
+    // Every transmit fails from now on (grants still come).
     h.side(1).fail_type0 = 1000;
-    const r0 = h.sess(1).counters.job_resends;
-    h.runUntil(h.bridge.now + 600);
-    const resends = h.sess(1).counters.job_resends - r0;
-    // job_retry 20 ms: 3 quick, then one per 100 ms: about 8 (not 30). The job gives up after
-    // 40 x 20 ms without an answer.
-    try testing.expect(resends >= 5 and resends <= 12);
-    h.side(1).fail_type0 = 0;
-    h.runUntil(h.bridge.now + 3_000);
-    try testing.expectEqual(session.RequestState.sent, h.sess(1).job_req);
+    var w: usize = 0;
+    while (h.sess(1).job_out != null and h.sess(1).job_out.?.paused_since == null and w < 20_000) : (w += 1) h.runUntil(h.bridge.now + 1);
+    try testing.expect(h.sess(1).job_out != null and h.sess(1).job_out.?.paused_since != null);
+    const t0 = h.bridge.now;
+    const tries = h.side(1).fail_type0;
+    const c0 = h.side(1).count(0, null);
+    const s0 = h.side(1).count(3, null);
+    h.runUntil(t0 + 39_000);
+    // Still waiting, and not one type 0 or SendCmd for the job since (0xC3s are the Master's).
+    try testing.expectEqual(session.RequestState.pending, h.sess(1).job_req);
+    try testing.expectEqual(tries, h.side(1).fail_type0);
+    try testing.expectEqual(c0, h.side(1).count(0, null));
+    try testing.expectEqual(s0, h.side(1).count(3, null));
+    try testing.expectEqual(@as(u64, 0), h.sess(1).counters.job_resends);
+    h.runUntil(t0 + 40_100);
+    try testing.expectEqual(session.RequestState.failed, h.sess(1).job_req);
+    try testing.expectEqual(@as(?anyerror, error.Timeout), h.sess(1).job_err);
+    try testing.expect(bothConnected(h));
 }
 
 test "file job (gate P3 r2 W2-6, W2-8): a 0x44 with StreamId 0 is dropped (no abort, link stays); no 0x42 while we send" {
     const h = try Harness.create(testing.allocator, .{ .{}, .{} });
     defer h.destroy();
-    const jb = try testing.allocator.alloc(u8, 2 * long_max);
+    const jb = try testing.allocator.alloc(u8, 4 * long_max);
     defer testing.allocator.free(jb);
     jobRig(h, jb);
     var rec = JobRecorder{};
@@ -2334,7 +2590,7 @@ test "clipboard (gate P3 r3 G3-W1): a stream longer than 13 s keeps the link (ea
 test "file job (gate P3 r3 G3-F1): the bridge re-enumerates mid-job: both sides end it at once, nothing of it on the next link" {
     const h = try Harness.create(testing.allocator, .{ .{}, .{} });
     defer h.destroy();
-    const jb = try testing.allocator.alloc(u8, 2 * long_max);
+    const jb = try testing.allocator.alloc(u8, 4 * long_max);
     defer testing.allocator.free(jb);
     jobRig(h, jb);
     var rec = JobRecorder{};
@@ -2371,6 +2627,9 @@ test "0x52 CtrlAltDel (gate P3 r3 G3-D1): ignored while a stop waits behind a cl
     h.sess(1).timing.job_gap = 50;
     var rec = ClipRecorder{};
     h.sess(0).clip_sink = rec.sink();
+    // The reader takes a stream back to back (its reads wait for the next packet): a couple of
+    // packets per step, so the test can act while the stream goes on.
+    h.sess(0).timing.rx_rounds = 2;
     try testing.expect(h.runFor(5_000, bothConnected));
     const data = try testing.allocator.alloc(u8, 20 * (long_max - packet.data_offset));
     defer testing.allocator.free(data);
@@ -2396,6 +2655,9 @@ test "clipboard stream (gate P3 r3 G3-W2): data TxSeq from 2; a failed packet en
     h.sess(0).timing.job_gap = 5;
     var rec = ClipRecorder{};
     h.sess(1).clip_sink = rec.sink();
+    // One packet per step on the reading side (its reads wait for the next packet), so the test
+    // sees the stream while it goes on.
+    h.sess(1).timing.rx_rounds = 1;
     try testing.expect(h.runFor(5_000, bothConnected));
     const data = try testing.allocator.alloc(u8, 6 * (long_max - packet.data_offset));
     defer testing.allocator.free(data);
@@ -2461,6 +2723,9 @@ test "clipboard stream (gate P3 r4 G4-T1, K04/K05): no 0x88 once unlinked; a dev
     h.sess(0).timing.job_gap = 200;
     var rec = ClipRecorder{};
     h.sess(1).clip_sink = rec.sink();
+    // One packet per step on the reading side (its reads wait for the next packet), so the test
+    // sees the stream while it goes on.
+    h.sess(1).timing.rx_rounds = 1;
     try testing.expect(h.runFor(5_000, bothConnected));
     const data = try testing.allocator.alloc(u8, 25 * (long_max - packet.data_offset));
     defer testing.allocator.free(data);
@@ -2487,6 +2752,9 @@ test "clipboard stream (gate P3 r4 G4-T1, K04): detach mid-stream clears it; rea
     h.sess(0).timing.job_gap = 200;
     var rec = ClipRecorder{};
     h.sess(1).clip_sink = rec.sink();
+    // One packet per step on the reading side (its reads wait for the next packet), so the test
+    // sees the stream while it goes on.
+    h.sess(1).timing.rx_rounds = 1;
     try testing.expect(h.runFor(5_000, bothConnected));
     const data = try testing.allocator.alloc(u8, 25 * (long_max - packet.data_offset));
     defer testing.allocator.free(data);
@@ -2553,7 +2821,7 @@ test "hid (gate P3 r5 G5-K2): after a --multi-key batch the gate is back to KeyR
 test "SendCmd (filetest-1 bug 3): a failed CSW is tried again 100 ms later (3 tries), the link stays; a queued 0x42 survives a relink" {
     const h = try Harness.create(testing.allocator, .{ .{}, .{} });
     defer h.destroy();
-    const jb = try testing.allocator.alloc(u8, 2 * long_max);
+    const jb = try testing.allocator.alloc(u8, 4 * long_max);
     defer testing.allocator.free(jb);
     jobRig(h, jb);
     try testing.expect(h.runFor(5_000, bothConnected));
@@ -2593,4 +2861,420 @@ test "SendCmd (filetest-1 bug 3): a failed CSW is tried again 100 ms later (3 tr
         }
     }
     try testing.expect(ok);
+}
+
+// ---------------------------------------------------------------------------------------------
+// filetest-1 wedge: receiver stream rules (R1..R4), sender resend rules (S1, S2), the bridge model
+// ---------------------------------------------------------------------------------------------
+
+test "bridge model (filetest-1): a SendCmd mid-way through a peer stream fails the peer's next type 0; a read of another length fails and leaves the packet; bit 4 can hide a stream's next packet" {
+    const b = try testing.allocator.create(Bridge);
+    defer testing.allocator.destroy(b);
+    b.* = .{};
+    b.grant_needs_peer = false;
+    const s0 = &b.sides[0];
+    const s1 = &b.sides[1];
+    const T = transport.Transport(SimBus);
+    var t0 = T{ .bus = try b.open(0), .ep_in = 0x81, .ep_out = 0x02 };
+    var t1 = T{ .bus = try b.open(1), .ep_in = 0x81, .ep_out = 0x02 };
+    var rx: [0x1000]u8 = undefined;
+    var buf: [0x800]u8 = undefined;
+    const chunk = [_]u8{0x41} ** 16;
+    // Side 1 opens a stream: header, then a data packet without a new grant.
+    try t1.sendCmd();
+    try testing.expect((try t1.getState()).grantSend());
+    try t1.transmitPacket(&packet.clipHeaderFormat(5, 48, 16, packet.clip_format_text));
+    try testing.expectEqual(@as(usize, 0x800), try t0.receiveData(rx[0..0x800]));
+    try testing.expect(s0.mid_chain);
+    try t1.transmitPacket(packet.clipData(&buf, 5, 2, &chunk, 16)[0..0x800]);
+    // Bit 4 hidden for the stream's next packet (an option), shown again once the stream ended.
+    b.hide_chain_bit4 = true;
+    try testing.expect(!(try t0.getState()).peerData());
+    // A read of the wrong length: CSW 1, the packet stays.
+    try testing.expectError(error.CommandFailed, t0.receiveData(rx[0..0x1000]));
+    try testing.expectEqual(@as(usize, 1), s0.wrong_len_reads);
+    try testing.expectEqual(@as(usize, 1), s0.inbox_len);
+    try testing.expect(!s0.mid_chain);
+    try testing.expect((try t0.getState()).peerData());
+    try testing.expectEqual(@as(usize, 0x800), try t0.receiveData(rx[0..0x800]));
+    try testing.expectEqual(@as(u8, 0x88), rx[0x0C]);
+    try testing.expect(s0.mid_chain);
+    try testing.expectEqual(@as(usize, 0), t0.recoveries);
+    // Side 0 asks to transmit while side 1's stream goes on: side 1's next type 0 fails.
+    try t0.sendCmd();
+    try testing.expectEqual(@as(usize, 1), s0.mid_chain_send_cmds);
+    try testing.expectError(error.CommandFailed, t1.transmitPacket(packet.clipData(&buf, 5, 3, &chunk, 0)[0..0x800]));
+    try testing.expect(!s1.stream_open);
+}
+
+test "R1/R3 (filetest-1 wedge): a 300-packet job with the read loop limit hit again and again arrives byte-exact; the receiver sends nothing mid-stream, no packet is sent again without an 0x85, no 0xC3 right after a long last write" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    const jb = try testing.allocator.alloc(u8, 4 * long_max);
+    defer testing.allocator.free(jb);
+    jobRig(h, jb);
+    // The incident's conditions: the receiver (the Master: it sends 0xC3) leaves the stream every
+    // 8 packets, bit 4 is not raised for the stream's next packet, the disk is slow (20 ms per
+    // packet, 3.5 s for the last one: longer than the 3 s 0xC3 rule).
+    h.sess(0).timing.rx_rounds = 8;
+    h.bridge.hide_chain_bit4 = true;
+    var rec = JobRecorder{ .bridge = h.bridge, .delay_ms = 20, .end_delay_ms = 3_500 };
+    h.sess(0).job_sink = rec.sink();
+    try testing.expect(h.runFor(5_000, bothConnected));
+    var job = FakeJob{ .chunks = 300 };
+    try h.sess(1).requestJob(job.source());
+    var w: usize = 0;
+    while (rec.data_seen < 50 and w < 60_000) : (w += 1) h.runUntil(h.bridge.now + 1);
+    try testing.expect(rec.data_seen >= 50);
+    // A crossing on the receiving PC mid-job waits for the stream to end.
+    try h.sess(0).requestMouseCross(7, 7);
+    var c3_at_end: usize = 0;
+    var end_at: u64 = 0;
+    var i: usize = 0;
+    while (i < 200_000) : (i += 1) {
+        h.runUntil(h.bridge.now + 1);
+        if (h.sess(0).job_in != null) try testing.expectEqual(session.RequestState.pending, h.sess(0).cross_req);
+        if (h.sess(0).job_in == null and h.sess(1).job_req != .pending) {
+            end_at = h.bridge.now;
+            c3_at_end = countType0(h.side(0), 0xC3);
+            break;
+        }
+    }
+    try testing.expectEqual(session.RequestState.sent, h.sess(1).job_req);
+    try testing.expectEqual(@as(usize, 300), rec.data_seen);
+    try testing.expectEqual(@as(usize, 300 * job.chunk), rec.bytes);
+    try testing.expectEqual(@as(usize, 0), rec.bad);
+    // The stream was left and taken up again many times, never with a GetState in between.
+    try testing.expect(h.sess(0).counters.chain_resumes >= 30);
+    // Nothing of the receiver went out mid-stream (no SendCmd, no type 0).
+    try testing.expectEqual(@as(usize, 0), h.side(0).mid_chain_send_cmds);
+    try testing.expectEqual(@as(usize, 0), h.side(0).mid_chain_type0);
+    try testing.expectEqual(@as(usize, 0), h.side(0).wrong_len_reads);
+    // ... and no GetState either: the next packet is read at once.
+    try testing.expectEqual(@as(usize, 0), h.side(0).mid_chain_polls);
+    // The sender never had a packet refused, so nothing was sent again.
+    try testing.expectEqual(@as(u64, 0), h.sess(1).counters.job_resends);
+    try testing.expectEqual(@as(u64, 0), h.sess(1).counters.errors);
+    try testing.expectEqual(@as(u64, 0), h.sess(0).counters.job_dups);
+    // The end of the stream counts as traffic now, not when the last read loop began.
+    h.runUntil(end_at + 2_500);
+    try testing.expectEqual(c3_at_end, countType0(h.side(0), 0xC3));
+    try testing.expect(h.side(0).n_log < h.side(0).log.len); // the command log did not overflow
+    try testing.expectEqual(session.RequestState.sent, h.sess(0).cross_req);
+    try testing.expect(bothConnected(h));
+}
+
+fn countType0(side: *const Side, ty: u8) usize {
+    var n: usize = 0;
+    for (side.commands()) |c| {
+        if (c.op == 0 and c.detail == ty) n += 1;
+    }
+    return n;
+}
+
+fn dataPacket(stream: u32, seq: u8, next: u32) packet.Packet {
+    var p = packet.dpAlive(stream);
+    p[0x0C] = 0x88;
+    p[0x0E] = packet.flag_sequenced | (if (next == 0) packet.flag_last else 0);
+    p[0x0F] = seq;
+    std.mem.writeInt(u32, p[4..8], next, .little);
+    return p;
+}
+
+test "R1/R3: a stream left after rx_rounds is read on in the very next step without a GetState; a transmit asked for meanwhile waits for its end" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    try testing.expect(h.runFor(3_000, bothConnected));
+    h.runUntil(h.bridge.now + 500);
+    const s = h.side(0);
+    h.sess(0).timing.rx_rounds = 1;
+    h.bridge.hide_chain_bit4 = true;
+    // A four-packet stream waits; the next poll is due now and a 0x50 is asked for.
+    s.deliver(streamHeader(0x800));
+    s.deliver(dataPacket(7, 2, 0x800));
+    s.deliver(dataPacket(7, 3, 0x800));
+    s.deliver(dataPacket(7, 4, 0));
+    h.sess(0).next_poll = h.bridge.now;
+    try h.sess(0).requestMouseCross(1, 1);
+    const n = s.n_log;
+    h.runUntil(h.bridge.now + 200);
+    const cmds = s.commands()[n..];
+    var reads: [4]u64 = undefined;
+    var nr: usize = 0;
+    var first_c3: ?u64 = null;
+    var last_read_i: usize = 0;
+    for (cmds, 0..) |c, i| {
+        if (c.op == 1 and nr < reads.len) {
+            reads[nr] = c.t;
+            nr += 1;
+            last_read_i = i;
+        }
+        if (c.op == 3 and first_c3 == null) first_c3 = c.t;
+    }
+    try testing.expectEqual(@as(usize, 4), nr);
+    // One packet per step, each the step right after the last (1 ms), no GetState in between.
+    for (1..4) |k| try testing.expect(reads[k] - reads[k - 1] <= 1);
+    var first_read_i: usize = 0;
+    for (cmds, 0..) |c, i| if (c.op == 1) {
+        first_read_i = i;
+        break;
+    };
+    for (cmds[first_read_i..last_read_i]) |c| try testing.expect(c.op == 1);
+    try testing.expectEqual(@as(usize, 0), s.mid_chain_send_cmds);
+    try testing.expectEqual(@as(usize, 0), s.mid_chain_type0);
+    // The 0x50 asked for went out after the stream (its SendCmd), and the link stayed.
+    try testing.expect(first_c3 != null and first_c3.? >= reads[3]);
+    try testing.expectEqual(@as(usize, 0), s.mid_chain_polls);
+    _ = nextCross(h, 1);
+    try testing.expectEqual(@as(u64, 3), h.sess(0).counters.chain_resumes);
+    try testing.expect(bothConnected(h));
+    // A transmit waiting for its grant when a stream begins: its SendCmd goes again only once the
+    // stream ended (woken by the data, @0x187c7), not in the middle of it.
+    h.hosts[1].running = false; // no grant comes: the peer is not polling
+    h.runUntil(h.bridge.now + 300);
+    try h.sess(0).requestMouseCross(3, 3);
+    h.runUntil(h.bridge.now + 30);
+    try testing.expect(h.sess(0).tx != null);
+    s.deliver(streamHeader(0x800));
+    s.deliver(dataPacket(7, 2, 0x800));
+    s.deliver(dataPacket(7, 3, 0));
+    h.sess(0).next_poll = h.bridge.now;
+    const n2 = s.n_log;
+    h.runUntil(h.bridge.now + 20);
+    try testing.expectEqual(@as(usize, 0), s.mid_chain_send_cmds);
+    var last_read: u64 = 0;
+    var reads2: usize = 0;
+    for (s.commands()[n2..]) |c| if (c.op == 1) {
+        last_read = c.t;
+        reads2 += 1;
+    };
+    try testing.expectEqual(@as(usize, 3), reads2);
+    var send_after: ?u64 = null;
+    for (s.commands()[n2..]) |c| if (c.op == 3 and c.t >= last_read) {
+        send_after = c.t;
+        break;
+    };
+    try testing.expect(send_after != null and send_after.? <= last_read + 1);
+}
+
+test "R2: a failed read ends the stream: the next read is 0x800, not the length the stream announced" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    try testing.expect(h.runFor(3_000, bothConnected));
+    const s = h.side(0);
+    // The stream announces 0x1000, but an 0x800 packet (a 0x50) waits: that read fails.
+    s.deliver(streamHeader(0x1000));
+    s.deliver(packet.mouseCross(9, 100, 200));
+    _ = nextCross(h, 0);
+    const n = s.n_log;
+    h.runUntil(h.bridge.now + 300);
+    var lens: [8]u32 = undefined;
+    var nl: usize = 0;
+    for (s.commands()[n..]) |c| if (c.op == 1 and nl < lens.len) {
+        lens[nl] = c.len;
+        nl += 1;
+    };
+    try testing.expect(nl >= 3);
+    try testing.expectEqualSlices(u32, &.{ 0x800, 0x1000, 0x800 }, lens[0..3]);
+    try testing.expectEqual(@as(usize, 1), s.wrong_len_reads);
+    const c = nextCross(h, 0) orelse return error.TestNoCross;
+    try testing.expectEqual(@as(u16, 100), c.x);
+    try testing.expect(h.sess(0).rx_chain == null);
+    try testing.expect(bothConnected(h));
+}
+
+test "R4: a job packet behind the expected TxSeq is dropped and its stream followed; the 0x44 sent again is dropped; a gap cancels the job (type 5, 0x85 code 2)" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    const jb = try testing.allocator.alloc(u8, 4 * long_max);
+    defer testing.allocator.free(jb);
+    jobRig(h, jb);
+    h.bridge.hide_chain_bit4 = true; // a dropped packet must not end the stream
+    h.sess(0).timing.rx_rounds = 16; // the whole stream in one read loop
+    var rec = JobRecorder{};
+    h.sess(0).job_sink = rec.sink();
+    try testing.expect(h.runFor(3_000, bothConnected));
+    const s = h.side(0);
+    const dname = FakeJob.dname;
+    // 0x44 (TxSeq 1), the 0x44 again, 0x87 2, 0x87 2 again, 0x87 3, 0x07 4.
+    s.deliver(packet.sendFiles(400, 0, 0));
+    s.deliver(packet.sendFiles(400, 0, 0));
+    s.deliver(packet.folderInfo(400, 2, &dname, false));
+    s.deliver(packet.folderInfo(400, 2, &dname, false));
+    s.deliver(packet.folderInfo(400, 3, &dname, false));
+    s.deliver(packet.fileEnd(400, 4, .ok));
+    _ = countEvents(h.sess(0), .job_end);
+    h.runUntil(h.bridge.now + 300);
+    try testing.expectEqual(@as(u64, 2), h.sess(0).counters.job_dups);
+    try testing.expectEqual(@as(u64, 0), h.sess(0).counters.jobs_refused);
+    try testing.expectEqualSlices(u8, &.{ 0x44, 0x87, 0x87, 0x07 }, rec.types[0..rec.n]);
+    try testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4 }, rec.seqs[0..rec.n]);
+    try testing.expect(h.sess(0).job_in == null);
+    try testing.expectEqual(@as(usize, 0), s.aborts);
+    // TxSeq wraps 255 -> 1: 255 then 1 is no gap; a packet with TxSeq 255 after that is behind.
+    var rec2 = JobRecorder{};
+    h.sess(0).job_sink = rec2.sink();
+    h.sess(0).paste_req = .idle;
+    s.deliver(packet.sendFiles(401, 0, 0));
+    h.runUntil(h.bridge.now + 100);
+    try testing.expectEqual(@as(?u32, 401), h.sess(0).job_in);
+    h.sess(0).job_rx_seq = 255;
+    const pin = h.sess(0).counters.packets_in;
+    s.deliver(packet.folderInfo(401, 255, &dname, false));
+    s.deliver(packet.folderInfo(401, 1, &dname, false));
+    s.deliver(packet.folderInfo(401, 255, &dname, false));
+    // A gap: TxSeq 3 where 2 is expected; the rest of the stream is not delivered.
+    s.deliver(packet.folderInfo(401, 3, &dname, false));
+    s.deliver(packet.folderInfo(401, 4, &dname, false));
+    _ = countEvents(h.sess(0), .job_end);
+    h.runUntil(h.bridge.now + 500);
+    try testing.expectEqualSlices(u8, &.{ 1, 255, 1 }, rec2.seqs[0..rec2.n]);
+    // The packet after the gap was not read: type 5 ended the stream there (it was dropped).
+    try testing.expectEqual(pin + 4, h.sess(0).counters.packets_in);
+    try testing.expectEqual(@as(usize, 0), s.inbox_len);
+    try testing.expectEqual(@as(u64, 3), h.sess(0).counters.job_dups);
+    var why: ?anyerror = null;
+    while (h.sess(0).nextEvent()) |e| switch (e) {
+        .job_end => |j| why = j.err,
+        else => {},
+    };
+    try testing.expectEqual(@as(?anyerror, error.PacketsMissing), why);
+    try testing.expect(h.sess(0).job_in == null);
+    try testing.expectEqual(@as(usize, 1), s.aborts);
+    try testing.expect(std.mem.indexOfScalar(u8, s.sent(), 0x85) != null);
+    try testing.expect(bothConnected(h));
+}
+
+test "S2: an 0x85 code 0 with nothing failed resends only the backup (a new grant), which the receiver drops; the job goes on byte-exact" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    const jb = try testing.allocator.alloc(u8, 4 * long_max);
+    defer testing.allocator.free(jb);
+    jobRig(h, jb);
+    h.sess(1).timing.job_gap = 5;
+    var rec = JobRecorder{};
+    h.sess(0).job_sink = rec.sink();
+    try testing.expect(h.runFor(5_000, bothConnected));
+    var job = FakeJob{ .chunks = 40 };
+    try h.sess(1).requestJob(job.source());
+    var w: usize = 0;
+    while (rec.data_seen < 10 and w < 20_000) : (w += 1) h.runUntil(h.bridge.now + 1);
+    const j = &h.sess(1).job_out.?;
+    try testing.expect(j.paused_since == null);
+    const n0 = h.side(1).n_sent;
+    const backup_seq = h.sess(1).job_backup.?[0x0F];
+    h.side(1).deliver(packet.response(900, 0, j.stream));
+    h.runUntil(h.bridge.now + 2_000);
+    try testing.expectEqual(session.RequestState.sent, h.sess(1).job_req);
+    try testing.expectEqual(@as(u64, 1), h.sess(1).counters.job_resends);
+    try testing.expectEqual(@as(u64, 1), h.sess(0).counters.job_dups);
+    try testing.expectEqual(@as(usize, 40), rec.data_seen);
+    try testing.expectEqual(@as(usize, 0), rec.bad);
+    // On the wire: an 0x84, then a packet with a TxSeq already used (the backup).
+    var ty: [128]u8 = undefined;
+    var sq: [128]u8 = undefined;
+    const k = sentSince(h.side(1), n0, &ty, &sq);
+    const a = std.mem.indexOfScalar(u8, ty[0..k], 0x84) orelse return error.TestNo84;
+    try testing.expect(sq[a + 1] <= backup_seq + 1);
+}
+
+test "S2: code 1 with a backup that is no 0x88 resends like code 0 (no skip); a packet not taken in 3 rounds ends the job; the backup keeps its TxSeq" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    const jb = try testing.allocator.alloc(u8, 4 * long_max);
+    defer testing.allocator.free(jb);
+    jobRig(h, jb);
+    h.sess(1).timing.job_retry = 1000;
+    var rec = JobRecorder{};
+    h.sess(0).job_sink = rec.sink();
+    try testing.expect(h.runFor(5_000, bothConnected));
+    // The first 0x88 is not taken: the backup is the 0x86 (TxSeq 3).
+    h.side(1).fail_type0_type = 0x88;
+    h.side(1).fail_type0 = 1;
+    var job = FakeJob{ .chunks = 5 };
+    try h.sess(1).requestJob(job.source());
+    var w: usize = 0;
+    while ((h.sess(1).job_out == null or h.sess(1).job_out.?.paused_since == null) and w < 20_000) : (w += 1) h.runUntil(h.bridge.now + 1);
+    try testing.expect(h.sess(1).job_out != null);
+    h.side(1).fail_type0_type = 0;
+    const n0 = h.side(1).n_sent;
+    h.side(1).deliver(packet.response(900, 1, h.sess(1).job_out.?.stream));
+    h.runUntil(h.bridge.now + 1_000);
+    try testing.expectEqual(session.RequestState.sent, h.sess(1).job_req);
+    try testing.expectEqual(@as(usize, 0), job.skipped);
+    try testing.expectEqual(@as(usize, 5), rec.data_seen);
+    try testing.expectEqual(@as(usize, 0), rec.bad);
+    var ty: [16]u8 = undefined;
+    var sq: [16]u8 = undefined;
+    const k = sentSince(h.side(1), n0, &ty, &sq);
+    try testing.expect(k >= 2);
+    // The 0x86 again (TxSeq 3, an 0x800 packet: no 0x84), then the 0x88 with TxSeq 4 on the
+    // stream the 0x86 opened (no 0x84 either).
+    try testing.expectEqualSlices(u8, &.{ 0x86, 0x88 }, ty[0..2]);
+    try testing.expectEqualSlices(u8, &.{ 3, 4 }, sq[0..2]);
+    try testing.expectEqual(@as(u64, 1), h.sess(0).counters.job_dups);
+    // Every 0x88 fails: code 0 twice resends the backup and the packet; the third failure ends it.
+    var rec2 = JobRecorder{};
+    h.sess(0).job_sink = rec2.sink();
+    h.side(1).fail_type0_type = 0x88;
+    h.side(1).fail_type0 = 100;
+    var job2 = FakeJob{ .chunks = 5 };
+    try h.sess(1).requestJob(job2.source());
+    var round: usize = 0;
+    w = 0;
+    while (h.sess(1).job_out != null and h.sess(1).job_out.?.paused_since == null and w < 20_000) : (w += 1) h.runUntil(h.bridge.now + 1);
+    while (round < 2 and h.sess(1).job_out != null) : (round += 1) {
+        const p = h.sess(1).job_out.?.paused_since.?;
+        h.side(1).deliver(packet.response(900, 0, h.sess(1).job_out.?.stream));
+        // Until the packet failed again (a new pause) or the job ended.
+        w = 0;
+        while (h.sess(1).job_out) |jo| : (w += 1) {
+            if (jo.paused_since) |q| if (q != p) break;
+            if (w > 20_000) return error.TestNoFailure;
+            h.runUntil(h.bridge.now + 1);
+        }
+    }
+    try testing.expectEqual(session.RequestState.failed, h.sess(1).job_req);
+    try testing.expectEqual(@as(?anyerror, error.Timeout), h.sess(1).job_err);
+    try testing.expectEqual(@as(usize, 100 - 3), h.side(1).fail_type0);
+    try testing.expect(bothConnected(h));
+}
+
+test "S1: a job packet the gate refuses ends the job at once (no wait, nothing sent again)" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    const jb = try testing.allocator.alloc(u8, 4 * long_max);
+    defer testing.allocator.free(jb);
+    jobRig(h, jb);
+    var rec = JobRecorder{};
+    h.sess(0).job_sink = rec.sink();
+    try testing.expect(h.runFor(5_000, bothConnected));
+    var job = FakeJob{ .chunks = 5, .corrupt_step = 1 };
+    try h.sess(1).requestJob(job.source());
+    h.runUntil(h.bridge.now + 200);
+    try testing.expectEqual(session.RequestState.failed, h.sess(1).job_req);
+    try testing.expectEqual(@as(?anyerror, error.PacketNotAllowed), h.sess(1).job_err);
+    try testing.expectEqual(@as(u64, 1), h.sess(1).counters.refused);
+    try testing.expectEqual(@as(u64, 0), h.sess(1).counters.job_resends);
+    try testing.expectEqual(@as(usize, 2), job.built);
+}
+
+test "T1 (session): a second Bulk-Only reset within 10 s is skipped, counted and logged; one after 10 s goes out" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    try testing.expect(h.runFor(3_000, bothConnected));
+    h.side(0).fail_next = error.Timeout;
+    h.runUntil(h.bridge.now + 100);
+    try testing.expectEqual(@as(usize, 1), h.side(0).resets);
+    try testing.expectEqual(@as(u64, 1), h.sess(0).counters.bot_resets);
+    h.runUntil(h.bridge.now + 5_000);
+    h.side(0).fail_next = error.Timeout;
+    h.runUntil(h.bridge.now + 100);
+    try testing.expectEqual(@as(usize, 1), h.side(0).resets);
+    try testing.expectEqual(@as(u64, 1), h.sess(0).counters.resets_skipped);
+    h.runUntil(h.bridge.now + 5_000);
+    h.side(0).fail_next = error.Timeout;
+    h.runUntil(h.bridge.now + 100);
+    try testing.expectEqual(@as(usize, 2), h.side(0).resets);
+    try testing.expectEqual(@as(u64, 2), h.sess(0).counters.bot_resets);
 }
