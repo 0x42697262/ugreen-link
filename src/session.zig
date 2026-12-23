@@ -104,6 +104,8 @@ pub const LinkStatus = enum {
 
 pub const Counters = struct {
     get_state: u64 = 0,
+    /// SendCmds tried again after a failed CSW (`GlIssueScsiCommand` @0x8da4).
+    send_cmd_retries: u64 = 0,
     /// Bulk-Only Reset Recoveries the transport sent (logged as they happen).
     bot_resets: u64 = 0,
     send_cmds: u64 = 0,
@@ -230,7 +232,17 @@ pub const Tx = struct {
     kind: TxKind,
     deadline: u64,
     send_cmds: u32,
+    /// SendCmd answered CommandFailed: try it again at this time (`GlIssueScsiCommand`
+    /// @0x8da4..0x8dd2: up to 3 tries, usleep(100000) between; filetest-1 bug 3).
+    retry_cmd_at: ?u64 = null,
+    cmd_fails: u8 = 0,
 };
+
+/// SendCmd tries for one transmit request before it counts as failed, and the pause between.
+pub const send_cmd_tries: u8 = 3;
+pub const send_cmd_retry_ms: u64 = 100;
+/// How long a queued 0x42 waits for the link to come back.
+pub const paste_relink_ms: u64 = 6000;
 
 pub const Phase = enum {
     /// No device.
@@ -410,6 +422,8 @@ pub fn Session(comptime Bus: type) type {
         hid_req: RequestState = .idle,
         /// The pending batch is a `--multi-key` one.
         hid_req_multi: bool = false,
+        /// A queued 0x42 waits for the link until then.
+        paste_relink_until: ?u64 = null,
         /// Next report of a Ctrl+Alt+Delete sequence (0x52), or null.
         cad_pos: ?usize = null,
         /// When the last sequence started (one per `cad_gap_ms`).
@@ -916,6 +930,14 @@ pub fn Session(comptime Bus: type) type {
             self.paste_err = null;
         }
 
+        /// Drop a queued 0x42 that has not gone out (the daemon's paste timeout).
+        pub fn cancelPaste(self: *Self) void {
+            if (self.paste_req != .pending) return;
+            self.paste_req = .failed;
+            self.paste_err = error.Canceled;
+            self.paste_relink_until = null;
+        }
+
         /// 0x41 format 1: tell the peer we have files to paste (`SendClipboardDataWithFiles`).
         pub fn requestAnnounce(self: *Self) error{NotLinked}!void {
             if (self.t == null or !self.connected) return error.NotLinked;
@@ -1169,6 +1191,11 @@ pub fn Session(comptime Bus: type) type {
                 },
                 .running => {},
             }
+            if (self.tx) |tx| if (tx.retry_cmd_at) |at| if (now >= at) {
+                self.tx.?.retry_cmd_at = null;
+                self.issueSendCmd(now);
+                if (self.lost) return;
+            };
             // Transmit timeout (`SendCmd` @0x18802: "The other side disconnected.").
             if (self.tx) |tx| if (now >= tx.deadline) {
                 self.counters.timeouts += 1;
@@ -1194,6 +1221,9 @@ pub fn Session(comptime Bus: type) type {
             };
             if (self.phase == .running) {
                 if (self.tx) |tx| w = @min(w, tx.deadline);
+                if (self.tx) |tx| if (tx.retry_cmd_at) |at| {
+                    w = @min(w, at);
+                };
                 // AliveProc runs every 100 ms.
                 w = @min(w, now + self.timing.connect_gap);
                 if (self.reinit_switch_at) |r| w = @min(w, r);
@@ -1350,9 +1380,21 @@ pub fn Session(comptime Bus: type) type {
             }
             if (self.paste_req == .pending) {
                 if (!self.connected) {
-                    self.paste_req = .failed;
-                    self.paste_err = error.NotLinked;
-                } else return self.startTx(.paste_files, now);
+                    // Kept across a relink (filetest-1 bug 3): a failed SendCmd drops the link for
+                    // a moment; the 0x42 goes out once Connected again, else fails after a while.
+                    const until = self.paste_relink_until orelse blk: {
+                        self.paste_relink_until = now + paste_relink_ms;
+                        break :blk now + paste_relink_ms;
+                    };
+                    if (now >= until) {
+                        self.paste_relink_until = null;
+                        self.paste_req = .failed;
+                        self.paste_err = error.NotLinked;
+                    }
+                } else {
+                    self.paste_relink_until = null;
+                    return self.startTx(.paste_files, now);
+                }
             }
             if (self.job_out != null) {
                 self.jobWork(now);
@@ -1416,7 +1458,16 @@ pub fn Session(comptime Bus: type) type {
             self.tx.?.deadline = now + self.timing.grant_timeout;
             t.sendCmd() catch |e| {
                 self.cmdError("SendCmd", e);
-                if (!self.lost) self.txFailed(now);
+                if (self.lost) return;
+                // A failed CSW is tried again 100 ms later, up to 3 tries, as the app's
+                // GlIssueScsiCommand does (GetLastError() == 2); the link stays.
+                if (e == error.CommandFailed and self.tx.?.cmd_fails + 1 < send_cmd_tries) {
+                    self.tx.?.cmd_fails += 1;
+                    self.tx.?.retry_cmd_at = now + send_cmd_retry_ms;
+                    self.counters.send_cmd_retries += 1;
+                    return;
+                }
+                self.txFailed(now);
             };
         }
 
@@ -1434,10 +1485,8 @@ pub fn Session(comptime Bus: type) type {
             if (tx.kind == .clipboard and self.clip_req == .pending) self.finishClip(error.NoGrant);
             switch (tx.kind) {
                 .job => self.finishJob(error.NoGrant),
-                .paste_files => if (self.paste_req == .pending) {
-                    self.paste_req = .failed;
-                    self.paste_err = error.NoGrant;
-                },
+                // The 0x42 never went out: it stays queued and is sent after the relink.
+                .paste_files => {},
                 .clip_files => if (self.announce_req == .pending) {
                     self.announce_req = .failed;
                     self.announce_err = error.NoGrant;

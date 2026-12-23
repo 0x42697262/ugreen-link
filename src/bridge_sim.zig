@@ -112,6 +112,9 @@ pub const Side = struct {
     fail_hid_err: usbfs.Error = error.Timeout,
     /// The next `fail_send_cmd` SendCmd (type 3) commands on this side fail at their CBW.
     fail_send_cmd: usize = 0,
+    /// The next `fail_send_cmd_csw` SendCmds pass their CBW but answer a failed CSW (filetest-1:
+    /// CommandFailed while the peer transmits).
+    fail_send_cmd_csw: usize = 0,
 
     /// A packet from a peer that is not one of our sessions (an app build, for example the
     /// Windows one): it waits in the inbox as if the other side had sent it.
@@ -236,8 +239,13 @@ pub const Bridge = struct {
             },
             3 => {
                 if (out.len != 1 or out[0] != 0x10) @panic("bridge sim: SendCmd payload");
-                s.request = true;
-                s.granted = false;
+                if (s.fail_send_cmd_csw > 0) {
+                    s.fail_send_cmd_csw -= 1;
+                    s.status = .failed;
+                } else {
+                    s.request = true;
+                    s.granted = false;
+                }
             },
             0 => {
                 c.detail = out[0x0C];
@@ -2540,4 +2548,49 @@ test "hid (gate P3 r5 G5-K2): after a --multi-key batch the gate is back to KeyR
     try h.sess(0).requestHid(&.{protocol.keyReportMulti(0, &.{ 4, 5 })});
     h.runUntil(h.bridge.now + 100);
     try testing.expectEqual(@as(?anyerror, error.PayloadNotAllowed), h.sess(0).hid_err);
+}
+
+test "SendCmd (filetest-1 bug 3): a failed CSW is tried again 100 ms later (3 tries), the link stays; a queued 0x42 survives a relink" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    const jb = try testing.allocator.alloc(u8, 2 * long_max);
+    defer testing.allocator.free(jb);
+    jobRig(h, jb);
+    try testing.expect(h.runFor(5_000, bothConnected));
+    // Two failed CSWs, then the third SendCmd works: the 0x42 goes out, the link never drops.
+    h.side(0).fail_send_cmd_csw = 2;
+    const c1 = std.mem.count(u8, h.side(0).sent(), &.{0xC1});
+    try h.sess(0).requestPaste();
+    var sent = false;
+    var t: usize = 0;
+    while (t < 1000) : (t += 1) {
+        h.runUntil(h.bridge.now + 1);
+        try testing.expect(h.sess(0).connected);
+        if (h.sess(0).paste_req == .sent) {
+            sent = true;
+            break;
+        }
+    }
+    try testing.expect(sent);
+    try testing.expectEqual(@as(u64, 2), h.sess(0).counters.send_cmd_retries);
+    try testing.expect(t >= 2 * session.send_cmd_retry_ms - 5);
+    try testing.expectEqual(c1, std.mem.count(u8, h.side(0).sent(), &.{0xC1}));
+    // Three failed CSWs: the link drops (as the app), the 0x42 stays queued and goes out after
+    // the relink.
+    h.sess(0).paste_req = .idle;
+    h.side(0).fail_send_cmd_csw = 3;
+    try h.sess(0).requestPaste();
+    h.runUntil(h.bridge.now + 1_000);
+    try testing.expect(h.runFor(8_000, bothConnected));
+    try testing.expect(std.mem.count(u8, h.side(0).sent(), &.{0xC1}) > c1); // it did relink
+    var ok = false;
+    t = 0;
+    while (t < 2_000) : (t += 1) {
+        h.runUntil(h.bridge.now + 1);
+        if (h.sess(0).paste_req == .sent) {
+            ok = true;
+            break;
+        }
+    }
+    try testing.expect(ok);
 }
