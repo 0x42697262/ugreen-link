@@ -487,6 +487,8 @@ pub fn Daemon(comptime Provider: type) type {
                 wake = @min(wake, m.tick(now));
             }
             if (self.hoverGuardWork()) |w| wake = @min(wake, @max(w, now));
+            // The builder took a new rollover at its reset: the gate follows (G5-K4).
+            if (self.mouse) |*m| if (self.sess.settings.key_rollover != m.out.rollover) self.sess.applySettings(self.settingsNow());
             if (!self.sess.hasDevice()) wake = @min(wake, @max(self.next_open, now));
             // Done once the session is: never with HID releases still queued, unless the device is
             // gone or the 5 s stop limit passed.
@@ -594,6 +596,14 @@ pub fn Daemon(comptime Provider: type) type {
         }
 
         /// Let the capture backend read what arrived, then feed its events to the state machine.
+        /// The settings from the config, with the gate's key rollover following the report builder
+        /// (gate P3 r5 G5-K4): a reload while keys are held changes both after the return.
+        fn settingsNow(self: *Self) session.Settings {
+            var s = settingsFrom(self.cfg);
+            if (self.mouse) |*m| s.key_rollover = m.out.rollover;
+            return s;
+        }
+
         /// `HoverGuard`: on = connect the guard (once) and let the wrapper map it on activation.
         fn applyHoverGuard(self: *Self) void {
             const gb = self.opts.hover_guard orelse return;
@@ -878,8 +888,8 @@ pub fn Daemon(comptime Provider: type) type {
             if (p.warning) |w| self.log("config line {d}: {s}", .{ w.line, w.message });
             const old = self.cfg;
             self.cfg = p.config;
-            self.sess.applySettings(settingsFrom(p.config));
             self.applyMouseConfig(old);
+            self.sess.applySettings(self.settingsNow());
             self.applyHoverGuard();
             self.replyOk(cl, id, "{\"reloaded\":true}");
             self.broadcastConfig();
@@ -4186,16 +4196,17 @@ test "files (gate P3 r4 G4-T1, G3-F2/F3): an automatic paste's receiver has the 
 
 test "KeyRollover (6KRO): reaches the session gate and the report builder; a reload while keys are held applies after the release" {
     const D = Daemon(SimProvider);
-    try testing.expectEqual(@as(u8, 1), D.settingsFrom(.{}).key_rollover);
-    var c: config.Config = .{};
-    c.key_rollover = 6;
-    try testing.expectEqual(@as(u8, 6), D.settingsFrom(c).key_rollover);
+    try testing.expectEqual(@as(u8, 6), D.settingsFrom(.{}).key_rollover); // default 6 (user decision)
+    var one: config.Config = .{};
+    one.key_rollover = 1;
+    try testing.expectEqual(@as(u8, 1), D.settingsFrom(one).key_rollover);
+    const c: config.Config = .{};
     var m: capture.Capture = undefined; // applyMouseOut touches only `out`
     m.out = .{};
     applyMouseOut(&m, c);
     try testing.expectEqual(@as(u8, 6), m.out.rollover);
     m.out.keyEvent(30, true);
-    applyMouseOut(&m, .{});
+    applyMouseOut(&m, one);
     try testing.expectEqual(@as(u8, 6), m.out.rollover); // a key is held
     m.out.reset();
     try testing.expectEqual(@as(u8, 1), m.out.rollover);
@@ -4377,4 +4388,44 @@ test "files paste without DIR (G3-F4): the user-dirs.dirs file is read from XDG_
     try testing.expectEqualStrings(try std.fmt.bufPrint(&want, "{s}/B/ugreen-link", .{h}), config.defaultPasteBase(&b, D.readDownloadEnv(h, cfgdir, null, &ub)).?);
     try testing.expectEqualStrings("/x/ugreen-link", config.defaultPasteBase(&b, D.readDownloadEnv(h, cfgdir, "/x", &ub)).?);
     try testing.expect(D.readDownloadEnv(null, null, null, &ub).home == null);
+}
+
+test "KeyRollover (gate P3 r5 G5-K4): a reload 6 -> 1 while crossed with a key held keeps the gate at 6 until the return" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    var fb = capture.FakeBackend{};
+    const m = withMouse(r, 0, &fb, .{});
+    applyMouseOut(m, r.d[0].cfg); // KeyRollover=6 (default)
+    try armMouse(r, &fb, m);
+    try crossMouse(r, &fb, m, 1);
+    fb.push(.{ .key = .{ .code = 30, .pressed = true } });
+    r.runUntil(r.bridge.now + 30);
+    // Reload with KeyRollover=1 while A is held.
+    r.d[0].cfg.key_rollover = 1;
+    applyMouseOut(m, r.d[0].cfg);
+    r.d[0].sess.applySettings(r.d[0].settingsNow());
+    r.runUntil(r.bridge.now + 5);
+    try testing.expectEqual(@as(u8, 6), r.d[0].sess.settings.key_rollover);
+    // An overlapping key still goes out (A+W), the crossing goes on.
+    fb.push(.{ .key = .{ .code = 17, .pressed = true } });
+    r.runUntil(r.bridge.now + 30);
+    try testing.expectEqual(capture.State.forwarding, m.state);
+    const s = &r.bridge.sides[0];
+    try testing.expectEqualSlices(u8, &protocol.keyReportMulti(0, &.{ 0x04, 0x1a }), &s.hid_reports[s.n_hid - 1]);
+    // Return: the builder resets to 1 and the gate follows.
+    fb.push(.{ .key = .{ .code = 54, .pressed = true } });
+    fb.push(.{ .key = .{ .code = 100, .pressed = true } });
+    r.runUntil(r.bridge.now + 60);
+    try testing.expectEqual(capture.State.armed, m.state);
+    try testing.expectEqual(@as(u8, 1), m.out.rollover);
+    try testing.expectEqual(@as(u8, 1), r.d[0].sess.settings.key_rollover);
+}
+
+test "hid socket (gate P3 r5 G5-K2 K13): six extra usages are a usage error (5 at most), never an out-of-bounds write" {
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, "{\"kind\":\"key\",\"usage\":4,\"more\":[5,6,7,8,9,10]}", .{});
+    defer parsed.deinit();
+    try testing.expect(hidRequestFromArgs(parsed.value.object) == null);
+    var p5 = try std.json.parseFromSlice(std.json.Value, testing.allocator, "{\"kind\":\"key\",\"usage\":4,\"more\":[5,6,7,8,9]}", .{});
+    defer p5.deinit();
+    try testing.expectEqual(@as(u8, 5), hidRequestFromArgs(p5.value.object).?.key.n_more);
 }
