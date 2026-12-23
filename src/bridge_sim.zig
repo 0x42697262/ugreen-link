@@ -2422,9 +2422,14 @@ test "acks (gate P3 r3 G3-W5): a last packet of stream 0 is not acknowledged; th
     defer h.destroy();
     try testing.expect(h.runFor(5_000, bothConnected));
     const acks = h.sess(0).counters.acks_out;
+    // No drop and relink in between either (gate P3 r4 G4-T1, W6d): same flushes, same 0xC1s.
+    const flushes = h.side(0).count(6, null);
+    const c1s = std.mem.count(u8, h.side(0).sent(), &.{0xC1});
     h.side(0).deliver(packet.fileEnd(0, 3, .ok));
     h.runUntil(h.bridge.now + 500);
     try testing.expectEqual(acks, h.sess(0).counters.acks_out);
+    try testing.expectEqual(flushes, h.side(0).count(6, null));
+    try testing.expectEqual(c1s, std.mem.count(u8, h.side(0).sent(), &.{0xC1}));
     try testing.expect(bothConnected(h));
 }
 
@@ -2436,4 +2441,57 @@ test "clipboard (gate P3 r3 G3-W6): only formats 7 and 2 are sent" {
     h.sess(0).clip_buf = buf;
     try testing.expect(h.runFor(5_000, bothConnected));
     for ([_]u8{ 0, 1, 3, 5, 0xff }) |f| try testing.expectError(error.TooLarge, h.sess(0).requestClipboardFormat("abcd", f));
+}
+
+test "clipboard stream (gate P3 r4 G4-T1, K04/K05): no 0x88 once unlinked; a device loss mid-stream ends it, the next link is clean" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    const buf = try testing.allocator.alloc(u8, long_max);
+    defer testing.allocator.free(buf);
+    h.sess(0).clip_buf = buf;
+    h.sess(0).timing.max_packet = long_max;
+    h.sess(0).timing.job_gap = 200;
+    var rec = ClipRecorder{};
+    h.sess(1).clip_sink = rec.sink();
+    try testing.expect(h.runFor(5_000, bothConnected));
+    const data = try testing.allocator.alloc(u8, 25 * (long_max - packet.data_offset));
+    defer testing.allocator.free(data);
+    @memset(data, 5);
+    // K05: the peer stops mid-stream; from the moment we are unlinked no 0x88 goes out.
+    try h.sess(0).requestClipboardFormat(data, packet.clip_format_dib);
+    while (h.sess(0).clip_send == null) h.runUntil(h.bridge.now + 1);
+    h.runUntil(h.bridge.now + 600);
+    h.sess(1).beginStop();
+    while (h.sess(0).connected) h.runUntil(h.bridge.now + 1);
+    const at_drop = std.mem.count(u8, h.side(0).sent(), &.{0x88});
+    h.runUntil(h.bridge.now + 1_000);
+    try testing.expectEqual(at_drop, std.mem.count(u8, h.side(0).sent(), &.{0x88}));
+    try testing.expect(h.sess(0).clip_send == null);
+}
+
+test "clipboard stream (gate P3 r4 G4-T1, K04): detach mid-stream clears it; reattach and relink send no stale 0x88" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    const buf = try testing.allocator.alloc(u8, long_max);
+    defer testing.allocator.free(buf);
+    h.sess(0).clip_buf = buf;
+    h.sess(0).timing.max_packet = long_max;
+    h.sess(0).timing.job_gap = 200;
+    var rec = ClipRecorder{};
+    h.sess(1).clip_sink = rec.sink();
+    try testing.expect(h.runFor(5_000, bothConnected));
+    const data = try testing.allocator.alloc(u8, 25 * (long_max - packet.data_offset));
+    defer testing.allocator.free(data);
+    @memset(data, 5);
+    try h.sess(0).requestClipboardFormat(data, packet.clip_format_dib);
+    while (h.sess(0).clip_send == null) h.runUntil(h.bridge.now + 1);
+    h.runUntil(h.bridge.now + 600);
+    h.sess(0).detach();
+    try testing.expect(h.sess(0).clip_send == null);
+    try testing.expectEqual(session.RequestState.failed, h.sess(0).clip_req);
+    h.bridge.reenumerate();
+    try testing.expect(h.runFor(10_000, bothConnected));
+    const before = std.mem.count(u8, h.side(0).sent(), &.{0x88});
+    h.runUntil(h.bridge.now + 2_000);
+    try testing.expectEqual(before, std.mem.count(u8, h.side(0).sent(), &.{0x88}));
 }

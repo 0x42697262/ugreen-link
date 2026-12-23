@@ -1725,3 +1725,37 @@ test "portal (gate P3 X-3, X-4): only UnknownMethod falls back to the legacy cal
         try testing.expect(std.mem.indexOf(u8, r.pb.backend().detail(), "malformed answer") != null);
     }
 }
+
+// Gate P3 round 4 reviewer probe. Append to src/portal.zig at 0a5325f. Run: -Dtest-filter=PROBE4
+fn openFds() usize {
+    var d = std.fs.openDirAbsolute("/proc/self/fd", .{ .iterate = true }) catch return 0;
+    defer d.close();
+    var it = d.iterate();
+    var n: usize = 0;
+    while (it.next() catch null) |_| n += 1;
+    return n;
+}
+
+test "portal (gate P3 r4 G4-X1, G3-X4): a second ConnectToEIS answer closes the first EIS socket" {
+    var r = Rig{};
+    try r.init(.{});
+    defer r.deinit();
+    try r.pb.start();
+    try r.pump();
+    try testing.expect(r.pb.receiver != null);
+    const n0 = openFds();
+    // Keep the fake's first server open (so the first receiver sees no EOF); the fake makes a new one.
+    var old_srv = r.fp.eis_server;
+    defer if (old_srv) |*e| e.deinit();
+    r.fp.eis_server = null;
+    var b = dbus.Builder.init(testing.allocator);
+    defer b.deinit();
+    try b.objectPath(r.pb.session());
+    try b.beginVardict();
+    try b.endVardict();
+    try r.pb.call(.connect_eis, portal_path, ic_iface, "ConnectToEIS", &b);
+    try r.pump();
+    const n1 = openFds();
+    try testing.expect(r.pb.receiver != null);
+    try testing.expectEqual(n0 + 2, n1);
+}

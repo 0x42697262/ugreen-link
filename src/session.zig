@@ -839,8 +839,9 @@ pub fn Session(comptime Bus: type) type {
                 return;
             };
             self.counters.packets_out += 1;
-            // Traffic: the link stays up during a long stream (as `GlTransmitPacket` refreshes
-            // AliveTime, @0x18b14..0x18b21; gate P3 r3 G3-W1).
+            // Traffic: the link stays up during a long stream (gate P3 r3 G3-W1). The app refreshes
+            // AliveTime this way only during file transfers (@0x18b14..0x18b21); for the clipboard
+            // this is ours, and still inside its 3 s 0xC3 rule (r4 FW4-4).
             self.alive_time = now;
             s.pos += n;
             self.clip_next_at = now + self.timing.job_gap;
