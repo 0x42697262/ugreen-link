@@ -81,6 +81,10 @@ pub fn Transport(comptime Bus: type) type {
         /// Allowlist opt-ins (default: exactly the macOS app's command set).
         policy: protocol.Policy = .{},
         trace: ?Trace = null,
+        /// Bulk-Only Reset Recoveries sent (Mass Storage Reset + clear halts), and why the last one
+        /// was: they can race a hardware switch, so the session logs them (bridge-vanish incident).
+        recoveries: u64 = 0,
+        recovery_cause: ?anyerror = null,
 
         pub fn execute(self: *Self, cmd: protocol.Command, io: Io) Error!Completion {
             const req = try protocol.encode(cmd);
@@ -198,6 +202,7 @@ pub fn Transport(comptime Bus: type) type {
             switch (e) {
                 error.DeviceLost, error.PermissionDenied, error.Busy, error.Poisoned => return e,
                 else => {
+                    self.recovery_cause = e;
                     self.resetRecovery() catch |re| if (re == error.DeviceLost) return re;
                     return e;
                 },
@@ -205,6 +210,7 @@ pub fn Transport(comptime Bus: type) type {
         }
 
         pub fn resetRecovery(self: *Self) usbfs.Error!void {
+            self.recoveries += 1;
             try self.bus.massStorageReset();
             try self.bus.clearHalt(self.ep_in);
             try self.bus.clearHalt(self.ep_out);
@@ -1063,4 +1069,17 @@ test "Device: --no-reattach releases interface 0 and closes, without CONNECT" {
     try expectKinds(&f, &.{ .getdriver, .disconnect, .claim, .release, .close });
     try testing.expect(f.driver == null);
     try testing.expect(usbfs.crash_port == null);
+}
+
+test "reset recovery is counted with its cause, also when the device is gone by the time of the reset" {
+    var t = fake(&.{ .{ .out = .{} }, .{ .fail = error.Timeout } });
+    try testing.expectError(error.Timeout, t.flushCmdReq());
+    try testing.expectEqual(@as(u64, 1), t.recoveries);
+    try testing.expectEqual(@as(?anyerror, error.Timeout), t.recovery_cause);
+    var t2 = fake(&.{.{ .out = .{ .stall = true } }});
+    try testing.expectError(error.CbwFailed, t2.flushCmdReq());
+    try testing.expectEqual(@as(u64, 1), t2.recoveries);
+    var t3 = fake(&.{.{ .fail = error.DeviceLost }});
+    try testing.expectError(error.DeviceLost, t3.getState());
+    try testing.expectEqual(@as(u64, 0), t3.recoveries);
 }

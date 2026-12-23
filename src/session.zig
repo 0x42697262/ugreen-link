@@ -104,6 +104,8 @@ pub const LinkStatus = enum {
 
 pub const Counters = struct {
     get_state: u64 = 0,
+    /// Bulk-Only Reset Recoveries the transport sent (logged as they happen).
+    bot_resets: u64 = 0,
     send_cmds: u64 = 0,
     grants: u64 = 0,
     /// Transmit requests that got no grant within 4 s.
@@ -1872,6 +1874,12 @@ pub fn Session(comptime Bus: type) type {
         }
 
         fn cmdError(self: *Self, what: []const u8, e: anyerror) void {
+            // A Bulk-Only Reset Recovery went to the bridge with this error (it may race a switch;
+            // docs/known-issues "bridge vanishes after a switch").
+            if (@hasField(T, "recoveries")) if (self.t) |t| if (t.recoveries != self.counters.bot_resets) {
+                self.counters.bot_resets = t.recoveries;
+                self.log("{s}: Bulk-Only reset recovery sent to the bridge (after {s}; {d} so far)", .{ what, if (t.recovery_cause) |c| @errorName(c) else "a protocol error", t.recoveries });
+            };
             switch (e) {
                 error.DeviceLost, error.Poisoned => {
                     if (!self.lost) self.log("{s}: device gone ({s})", .{ what, @errorName(e) });
