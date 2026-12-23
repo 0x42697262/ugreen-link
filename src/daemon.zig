@@ -355,6 +355,7 @@ pub fn Daemon(comptime Provider: type) type {
                 .clipboard = cfg.clipboard_mode,
                 .km_key = cfg.km_key,
                 .extended_km_keys = cfg.allow_extended_km_keys,
+                .key_rollover = cfg.key_rollover,
                 .hid_all_up_on_open = cfg.mouse_crossing,
                 .stream_gap_ms = @max(4, @min(20, cfg.mouse_report_ms)),
                 .allow_peer_cad = cfg.allow_peer_cad,
@@ -829,7 +830,8 @@ pub fn Daemon(comptime Provider: type) type {
             };
             if (self.stopping) return self.replyErr(cl, id, .busy, "the daemon is stopping");
             if (self.anyPending(.hid)) return self.replyErr(cl, id, .busy, "a hid request is already pending");
-            self.sess.requestHid(reports) catch |e| return switch (e) {
+            const multi = req == .key and req.key.n_more > 0;
+            (if (multi) self.sess.requestHidMulti(reports) else self.sess.requestHid(reports)) catch |e| return switch (e) {
                 error.NoDevice => self.replyErr(cl, id, .no_device, "05e3:0627 is not open"),
                 error.Busy => self.replyErr(cl, id, .busy, "a hid request is already pending"),
                 error.TooManyReports => self.replyErr(cl, id, .usage, "too many reports"),
@@ -2132,6 +2134,9 @@ pub fn mouseConfig(cfg: config.Config, edge: capture.Edge) capture.Config {
 }
 
 fn applyMouseOut(m: *capture.Capture, cfg: config.Config) void {
+    // A changed rollover applies at once only when no key is held; else at the next release.
+    if (m.out.slot == 0 and m.out.n_keys == 0) m.out.rollover = cfg.key_rollover;
+    m.out.rollover_next = cfg.key_rollover;
     m.out.pointer_scale = @as(f64, @floatFromInt(cfg.pointer_scale_pct)) / 100.0;
     m.out.scroll_step = @floatFromInt(cfg.scroll_step);
 }
@@ -2158,10 +2163,20 @@ pub fn hidRequestFromArgs(args: ?std.json.ObjectMap) ?protocol.HidRequest {
         } };
     }
     if (std.mem.eql(u8, k.string, "key")) {
-        return .{ .key = .{
+        var r: protocol.HidRequest = .{ .key = .{
             .usage = @intCast(argInt(args, "usage", 0, 255, null) orelse return null),
             .modifiers = @intCast(argInt(args, "mod", 0, 255, 0) orelse return null),
         } };
+        // More usages held together (`debug hid key A B .. --multi-key`).
+        if (args.?.get("more")) |mv| {
+            if (mv != .array or mv.array.items.len > protocol.key_slots - 1) return null;
+            for (mv.array.items, 0..) |v, i| {
+                if (v != .integer or v.integer < 0 or v.integer > 255) return null;
+                r.key.more[i] = @intCast(v.integer);
+            }
+            r.key.n_more = @intCast(mv.array.items.len);
+        }
+        return r;
     }
     return null;
 }
@@ -4053,4 +4068,21 @@ test "files (gate P3 r4 G4-T1, G3-F2/F3): an automatic paste's receiver has the 
     r.runUntil(r.bridge.now + 2_000);
     try testing.expect(r.d[0].receiver == null);
     try testing.expectEqual(@as(u64, big.len), r.d[0].auto_bytes);
+}
+
+test "KeyRollover (6KRO): reaches the session gate and the report builder; a reload while keys are held applies after the release" {
+    const D = Daemon(SimProvider);
+    try testing.expectEqual(@as(u8, 1), D.settingsFrom(.{}).key_rollover);
+    var c: config.Config = .{};
+    c.key_rollover = 6;
+    try testing.expectEqual(@as(u8, 6), D.settingsFrom(c).key_rollover);
+    var m: capture.Capture = undefined; // applyMouseOut touches only `out`
+    m.out = .{};
+    applyMouseOut(&m, c);
+    try testing.expectEqual(@as(u8, 6), m.out.rollover);
+    m.out.keyEvent(30, true);
+    applyMouseOut(&m, .{});
+    try testing.expectEqual(@as(u8, 6), m.out.rollover); // a key is held
+    m.out.reset();
+    try testing.expectEqual(@as(u8, 1), m.out.rollover);
 }

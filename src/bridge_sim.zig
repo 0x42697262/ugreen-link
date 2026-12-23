@@ -2495,3 +2495,34 @@ test "clipboard stream (gate P3 r4 G4-T1, K04): detach mid-stream clears it; rea
     h.runUntil(h.bridge.now + 2_000);
     try testing.expectEqual(before, std.mem.count(u8, h.side(0).sent(), &.{0x88}));
 }
+
+test "hid stream 6KRO: with KeyRollover=6 overlapping keys go out held together; with 1 the gate refuses them and all keys come up" {
+    for ([_]u8{ 6, 1 }) |kro| {
+        const h = try Harness.create(testing.allocator, .{ .{ .key_rollover = kro }, .{} });
+        defer h.destroy();
+        h.hosts[1].running = false; // ForceConnected
+        h.runUntil(1_000);
+        var ts = TestStream{};
+        ts.out.rollover = 6; // the report builder asks for 6 either way; the gate decides
+        try h.sess(0).attachStream(ts.src());
+        ts.out.keyEvent(30, true); // A
+        ts.out.keyEvent(48, true); // B, A still held
+        h.runUntil(h.bridge.now + 100);
+        const s = h.side(0);
+        if (kro == 6) {
+            try testing.expectEqualSlices(u8, &protocol.keyReportMulti(0, &.{ 0x04, 0x05 }), &s.hid_reports[s.n_hid - 1]);
+            try testing.expect(h.sess(0).hid_held.key);
+            ts.out.keyEvent(30, false);
+            ts.out.keyEvent(48, false);
+            h.runUntil(h.bridge.now + 100);
+            try testing.expectEqualSlices(u8, &protocol.keyReport(0, 0), &s.hid_reports[s.n_hid - 1]);
+            try testing.expect(!h.sess(0).hid_held.key);
+        } else {
+            // Refused (never on the wire); the stream ends and A (sent) is released.
+            for (s.hid_reports[0..s.n_hid]) |r| try testing.expect(r[3] == 0);
+            try testing.expect(h.sess(0).stream == null);
+            try testing.expectEqualSlices(u8, &protocol.keyReport(0, 0), &s.hid_reports[s.n_hid - 1]);
+            try testing.expect(!h.sess(0).hid_held.key);
+        }
+    }
+}

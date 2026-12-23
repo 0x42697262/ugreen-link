@@ -49,6 +49,9 @@ pub const Config = struct {
     /// Crossing: one mouse/keyboard report per this many ms (the app's pace is the poll interval,
     /// about 10 ms; 4..20 allowed). Lower = smoother remote cursor, more USB commands.
     mouse_report_ms: u32 = 10,
+    /// Keys per keyboard report while crossed: 1 (the app's one slot) or 6 (the descriptor's six
+    /// slots; not app-evidenced, docs/safety.md "6-key rollover").
+    key_rollover: u8 = 1,
     /// Unlinked edge return: the other PC's screen size (0 x 0 = off).
     peer_w: u32 = 0,
     peer_h: u32 = 0,
@@ -102,6 +105,7 @@ pub const Key = enum {
     ScrollStep,
     IdleReleaseS,
     MouseReportMs,
+    KeyRollover,
     PeerScreen,
     PeerPointerGain,
     LogLevel,
@@ -141,6 +145,7 @@ pub const Key = enum {
             .ScrollStep => "15",
             .IdleReleaseS => "0",
             .MouseReportMs => "10",
+            .KeyRollover => "1",
             .PeerScreen => "",
             .PeerPointerGain => "1.0",
             .LogLevel => "info",
@@ -247,6 +252,11 @@ pub fn normalize(key: Key, v: []const u8) ?Value {
             if (n < lim[0] or n > lim[1]) return null;
             const s = std.fmt.bufPrint(&out.buf, "{d}", .{n}) catch return null;
             out.len = s.len;
+            out.name_is_file = true;
+        },
+        .KeyRollover => {
+            if (!std.mem.eql(u8, t, "1") and !std.mem.eql(u8, t, "6")) return null;
+            out.set(t, "");
             out.name_is_file = true;
         },
         .PeerScreen => {
@@ -384,6 +394,7 @@ pub fn parse(text: []const u8) Parsed {
             .ScrollStep => out.config.scroll_step = std.fmt.parseInt(u32, f, 10) catch 15,
             .IdleReleaseS => out.config.idle_release_s = std.fmt.parseInt(u32, f, 10) catch 0,
             .MouseReportMs => out.config.mouse_report_ms = std.fmt.parseInt(u32, f, 10) catch 10,
+            .KeyRollover => out.config.key_rollover = if (std.mem.eql(u8, f, "6")) 6 else 1,
             .PointerScale => out.config.pointer_scale_pct = parseScalePct(f) orelse 100,
             .PeerPointerGain => out.config.peer_gain_pct = parseScalePct(f) orelse 100,
             .PeerScreen => {
@@ -717,6 +728,7 @@ test "Value: the display name survives the copy for every key (no slice into a d
         .{ .ScrollStep, "30", "30" },
         .{ .IdleReleaseS, "600", "600" },
         .{ .MouseReportMs, "5", "5" },
+        .{ .KeyRollover, "6", "6" },
         .{ .PeerScreen, "2560 x 1440", "2560x1440" },
         .{ .PeerScreen, "off", "off" },
         .{ .PeerPointerGain, "0.8", "0.80" },
@@ -790,4 +802,13 @@ test "AutoPasteDir must be absolute and fit (gate P3 F-9); MouseReportMs out of 
     try testing.expect(parse(t).config.autoPasteDir() == null);
     try testing.expectEqual(@as(u32, 10), parse("[ugreen-link]\nMouseReportMs=1\n").config.mouse_report_ms);
     try testing.expectEqual(@as(u32, 10), parse("[ugreen-link]\nMouseReportMs=50\n").config.mouse_report_ms);
+}
+
+test "KeyRollover: 1 or 6, default 1" {
+    try testing.expectEqual(@as(u8, 1), parse("").config.key_rollover);
+    try testing.expectEqual(@as(u8, 6), parse("[ugreen-link]\nKeyRollover=6\n").config.key_rollover);
+    try testing.expectEqual(@as(u8, 1), parse("[ugreen-link]\nKeyRollover=3\n").config.key_rollover);
+    try testing.expectEqual(@as(u8, 1), parse("KeyRollover=6\n").config.key_rollover); // wrong section
+    try testing.expect(normalize(.KeyRollover, "2") == null);
+    try testing.expectEqualStrings("6", normalize(.KeyRollover, "6").?.file());
 }

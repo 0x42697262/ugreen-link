@@ -73,6 +73,8 @@ pub const Settings = struct {
     km_key: ?protocol.KmKey = .L_SHIFT,
     /// `[ugreen-link] AllowExtendedKmKeys`.
     extended_km_keys: bool = false,
+    /// `[ugreen-link] KeyRollover`: keys per keyboard report (1 or 6), for the gate.
+    key_rollover: u8 = 1,
     /// Mouse crossing is enabled: after every device open, send all keys and buttons up to the
     /// other PC first (covers a daemon that died while a key was held there).
     hid_all_up_on_open: bool = false,
@@ -404,6 +406,8 @@ pub fn Session(comptime Bus: type) type {
         hid_pos: usize = 0,
         hid_next_at: u64 = 0,
         hid_req: RequestState = .idle,
+        /// The pending batch is a `--multi-key` one.
+        hid_req_multi: bool = false,
         /// Next report of a Ctrl+Alt+Delete sequence (0x52), or null.
         cad_pos: ?usize = null,
         /// When the last sequence started (one per `cad_gap_ms`).
@@ -594,6 +598,13 @@ pub fn Session(comptime Bus: type) type {
         /// `hotkey set`: send SwitchKmKey now (the app sends on combo change) and keep it.
         /// `debug hid`: send these reports through IssueHidCmd (type 2), in order, 10 ms apart.
         /// Not bound to the link: the app's ForceConnected crossing sends them without one.
+        /// `requestHid` for a `debug hid key --multi-key` batch: its reports may hold up to 6 keys
+        /// (the gate's `key_rollover` is raised for this batch only).
+        pub fn requestHidMulti(self: *Self, reports: []const protocol.HidReport) error{ NoDevice, Busy, TooManyReports }!void {
+            try self.requestHid(reports);
+            self.hid_req_multi = true;
+        }
+
         pub fn requestHid(self: *Self, reports: []const protocol.HidReport) error{ NoDevice, Busy, TooManyReports }!void {
             if (self.t == null or self.phase == .idle) return error.NoDevice;
             if (self.hid_req == .pending) return error.Busy;
@@ -605,11 +616,13 @@ pub fn Session(comptime Bus: type) type {
             self.hid_len = reports.len;
             self.hid_pos = 0;
             self.hid_next_at = 0;
+            self.hid_req_multi = false;
             self.hid_req = .pending;
             self.hid_err = null;
         }
 
         fn finishHid(self: *Self, e: ?anyerror) void {
+            self.hid_req_multi = false;
             self.hid_req = if (e == null) .sent else .failed;
             self.hid_err = e;
             self.hid_aborting = false;
@@ -645,7 +658,11 @@ pub fn Session(comptime Bus: type) type {
                 return self.sendStream(now);
             }
             const r = self.hid_queue[self.hid_pos];
-            self.t.?.sendHidReport(r) catch |e| {
+            const t = self.t.?;
+            const saved = t.policy;
+            if (self.hid_req_multi) t.policy.key_rollover = protocol.key_slots;
+            defer t.policy = saved;
+            t.sendHidReport(r) catch |e| {
                 self.cmdError("IssueHidCmd", e);
                 // The report may have reached the other PC before the error: count what it
                 // would hold as held (never clear on an error). A gate refusal never reached the wire.
@@ -1834,7 +1851,7 @@ pub fn Session(comptime Bus: type) type {
         }
 
         fn policy(self: *const Self) protocol.Policy {
-            return .{ .extended_km_keys = self.settings.extended_km_keys or self.km_extended_override };
+            return .{ .extended_km_keys = self.settings.extended_km_keys or self.km_extended_override, .key_rollover = self.settings.key_rollover };
         }
 
         // ---- commands ------------------------------------------------------------------

@@ -12,8 +12,9 @@
 //!   reports 0 only when the released button is the one being reported.
 //! - Before a button, wheel or key report, the motion accumulated so far goes out first, so a
 //!   click lands where the pointer is.
-//! - Keys: one slot. A press reports `02 mods usage`; a release reports `02 mods 00` only when
-//!   the released key is the one in the slot.
+//! - Keys: one slot (the app). A press reports `02 mods usage`; a release reports `02 mods 00`
+//!   only when the released key is the one in the slot. With `rollover` 6 (`KeyRollover=6`, opt-in)
+//!   each held key has its own slot (up to 6, usages <= 0x65) and a release sends the rest.
 //! - Lazy modifiers: a modifier press is sent only together with the next key, button or wheel
 //!   report. A modifier pressed and released with nothing in between is sent as a press then a
 //!   release (a tap). So a chord that ends the capture (the return hotkey, the compositor's
@@ -80,9 +81,17 @@ pub const HidOut = struct {
     mods_down: u8 = 0,
     /// Modifier byte of the last keyboard report queued.
     mods_sent: u8 = 0,
-    /// Usage in the slot (0 = none) and its evdev code.
+    /// Keys per report: 1 (the app's shape) or up to 6 (`KeyRollover=6`).
+    rollover: u8 = 1,
+    /// The rollover to use after the next `reset` (a reload while keys are held).
+    rollover_next: ?u8 = null,
+    /// Usage in the slot (0 = none) and its evdev code (rollover 1).
     slot: u8 = 0,
     slot_code: u32 = 0,
+    /// The keys held, in press order, and their evdev codes (rollover > 1).
+    keys: [protocol.key_slots]u8 = undefined,
+    key_codes: [protocol.key_slots]u32 = undefined,
+    n_keys: usize = 0,
 
     q: [queue_len]Item = undefined,
     q_head: usize = 0,
@@ -94,7 +103,7 @@ pub const HidOut = struct {
     /// Forget everything (after a release: the session sends the releases for what the wire
     /// holds). Settings and counters stay.
     pub fn reset(self: *HidOut) void {
-        const keep = HidOut{ .pointer_scale = self.pointer_scale, .scroll_step = self.scroll_step, .counters = self.counters, .now = self.now };
+        const keep = HidOut{ .pointer_scale = self.pointer_scale, .scroll_step = self.scroll_step, .rollover = self.rollover_next orelse self.rollover, .counters = self.counters, .now = self.now };
         self.* = keep;
     }
 
@@ -183,11 +192,12 @@ pub const HidOut = struct {
                 if (!was_down) return; // pressed before the capture started
                 if (self.mods_sent & bit == 0) {
                     // A tap with nothing in between: press, then release.
-                    self.pushKey(self.mods_sent | bit, self.slot, null);
+                    self.pushKey(self.mods_sent | bit, null);
                 }
-                self.pushKey(self.mods_sent & ~bit, self.slot, null);
+                self.pushKey(self.mods_sent & ~bit, null);
             },
             .usage => |u| {
+                if (self.rollover > 1) return self.multiKey(code, u, pressed);
                 if (pressed) {
                     // Repeat folding: "release K" still queued and less than `repeat_fold_ms` old,
                     // then "press K": drop both. Hyprland's synthetic repeats come as such a pair from
@@ -205,14 +215,60 @@ pub const HidOut = struct {
                     self.flushMotion();
                     self.slot = u;
                     self.slot_code = code;
-                    self.pushKey(self.mods_down, u, null);
+                    self.pushKey(self.mods_down, null);
                 } else {
                     if (code != self.slot_code or self.slot == 0) return;
                     self.slot = 0;
                     self.slot_code = 0;
-                    self.pushKey(self.mods_sent, 0, code);
+                    self.pushKey(self.mods_sent, code);
                 }
             },
+        }
+    }
+
+    /// A key with rollover > 1: each held key has its own slot (up to `rollover`); a release
+    /// sends the remaining keys. A press beyond the rollover is dropped (its release too). Only
+    /// usages up to 0x65 take part (the descriptor's logical max); the others (Lang keys) go out
+    /// alone as in the app, after the held keys are released.
+    fn multiKey(self: *HidOut, code: u32, u: u8, pressed: bool) void {
+        const idx = std.mem.indexOfScalar(u32, self.key_codes[0..self.n_keys], code);
+        if (pressed) {
+            if (idx != null) return; // already held
+            if (self.q_len > 0) {
+                const last = &self.q[(self.q_head + self.q_len - 1) % queue_len];
+                if (last.released_code == code and self.now -| last.at <= repeat_fold_ms and self.n_keys < self.rollover) {
+                    self.q_len -= 1;
+                    self.keys[self.n_keys] = u;
+                    self.key_codes[self.n_keys] = code;
+                    self.n_keys += 1;
+                    self.counters.repeats_folded += 1;
+                    return;
+                }
+            }
+            if (u > protocol.key_slot_max_usage) {
+                // Outside the slots' range: the app's one-key report, alone.
+                self.flushMotion();
+                self.n_keys = 0;
+                self.mods_sent = self.mods_down;
+                self.push(.{ .report = protocol.keyReport(self.mods_down, u), .at = self.now });
+                self.push(.{ .report = protocol.keyReport(self.mods_down, 0), .released_code = code, .at = self.now });
+                return;
+            }
+            if (self.n_keys >= self.rollover or self.n_keys >= protocol.key_slots) {
+                self.counters.keys_dropped += 1;
+                return;
+            }
+            self.flushMotion();
+            self.keys[self.n_keys] = u;
+            self.key_codes[self.n_keys] = code;
+            self.n_keys += 1;
+            self.pushKey(self.mods_down, null);
+        } else {
+            const i = idx orelse return;
+            std.mem.copyForwards(u8, self.keys[i .. self.n_keys - 1], self.keys[i + 1 .. self.n_keys]);
+            std.mem.copyForwards(u32, self.key_codes[i .. self.n_keys - 1], self.key_codes[i + 1 .. self.n_keys]);
+            self.n_keys -= 1;
+            self.pushKey(self.mods_sent, code);
         }
     }
 
@@ -272,14 +328,16 @@ pub const HidOut = struct {
     fn syncModifiers(self: *HidOut) void {
         if (self.mods_down == self.mods_sent) return;
         self.flushMotion();
-        self.pushKey(self.mods_down, self.slot, null);
+        self.pushKey(self.mods_down, null);
     }
 
-    fn pushKey(self: *HidOut, mods: u8, usage: u8, released_code: ?u32) void {
+    /// Queue a keyboard report with `mods` and the keys held now.
+    fn pushKey(self: *HidOut, mods: u8, released_code: ?u32) void {
         // Motion and wheel queued so far go out first (Ctrl+wheel: the wheel before Ctrl-up).
         self.flushMotion();
         self.mods_sent = mods;
-        self.push(.{ .report = protocol.keyReport(mods, usage), .released_code = released_code, .at = self.now });
+        const r = if (self.rollover > 1) protocol.keyReportMulti(mods, self.keys[0..self.n_keys]) else protocol.keyReport(mods, self.slot);
+        self.push(.{ .report = r, .released_code = released_code, .at = self.now });
     }
 
     fn push(self: *HidOut, it: Item) void {
@@ -512,4 +570,77 @@ test "hidout: a real double tap is not folded, even with its release still queue
     h.keyEvent(38, false);
     try expectReports(&h, &.{ kr(0, 0x0F), kr(0, 0), kr(0, 0x0F), kr(0, 0) });
     try testing.expectEqual(@as(u64, 0), h.counters.repeats_folded);
+}
+
+fn expectReports6(h: *HidOut, want: []const HidReport) !void {
+    var buf: [256]HidReport = undefined;
+    const got = drain(h, &buf);
+    for (got) |r| try testing.expect(protocol.isAllowedHidReportWith(.{ .key_rollover = 6 }, &r));
+    try testing.expectEqualSlices(HidReport, want, got);
+}
+
+fn km(mods: u8, us: []const u8) HidReport {
+    return protocol.keyReportMulti(mods, us);
+}
+
+test "hidout 6KRO: overlapping keys are held together; each release sends the rest; 7th key dropped" {
+    var h = HidOut{ .rollover = 6 };
+    h.keyEvent(30, true); // A
+    h.keyEvent(48, true); // B: A stays held
+    h.keyEvent(30, false); // A up: B alone
+    h.keyEvent(48, false);
+    try expectReports6(&h, &.{ km(0, &.{0x04}), km(0, &.{ 0x04, 0x05 }), km(0, &.{0x05}), km(0, &.{}) });
+    // Seven keys: the 7th is dropped, and so is its release.
+    const codes = [_]u32{ 30, 48, 46, 32, 18, 33, 34 }; // A B C D E F G
+    for (codes) |c| h.keyEvent(c, true);
+    try testing.expectEqual(@as(u64, 1), h.counters.keys_dropped);
+    h.keyEvent(34, false); // G was dropped: nothing
+    var buf: [16]HidReport = undefined;
+    const got = drain(&h, &buf);
+    try testing.expectEqual(@as(usize, 6), got.len);
+    try testing.expectEqualSlices(u8, &km(0, &.{ 0x04, 0x05, 0x06, 0x07, 0x08, 0x09 }), &got[5]);
+    for (codes[0..6]) |c| h.keyEvent(c, false);
+    const rel = drain(&h, &buf);
+    try testing.expectEqualSlices(u8, &km(0, &.{}), &rel[rel.len - 1]);
+    // A key pressed again while held is not repeated in two slots.
+    h.keyEvent(30, true);
+    h.keyEvent(30, true);
+    try expectReports6(&h, &.{km(0, &.{0x04})});
+}
+
+test "hidout 6KRO: modifiers with held keys; repeat folding keeps the other keys; reset keeps the rollover" {
+    var h = HidOut{ .rollover = 6 };
+    h.keyEvent(42, true); // LShift (lazy)
+    h.keyEvent(30, true); // A
+    h.keyEvent(48, true); // B
+    h.keyEvent(42, false); // Shift up: A and B still held
+    try expectReports6(&h, &.{ km(0x02, &.{0x04}), km(0x02, &.{ 0x04, 0x05 }), km(0, &.{ 0x04, 0x05 }) });
+    // A synthetic repeat of B (release + press within 2 ms) folds away.
+    h.now = 100;
+    h.keyEvent(48, false);
+    h.keyEvent(48, true);
+    try testing.expectEqual(@as(u64, 1), h.counters.repeats_folded);
+    try testing.expect(h.next() == null);
+    try testing.expectEqual(@as(usize, 2), h.n_keys);
+    h.reset();
+    try testing.expectEqual(@as(u8, 6), h.rollover);
+    try testing.expectEqual(@as(usize, 0), h.n_keys);
+}
+
+test "hidout: rollover 1 is unchanged (the app's one slot)" {
+    var h = HidOut{};
+    h.keyEvent(30, true);
+    h.keyEvent(48, true);
+    h.keyEvent(30, false);
+    h.keyEvent(48, false);
+    try expectReports(&h, &.{ kr(0, 0x04), kr(0, 0x05), kr(0, 0) });
+}
+
+test "hidout: a rollover below 6 drops the key beyond it" {
+    var h = HidOut{ .rollover = 2 };
+    h.keyEvent(30, true);
+    h.keyEvent(48, true);
+    h.keyEvent(46, true); // C: beyond 2
+    try testing.expectEqual(@as(u64, 1), h.counters.keys_dropped);
+    try expectReports6(&h, &.{ km(0, &.{0x04}), km(0, &.{ 0x04, 0x05 }) });
 }
