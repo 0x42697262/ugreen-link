@@ -1304,6 +1304,9 @@ pub const Receiver = struct {
         defer closeFd(dir);
         var sf: Statfs = undefined;
         try creatable(dir, &sf, self.inode_reserve_pct);
+        // A folder costs space too (btrfs and others report no inode count): keep the reserve
+        // (gate P3 r4 G4-F1).
+        if (!fileFits(freeBytes(&sf), 0, self.min_free)) return error.no_space;
         var zb: [name_max + 1]u8 = undefined;
         const z = zName(&zb, s.last);
         switch (errno(linux.mkdirat(dir, z, 0o755))) {
@@ -3303,4 +3306,49 @@ test "inode reserve (gate P3 r3 G3-F3): a percentage of all inodes stays free wh
     try testing.expect(enoughInodesPct(&st, 5));
     st.f_files = 0; // no inode count: passes
     try testing.expect(enoughInodesPct(&st, 5));
+}
+
+test "Receiver (gate P3 r4 G4-F1): with no inode count (btrfs), a folder keeps the min_free reserve too" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const target = try tmpPath(&tmp, "");
+    defer testing.allocator.free(target);
+    var sf: Statfs = undefined;
+    try testing.expectEqual(linux.E.SUCCESS, fstatfs(tmp.dir.fd, &sf));
+    const free = freeBytes(&sf);
+    test_inodes = .{ 0, 0 };
+    defer test_inodes = null;
+    var r = try Receiver.init(testing.allocator, target, .rename);
+    defer r.deinit();
+    try beginJob(&r);
+    r.min_free = free / 2;
+    try testing.expectEqual(Action.ok, folderEntry(&r, L("\\d")));
+    r.min_free = free + free / 4;
+    try testing.expectEqual(Action{ .cancel = .no_space }, folderEntry(&r, L("\\e")));
+    try expectListing(tmp.dir, "d");
+}
+
+test "Receiver (gate P3 r4 G4-T1, G3-F3): the inode reserve applies to folders and files" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const target = try tmpPath(&tmp, "");
+    defer testing.allocator.free(target);
+    test_inodes = .{ 1_000_000, 40_000 };
+    defer test_inodes = null;
+    var r = try Receiver.init(testing.allocator, target, .rename);
+    defer r.deinit();
+    try beginJob(&r);
+    try testing.expectEqual(Action.ok, folderEntry(&r, L("\\d")));
+    r.inode_reserve_pct = 5;
+    var r2 = try Receiver.init(testing.allocator, target, .rename);
+    defer r2.deinit();
+    r2.inode_reserve_pct = 5;
+    try beginJob(&r2);
+    try testing.expectEqual(Action{ .cancel = .no_space }, folderEntry(&r2, L("\\e")));
+    var r3 = try Receiver.init(testing.allocator, target, .rename);
+    defer r3.deinit();
+    r3.inode_reserve_pct = 5;
+    try beginJob(&r3);
+    try testing.expectEqual(Action{ .cancel = .no_space }, putFile(&r3, L("\\f"), "x"));
+    try expectListing(tmp.dir, "d");
 }

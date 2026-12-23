@@ -1695,7 +1695,10 @@ pub fn Daemon(comptime Provider: type) type {
         /// The DIB of a BMP file, when its pixels start right after the header (and masks), as
         /// `decodeDib` expects; null for other BMPs (gate P3 r3 G3-I7).
         fn bmpDib(bytes: []const u8) ?[]const u8 {
-            if (bytes.len < 34 or !std.mem.eql(u8, bytes[0..2], "BM")) return null;
+            if (bytes.len < 50 or !std.mem.eql(u8, bytes[0..2], "BM")) return null;
+            // A color table (biClrUsed) at 24/32 bpp would shift the pixels `decodeDib` reads; such
+            // BMPs are not taken (gate P3 r4 G4-I1).
+            if (std.mem.readInt(u32, bytes[46..50], .little) != 0) return null;
             const off = std.mem.readInt(u32, bytes[10..14], .little);
             const bi = std.mem.readInt(u32, bytes[14..18], .little);
             const comp = std.mem.readInt(u32, bytes[30..34], .little);
@@ -3817,6 +3820,7 @@ test "clipboard images (gate P3 r3 G3-I2, G3-C4, G3-I7): marked, sharing off, no
     // The cursor is on the other PC: not sent.
     var fb = capture.FakeBackend{};
     const m = withMouse(r, 0, &fb, .{});
+    const reads_fwd = cr.fc[0].receives;
     m.state = .forwarding;
     px[0] +%= 1;
     const png2 = try image.encodePng(testing.allocator, img);
@@ -3824,6 +3828,7 @@ test "clipboard images (gate P3 r3 G3-I2, G3-C4, G3-I7): marked, sharing off, no
     try cr.fc[0].setSelection(&.{"image/png"}, &.{png2});
     try cr.run(500);
     try testing.expectEqual(@as(u64, 0), r.d[0].clip.counters.images_sent);
+    try testing.expectEqual(reads_fwd, cr.fc[0].receives); // not even read (G3-C4, gate P3 r4 G4-T1)
     m.state = .armed;
     // Text and an image: only the text is read.
     const reads1 = cr.fc[0].receives;
@@ -3911,4 +3916,141 @@ test "files (gate P3 r3 G3-F2, F5): automatic pastes count their declared totals
     const a = try r.request(0, "{\"id\":4,\"cmd\":\"files\"}", 100, &buf);
     try testing.expect(has(a, "budget"));
     try testing.expectEqual(auto_max_bytes - 5, r.d[0].auto_bytes);
+}
+
+test "clipboard images (gate P3 r4 G4-I1): a BMP with a color table count at 24/32 bpp is not taken" {
+    const D = Daemon(SimProvider);
+    var px: [2 * 1 * 4]u8 = .{ 0x11, 0x22, 0x33, 0xff, 0x44, 0x55, 0x66, 0xff };
+    const img = image.Rgba{ .w = 2, .h = 1, .px = &px };
+    const dib = try image.encodeDib(testing.allocator, img);
+    defer testing.allocator.free(dib);
+    const bmp = try image.bmpFile(testing.allocator, dib);
+    defer testing.allocator.free(bmp);
+    try testing.expect(D.bmpDib(bmp) != null);
+    // biClrUsed = 2, with 8 extra bytes at the end (where the skip would land).
+    const odd = try testing.allocator.alloc(u8, bmp.len + 8);
+    defer testing.allocator.free(odd);
+    @memcpy(odd[0..bmp.len], bmp);
+    @memset(odd[bmp.len..], 0);
+    std.mem.writeInt(u32, odd[46..50], 2, .little);
+    try testing.expect(D.bmpDib(odd) == null);
+}
+
+/// A clipboard manager on side `s`: takes our image/png and owns a copy of it (gate P3 r4 probes).
+fn testManager(cr: *ClipRig, s: usize, lossy: bool, keep: std.mem.Allocator) !bool {
+    var has_img = false;
+    for (cr.fc[s].clientMimes()) |mm| has_img = has_img or std.mem.eql(u8, mm, "image/png");
+    if (!has_img) return false;
+    var buf: [64 * 1024]u8 = undefined;
+    const got = try cr.pasteMime(s, "image/png", &buf);
+    var img = try image.decodePng(testing.allocator, got);
+    defer img.deinit(testing.allocator);
+    if (lossy) {
+        var i: usize = 0;
+        while (i < img.px.len) : (i += 4) {
+            const a: u32 = img.px[i + 3];
+            for (0..3) |c| {
+                const v: u32 = img.px[i + c];
+                const pm = (v * a + 127) / 255;
+                img.px[i + c] = if (a == 0) 0 else @intCast(@min(255, (pm * 255 + a / 2) / a));
+            }
+        }
+    }
+    const png = try image.encodePng(keep, img);
+    const mimes = try keep.alloc([]const u8, 1);
+    mimes[0] = "image/png";
+    const conts = try keep.alloc([]const u8, 1);
+    conts[0] = png;
+    try cr.fc[s].setSelection(mimes, conts);
+    return true;
+}
+
+test "clipboard images (gate P3 r4 G4-T1, G3-I4): a peer DIB in another layout (24 bpp) re-owned by a manager does not go back" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    for (&r.d) |d| d.sess.timing.max_packet = bridge_sim.long_max;
+    var cr = ClipRig{ .r = r };
+    try cr.init();
+    defer cr.deinit();
+    try cr.run(3_000);
+    var dib: [40 + 8 * 8 * 3]u8 = undefined;
+    @memset(dib[0..40], 0);
+    std.mem.writeInt(u32, dib[0..4], 40, .little);
+    std.mem.writeInt(i32, dib[4..8], 8, .little);
+    std.mem.writeInt(i32, dib[8..12], -8, .little); // top-down too
+    std.mem.writeInt(u16, dib[12..14], 1, .little);
+    std.mem.writeInt(u16, dib[14..16], 24, .little);
+    std.mem.writeInt(u32, dib[20..24], 192, .little);
+    for (dib[40..], 0..) |*b, i| b.* = @truncate(i * 11 + 1);
+    const h = packet.clipHeaderFormat(901, dib.len, dib.len, packet.clip_format_dib);
+    r.bridge.sides[0].deliver(h);
+    var buf: [0x800]u8 = undefined;
+    const d = packet.clipData(&buf, 901, 2, &dib, 0);
+    var p: packet.Packet = undefined;
+    @memset(&p, 0);
+    @memcpy(p[0..d.len], d);
+    r.bridge.sides[0].deliver(p);
+    try cr.run(800);
+    try testing.expectEqual(@as(u64, 1), r.d[0].clip.counters.images_received);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const keep = arena.allocator();
+    try testing.expect(try testManager(&cr, 0, false, keep));
+    try cr.run(1000);
+    try testing.expectEqual(@as(u64, 0), r.d[0].clip.counters.images_sent);
+    try testing.expect(r.d[0].clip.counters.skipped_echo >= 1);
+}
+
+test "clipboard (gate P3 r4 G4-T1, G3-C4): nothing is read while the link is down" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    var cr = ClipRig{ .r = r };
+    try cr.init();
+    defer cr.deinit();
+    try cr.run(3_000);
+    r.d[1].sess.beginStop();
+    try cr.run(500);
+    try testing.expect(r.d[0].sess.status() != .connected);
+    const reads = cr.fc[0].receives;
+    try cr.fc[0].setSelection(&.{"text/plain;charset=utf-8"}, &.{"while unlinked"});
+    try cr.run(300);
+    try testing.expectEqual(reads, cr.fc[0].receives);
+    try testing.expectEqual(@as(u64, 0), r.d[0].clip.counters.sent);
+}
+
+test "files (gate P3 r4 G4-T1, G3-F2/F3): an automatic paste's receiver has the automatic limits; a cancelled one keeps its full charge" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    fileRig(r);
+    var src = testing.tmpDir(.{});
+    defer src.cleanup();
+    var dst = testing.tmpDir(.{ .iterate = true });
+    defer dst.cleanup();
+    const big = try testing.allocator.alloc(u8, 4 << 20);
+    defer testing.allocator.free(big);
+    @memset(big, 'z');
+    try src.dir.writeFile(.{ .sub_path = "big.bin", .data = big });
+    var sp: [std.fs.max_path_bytes]u8 = undefined;
+    const p = try src.dir.realpath("big.bin", &sp);
+    var dp: [std.fs.max_path_bytes]u8 = undefined;
+    const into = try dst.dir.realpath(".", &dp);
+    @memcpy(r.d[0].cfg.auto_paste_buf[0..into.len], into);
+    r.d[0].cfg.auto_paste_len = into.len;
+    r.runUntil(r.bridge.now + 3_000);
+    var buf: [4096]u8 = undefined;
+    _ = try r.request(0, "{\"id\":1,\"cmd\":\"files\",\"args\":{\"action\":\"auto\",\"on\":true}}", 100, &buf);
+    var req: [1024]u8 = undefined;
+    _ = try r.request(1, try std.fmt.bufPrint(&req, "{{\"id\":2,\"cmd\":\"files\",\"args\":{{\"action\":\"send\",\"paths\":[\"{s}\"]}}}}", .{p}), 100, &buf);
+    var steps: usize = 0;
+    while (r.d[0].receiver == null and steps < 5_000) : (steps += 1) r.runUntil(r.bridge.now + 1);
+    const rcv = &(r.d[0].receiver orelse return error.TestNoReceiver);
+    try testing.expectEqual(auto_min_free, rcv.min_free);
+    try testing.expectEqual(auto_max_entries, rcv.limit);
+    try testing.expectEqual(@as(u8, 5), rcv.inode_reserve_pct);
+    // The declared total is charged at the start; cancelling keeps it.
+    try testing.expectEqual(@as(u64, big.len), r.d[0].auto_bytes);
+    _ = try r.request(0, "{\"id\":3,\"cmd\":\"files\",\"args\":{\"action\":\"cancel\"}}", 100, &buf);
+    r.runUntil(r.bridge.now + 2_000);
+    try testing.expect(r.d[0].receiver == null);
+    try testing.expectEqual(@as(u64, big.len), r.d[0].auto_bytes);
 }
