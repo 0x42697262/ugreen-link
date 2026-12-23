@@ -466,6 +466,7 @@ from a single `debug hid` batch to the crossing stream.
 | `PointerScale` | 1.0 | multiplier on captured motion |
 | `ScrollStep` | 15 | smooth-scroll units per wheel click |
 | `IdleReleaseS` | 0 | return after N s without input while forwarding (0 = off) |
+| `KeyRollover` | 1 | keys held per report: 1 = the app (only the newest of overlapping keys is held on the peer), 6 = the bridge descriptor's six slots (opt-in, not app-evidenced; docs/safety.md "6-key rollover"; enable only after the p3-6kro probe passes) |
 | `PeerScreen`, `PeerPointerGain` | empty, 1.0 | unlinked edge return (M5) |
 
 CLI (cli-spec 3.12, updated with the implementation):

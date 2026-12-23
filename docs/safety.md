@@ -218,7 +218,7 @@ Still refused:
 - bytes 5..7 of a mouse report (no horizontal wheel);
 - usages outside the table: 0x32, 0x64, 0x66..0x6A, 0xE4 and 0xE6 (the app maps RCtrl and
   ROption to 0x10/0x40);
-- a second key slot;
+- a second key slot, unless 6-key rollover is opted in (below);
 - any piggyback other than the DpConnect report.
 
 Only an explicit user command sends these, or crossing (`MouseCrossing=1`), or the peer's 0x52
@@ -247,6 +247,32 @@ flushes the queue unsent (@0x17e27..0x17e40). Position 3 is set by `GlCursorJump
 which sends its keyboard sequence when the 0x52 packet arrives. `debug hid` sends in any role,
 link or cursor state: the shapes are the app's exactly, the timing is wider, which is acceptable
 for a command typed on purpose. Phase-3 mouse crossing must mirror the `MousePosition == 3` gate.
+
+### 6-key rollover: opt-in, NOT app-evidenced (descriptor only)
+
+The app fills only the first key slot (`SendKeyboardCommand` @0x10b57), so by default the gate
+allows only that shape and the peer gets 1-key rollover: of two overlapping keys only the newer
+one is held. The bridge's HID descriptor (interface 1, boot keyboard, report ID 2; OBSERVED on the
+hardware) has **6 key slots** (6 x u8 usages, logical max 0x65). Reports with 2..6 keys use that
+descriptor shape, but no app code ever sends one, so whether the CM691 firmware forwards them
+unchanged is **unverified until the hardware probe** (reports/p3-6kro.md).
+
+The wider shape is allowed only with an explicit opt-in (`protocol.Policy.key_rollover`):
+- `ugreen-link debug hid key <usage> <usage>.. --multi-key` (one press report with all keys held,
+  then the all-up `02 00..`), for that batch only; through the daemon the same (`hid` socket
+  command with `more`, still behind `AllowSocketHid=1`);
+- `[ugreen-link] KeyRollover=6` for crossing (default 1).
+
+| Rule (keyboard report, 2..N keys) | Why |
+|---|---|
+| Usages packed from slot 1, the rest zero (no gaps) | the descriptor's array; one meaning per report |
+| Each usage in `KeyCodeTable` and at most 0x65 | the app's usages, within the descriptor's logical max |
+| Distinct usages; at most `key_rollover` (and 6) | no duplicate keys, no overflow |
+| Any modifier mask | as the one-key shape |
+
+One-key reports keep the app's rule (also usages over 0x65, e.g. 0x6B..0x6E). The release
+guarantee is unchanged: `HidHeld` counts any non-zero byte (modifiers or any slot) as a held key,
+and the one all-up report `02 00..` releases every slot.
 
 ### A press is always followed by its release
 

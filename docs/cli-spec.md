@@ -392,6 +392,7 @@ ugreen-link debug switch [--arg 0x80|0x01]
 ugreen-link debug kmkey <KEY> [--extended]
 ugreen-link debug hid mouse <dx> <dy> [--buttons 0|1|2|4] [--wheel N]
 ugreen-link debug hid key <usage> [--mod MASK]   # press + release
+ugreen-link debug hid key <u1> <u2>.. --multi-key  # 2..6 keys held in one report, then all up (6KRO probe)
 ```
 
 `debug kmkey` follows the same KmKey policy as `hotkey set`: by default only the six macOS menu
@@ -442,6 +443,8 @@ PointerScale=1.0
 ScrollStep=15
 # return after this many seconds without input while on the other PC (0 = never)
 IdleReleaseS=0
+# keys held per keyboard report while crossed: 1 (the app) or 6 (opt-in, see docs/safety.md)
+KeyRollover=1
 # unlinked edge return: the other PC's screen, e.g. 1920x1080 (off = no tracking)
 PeerScreen=
 # unlinked edge return: the other PC's pixels per forwarded pixel (1.0 with a flat profile)
