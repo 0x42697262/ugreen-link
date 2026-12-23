@@ -13,7 +13,7 @@
 //! - Before a button, wheel or key report, the motion accumulated so far goes out first, so a
 //!   click lands where the pointer is.
 //! - Keys: one slot (the app). A press reports `02 mods usage`; a release reports `02 mods 00`
-//!   only when the released key is the one in the slot. With `rollover` 6 (`KeyRollover=6`, opt-in)
+//!   only when the released key is the one in the slot. With `rollover` 6 (`KeyRollover=6`, the default)
 //!   each held key has its own slot (up to 6, usages <= 0x65) and a release sends the rest.
 //! - Lazy modifiers: a modifier press is sent only together with the next key, button or wheel
 //!   report. A modifier pressed and released with nothing in between is sent as a press then a
@@ -236,7 +236,7 @@ pub const HidOut = struct {
             if (idx != null) return; // already held
             if (self.q_len > 0) {
                 const last = &self.q[(self.q_head + self.q_len - 1) % queue_len];
-                if (last.released_code == code and self.now -| last.at <= repeat_fold_ms and self.n_keys < self.rollover) {
+                if (last.released_code == code and self.now -| last.at <= repeat_fold_ms and self.n_keys < self.rollover and u <= protocol.key_slot_max_usage) {
                     self.q_len -= 1;
                     self.keys[self.n_keys] = u;
                     self.key_codes[self.n_keys] = code;
@@ -643,4 +643,23 @@ test "hidout: a rollover below 6 drops the key beyond it" {
     h.keyEvent(46, true); // C: beyond 2
     try testing.expectEqual(@as(u64, 1), h.counters.keys_dropped);
     try expectReports6(&h, &.{ km(0, &.{0x04}), km(0, &.{ 0x04, 0x05 }) });
+}
+
+test "hidout 6KRO (gate P3 r5 G5-K3): F16 (0x6B) goes out alone and releases the held keys; a same-ms repeat of it never enters the slots" {
+    var h = HidOut{ .rollover = 6 };
+    h.keyEvent(30, true); // A
+    h.keyEvent(186, true); // F16
+    try expectReports6(&h, &.{ km(0, &.{0x04}), kr(0, 0x6b), kr(0, 0) });
+    try testing.expectEqual(@as(usize, 0), h.n_keys);
+    h.keyEvent(30, false); // A was released by F16's report already: nothing
+    try testing.expect(h.next() == null);
+    // F16 down, a synthetic repeat pair in the same ms, then A: every report stays allowed.
+    var h2 = HidOut{ .rollover = 6 };
+    h2.keyEvent(186, true);
+    h2.keyEvent(186, false);
+    h2.keyEvent(186, true);
+    h2.keyEvent(30, true);
+    var buf: [32]HidReport = undefined;
+    for (drain(&h2, &buf)) |r| try testing.expect(protocol.isAllowedHidReportWith(.{ .key_rollover = 6 }, &r));
+    try testing.expect(std.mem.indexOfScalar(u8, h2.keys[0..h2.n_keys], 0x6b) == null);
 }

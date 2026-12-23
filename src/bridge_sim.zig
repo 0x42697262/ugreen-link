@@ -2526,3 +2526,19 @@ test "hid stream 6KRO: with KeyRollover=6 overlapping keys go out held together;
         }
     }
 }
+
+
+test "hid (gate P3 r5 G5-K2): after a --multi-key batch the gate is back to KeyRollover=1 (stream multi refused)" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    h.hosts[1].running = false;
+    h.runUntil(1_000);
+    try h.sess(0).requestHidMulti(&.{ protocol.keyReportMulti(0, &.{ 4, 5 }), protocol.keyReport(0, 0) });
+    h.runUntil(h.bridge.now + 100);
+    try testing.expectEqual(session.RequestState.sent, h.sess(0).hid_req);
+    try testing.expectEqual(@as(u8, 1), h.sess(0).t.?.policy.key_rollover);
+    try testing.expect(!h.sess(0).hid_req_multi);
+    try h.sess(0).requestHid(&.{protocol.keyReportMulti(0, &.{ 4, 5 })});
+    h.runUntil(h.bridge.now + 100);
+    try testing.expectEqual(@as(?anyerror, error.PayloadNotAllowed), h.sess(0).hid_err);
+}
