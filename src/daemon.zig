@@ -3360,7 +3360,6 @@ test "files: send on one PC, paste on the other: the tree arrives; status, event
     try testing.expect(bothLinked(r));
 }
 
-
 test "files: the receiver cancels a running job over an existing file (overwrite): the original stays, no part file, both sides report it" {
     const r = try TestRig.create();
     defer r.destroy();
