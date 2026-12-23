@@ -12,7 +12,8 @@
 //! Lengths and offsets use checked arithmetic, every slice is bounds-checked, and image sizes
 //! are checked against `max_side` / `max_pixels` before anything is allocated for them.
 //!
-//! No libc: only `std` (inflate is `std.compress.flate`).
+//! No libc: only `std` (inflate is `std.compress.flate`, used in direct mode only: see
+//! `inflateExact`).
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -24,8 +25,20 @@ const Adler32 = std.hash.Adler32;
 pub const max_side: u32 = 16384;
 /// Most pixels accepted: 64 MiB of RGBA.
 pub const max_pixels: u64 = 16 * 1024 * 1024;
-/// Largest PNG file accepted by `decodePng`.
-pub const max_png_bytes: usize = 64 * 1024 * 1024;
+/// Largest output of `encodePng` for any image within `max_side` / `max_pixels` (67 130 436
+/// bytes, at 1024 x 16384: the most rows, so the most filter bytes). Use this (or
+/// `max_png_bytes`) as the cap for PNG bytes we hand out or take in.
+pub const max_png_encoded: usize = pngEncodedLen(max_pixels / max_side, max_side);
+/// Largest PNG file accepted by `decodePng`: our own worst case plus 1 MiB for other encoders'
+/// overhead (smaller stored blocks, split IDATs, metadata chunks).
+pub const max_png_bytes: usize = max_png_encoded + 1024 * 1024;
+/// Largest inflated PNG stream: 16-bit RGBA at `max_pixels`, plus one filter byte per row.
+const max_raw_bytes: u64 = max_pixels * 8 + max_side;
+
+comptime {
+    // `max_png_encoded` assumes the worst shape fills `max_pixels` with `max_side` rows.
+    std.debug.assert(max_pixels % max_side == 0 and max_pixels / max_side <= max_side);
+}
 
 /// An 8-bit RGBA image, rows top to bottom, `px.len == w * h * 4`.
 pub const Rgba = struct {
@@ -328,43 +341,67 @@ pub fn decodePng(gpa: Allocator, png: []const u8) Error!Rgba {
     const row_bytes: usize = (@as(usize, hdr.w) * bits_pp + 7) / 8;
     const bpp: usize = @max(1, bits_pp / 8);
     const out_len = try rgbaLen(hdr.w, hdr.h);
+    // The inflated stream: one filter byte, then the packed samples, per row. Bounded by the
+    // pixel limit (at most 8 bytes per pixel) before anything is allocated for it.
+    const stride: usize = 1 + row_bytes;
+    const raw_len = std.math.mul(usize, stride, hdr.h) catch return error.TooLarge;
+    if (raw_len > max_raw_bytes) return error.TooLarge;
 
-    const rows = try gpa.alloc(u8, 2 * (1 + row_bytes));
-    defer gpa.free(rows);
-    @memset(rows, 0);
-    var prev = rows[0 .. 1 + row_bytes];
-    var cur = rows[1 + row_bytes ..];
-    const window = try gpa.alloc(u8, flate.max_window_len);
-    defer gpa.free(window);
+    // One spare byte: a stream that fills it holds extra data.
+    const raw = try gpa.alloc(u8, raw_len + 1);
+    defer gpa.free(raw);
+    try inflateExact(z, raw);
+    idat.clearAndFree(gpa);
+
+    // The row before the first one is all zeros (for the Up, Average and Paeth filters).
+    const zero = try gpa.alloc(u8, row_bytes);
+    defer gpa.free(zero);
+    @memset(zero, 0);
     const px = try gpa.alloc(u8, out_len);
     errdefer gpa.free(px);
-
-    var in: std.Io.Reader = .fixed(z);
-    var dec = flate.Decompress.init(&in, .zlib, window);
-    var adler: Adler32 = .{};
     const out_stride: usize = @as(usize, hdr.w) * 4;
     for (0..hdr.h) |y| {
-        dec.reader.readSliceAll(cur) catch return error.BadImage;
-        adler.update(cur);
-        try unfilter(cur[0], cur[1..], prev[1..], bpp);
-        try convertRow(hdr, &t, cur[1..], px[y * out_stride ..][0..out_stride]);
-        std.mem.swap([]u8, &prev, &cur);
+        const line = raw[y * stride ..][0..stride];
+        const prior = if (y == 0) zero else raw[(y - 1) * stride + 1 ..][0..row_bytes];
+        try unfilter(line[0], line[1..], prior, bpp);
+        try convertRow(hdr, &t, line[1..], px[y * out_stride ..][0..out_stride]);
     }
-    // The stream must end here (no extra data), with a matching Adler-32.
-    if (dec.reader.takeByte()) |_| {
-        return error.BadImage;
-    } else |err| switch (err) {
-        error.EndOfStream => {},
-        error.ReadFailed => return error.BadImage,
-    }
-    // The decompressor reads the (big-endian) checksum as a little-endian integer.
-    if (@byteSwap(dec.container_metadata.zlib.adler) != adler.adler) return error.BadImage;
-
     return .{ .w = hdr.w, .h = hdr.h, .px = px };
+}
+
+/// Inflates the zlib stream `z` (header already checked) into `buf`. The stream must give
+/// exactly `buf.len - 1` bytes, end with its Adler-32 footer, and the checksum must match.
+/// The spare last byte catches extra data, and lets a final empty stored block (which asks
+/// the writer for one byte of room) pass when the output is complete.
+///
+/// The decompressor runs in direct mode (no buffer of its own), writing into a fixed `Writer`
+/// over `buf`: matches are copied inside `buf` (the window is the output itself), and a write
+/// past its end fails with `error.WriteFailed` instead of calling `rebase`. Zig 0.15.2's
+/// buffered (indirect) mode is not used: its fixed-Huffman path writes a match without
+/// checking the space left and reaches `unreachable` in `Writer.rebase` on valid streams
+/// (review G3-I1; regression test "png: fixed Huffman ..."). Re-check on every Zig upgrade.
+fn inflateExact(z: []const u8, buf: []u8) Error!void {
+    std.debug.assert(buf.len >= 1);
+    const want = buf.len - 1;
+    var in: std.Io.Reader = .fixed(z);
+    var dec = flate.Decompress.init(&in, .zlib, &.{});
+    var out: std.Io.Writer = .fixed(buf);
+    _ = dec.reader.streamRemaining(&out) catch return error.BadImage;
+    if (out.end != want) return error.BadImage;
+    // The decompressor reads the (big-endian) checksum as a little-endian integer.
+    if (@byteSwap(dec.container_metadata.zlib.adler) != Adler32.hash(buf[0..out.end])) return error.BadImage;
 }
 
 /// Stored deflate blocks hold at most this many bytes.
 const stored_max: u64 = 65535;
+
+/// Byte count of `encodePng` output for a `w` x `h` image: signature, IHDR, one IDAT (zlib
+/// header, stored blocks of 5 header bytes each, Adler-32), IEND.
+fn pngEncodedLen(w: u64, h: u64) u64 {
+    const raw_len: u64 = (w * 4 + 1) * h;
+    const blocks: u64 = @max(1, (raw_len + stored_max - 1) / stored_max);
+    return 8 + 25 + 12 + (2 + raw_len + 5 * blocks + 4) + 12;
+}
 
 /// Copies bytes `[off, off + dst.len)` of the unfiltered PNG stream of `img` (each row is a 0
 /// filter byte, then `w * 4` RGBA bytes) into `dst`.
@@ -410,6 +447,7 @@ pub fn encodePng(gpa: Allocator, img: Rgba) Error![]u8 {
     const zlen: u64 = 2 + raw_len + 5 * blocks + 4;
     if (zlen > 0x7fff_ffff) return error.TooLarge;
     const total = std.math.cast(usize, 8 + 25 + 12 + zlen + 12) orelse return error.TooLarge;
+    std.debug.assert(total == pngEncodedLen(img.w, img.h) and total <= max_png_encoded);
     const out = try gpa.alloc(u8, total);
     errdefer gpa.free(out);
 
@@ -704,6 +742,81 @@ const ref16_rgba = unhex("b81d99caf9c9ffff73becd99d899ffffb59bc2f495bbffff8138bf
     "7921d3ff852aaaaaaaaaaaaaaaaaaaaaae4ecf08e3b5aaaaaaaaaaaaaaaaaaaa81a35d038c9d55551e033d7d7af05555" ++
     "88247d19788555551a613fc160bc55554c48798c9145555500000000000000000000216f000000000000000000000000" ++
     "29770e9b000000000000000000000000");
+/// The G3-I1 PoC: a valid 1000x100 8-bit gray PNG, all samples 0, one IDAT holding one
+/// fixed-Huffman block (a literal, then length-258 distance-1 matches). zlib (Perl
+/// Compress::Zlib) and ImageMagick decode it; Zig 0.15.2's buffered inflate panics on it.
+const fixed_poc_png = unhex(
+    "89504e470d0a1a0a0000000d49484452000003e8000000640800000000305245060000037b494441547801631805a360" ++
+    "148c8251300a46c1281805a360148c8251300a46c1281805a360148c8251300a46c1281805a360148c8251300a46c128" ++
+    "1805a360148c8251300a46c1281805a360148c8251300a46c1281805a360148c8251300a46c1281805a360148c825130" ++
+    "0a46c1281805a360148c8251300a46c1281805a360148c8251300a46c1281805a360148c8251300a46c1281805a36014" ++
+    "8c8251300a46c1281805a360148c8251300a46c1281805a360148c8251300a46c1281805a360148c8251300a46c12818" ++
+    "05a360148c8251300a46c1281805a360148c8251300a46c1281805a360148c8251300a46c1281805a360148c8251300a" ++
+    "46c1281805a360148c8251300a46c1281805a360148c8251300a46c1281805a360148c8251300a46c1281805a360148c" ++
+    "8251300a46c1281805a360148c8251300a46c1281805a360148c8251300a46c1281805a360148c8251300a46c1281805" ++
+    "a360148c8251300a46c1281805a360148c8251300a46c1281805a360148c8251300a46c1281805a360148c8251300a46" ++
+    "c1281805a360148c8251300a46c1281805a360148c8251300a46c1281805a360148c8251300a46c1281805a360148c82" ++
+    "51300a46c1281805a360148c8251300a46c1281805a360148c8251300a46c1281805a360148c8251300a46c1281805a3" ++
+    "60148c8251300a46c1281805a360148c8251300a46c1281805a360148c8251300a46c1281805a360148c8251300a46c1" ++
+    "281805a360148c8251300a46c1281805a360148c8251300a46c1281805a360148c8251300a46c1281805a360148c8251" ++
+    "300a46c1281805a360148c8251300a46c1281805a360148c8251300a46c1281805a360148c8251300a46c1281805a360" ++
+    "143030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030" ++
+    "303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030" ++
+    "303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030" ++
+    "303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030" ++
+    "303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030" ++
+    "303030303030303030303030303000008713000171fb5ac60000000049454e44ae426082");
+/// 160x70 RGBA written by ImageMagick 7.1.2 / zlib with png:compression-strategy=4 (Z_FIXED),
+/// level 9, adaptive filters: fixed-Huffman blocks, 44 870 inflated bytes. ImageMagick decodes
+/// it to 44 800 RGBA bytes with CRC-32 0x47f789be.
+const zfixed_png = unhex(
+    "89504e470d0a1a0a0000000d49484452000000a00000004608060000004bd29fb20000088349444154780163fccfc000" ++
+    "44a360140c0c60f9c3c0321a0aa360e012e05f06e6d1501805a325e028184d80c30e3052a979fb1f68d22818ad82071d" ++
+    "180a09937190f731877c0948cb002625810db6c4c838440637067d022425202909746212102135d430835a7e1c4d8003" ++
+    "14a0c4aaa324b16013c7671e2d4b4742fe1df455f0606b03e20b30620293901a724a317431621320ad122539614469b8" ++
+    "0ecb129094c0a2464e27254190c2273781929218c9f13f29e1385089902e0990d4dc872e46addc4b6ae946099bd88449" ++
+    "8c1c35121f31613a108990ee5530a90143cd80223681104a60c4aa23944049ad8e892dbdf0f1c9096f5a264e9a9780f4" ++
+    "081c721220a9890c5fa223276152d216249429890d6362d8432e01921238c40600a9b99298928650a221262192934849" ++
+    "ad8e49697e100a4f72e5699a006955059392d0284d88a456b9a4d0c4b0c94990d42c01c9095f5c34bd4b46aa9680e424" ++
+    "3a723d8e2e4e6ea9874b0c5fc2232751925b1a9253bb9092e0284990832201e27210b9b98ed444486e554b2881e11223" ++
+    "462da11291dc44484cc94728dc699d20699a00892989a8e131528b7d7c8d7b42090f5f42233641122a250955cbc42440" ++
+    "72ab5d42898e92444a9504486e1b9050c947aaa7695dfa5192f048c5a424446a264062c39c940448eb1291e42a98d4b6" ++
+    "1db9b98c548f91d2d62305ff6360a25a6224b63aa646d81393b0c891a376894854022437f7919babb0798cd88e073955" ++
+    "2db644862e468c1a724a426a274062d9a4f2c9498c54af82a999f0f0e923c743f8c6f1d01301ae84832c4e2a9bdc9290" ++
+    "d204486af863e3e31327b55424b54424b90424b6bd41ade29d9cea97d4ea165ba22244135b4a52ab1424a6cd4d6ec223" ++
+    "558e9a71873701d2c2d3d468e812dbe9c0c6c79568f0d1c426427c2522256d41523a7ca4263c62e489291dc94e80c454" ++
+    "c1e4967aa43a9e92462dbeb61fb1251ea96c52ab644aab6152aa604a1216a97a884988b8e292e812901ab98d9c5c44ca" ++
+    "3a3f5c2520beaa925062c3c7272521125b15939b0809c50bb5121fb50b12ac09105f914f8c47492df2294d84e4947eb8" ++
+    "aa5a5c898ed89270a04b416a262e72ab647c9d4a92aa60740388cd65c47a9e504224261791d2012154f2114a7cd4a88e" ++
+    "a9d51624b51d486b8c2f8de02bd47056c1e47a90d23605b18e2766a50b31a51f31098e92ea98504948cb44484e7c807c" ++
+    "45ab3621b6b8c44880e4b4fba891e3484d84e454c3c456bfa426447c890f9d8f6f2103315374e48c4c508af1254a52da" ++
+    "f5781320a95d7d5a14f3e4b605090dc510530a2227266c7ab0252c524a4042099198f962723b2484e28b94520f592d31" ++
+    "b520a1f8c3da0624b7ed478f4488ee467c5531b189105bc2424f94942c5c2076c604df1a427287c9882d30c84984c48c" ++
+    "78101a1f24ba0a26b5dd474e5b82d2aa185b87043962896d9be1329b901a52dc444e1b915689101457a0b02136f1a1ab" ++
+    "a5a41a26a90a26a5f4c3e7216c8993d2b604b69290940508c4943830d5303530362e9a9884486c6f9918b7915a701013" ++
+    "57e871864f2dae261abe9a0c6f154c69fb0f5729486c6e23778684d4816942118d9cf0d04b025c34b29b4969a3122a0d" ++
+    "7125445a8c0f22c71f3971464c338a2a5530b54a41624b426acc90102a6dd0877cb00528be44879ef090f9f8dc85afb3" ++
+    "4249754cedf8a356e1819200c91d8221a74b4f8ce748cd4df8aa63629669119308d13b40e80914dfe62842ed41626751" ++
+    "c82909496d1352637684ec2a981e09909a9e223511125b05e21be6c1d7d920542a93db6ba664888694ea9892928fd491" ++
+    "0c8273c1b418862125119293ab48ad92496993517b1f09b1d379c4ce2193328f4fed2135620b0b9c5530bdaa616a8eb2" ++
+    "53ba6881948448ec322e526653700d6aa3db43cc1c32399d126acf62516d26845a5371e4b627c82ddaa9b179899c528b" ++
+    "9c44886f3918be0448ce4a6a5a9584e4ae0d24ba0d488fe938f4444aec9a426a27425a9582f81226be12901a3d625ace" ++
+    "e953ba5f84a8d53003b9e487d0cc0bb1c33384a6edc8690f92520a92bab6909c8e08298b16a8b1b2895a6b3a495e904a" ++
+    "af062db5565013b386905a4bfa895d494dca6a1a72876368b99d82d2761f55f784d0a2614bca2a0b528ef320743e1f35" ++
+    "4a4172f69990ba8c8bdaf3c4e4244452369791bd27845aab70c95d214d0b0f53ab2d48ee764e52ab5c4a172990bb8f84" ++
+    "dc8d64249780e424406aef13a1b498a764773eb53a2484c6f228d94d47ab85aba49686a41602c4c403c9871391eb114a" ++
+    "c468e17152c607b12548428b4ea979b202251b9968759a0529e14f51094849ef9850db82143eb58a7c5a0c50537ac60c" ++
+    "a5fb47482d34888d3362e589dd4046710224f6304a5a14efb43ca18994b304493de4881a2ba3090d3e135bfd125b8391" ++
+    "1ae6149d8e45c919d1949c51474e82a3d77982f81200318986dc438ba87da41b3947e99113e6945ced40d5237ac9391d" ++
+    "9516398f92cb6b483da89cdc850ab44c78d44e84d468ebd12501129b53687966312d122031ed425212253ebdc4263c52" ++
+    "6e56223711523bb3533d0192732708256746d32a175223111293a8884d70d428f9c82d1ce891e8a8d60624b7d82737e1" ++
+    "d122f1519208494994f8d4129a1e24b6e423b7502037d1512321d2e4aa2e4a4a466a253c72ef0da6f40a2f724a386a5f" ++
+    "64436e554ccb0c3ee00990da01408bc0212631529228894974942640526fcea4f5fd7c035205939b2b29498094061831" ++
+    "0b15c84d98949676e454bbe426b061775b263572293d028a92bb84c94960e49474c81be2a911c6b46cdb0db90448ad00" ++
+    "a2664784d8c442e9a5d594b4f36811bef40474af82a91d80b40a4872132335ab566a861d2525e7b02b01290d4852038a" ++
+    "d8038da891200722d10df64436241320290145eb0025946888bd7c7a3086dd6802a441e0512bf049493c941cdb361c13" ++
+    "d6906e030e86044d69c945cf926f2827ca415d050f64440d54d539d2c0b04f80b4281d4613e768153c0a864d01c1f0ff" ++
+    "ff68308c82810200c71110ffe2a2f0c70000000049454e44ae426082");
 
 /// Test-side PNG writer: chunks with CRCs, independent of the decoder.
 const TestPng = struct {
@@ -974,6 +1087,79 @@ test "png: real files with dynamic Huffman blocks (ImageMagick, 8 and 16 bit RGB
     try testing.expectEqualSlices(u8, &want, img16.px);
 }
 
+test "png: fixed Huffman streams decode (G3-I1 PoC, zlib Z_FIXED), wrong sizes are refused" {
+    const a = testing.allocator;
+    // Both IDATs start with a fixed-Huffman block (BTYPE 01).
+    try testing.expectEqual(@as(u8, 1), (fixed_poc_png[41 + 2] >> 1) & 3);
+    try testing.expectEqual(@as(u8, 1), (zfixed_png[41 + 2] >> 1) & 3);
+
+    var img = try decodePng(a, &fixed_poc_png);
+    try testing.expectEqual(@as(u32, 1000), img.w);
+    try testing.expectEqual(@as(u32, 100), img.h);
+    for (0..1000 * 100) |i| try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 255 }, img.px[i * 4 ..][0..4]);
+    img.deinit(a);
+
+    img = try decodePng(a, &zfixed_png);
+    try testing.expectEqual(@as(u32, 160), img.w);
+    try testing.expectEqual(@as(u32, 70), img.h);
+    try testing.expectEqual(@as(u32, 0x47f789be), Crc32.hash(img.px));
+    img.deinit(a);
+
+    // The same streams under a header one row short (a match runs past the end of the output
+    // buffer, the G3-I1 crash site), one row long, or one column off: refused, no panic.
+    for ([_][]const u8{ &fixed_poc_png, &zfixed_png }) |src| {
+        const png = try a.dupe(u8, src);
+        defer a.free(png);
+        const w = be32(png, 16);
+        const h = be32(png, 20);
+        for ([_][2]u32{ .{ w, h - 1 }, .{ w, h + 1 }, .{ w - 1, h }, .{ w + 1, h }, .{ w, 1 } }) |dim| {
+            put32be(png, 16, dim[0]);
+            put32be(png, 20, dim[1]);
+            fixCrcs(png);
+            try testing.expectError(error.BadImage, decodePng(a, png));
+        }
+    }
+}
+
+test "png: inflate's direct mode was checked for this Zig version (re-check G3-I1 on upgrade)" {
+    // `inflateExact` relies on std.compress.flate.Decompress in direct mode writing through
+    // a fixed Writer (read in Zig 0.15.2). On a new Zig, re-read Decompress.zig, re-run the
+    // fixed-Huffman test and a fuzz run, then update this check.
+    const v = @import("builtin").zig_version;
+    try testing.expect(v.major == 0 and v.minor == 15);
+}
+
+test "png: the size caps agree with encodePng's worst case (4096 x 4096 round trip)" {
+    const a = testing.allocator;
+    // For each row count the widest image is the largest; the most rows is the worst case.
+    var worst: u64 = 0;
+    var h: u64 = 1;
+    while (h <= max_side) : (h += 1) {
+        const w = @min(max_side, max_pixels / h);
+        worst = @max(worst, pngEncodedLen(w, h));
+    }
+    try testing.expectEqual(@as(u64, max_png_encoded), worst);
+    try testing.expectEqual(@as(usize, 67_130_436), max_png_encoded);
+    try testing.expect(max_png_encoded <= max_png_bytes);
+    try testing.expectEqual(@as(u64, 67_118_148), pngEncodedLen(4096, 4096));
+
+    // The documented cap, 4096 x 4096, encodes within the cap and decodes back.
+    var img = try testImage(4096, 4096, 42);
+    const want = std.hash.Wyhash.hash(0, img.px);
+    const png = encodePng(a, img) catch |e| {
+        img.deinit(a);
+        return e;
+    };
+    img.deinit(a);
+    defer a.free(png);
+    try testing.expectEqual(@as(usize, 67_118_148), png.len);
+    var back = try decodePng(a, png);
+    defer back.deinit(a);
+    try testing.expectEqual(@as(u32, 4096), back.w);
+    try testing.expectEqual(@as(u32, 4096), back.h);
+    try testing.expectEqual(want, std.hash.Wyhash.hash(0, back.px));
+}
+
 fn testImage(w: u32, h: u32, seed: u64) !Rgba {
     const px = try testing.allocator.alloc(u8, @as(usize, w) * h * 4);
     var prng = std.Random.DefaultPrng.init(seed);
@@ -1086,6 +1272,22 @@ test "png: oversize dimensions rejected before any allocation" {
         var fa = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
         try testing.expectError(error.OutOfMemory, decodePng(fa.allocator(), png.buf.items));
     }
+    // 16-bit RGBA at the pixel limit (8 bytes a pixel; 1024 x 16384 is the largest inflated
+    // stream, exactly `max_raw_bytes`) passes the size checks and reaches the allocation of
+    // the inflate buffer (allocation 1, after the IDAT copy).
+    for ([_][2]u32{ .{ 1024, 16384 }, .{ 8192, 2048 }, .{ 16384, 1024 } }) |dim| {
+        var png = try TestPng.init();
+        defer png.deinit();
+        try png.ihdr(dim[0], dim[1], 16, 6, 0);
+        const z = try testZlib(&.{ 0, 1, 2, 3, 4 }, 100);
+        defer testing.allocator.free(z);
+        try png.chunk("IDAT", z);
+        try png.chunk("IEND", "");
+        var fa = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 1 });
+        try testing.expectError(error.OutOfMemory, decodePng(fa.allocator(), png.buf.items));
+        try testing.expectEqual(@as(usize, 1), fa.allocations);
+    }
+    try testing.expectEqual(max_raw_bytes, @as(u64, 16384) * (1 + 1024 * 8));
     // Zero width or height, with exactly the data such a size would need (4 empty rows / none).
     for ([_][3]u32{ .{ 0, 4, 4 }, .{ 2, 0, 0 } }) |dim| {
         var zero = try TestPng.init();
@@ -1100,8 +1302,11 @@ test "png: oversize dimensions rejected before any allocation" {
     // An oversize file is refused before it is parsed.
     const big = try testing.allocator.alloc(u8, max_png_bytes + 1);
     defer testing.allocator.free(big);
+    @memset(big, 0);
     @memcpy(big[0..8], &png_sig);
     try testing.expectError(error.TooLarge, decodePng(testing.allocator, big));
+    // Exactly `max_png_bytes` is parsed (and refused for its content: a chunk type of zeros).
+    try testing.expectError(error.BadImage, decodePng(testing.allocator, big[0..max_png_bytes]));
 }
 
 /// A 2x1 gray 8-bit PNG whose IDAT is `z`, with extra chunks before the IDAT.
@@ -1146,6 +1351,33 @@ test "png: zlib container, data size and chunk rules" {
     try expectGray(error.Unsupported, good, &.{.{ "PRVT", "x" }});
     try expectGray(error.BadImage, good, &.{.{ "IHDR", "x" }});
     try expectGray(error.BadImage, good, &.{.{ "pr1t", "x" }}); // chunk types are letters
+    // A gray tRNS must be exactly 2 bytes; other lengths are ignored (pixels stay opaque).
+    try expectGray({}, good, &.{.{ "tRNS", "\x00\x07\x00" }});
+    try expectGray({}, good, &.{.{ "tRNS", "\x00\x07\x00\x09" }});
+    try expectGray({}, good, &.{.{ "tRNS", "\x07" }});
+    {
+        // An RGB tRNS must be exactly 6 bytes.
+        const zr = try testZlib(&.{ 0, 1, 2, 3 }, 100);
+        defer a.free(zr);
+        for ([_][]const u8{ "\x00\x01\x00\x02\x00\x03", "\x00\x01\x00\x02\x00\x03\x00" }, [_]u8{ 0, 255 }) |trns, alpha| {
+            var png = try TestPng.init();
+            defer png.deinit();
+            try png.ihdr(1, 1, 8, 2, 0);
+            try png.chunk("tRNS", trns);
+            try png.chunk("IDAT", zr);
+            try png.chunk("IEND", "");
+            var img = try decodePng(a, png.buf.items);
+            defer img.deinit(a);
+            try testing.expectEqualSlices(u8, &.{ 1, 2, 3, alpha }, img.px);
+        }
+    }
+    {
+        var png = try grayPng(good, &.{.{ "tRNS", "\x00\x07" }});
+        defer png.deinit();
+        var img = try decodePng(a, png.buf.items);
+        defer img.deinit(a);
+        try testing.expectEqualSlices(u8, &.{ 7, 7, 7, 0, 9, 9, 9, 255 }, img.px);
+    }
     // Bad Adler-32.
     var z = try a.dupe(u8, good);
     defer a.free(z);
@@ -1219,6 +1451,13 @@ test "png: zlib container, data size and chunk rules" {
         var img = try decodePng(a, png.buf.items);
         img.deinit(a);
     }
+    {
+        // The data in a non-final stored block, then a final empty stored block (what a
+        // zlib flush leaves): accepted.
+        var zz: [2 + 5 + 3 + 5 + 4]u8 = .{ 0x78, 0x01, 0, 3, 0, 0xfc, 0xff, 0, 7, 9, 1, 0, 0, 0xff, 0xff, 0, 0, 0, 0 };
+        put32be(&zz, zz.len - 4, Adler32.hash(&.{ 0, 7, 9 }));
+        try expectGray({}, &zz, &.{});
+    }
     const filt = try testZlib(&.{ 5, 7, 9 }, 100);
     defer a.free(filt);
     try expectGray(error.BadImage, filt, &.{});
@@ -1265,10 +1504,17 @@ test "png: zlib container, data size and chunk rules" {
         try testing.expectError(error.BadImage, decodePng(a, png.buf.items));
     }
     for ([_][2]u8{ .{ 2, 4 }, .{ 3, 16 }, .{ 4, 4 }, .{ 6, 1 }, .{ 0, 3 }, .{ 5, 8 }, .{ 1, 8 } }) |ct| {
+        // With a PLTE and exactly the data the combination would need, so that only the depth
+        // check refuses it (palette at 16 bits would index past the row in `convertRow`).
         var png = try TestPng.init();
         defer png.deinit();
         try png.ihdr(2, 1, ct[1], ct[0], 0);
-        try png.chunk("IDAT", good);
+        try png.chunk("PLTE", "\x01\x02\x03");
+        var raw = [_]u8{0} ** (1 + 2 * 8);
+        const raw_len = 1 + (2 * @as(usize, channelsOf(ct[0])) * ct[1] + 7) / 8;
+        const zc = try testZlib(raw[0..raw_len], 100);
+        defer a.free(zc);
+        try png.chunk("IDAT", zc);
         try png.chunk("IEND", "");
         try testing.expectError(error.BadImage, decodePng(a, png.buf.items));
     }
@@ -1322,6 +1568,22 @@ test "png: palette rules" {
         } else |err| {
             try testing.expectError(err, decodePng(a, png.buf.items));
         }
+    }
+    {
+        // A full 256-entry PLTE is accepted; index 255 is its last entry.
+        var full: [768]u8 = undefined;
+        for (0..256) |i| full[i * 3 ..][0..3].* = .{ @intCast(i), @intCast(255 - i), @as(u8, @intCast(i)) ^ 0x55 };
+        const z255 = try testZlib(&.{ 0, 0, 255 }, 100);
+        defer a.free(z255);
+        var png = try TestPng.init();
+        defer png.deinit();
+        try png.ihdr(2, 1, 8, 3, 0);
+        try png.chunk("PLTE", &full);
+        try png.chunk("IDAT", z255);
+        try png.chunk("IEND", "");
+        var img = try decodePng(a, png.buf.items);
+        defer img.deinit(a);
+        try testing.expectEqualSlices(u8, &.{ 0, 255, 0x55, 255, 255, 0, 0xaa, 255 }, img.px);
     }
     {
         // No PLTE: refused before the image is allocated.
