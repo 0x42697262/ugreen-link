@@ -466,6 +466,7 @@ from a single `debug hid` batch to the crossing stream.
 | `PointerScale` | 1.0 | multiplier on captured motion |
 | `ScrollStep` | 15 | smooth-scroll units per wheel click |
 | `IdleReleaseS` | 0 | return after N s without input while forwarding (0 = off) |
+| `HoverGuard` | 0 | KDE: overlay + pointer lock while on the other PC, so the hidden pointer hovers nothing (section 15.2b; turn on after the hardware check) |
 | `KeyRollover` | 1 | keys held per report: 1 = the app (only the newest of overlapping keys is held on the peer), 6 = the bridge descriptor's six slots (opt-in, not app-evidenced; docs/safety.md "6-key rollover"; enable only after the p3-6kro probe passes) |
 | `PeerScreen`, `PeerPointerGain` | empty, 1.0 | unlinked edge return (M5) |
 
@@ -654,11 +655,22 @@ and buttons. Qt Quick turns an enter into hover (plasmashell previews, tooltips)
 get HoverEnter. Known upstream: KDE bug 490729 (Deskflow shows the same on 6.8.2 and 6.8.3).
 
 Nothing in the portal API can freeze the pointer (barriers are only a trigger, `cursor_position`
-only applies at Release, EIS sender role is refused). Possible mitigation on our side, pending a
-decision and a hardware check: a transparent overlay layer surface while forwarding, (e) without
-keyboard focus (hover always goes to our surface), or (d) with keyboard focus and a pointer lock
-(the pointer is frozen, the capture still forwards the deltas; the lock must be dropped before
-`Release`, or KWin ignores the release position).
+only applies at Release, EIS sender role is refused). Mitigation (user decision H1 = option d; `HoverGuard=1`, off by default until checked on
+hardware): `src/hoverguard.zig`. A `GuardedBackend` sits between the capture and the portal:
+- on `Activated` it maps a transparent full-output overlay layer surface (overlay layer,
+  keyboard_interactivity on_demand, exclusive zone -1, namespace `ugreen-link-hover-guard`) and
+  locks the pointer on it (`zwp_locked_pointer_v1`, oneshot). A locked pointer does not move, so
+  no window gets enter/leave; the capture filter still forwards the deltas;
+- before every `Release` it destroys the lock and the overlay and waits for a `wl_display.sync`
+  round trip (at most 150 ms, then the Release goes anyway), so KWin applies the release position;
+- `Deactivated`, `Disabled`, a closed session, zone changes, `stop` and `disable` take it down at
+  once; the daemon loop also takes it down whenever the capture is not pending, crossing or
+  forwarding. A daemon crash removes it with the Wayland connection.
+- Cost: the focused NixOS window is inactive while the cursor is on the other PC (focus returns
+  on unmap). Risk: a hung (not crashed) daemon leaves the overlay up; Alt+Tab breaks the lock, then
+  `pkill ugreen-link` from a terminal (or another TTY, Ctrl+Alt+F3).
+- Check first with `ugreen-link debug dragprobe overlay --on-capture --hover-guard --lock`
+  (reports/p3-hoverguard.md). Status: `ugreen-link --json mouse` shows `hover_guard`.
 
 ### 15.3 Double acceleration and the bridge mouse
 
