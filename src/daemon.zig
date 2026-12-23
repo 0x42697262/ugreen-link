@@ -1520,6 +1520,8 @@ pub fn Daemon(comptime Provider: type) type {
             if (incoming) {
                 var r = self.receiver orelse return;
                 self.receiver = null;
+                // Read everything before deinit (it leaves the receiver undefined: the counts were
+                // printed as 0xAAAAAAAA, filetest-1 bug 2).
                 self.xfer.files_done = r.files_done;
                 self.xfer.bytes_done = r.bytes_done;
                 if (err != null) r.abort();
@@ -1529,8 +1531,8 @@ pub fn Daemon(comptime Provider: type) type {
                 if (self.xfer.stalled) return self.xferEnd(.failed, "the other PC stopped sending (nothing for {d} s)", .{job_idle_ms / 1000});
                 if (err) |e| return self.xferEnd(if (e == error.Canceled or e == error.PeerCanceled) .canceled else .failed, "receiving ended: {s}", .{@errorName(e)});
                 if (status == 1) return self.xferEnd(.failed, "File(s) not found (the other PC offers nothing)", .{});
-                if (status != 0) return self.xferEnd(.failed, "Error reading file (on the other PC); {d} file(s) received", .{r.files_done});
-                self.xferEnd(.done, "received {d} file(s), {d} bytes", .{ r.files_done, r.bytes_done });
+                if (status != 0) return self.xferEnd(.failed, "Error reading file (on the other PC); {d} file(s) received", .{self.xfer.files_done});
+                self.xferEnd(.done, "received {d} file(s), {d} bytes", .{ self.xfer.files_done, self.xfer.bytes_done });
             } else {
                 var s = self.sender orelse return;
                 self.sender = null;
@@ -1563,6 +1565,7 @@ pub fn Daemon(comptime Provider: type) type {
             }
             // Our 0x42 got no job within 10 s.
             if (self.xfer.state == .waiting and now -| self.xfer.started >= paste_timeout_ms) {
+                self.sess.cancelPaste();
                 self.xferEnd(.failed, "the other PC sent no files within {d} s", .{paste_timeout_ms / 1000});
             }
         }
@@ -2396,7 +2399,7 @@ pub const SimProvider = struct {
     }
 };
 
-const TestRig = struct {
+pub const TestRig = struct {
     bridge: bridge_sim.Bridge = .{},
     prov: [2]SimProvider = undefined,
     d: [2]*Daemon(SimProvider) = undefined,
@@ -2410,7 +2413,7 @@ const TestRig = struct {
         return b.now;
     }
 
-    fn create() !*TestRig {
+    pub fn create() !*TestRig {
         const r = try testing.allocator.create(TestRig);
         r.* = .{ .tmp = testing.tmpDir(.{}) };
         var pbuf: [std.fs.max_path_bytes]u8 = undefined;
@@ -2427,11 +2430,11 @@ const TestRig = struct {
         return r;
     }
 
-    fn path(self: *TestRig, i: usize) []const u8 {
+    pub fn path(self: *TestRig, i: usize) []const u8 {
         return self.paths[i][0..self.path_len[i]];
     }
 
-    fn destroy(self: *TestRig) void {
+    pub fn destroy(self: *TestRig) void {
         for (self.d) |d| {
             d.shutdown();
             d.destroy();
@@ -2441,7 +2444,7 @@ const TestRig = struct {
     }
 
     /// Advance virtual time to `until`, iterating both daemons.
-    fn runUntil(self: *TestRig, until: u64) void {
+    pub fn runUntil(self: *TestRig, until: u64) void {
         while (self.bridge.now < until) {
             var wake: u64 = until;
             for (self.d, 0..) |d, i| if (self.running[i] and !d.done) {

@@ -1112,3 +1112,62 @@ test "files command: policy writes FileMode offline; usage errors; missing paths
     try testing.expect(std.mem.indexOf(u8, e.buffered(), "File(s) not found") != null);
     try testing.expectEqual(Exit.failed, try run(testing.allocator, g, "files", &.{ "paste", "/nonexistent/dir" }, &o, &e));
 }
+
+test "files paste end to end through the CLI: the last line has the real counts (filetest-1 bug 2)" {
+    const r = try ugreen.daemon.TestRig.create();
+    defer r.destroy();
+    for (&r.d) |d| d.sess.timing.max_packet = ugreen.bridge_sim.long_max;
+    r.runUntil(3_000);
+    var src = testing.tmpDir(.{});
+    defer src.cleanup();
+    var dst = testing.tmpDir(.{});
+    defer dst.cleanup();
+    try src.dir.writeFile(.{ .sub_path = "a.bin", .data = "0123456789" });
+    try src.dir.writeFile(.{ .sub_path = "b.bin", .data = "abcdefghijklmnopqrst" });
+    var sp: [std.fs.max_path_bytes]u8 = undefined;
+    const sroot = try src.dir.realpath(".", &sp);
+    var dp: [std.fs.max_path_bytes]u8 = undefined;
+    const droot = try dst.dir.realpath(".", &dp);
+    var pa: [std.fs.max_path_bytes]u8 = undefined;
+    var pb2: [std.fs.max_path_bytes]u8 = undefined;
+    const a = try std.fmt.bufPrint(&pa, "{s}/a.bin", .{sroot});
+    const b = try std.fmt.bufPrint(&pb2, "{s}/b.bin", .{sroot});
+    const Cli = struct {
+        g: Global,
+        cmd: []const []const u8,
+        code: u8 = 255,
+        done: std.atomic.Value(bool) = .init(false),
+        out: [4096]u8 = undefined,
+        out_len: usize = 0,
+        fn go(self: *@This()) void {
+            var o = std.Io.Writer.fixed(&self.out);
+            var eb: [2048]u8 = undefined;
+            var e = std.Io.Writer.fixed(&eb);
+            self.code = run(testing.allocator, self.g, "files", self.cmd, &o, &e) catch 254;
+            self.out_len = o.buffered().len;
+            self.done.store(true, .release);
+        }
+    };
+    const drive = struct {
+        fn f(rig: anytype, c: anytype) void {
+            var spins: usize = 0;
+            while (!c.done.load(.acquire) and spins < 40_000) : (spins += 1) {
+                rig.runUntil(rig.bridge.now + 1);
+                std.Thread.sleep(50 * std.time.ns_per_us);
+            }
+        }
+    }.f;
+    var send = Cli{ .g = .{ .socket = r.path(1) }, .cmd = &.{ "send", a, b } };
+    const t1 = try std.Thread.spawn(.{}, Cli.go, .{&send});
+    drive(r, &send);
+    t1.join();
+    try testing.expectEqual(@as(u8, 0), send.code);
+    var paste = Cli{ .g = .{ .socket = r.path(0) }, .cmd = &.{ "paste", droot } };
+    const t2 = try std.Thread.spawn(.{}, Cli.go, .{&paste});
+    drive(r, &paste);
+    t2.join();
+    try testing.expectEqual(@as(u8, 0), paste.code);
+    const text = paste.out[0..paste.out_len];
+    try testing.expect(std.mem.indexOf(u8, text, "received 2 file(s), 30 bytes\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "2863311530") == null);
+}
