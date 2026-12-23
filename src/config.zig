@@ -66,6 +66,19 @@ pub const Config = struct {
     auto_paste_buf: [256]u8 = undefined,
     auto_paste_len: usize = 0,
 
+    /// PasteDir: where `files paste` without DIR makes a new folder per paste (absolute; empty =
+    /// $XDG_DOWNLOAD_DIR/ugreen-link, fallback ~/Downloads/ugreen-link). The drag-and-drop fallback
+    /// uses the same base.
+    paste_dir_buf: [256]u8 = undefined,
+    paste_dir_len: usize = 0,
+    /// AllowVolatilePasteDir: accept a PasteDir under /tmp, /run or /dev/shm (RAM, lost at reboot).
+    allow_volatile_paste_dir: bool = false,
+
+    pub fn pasteDir(self: *const Config) ?[]const u8 {
+        if (self.paste_dir_len == 0) return null;
+        return self.paste_dir_buf[0..self.paste_dir_len];
+    }
+
     pub fn autoPasteDir(self: *const Config) ?[]const u8 {
         if (self.auto_paste_len == 0) return null;
         return self.auto_paste_buf[0..self.auto_paste_len];
@@ -100,6 +113,8 @@ pub const Key = enum {
     AllowPeerCtrlAltDel,
     ClipboardBackend,
     AutoPasteDir,
+    PasteDir,
+    AllowVolatilePasteDir,
     MouseCrossing,
     MouseCrossingUnlinked,
     ReturnHotkey,
@@ -141,6 +156,8 @@ pub const Key = enum {
             .AllowPeerCtrlAltDel => "0",
             .ClipboardBackend => "auto",
             .AutoPasteDir => "",
+            .PasteDir => "",
+            .AllowVolatilePasteDir => "0",
             .MouseCrossing => "0",
             .MouseCrossingUnlinked => "0",
             .ReturnHotkey => "RSHIFT+RALT",
@@ -225,7 +242,7 @@ pub fn normalize(key: Key, v: []const u8) ?Value {
             out.len = s.len;
             out.static_name = @tagName(k);
         },
-        .AllowExtendedKmKeys, .AllowSocketHid, .AllowPeerCtrlAltDel, .MouseCrossing, .MouseCrossingUnlinked, .AppReturnHotkey, .HoverGuard => {
+        .AllowVolatilePasteDir, .AllowExtendedKmKeys, .AllowSocketHid, .AllowPeerCtrlAltDel, .MouseCrossing, .MouseCrossingUnlinked, .AppReturnHotkey, .HoverGuard => {
             const b = parseBool(t) orelse return null;
             out.set(if (b) "1" else "0", if (b) "on" else "off");
         },
@@ -281,7 +298,7 @@ pub fn normalize(key: Key, v: []const u8) ?Value {
             out.len = s.len;
             out.name_is_file = true;
         },
-        .AutoPasteDir => {
+        .AutoPasteDir, .PasteDir => {
             // Absolute and whole, or refused with a warning (gate P3 F-9): a cut value could name
             // another folder.
             if (t.len >= out.buf.len or std.mem.indexOfAny(u8, t, "\r\n") != null) return null;
@@ -414,6 +431,12 @@ pub fn parse(text: []const u8) Parsed {
                 @memcpy(out.config.auto_paste_buf[0..n], f[0..n]);
                 out.config.auto_paste_len = n;
             },
+            .PasteDir => {
+                const n = @min(f.len, out.config.paste_dir_buf.len);
+                @memcpy(out.config.paste_dir_buf[0..n], f[0..n]);
+                out.config.paste_dir_len = n;
+            },
+            .AllowVolatilePasteDir => out.config.allow_volatile_paste_dir = f[0] == '1',
             else => {},
         }
     }
@@ -725,6 +748,8 @@ test "Value: the display name survives the copy for every key (no slice into a d
         .{ .AllowPeerCtrlAltDel, "1", "on" },
         .{ .ClipboardBackend, "wayland", "wayland" },
         .{ .AutoPasteDir, "/tmp/in", "/tmp/in" },
+        .{ .PasteDir, "/home/u/In", "/home/u/In" },
+        .{ .AllowVolatilePasteDir, "1", "on" },
         .{ .MouseCrossing, "on", "on" },
         .{ .MouseCrossingUnlinked, "0", "off" },
         .{ .AppReturnHotkey, "1", "on" },
@@ -826,4 +851,64 @@ test "HoverGuard: off by default" {
     try testing.expect(parse("[ugreen-link]\nHoverGuard=1\n").config.hover_guard);
     try testing.expect(!parse("HoverGuard=1\n").config.hover_guard); // wrong section
     try testing.expectEqualStrings("0", Key.HoverGuard.default());
+}
+
+/// A path in RAM-backed or per-boot storage (lost at reboot): /tmp, /run, /dev/shm.
+pub fn isVolatilePath(p: []const u8) bool {
+    for ([_][]const u8{ "/tmp", "/run", "/dev/shm" }) |v| {
+        if (std.mem.startsWith(u8, p, v) and (p.len == v.len or p[v.len] == '/')) return true;
+    }
+    return false;
+}
+
+/// Where the default PasteDir lives: $XDG_DOWNLOAD_DIR (environment, else the user-dirs.dirs
+/// file), fallback $HOME/Downloads; plus "/ugreen-link". Null without a usable home.
+pub const DownloadEnv = struct {
+    xdg_download_dir: ?[]const u8 = null,
+    home: ?[]const u8 = null,
+    /// The contents of $XDG_CONFIG_HOME/user-dirs.dirs (or ~/.config/user-dirs.dirs).
+    user_dirs: ?[]const u8 = null,
+};
+
+pub fn defaultPasteBase(buf: []u8, env: DownloadEnv) ?[]const u8 {
+    const home = env.home orelse return null;
+    if (home.len == 0 or home[0] != '/') return null;
+    if (env.xdg_download_dir) |d| if (d.len > 0 and d[0] == '/') return std.fmt.bufPrint(buf, "{s}/ugreen-link", .{std.mem.trimRight(u8, d, "/")}) catch null;
+    if (env.user_dirs) |text| {
+        var it = std.mem.splitScalar(u8, text, '\n');
+        while (it.next()) |raw| {
+            const line = std.mem.trim(u8, raw, " \t\r");
+            const key = "XDG_DOWNLOAD_DIR=";
+            if (!std.mem.startsWith(u8, line, key)) continue;
+            var v = std.mem.trim(u8, line[key.len..], " \t");
+            if (v.len >= 2 and v[0] == '"' and v[v.len - 1] == '"') v = v[1 .. v.len - 1];
+            // xdg-user-dirs: "$HOME/..." or an absolute path; "$HOME/" alone means disabled.
+            if (std.mem.startsWith(u8, v, "$HOME/") and v.len > "$HOME/".len) {
+                return std.fmt.bufPrint(buf, "{s}/{s}/ugreen-link", .{ std.mem.trimRight(u8, home, "/"), std.mem.trimRight(u8, v["$HOME/".len..], "/") }) catch null;
+            }
+            if (v.len > 1 and v[0] == '/') return std.fmt.bufPrint(buf, "{s}/ugreen-link", .{std.mem.trimRight(u8, v, "/")}) catch null;
+            break;
+        }
+    }
+    return std.fmt.bufPrint(buf, "{s}/Downloads/ugreen-link", .{std.mem.trimRight(u8, home, "/")}) catch null;
+}
+
+test "PasteDir: absolute only; volatile paths; the XDG download default" {
+    const c = parse("[ugreen-link]\nPasteDir=/home/u/In\nAllowVolatilePasteDir=1\n").config;
+    try testing.expectEqualStrings("/home/u/In", c.pasteDir().?);
+    try testing.expect(c.allow_volatile_paste_dir);
+    try testing.expect(parse("").config.pasteDir() == null);
+    try testing.expect(!parse("").config.allow_volatile_paste_dir);
+    try testing.expect(parse("[ugreen-link]\nPasteDir=In\n").config.pasteDir() == null);
+    try testing.expect(normalize(.PasteDir, "relative/dir") == null);
+    for ([_][]const u8{ "/tmp", "/tmp/x", "/run/user/1000/x", "/dev/shm/a" }) |p| try testing.expect(isVolatilePath(p));
+    for ([_][]const u8{ "/tmpx", "/home/u/tmp", "/runner", "/" }) |p| try testing.expect(!isVolatilePath(p));
+    var b: [256]u8 = undefined;
+    try testing.expectEqualStrings("/data/dl/ugreen-link", defaultPasteBase(&b, .{ .home = "/home/u", .xdg_download_dir = "/data/dl/" }).?);
+    try testing.expectEqualStrings("/home/u/Téléchargements/ugreen-link", defaultPasteBase(&b, .{ .home = "/home/u", .user_dirs = "# comment\nXDG_DESKTOP_DIR=\"$HOME/Desktop\"\nXDG_DOWNLOAD_DIR=\"$HOME/Téléchargements\"\n" }).?);
+    try testing.expectEqualStrings("/srv/d/ugreen-link", defaultPasteBase(&b, .{ .home = "/home/u", .user_dirs = "XDG_DOWNLOAD_DIR=\"/srv/d\"\n" }).?);
+    try testing.expectEqualStrings("/home/u/Downloads/ugreen-link", defaultPasteBase(&b, .{ .home = "/home/u", .user_dirs = "XDG_DOWNLOAD_DIR=\"$HOME/\"\n" }).?);
+    try testing.expectEqualStrings("/home/u/Downloads/ugreen-link", defaultPasteBase(&b, .{ .home = "/home/u/" }).?);
+    try testing.expect(defaultPasteBase(&b, .{}) == null);
+    try testing.expect(defaultPasteBase(&b, .{ .home = "rel" }) == null);
 }
