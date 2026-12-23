@@ -300,6 +300,8 @@ pub fn Daemon(comptime Provider: type) type {
         peer_offers: bool = false,
         /// `files auto on`: AutoPasteDir may take offers until the link goes down.
         auto_armed: bool = false,
+        /// Tests: the environment for the default PasteDir (else $XDG_DOWNLOAD_DIR, $HOME, user-dirs.dirs).
+        download_env: ?config.DownloadEnv = null,
         last_auto: ?u64 = null,
         /// Automatic pastes and their bytes on this armed link.
         auto_count: u32 = 0,
@@ -1342,7 +1344,7 @@ pub fn Daemon(comptime Provider: type) type {
             const now = self.clock.now();
             // The idle limit counts from the start (gate P3 r2 F2-1: a reset to 0 made every job
             // look stalled on a real, boot-based clock).
-            self.xfer = .{ .dir = dir, .state = .running, .files_total = n, .bytes_total = bytes, .started = now, .last_packet = now, .auto = self.xfer.auto and dir == .in };
+            self.xfer = .{ .dir = dir, .state = .running, .files_total = n, .bytes_total = bytes, .started = now, .last_packet = now, .auto = self.xfer.auto and dir == .in, .fresh = self.xfer.fresh and dir == .in };
         }
 
         fn xferEnd(self: *Self, state: @TypeOf(@as(Xfer, .{}).state), comptime fmt: []const u8, args: anytype) void {
@@ -1452,7 +1454,7 @@ pub fn Daemon(comptime Provider: type) type {
                     return false;
                 }
                 self.auto_bytes +|= info.total;
-            }
+            } else if (self.xfer.fresh) autoLimits(&r);
             switch (r.begin(info)) {
                 .cancel => |why| {
                     r.deinit();
@@ -1607,7 +1609,7 @@ pub fn Daemon(comptime Provider: type) type {
                 return self.replyOk(cl, id, std.fmt.bufPrint(&b, "{{\"files\":{d},\"bytes\":{d},\"skipped\":{d},\"announced\":true}}", .{ o.files, o.total, o.skipped }) catch "{}");
             }
             if (std.mem.eql(u8, action, "paste")) {
-                const dv = a.get("dir") orelse return self.replyErr(cl, id, .usage, "files paste: no directory");
+                const dv = a.get("dir") orelse return self.pasteFresh(cl, id, a);
                 if (dv != .string) return self.replyErr(cl, id, .usage, "files paste: no directory");
                 var policy: files.Policy = @enumFromInt(self.cfg.filePolicy());
                 if (a.get("policy")) |pv| if (pv == .string) {
@@ -1621,6 +1623,69 @@ pub fn Daemon(comptime Provider: type) type {
                 return self.replyOk(cl, id, "{\"pasting\":true}");
             }
             self.replyErr(cl, id, .usage, "files: action send, paste, cancel or status");
+        }
+
+        /// The environment for the default PasteDir: $XDG_DOWNLOAD_DIR, $HOME and the user-dirs.dirs
+        /// file ($XDG_CONFIG_HOME, else ~/.config).
+        fn readDownloadEnv(home: ?[]const u8, xdg_config_home: ?[]const u8, xdg_download: ?[]const u8, ub: []u8) config.DownloadEnv {
+            var env = config.DownloadEnv{ .xdg_download_dir = xdg_download, .home = home };
+            const h = home orelse return env;
+            var fb: [std.fs.max_path_bytes]u8 = undefined;
+            const f = if (xdg_config_home) |x| std.fmt.bufPrint(&fb, "{s}/user-dirs.dirs", .{x}) catch return env else std.fmt.bufPrint(&fb, "{s}/.config/user-dirs.dirs", .{h}) catch return env;
+            env.user_dirs = std.fs.cwd().readFile(f, ub) catch null;
+            return env;
+        }
+
+        /// `files paste` without DIR (user decision G3-F4): a new private folder per paste under
+        /// PasteDir (default $XDG_DOWNLOAD_DIR/ugreen-link), `rename` forced, the reserve applies.
+        fn pasteFresh(self: *Self, cl: *Client, id: i64, a: std.json.ObjectMap) void {
+            if (a.get("policy")) |pv| if (pv != .string or !std.mem.eql(u8, pv.string, "rename"))
+                return self.replyErr(cl, id, .usage, "files paste without a directory always uses the rename policy (a new folder per paste)");
+            if (self.receiver != null or self.sender != null or self.xfer.state == .waiting) return self.replyErr(cl, id, .busy, "a file transfer is running");
+            var bb: [std.fs.max_path_bytes]u8 = undefined;
+            const base = self.pasteBase(&bb) catch |e| return switch (e) {
+                error.NoHome => self.replyErr(cl, id, .usage, "no PasteDir: set [ugreen-link] PasteDir to an absolute folder, or pass a directory"),
+                error.Volatile => self.replyErr(cl, id, .refused, "PasteDir is under /tmp, /run or /dev/shm (RAM, lost at reboot); set AllowVolatilePasteDir=1 to use it anyway, or choose another PasteDir"),
+                else => self.replyErr(cl, id, .@"error", "cannot create PasteDir"),
+            };
+            var pb: [std.fs.max_path_bytes]u8 = undefined;
+            const dir = freshFolder(base, &pb) catch |e| {
+                self.log("files: cannot make a new folder in {s}: {s}", .{ base, @errorName(e) });
+                return self.replyErr(cl, id, errorCodeFor(e), "cannot make a new folder in PasteDir");
+            };
+            self.startPaste(dir, .rename) catch |e| {
+                posix.rmdir(dir) catch {};
+                return switch (e) {
+                    error.Busy => self.replyErr(cl, id, .busy, "a file transfer is running"),
+                    else => self.replyErr(cl, id, errorCodeFor(e), @errorName(e)),
+                };
+            };
+            self.xfer.fresh = true;
+            var out: std.Io.Writer.Allocating = .init(self.alloc);
+            defer out.deinit();
+            std.json.Stringify.value(.{ .pasting = true, .dir = dir }, .{}, &out.writer) catch return self.replyOk(cl, id, "{\"pasting\":true}");
+            self.replyOk(cl, id, out.written());
+        }
+
+        /// The PasteDir base, created if missing (0700 for the last level). Volatile places are
+        /// refused unless AllowVolatilePasteDir=1 (then a warning is logged).
+        fn pasteBase(self: *Self, buf: []u8) error{ NoHome, Volatile, Create }![]const u8 {
+            const base = if (self.cfg.pasteDir()) |p| (std.fmt.bufPrint(buf, "{s}", .{std.mem.trimRight(u8, p, "/")}) catch return error.NoHome) else blk: {
+                var ub: [4096]u8 = undefined;
+                const env = self.download_env orelse readDownloadEnv(posix.getenv("HOME"), posix.getenv("XDG_CONFIG_HOME"), posix.getenv("XDG_DOWNLOAD_DIR"), &ub);
+                break :blk config.defaultPasteBase(buf, env) orelse return error.NoHome;
+            };
+            if (base.len == 0 or base[0] != '/') return error.NoHome;
+            if (config.isVolatilePath(base) and !self.cfg.allow_volatile_paste_dir) return error.Volatile;
+            if (std.fs.path.dirname(base)) |parent| std.fs.cwd().makePath(parent) catch return error.Create;
+            posix.mkdir(base, 0o700) catch |e| if (e != error.PathAlreadyExists) return error.Create;
+            var rb: [std.fs.max_path_bytes]u8 = undefined;
+            const real = std.fs.cwd().realpath(base, &rb) catch return error.Create;
+            if (config.isVolatilePath(base) or config.isVolatilePath(real)) {
+                if (!self.cfg.allow_volatile_paste_dir) return error.Volatile;
+                self.log("files: warning: PasteDir {s} is in RAM (tmpfs) and is lost at reboot", .{real});
+            }
+            return base;
         }
 
         fn writeFilesFields(self: *Self, s: *std.json.Stringify) std.Io.Writer.Error!void {
@@ -2145,6 +2210,8 @@ const Xfer = struct {
     stalled: bool = false,
     /// An automatic paste (AutoPasteDir).
     auto: bool = false,
+    /// A paste into a new folder under PasteDir (`files paste` without DIR): the reserve applies.
+    fresh: bool = false,
     msg_buf: [200]u8 = undefined,
     msg_len: usize = 0,
 };
@@ -4215,4 +4282,99 @@ test "mouse + HoverGuard=1: the overlay maps and locks on crossing; on return th
         r.runUntil(r.bridge.now + 1);
     }
     try testing.expect(!guard.engaged());
+}
+
+test "files paste without DIR (user decision G3-F4): a new 0700 folder per paste under the XDG download dir, rename forced, reserve applied" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    fileRig(r);
+    var src = testing.tmpDir(.{});
+    defer src.cleanup();
+    var home = testing.tmpDir(.{ .iterate = true });
+    defer home.cleanup();
+    const big = try testing.allocator.alloc(u8, 256 << 10);
+    defer testing.allocator.free(big);
+    @memset(big, 'q');
+    try src.dir.writeFile(.{ .sub_path = "a.bin", .data = big });
+    var sp: [std.fs.max_path_bytes]u8 = undefined;
+    const p = try src.dir.realpath("a.bin", &sp);
+    var hp: [std.fs.max_path_bytes]u8 = undefined;
+    const h = try home.dir.realpath(".", &hp);
+    r.d[0].download_env = .{ .home = h, .user_dirs = "XDG_DOWNLOAD_DIR=\"$HOME/Dl\"\n" };
+    r.runUntil(r.bridge.now + 3_000);
+    var buf: [4096]u8 = undefined;
+    var req: [1024]u8 = undefined;
+    // A policy other than rename is refused without DIR.
+    var a = try r.request(0, "{\"id\":1,\"cmd\":\"files\",\"args\":{\"action\":\"paste\",\"policy\":\"overwrite\"}}", 100, &buf);
+    try testing.expect(has(a, "\"code\":\"usage\""));
+    _ = try r.request(1, try std.fmt.bufPrint(&req, "{{\"id\":2,\"cmd\":\"files\",\"args\":{{\"action\":\"send\",\"paths\":[\"{s}\"]}}}}", .{p}), 100, &buf);
+    a = try r.request(0, "{\"id\":3,\"cmd\":\"files\",\"args\":{\"action\":\"paste\"}}", 100, &buf);
+    try testing.expect(has(a, "\"pasting\":true"));
+    var want: [std.fs.max_path_bytes]u8 = undefined;
+    try testing.expect(has(a, try std.fmt.bufPrint(&want, "\"dir\":\"{s}/Dl/ugreen-link/", .{h})));
+    try testing.expect(r.d[0].paste_policy == .rename);
+    var steps: usize = 0;
+    while (r.d[0].receiver == null and steps < 5_000) : (steps += 1) r.runUntil(r.bridge.now + 1);
+    const rcv = &(r.d[0].receiver orelse return error.TestNoReceiver);
+    try testing.expectEqual(auto_min_free, rcv.min_free);
+    r.runUntil(r.bridge.now + 20_000);
+    if (r.d[0].xfer.state != .done) std.debug.print("xfer {s}: {s}\n", .{ @tagName(r.d[0].xfer.state), r.d[0].xfer.msg_buf[0..r.d[0].xfer.msg_len] });
+    // Base and paste folder are 0700; the file is inside the new folder.
+    const base_st = try home.dir.statFile("Dl/ugreen-link");
+    try testing.expectEqual(@as(u32, 0o700), @as(u32, @intCast(base_st.mode & 0o777)));
+    var bd = try home.dir.openDir("Dl/ugreen-link", .{ .iterate = true });
+    defer bd.close();
+    var nb: [64]u8 = undefined;
+    const sub = try onlySubdir(bd, &nb);
+    try testing.expectEqual(@as(usize, 15), sub.len); // YYYYmmdd-HHMMSS
+    const st = try bd.statFile(sub);
+    try testing.expectEqual(@as(u32, 0o700), @as(u32, @intCast(st.mode & 0o777)));
+    var fb: [64]u8 = undefined;
+    const fp = try std.fmt.bufPrint(&fb, "{s}/a.bin", .{sub});
+    try testing.expectEqual(@as(u64, big.len), (try bd.statFile(fp)).size);
+    // A PasteDir in /tmp is refused (RAM, lost at reboot) unless allowed; nothing is created.
+    var tb: [64]u8 = undefined;
+    const tdir = try std.fmt.bufPrint(&tb, "/tmp/ugreen-link-test-{d}", .{linux.getpid()});
+    @memcpy(r.d[0].cfg.paste_dir_buf[0..tdir.len], tdir);
+    r.d[0].cfg.paste_dir_len = tdir.len;
+    a = try r.request(0, "{\"id\":4,\"cmd\":\"files\",\"args\":{\"action\":\"paste\"}}", 100, &buf);
+    try testing.expect(has(a, "\"code\":\"refused\""));
+    try testing.expectError(error.FileNotFound, std.fs.cwd().access(tdir, .{}));
+    // A PasteDir that is a symlink into /tmp is refused too.
+    var tmp_target = try std.fmt.bufPrint(&tb, "/tmp/ugreen-link-test-{d}", .{linux.getpid()});
+    try std.fs.cwd().makePath(tmp_target);
+    defer std.fs.cwd().deleteTree(tmp_target) catch {};
+    try home.dir.symLink(tmp_target, "volatile", .{ .is_directory = true });
+    var lp: [std.fs.max_path_bytes]u8 = undefined;
+    const link = try std.fmt.bufPrint(&lp, "{s}/volatile", .{h});
+    @memcpy(r.d[0].cfg.paste_dir_buf[0..link.len], link);
+    r.d[0].cfg.paste_dir_len = link.len;
+    a = try r.request(0, "{\"id\":5,\"cmd\":\"files\",\"args\":{\"action\":\"paste\"}}", 100, &buf);
+    try testing.expect(has(a, "\"code\":\"refused\""));
+    // Allowed: it works (and only warns).
+    r.d[0].cfg.allow_volatile_paste_dir = true;
+    a = try r.request(0, "{\"id\":6,\"cmd\":\"files\",\"args\":{\"action\":\"paste\"}}", 100, &buf);
+    try testing.expect(has(a, "\"pasting\":true"));
+    tmp_target = tmp_target;
+}
+
+test "files paste without DIR (G3-F4): the user-dirs.dirs file is read from XDG_CONFIG_HOME, else ~/.config" {
+    const D = Daemon(SimProvider);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.makePath(".config");
+    try tmp.dir.makePath("cfg");
+    try tmp.dir.writeFile(.{ .sub_path = ".config/user-dirs.dirs", .data = "XDG_DOWNLOAD_DIR=\"$HOME/A\"\n" });
+    try tmp.dir.writeFile(.{ .sub_path = "cfg/user-dirs.dirs", .data = "XDG_DOWNLOAD_DIR=\"$HOME/B\"\n" });
+    var hp: [std.fs.max_path_bytes]u8 = undefined;
+    const h = try tmp.dir.realpath(".", &hp);
+    var cp: [std.fs.max_path_bytes]u8 = undefined;
+    const cfgdir = try std.fmt.bufPrint(&cp, "{s}/cfg", .{h});
+    var ub: [4096]u8 = undefined;
+    var b: [512]u8 = undefined;
+    var want: [512]u8 = undefined;
+    try testing.expectEqualStrings(try std.fmt.bufPrint(&want, "{s}/A/ugreen-link", .{h}), config.defaultPasteBase(&b, D.readDownloadEnv(h, null, null, &ub)).?);
+    try testing.expectEqualStrings(try std.fmt.bufPrint(&want, "{s}/B/ugreen-link", .{h}), config.defaultPasteBase(&b, D.readDownloadEnv(h, cfgdir, null, &ub)).?);
+    try testing.expectEqualStrings("/x/ugreen-link", config.defaultPasteBase(&b, D.readDownloadEnv(h, cfgdir, "/x", &ub)).?);
+    try testing.expect(D.readDownloadEnv(null, null, null, &ub).home == null);
 }

@@ -423,6 +423,7 @@ fn cmdConfig(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out:
 }
 
 /// `files [status] | send PATH.. | paste [DIR] [--policy P] [--no-wait] | cancel | policy P`
+/// (paste without DIR: a new private folder per paste under PasteDir, rename forced)
 /// (cli-spec 3.10).
 fn cmdFiles(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
     const usage = "usage: ugreen-link files [status | send PATH... | paste [DIR] [--policy ignore|overwrite|rename] [--no-wait] | cancel | auto on|off | policy ignore|overwrite|rename]\n";
@@ -480,7 +481,8 @@ fn cmdFiles(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out: 
         try s.endArray();
     } else if (std.mem.eql(u8, sub, "paste")) {
         try s.write("paste");
-        var dir: []const u8 = ".";
+        // No DIR: the daemon makes a new private folder under PasteDir (user decision G3-F4).
+        var dir: ?[]const u8 = null;
         var i: usize = 1;
         wait = true;
         while (i < args.len) : (i += 1) {
@@ -499,12 +501,14 @@ fn cmdFiles(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out: 
                 return Exit.usage;
             } else dir = args[i];
         }
-        const abs = std.fs.cwd().realpath(dir, &pb) catch {
-            try err.print("error: no such directory: {s}\n", .{dir});
-            return Exit.failed;
-        };
-        try s.objectField("dir");
-        try s.write(abs);
+        if (dir) |d| {
+            const abs = std.fs.cwd().realpath(d, &pb) catch {
+                try err.print("error: no such directory: {s}\n", .{d});
+                return Exit.failed;
+            };
+            try s.objectField("dir");
+            try s.write(abs);
+        }
     } else {
         try err.writeAll(usage);
         return Exit.usage;
@@ -526,6 +530,7 @@ fn cmdFiles(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out: 
         try out.print("{s}\n", .{r.raw_body});
         return Exit.ok;
     }
+    if (std.mem.eql(u8, sub, "paste") and !g.quiet and !g.json) if (get(r.body, &.{"dir"})) |d| if (d == .string) try out.print("pasting into a new folder: {s}\n", .{d.string});
     if (std.mem.eql(u8, sub, "send")) {
         if (!g.quiet) try out.print("offered {d} file(s), {d} bytes ({d} skipped); paste them on the other PC\n", .{ int(r.body, &.{"files"}) orelse 0, int(r.body, &.{"bytes"}) orelse 0, int(r.body, &.{"skipped"}) orelse 0 });
         return Exit.ok;
