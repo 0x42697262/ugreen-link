@@ -62,6 +62,7 @@ const posix = std.posix;
 const Allocator = std.mem.Allocator;
 const wl = @import("wayland_clip.zig");
 const ipc = @import("ipc.zig");
+const hoverguard = @import("hoverguard.zig");
 
 const Wire = wl.Wire;
 const Msg = wl.Msg;
@@ -222,6 +223,10 @@ pub const Options = struct {
     on_capture: bool = false,
     /// overlay --on-capture: the daemon's control socket.
     socket: ?[]const u8 = null,
+    /// overlay --on-capture --hover-guard: run the KWin hover guard instead of the drag overlay.
+    hover_guard: bool = false,
+    /// --hover-guard --lock: the guard also locks the pointer.
+    lock: bool = false,
     /// drop: staging root instead of $XDG_CACHE_HOME or ~/.cache (tests).
     cache_dir: ?[]const u8 = null,
 };
@@ -235,6 +240,10 @@ pub const usage =
     \\  overlay (--on-capture [--socket PATH] | --after-ms N) [--seconds N]
     \\        sender (Hyprland): a full-output overlay mapped while the daemon's mouse state is
     \\        pending/crossing/forwarding, or N ms after start
+    \\  overlay --on-capture --hover-guard [--lock] [--socket PATH] [--seconds N]
+    \\        KWin hover guard instead of the drag overlay: a transparent overlay that takes the
+    \\        hidden pointer's hover (and with --lock also locks the pointer) while the daemon's
+    \\        mouse state is pending/crossing/forwarding; logs pointer enter/leave and lock/unlock
     \\  drop [--seconds N]
     \\        receiver: a full-output overlay; the first left press on it drags a MOVE-only
     \\        placeholder file; at the end it reports where the placeholder went (default 30 s)
@@ -260,6 +269,14 @@ pub fn parseArgs(args: []const []const u8, err: *std.Io.Writer) error{ Usage, Wr
             std.mem.eql(u8, a, "--seconds") or std.mem.eql(u8, a, "--after-ms") or std.mem.eql(u8, a, "--socket");
         if (std.mem.eql(u8, a, "--on-capture") and o.mode == .overlay) {
             o.on_capture = true;
+            continue;
+        }
+        if (std.mem.eql(u8, a, "--hover-guard") and o.mode == .overlay) {
+            o.hover_guard = true;
+            continue;
+        }
+        if (std.mem.eql(u8, a, "--lock") and o.mode == .overlay) {
+            o.lock = true;
             continue;
         }
         const allowed = takes_value and switch (o.mode) {
@@ -290,6 +307,14 @@ pub fn parseArgs(args: []const []const u8, err: *std.Io.Writer) error{ Usage, Wr
     }
     if (o.mode == .overlay and o.on_capture == (o.after_ms != null)) {
         try err.print("dragprobe overlay: give exactly one of --on-capture or --after-ms N\n{s}", .{usage});
+        return error.Usage;
+    }
+    if (o.hover_guard and !o.on_capture) {
+        try err.print("dragprobe overlay: --hover-guard goes with --on-capture\n{s}", .{usage});
+        return error.Usage;
+    }
+    if (o.lock and !o.hover_guard) {
+        try err.print("dragprobe overlay: --lock goes with --hover-guard\n{s}", .{usage});
         return error.Usage;
     }
     if (o.socket != null and !o.on_capture and o.mode != .strip) {
@@ -1496,6 +1521,107 @@ pub const Probe = struct {
     }
 };
 
+/// `overlay --on-capture --hover-guard`: the daemon's KWin hover guard (hoverguard.zig) driven by
+/// the daemon's mouse state: engaged while it is pending/crossing/forwarding, disengaged
+/// otherwise (and while the state is unknown). Logs the guard's lines (overlay, lock/unlock,
+/// pointer enter/leave) with timestamps.
+pub const GuardProbe = struct {
+    out: *std.Io.Writer,
+    opts: Options,
+    guard: hoverguard.HoverGuard,
+    clock: *const fn () u64 = monoMs,
+    t0: u64 = 0,
+    deadline: ?u64 = null,
+    state_source: ?StateSource = null,
+    last_poll: ?u64 = null,
+    state_name: [32]u8 = undefined,
+    state_len: ?usize = null,
+    state_polled: bool = false,
+    done: bool = false,
+    exit_code: u8 = 0,
+
+    pub fn init(gpa: Allocator, out: *std.Io.Writer, opts: Options) GuardProbe {
+        return .{ .out = out, .opts = opts, .guard = hoverguard.HoverGuard.init(gpa, .{ .lock = opts.lock, .verbose = true }) };
+    }
+
+    /// Takes ownership of the connected socket `fd`. The probe must not move afterwards.
+    pub fn start(self: *GuardProbe, fd: posix.fd_t) void {
+        self.t0 = self.clock();
+        if (self.opts.seconds) |s| self.deadline = self.t0 + @as(u64, s) * 1000;
+        self.log("dragprobe overlay --hover-guard: the hover guard overlay{s} is mapped while the daemon's mouse state is pending/crossing/forwarding. Cross to the other PC and move over local panels, task bars and titlebars: no previews or highlights should appear. Note: this probe is a separate process, so the daemon's Release can happen while the probe still holds the lock (the cursor may then not reappear where the daemon puts it); the daemon's own guard drops the lock first. Ctrl+C ends.", .{if (self.opts.lock) " with a pointer lock" else " (no lock; add --lock)"});
+        self.guard.log_ctx = self;
+        self.guard.log_fn = guardLog;
+        self.guard.connectFd(fd);
+    }
+
+    pub fn deinit(self: *GuardProbe) void {
+        self.guard.deinit();
+    }
+
+    fn guardLog(ctx: ?*anyopaque, msg: []const u8) void {
+        const self: *GuardProbe = @ptrCast(@alignCast(ctx.?));
+        self.log("{s}", .{msg});
+    }
+
+    pub fn log(self: *GuardProbe, comptime fmt: []const u8, args: anytype) void {
+        const ms = self.clock() -| self.t0;
+        self.out.print("+{d}.{d:0>3} ", .{ ms / 1000, ms % 1000 }) catch {};
+        self.out.print(fmt ++ "\n", args) catch {};
+        self.out.flush() catch {};
+    }
+
+    pub fn pollFds(self: *GuardProbe, out: []posix.pollfd) usize {
+        if (self.done) return 0;
+        return self.guard.pollFds(out);
+    }
+
+    pub fn end(self: *GuardProbe, code: u8) void {
+        if (self.done) return;
+        self.done = true;
+        self.exit_code = code;
+        self.guard.disengage();
+        self.log("end (exit {d}; overlays {d}, locked {d}, unlocked {d}, lock never granted {d})", .{ code, self.guard.counters.engaged, self.guard.counters.locked, self.guard.counters.unlocked, self.guard.counters.lock_refused });
+    }
+
+    /// Non-blocking: the deadline, the daemon's state, the guard's socket.
+    pub fn pump(self: *GuardProbe) void {
+        if (self.done) return;
+        const now = self.clock();
+        if (self.deadline) |d| if (now >= d) {
+            self.log("time is up (--seconds {d})", .{self.opts.seconds.?});
+            return self.end(0);
+        };
+        self.guard.dispatch();
+        if (self.guard.state == .failed) return self.end(1);
+        if (self.state_source) |src| if (self.last_poll == null or now -| self.last_poll.? >= state_poll_ms) {
+            self.last_poll = now;
+            self.onState(src.poll());
+        };
+        // Level-triggered: a state that turned active while the guard was busy is picked up later.
+        const active = if (self.state_len) |n| stateActive(self.state_name[0..n]) else false;
+        if (active and self.guard.state == .ready) self.guard.engage();
+        if (!active and self.guard.engaged()) self.guard.disengage();
+    }
+
+    fn onState(self: *GuardProbe, st: ?[]const u8) void {
+        const changed = if (!self.state_polled) true else if (st) |s|
+            (self.state_len == null or !std.mem.eql(u8, s, self.state_name[0..self.state_len.?]))
+        else
+            self.state_len != null;
+        self.state_polled = true;
+        if (!changed) return;
+        if (st) |s| {
+            const n = @min(s.len, self.state_name.len);
+            @memcpy(self.state_name[0..n], s[0..n]);
+            self.state_len = n;
+            self.log("daemon mouse state: {s}", .{s});
+        } else {
+            self.state_len = null;
+            self.log("daemon mouse state: unknown (no daemon answer, or crossing unavailable)", .{});
+        }
+    }
+};
+
 /// The signals that end a probe cleanly.
 pub fn probeSignals() linux.sigset_t {
     var set = linux.sigemptyset();
@@ -1570,6 +1696,7 @@ pub fn run(gpa: Allocator, args: []const []const u8, out: *std.Io.Writer, err: *
         _ = linux.sigprocmask(linux.SIG.SETMASK, &old, null);
     };
 
+    if (opts.hover_guard) return runGuard(gpa, opts, fd, sfd, out, err);
     const p = gpa.create(Probe) catch {
         closeFd(fd);
         try err.writeAll("dragprobe: out of memory\n");
@@ -1592,6 +1719,45 @@ pub fn run(gpa: Allocator, args: []const []const u8, out: *std.Io.Writer, err: *
     while (!p.done) {
         var fds: [4]posix.pollfd = undefined;
         var n = p.pollFds(fds[0..3]);
+        if (sfd >= 0) {
+            fds[n] = .{ .fd = sfd, .events = linux.POLL.IN, .revents = 0 };
+            n += 1;
+        }
+        _ = linux.poll(&fds, n, @intCast(state_poll_ms));
+        if (sfd >= 0 and fds[n - 1].revents != 0) {
+            var si: linux.signalfd_siginfo = undefined;
+            _ = linux.read(sfd, @ptrCast(&si), @sizeOf(linux.signalfd_siginfo));
+            p.log("signal {d}: ending", .{si.signo});
+            p.end(0);
+            break;
+        }
+        p.pump();
+    }
+    if (p.exit_code != 0) try err.writeAll("dragprobe: ended with an error (see the log)\n");
+    return p.exit_code;
+}
+
+fn runGuard(gpa: Allocator, opts: Options, fd: posix.fd_t, sfd: posix.fd_t, out: *std.Io.Writer, err: *std.Io.Writer) error{WriteFailed}!u8 {
+    const p = gpa.create(GuardProbe) catch {
+        closeFd(fd);
+        try err.writeAll("dragprobe: out of memory\n");
+        return 1;
+    };
+    defer gpa.destroy(p);
+    p.* = GuardProbe.init(gpa, out, opts);
+    defer p.deinit();
+    var sock_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var ds = DaemonState{ .path = ipc.socketPath(&sock_buf, opts.socket) catch {
+        closeFd(fd);
+        try err.writeAll("dragprobe: socket path too long\n");
+        return 2;
+    } };
+    defer ds.close();
+    p.state_source = ds.source();
+    p.start(fd);
+    while (!p.done) {
+        var fds: [2]posix.pollfd = undefined;
+        var n = p.pollFds(fds[0..1]);
         if (sfd >= 0) {
             fds[n] = .{ .fd = sfd, .events = linux.POLL.IN, .revents = 0 };
             n += 1;
@@ -2401,6 +2567,120 @@ test "parseArgs: modes, options, defaults and refusals" {
         try testing.expectError(error.Usage, parseArgs(a, &ew));
         try testing.expect(ew.end > 0);
     }
+}
+
+test "parseArgs: overlay --on-capture --hover-guard [--lock]; refusals" {
+    var eb: [4096]u8 = undefined;
+    var ew = std.Io.Writer.fixed(&eb);
+    const g = try parseArgs(&.{ "overlay", "--on-capture", "--hover-guard", "--seconds", "7" }, &ew);
+    try testing.expect(g.hover_guard and g.on_capture and !g.lock);
+    try testing.expectEqual(@as(?u32, 7), g.seconds);
+    const l = try parseArgs(&.{ "overlay", "--lock", "--hover-guard", "--on-capture", "--socket", "/s" }, &ew);
+    try testing.expect(l.hover_guard and l.lock);
+    try testing.expectEqualStrings("/s", l.socket.?);
+    try testing.expect(!(try parseArgs(&.{ "overlay", "--on-capture" }, &ew)).hover_guard);
+    const bad = [_][]const []const u8{
+        &.{ "overlay", "--hover-guard", "--after-ms", "5" }, &.{ "overlay", "--on-capture", "--lock" },
+        &.{ "strip", "--hover-guard" },                      &.{ "drop", "--lock" },
+    };
+    for (bad) |a| {
+        ew.end = 0;
+        try testing.expectError(error.Usage, parseArgs(a, &ew));
+        try testing.expect(ew.end > 0);
+    }
+    try testing.expect(std.mem.indexOf(u8, usage, "--hover-guard [--lock]") != null);
+}
+
+test "overlay --hover-guard: engaged while the daemon's state is active, disengaged otherwise and when unknown; lock and pointer logged" {
+    const sp = try wl.FakeCompositor.socketPair();
+    var fake = hoverguard.TestCompositor.init(testing.allocator, sp[1]);
+    defer fake.deinit();
+    var log = std.Io.Writer.Allocating.init(testing.allocator);
+    defer log.deinit();
+    test_now = 1000;
+    var fs = FakeState{ .state = "armed" };
+    var p = GuardProbe.init(testing.allocator, &log.writer, .{ .mode = .overlay, .on_capture = true, .hover_guard = true, .lock = true, .seconds = 5 });
+    defer p.deinit();
+    p.clock = testClock;
+    p.state_source = fs.source();
+    p.start(sp[0]);
+    const Pump = struct {
+        fn run(f: *hoverguard.TestCompositor, gp: *GuardProbe) !void {
+            for (0..10) |_| {
+                try f.serve();
+                gp.pump();
+            }
+        }
+    };
+    try Pump.run(&fake, &p);
+    const L = struct {
+        fn has(l: *std.Io.Writer.Allocating, needle: []const u8) bool {
+            if (std.mem.indexOf(u8, l.written(), needle) != null) return true;
+            std.debug.print("missing in the log: '{s}'\n--- log ---\n{s}\n", .{ needle, l.written() });
+            return false;
+        }
+    };
+    try testing.expect(L.has(&log, "Release can happen while the probe still holds the lock"));
+    try testing.expect(L.has(&log, "hover guard: ready (layer shell v4, pointer constraints)"));
+    try testing.expect(L.has(&log, "daemon mouse state: armed"));
+    try testing.expect(!fake.traceHas("get_layer_surface"));
+    fs.state = "pending";
+    test_now += state_poll_ms;
+    try Pump.run(&fake, &p);
+    try testing.expect(p.guard.state == .mapped and p.guard.locked());
+    try testing.expect(fake.traceHas("layer_surface.set_keyboard_interactivity 2\nsurface.commit\nconstraints.lock_pointer "));
+    try testing.expect(L.has(&log, "hover guard: pointer locked"));
+    try fake.pointerEnter(fake.surface);
+    try fake.pointerLeave(fake.surface);
+    fs.state = "forwarding";
+    test_now += state_poll_ms;
+    try Pump.run(&fake, &p);
+    try testing.expect(L.has(&log, "hover guard: pointer enter overlay at 10.00,20.00"));
+    try testing.expect(L.has(&log, "hover guard: pointer leave overlay"));
+    try testing.expectEqual(@as(usize, 1), fake.traceCount("get_layer_surface"));
+    fs.state = "armed";
+    test_now += state_poll_ms;
+    try Pump.run(&fake, &p);
+    try testing.expect(fake.traceHas("locked_pointer.destroy\nlayer_surface.destroy\n"));
+    try testing.expectEqual(hoverguard.State.ready, p.guard.state);
+    fs.state = "crossing";
+    test_now += state_poll_ms;
+    try Pump.run(&fake, &p);
+    try testing.expectEqual(hoverguard.State.mapped, p.guard.state);
+    // The daemon disappears: the overlay goes at once.
+    fs.state = null;
+    test_now += state_poll_ms;
+    try Pump.run(&fake, &p);
+    try testing.expect(L.has(&log, "daemon mouse state: unknown"));
+    try testing.expectEqual(hoverguard.State.ready, p.guard.state);
+    try testing.expectEqual(@as(usize, 2), fake.traceCount("layer_surface.destroy"));
+    try testing.expect(!p.done);
+    test_now = 1000 + 5000;
+    try Pump.run(&fake, &p);
+    try testing.expect(p.done);
+    try testing.expectEqual(@as(u8, 0), p.exit_code);
+    try testing.expect(L.has(&log, "end (exit 0; overlays 2, locked 2, unlocked 0, lock never granted 0)"));
+}
+
+test "overlay --hover-guard: no layer shell ends with exit 1" {
+    const sp = try wl.FakeCompositor.socketPair();
+    var fake = hoverguard.TestCompositor.init(testing.allocator, sp[1]);
+    defer fake.deinit();
+    fake.layer_shell_version = 0;
+    var log = std.Io.Writer.Allocating.init(testing.allocator);
+    defer log.deinit();
+    test_now = 1000;
+    var p = GuardProbe.init(testing.allocator, &log.writer, .{ .mode = .overlay, .on_capture = true, .hover_guard = true, .seconds = 5 });
+    defer p.deinit();
+    p.clock = testClock;
+    p.start(sp[0]);
+    for (0..6) |_| {
+        try fake.serve();
+        p.pump();
+    }
+    try testing.expect(p.done);
+    try testing.expectEqual(@as(u8, 1), p.exit_code);
+    try testing.expect(std.mem.indexOf(u8, log.written(), "no zwlr_layer_shell_v1") != null);
 }
 
 test "replyState, stateActive, actionNames" {
