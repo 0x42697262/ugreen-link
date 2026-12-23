@@ -51,7 +51,7 @@ These are USB / Bulk-Only housekeeping, not vendor commands:
 | What | When | Evidence |
 |---|---|---|
 | CLEAR_FEATURE(ENDPOINT_HALT) via `USBDEVFS_CLEAR_HALT` on interface 0's bulk-in / bulk-out | after a STALL (BOT 6.7), and in Reset Recovery | the real-app capture shows CLEAR_HALT after the bulk-in stall of the short INQUIRY |
-| Bulk-Only Mass Storage Reset, setup `21 FF 0000 0000 0000` (class request, interface 0) | Reset Recovery only: phase error, invalid CSW, CBW failure, timeout | standard BOT; **not** seen in the capture (no error happened there) |
+| Bulk-Only Mass Storage Reset, setup `21 FF 0000 0000 0000` (class request, interface 0) | Reset Recovery only: phase error, invalid CSW, CBW failure, timeout; **at most one per 10 s** per device, and none after a reset that failed until a command passes again (a skipped one returns the command's own error, counted in `resets_skipped`) | standard BOT; **not** seen in the capture (no error happened there). The rate limit follows filetest-1 (a reset storm on both PCs after the bridge wedged; the app never resets the bridge itself, jobpace-findings 5) |
 
 Host-side usbfs operations on interface 0 only: GETDRIVER, DISCONNECT (unbind usb-storage),
 CLAIMINTERFACE, RELEASEINTERFACE, CONNECT (rebind usb-storage). The first four cause no USB
@@ -395,6 +395,15 @@ is checked byte for byte by `packet.checkOutbound`; anything else stays refused.
 | 0x84 StreamAnnounce | 0x800, [0x04] a longer valid read length, StreamId ≠ 0, flags 0x02, TxSeq 0, rest zero | `GlTransmitPacket` @0x18986..0x1899f |
 | 0x85 code 2 | as the code-4 ack, RespCode 2 (cancel a job we receive); codes 0, 1, 3 stay refused | `SendRespPacket` @0x4e25, `SendDpResponse` @0x172e2 |
 | type 5 abort | CDB `F2 09 05 00…`, no data | `GlAbortTransfer` @0x19689 (@0x1973f..0x19760) |
+
+Resends (user decision P1 (a), app-exact; docs/protocol.md 12b): a job packet goes out a second
+time only after the peer's 0x85 code 0 (or code 1 when the backup is not a 0x88): first the backup,
+the last packet that was taken, byte for byte as it went out (its TxSeq kept, `GlTransmitPacket`
+with retrans=1 @0x18dc3), after a new grant and with an 0x84 first when longer than 0x800, up to
+3 tries; then the packet that was not taken. No resend without an 0x85; a packet not taken 3 times
+or 40 s without an 0x85 ends the job. No new packet shapes: the gate checks these packets like
+every other job packet. While a peer stream comes in, nothing but HID reports and (to end a job
+we cancel or refuse) the type 5 goes out from this PC.
 
 What a peer can make us do: nothing new on the wire. A received 0x44 is accepted only after our
 own 0x42 (the app accepts any); a refused or cancelled job gets type 5 + 0x85 code 2. Received

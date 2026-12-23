@@ -533,6 +533,8 @@ fn cmdFiles(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out: 
     if (std.mem.eql(u8, sub, "paste") and !g.quiet and !g.json) if (get(r.body, &.{"dir"})) |d| if (d == .string) try out.print("pasting into a new folder: {s}\n", .{d.string});
     if (std.mem.eql(u8, sub, "send")) {
         if (!g.quiet) try out.print("offered {d} file(s), {d} bytes ({d} skipped); paste them on the other PC\n", .{ int(r.body, &.{"files"}) orelse 0, int(r.body, &.{"bytes"}) orelse 0, int(r.body, &.{"skipped"}) orelse 0 });
+        // Until the large-job fix is confirmed on hardware (filetest-1: a 200 MB job hung the bridge).
+        if ((int(r.body, &.{"bytes"}) orelse 0) > large_job_warn_bytes) try err.writeAll("note: large transfers are being re-tested after a bridge hang (docs/known-issues.md); if the bridge stops answering, unplug and replug it\n");
         return Exit.ok;
     }
     if (!wait) {
@@ -596,6 +598,9 @@ fn printFilesStatus(body: std.json.Value, out: *std.Io.Writer) !void {
     const msg = str(body, &.{ "transfer", "message" });
     if (msg.len > 0 and !std.mem.eql(u8, msg, "-")) try out.print("{s}\n", .{msg});
 }
+
+/// `files send` above this many bytes prints a note (large jobs are being re-tested on hardware).
+pub const large_job_warn_bytes: i64 = 64 << 20;
 
 /// Largest text `clipboard send` puts on the command socket, measured as JSON (`ipc.jsonStringLen`;
 /// lines are at most 16 KiB).

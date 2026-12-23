@@ -289,7 +289,9 @@ and `DoDisConnectDevice`). OBSERVED.
 
 ### 7.3 Receiving (`ReceiveData` @0x18f6c, `GlReceivePacket` @0x19a83, `ReceiveThread` @0xaf50)
 
-1. GetState bit4 → type 1 read of 0x800 bytes. Then, inside one stream, read [0x04] bytes per packet.
+1. GetState bit4 → type 1 read of 0x800 bytes. Then, inside one stream, read [0x04] bytes per packet,
+   back to back, until the last packet, [0x04] == 0, an abort or a failed read (@0x18fd0..0x1921a;
+   ugreen-link: 12b).
 2. While disconnected: 0xC3 → answer 0xC2; anything except 0xC1 → drop. OBSERVED @0x19081..0x190af.
 3. 0x50 → own thread `RcvMouseCrossThread` (no sequence check). 0xC3 while connected → alive reset only.
    OBSERVED @0x190c8..0x1912c.
@@ -726,6 +728,42 @@ A connected client turns on debug mode (no edge resistance). OBSERVED `MacPipeLi
   a transmit without a grant disconnects (7.2), so a failed 0x50 / 0x53 is not retried (the app
   behaves the same after its first failure). The data-stream resend path (`GlTransmitPacketEnd`,
   0x85 codes 0..3) comes with the clipboard and file streams.
+
+## 12b. Streams after the filetest-1 wedge (implemented)
+
+A 200 MB job between two Linux PCs wedged the bridge firmware (replug needed). Evidence and
+ranking: jobpace-findings (`/var/tmp/jobpace-findings.md`, section 6). What changed:
+
+- **Receiving a stream (7.3).** Every new read starts at 0x800 (@0x18fd0). Inside a stream the
+  next read is exactly [0x04] until the last packet, [0x04] == 0, or a failed read (@0x1906e); a
+  failed read ends the stream (the next read is 0x800 again, no announced length carried over).
+  `receive` may leave the loop after `rx_rounds` (64) packets, but the very next session step
+  reads on at the announced length without a GetState in between (INFERRED: GetState bit 4 did
+  not show the stream's next packet for 5.5 s in filetest-1). While a peer stream is mid-way the
+  session issues no SendCmd and no type 0 of its own (0xC3, 0x50, acks, clipboard, 0x42, job
+  packets): INFERRED from filetest-1, the receiver's 0xC3 SendCmd made the bridge fail the
+  sender's pending type 0 25 ms earlier. HID reports (type 2) still go. The end of the stream
+  stamps the alive time with the clock, not with the loop's start time. Cancelling or refusing
+  a job mid-stream sends the type 5 first (`GlAbortTransfer` sets TransferAbort; `ReceiveData`
+  leaves the stream, @0x18fea), the 0x85 code 2 after the stream ended.
+- **RxSeq (7.3 step 4).** Per received job stream: expected starts at 1; (int8)(TxSeq − expected)
+  < 0 is a duplicate, dropped, its [0x04] still followed (@0x1922f..0x1924c); delivered:
+  expected = TxSeq + 1 (255 → 1). A gap cancels the job (ours; the app accepts gaps).
+- **Sending (7.2 step 6).** No resend without an 0x85 (`GlTransmitPacketEnd` @0x18ca8..0x18d61):
+  a failed type 0 (or its 0x84) makes the stream inactive and waits up to 40 × 1 s. On code 0 (or
+  code 1 when the backup is not a 0x88, @0x18d87): the backup (the last packet that went out,
+  `BackupPacketAndIncreaseTxSeqByStreamId` @0x573e) goes again as it was (TxSeq kept, a new
+  grant, an 0x84 first when longer than 0x800), up to 3 tries; 1 ms later the failed packet on
+  the stream the backup opened (`TransmitDataWithResp` @0x16e48); a packet not taken 3 times ends
+  the job. A code 0 while nothing failed resends the backup only (@0x195b6). Code 1 on a 0x88 and
+  codes 2..4 are unchanged.
+- **Bulk-Only Reset Recovery** (transport): at most one per 10 s per device, none after a reset
+  that failed until a command passes again; skipped ones return the command's own error and are
+  counted (`resets_skipped`). filetest-1 had two resets per 8.5 s cycle on both PCs after the
+  wedge; the app never resets the bridge itself (jobpace-findings 5).
+- **Not done (user decision R5 pending):** the app receiver's pacing, type 5 + 0x85 code 0 about
+  every 0.4 s of streaming or on a backlog (`GlReceiveAndWriteFile` @0x536b..0x54b3). Our
+  receiver never pauses a sender.
 
 ## 13. Open questions
 

@@ -86,3 +86,23 @@ closed the session. Why the frontend was not ENABLED could not be determined fro
 **If it happens again:** keep the daemon log (it now says which input arrived) and Hyprland's
 `[input-capture]` lines (`hyprctl rollinglog`, or the hyprland.log of the session) and the
 `xdg-desktop-portal-hyprland` journal from the same minute.
+
+## A large file transfer hung the bridge (fixed, awaiting a hardware re-test)
+
+**Seen once** (build 6f5106d, `captures/filetest-1/`): a 200 MB file CachyOS → NixOS stopped at
+about 32 MB; afterwards both PCs got only timeouts from the bridge, even INQUIRY, until it was
+unplugged and replugged.
+
+**Cause (ranked, from the logs and the app's code, reports/p3-filetest-fix.md):** our receiver
+left the peer's packet stream after 64 packets and waited for a GetState hint that does not come
+mid-stream, then sent a 0xC3 of its own into the running stream; our sender then resent on its own
+(the app never does) while the receiver read with the stream's old long length; the two failed in
+the same millisecond and the transport's Bulk-Only resets (one every few seconds, on both PCs)
+followed.
+
+**Fixed:** the receiver follows a stream to its end and sends nothing of its own meanwhile; a
+failed read starts over at 0x800; duplicates are dropped by TxSeq; the sender never resends
+without the other PC's 0x85 and resends the last good packet first, as the app; Bulk-Only resets
+are limited to one per 10 s. Until a re-test confirms it, `files send` prints a note above 64 MiB.
+**If it happens again:** unplug and replug the bridge; keep both daemon logs (and run the daemons
+with `--trace FILE` for the re-test).

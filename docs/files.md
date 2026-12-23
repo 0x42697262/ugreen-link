@@ -70,16 +70,40 @@ ugreen-link files policy rename                       # = config set FileMode (i
 4. **Interleaving.** Other packets can go out between job packets: mouse crossing, clipboard,
    acks. After one of them the job continues with a new grant, and a 0x84 StreamAnnounce comes
    before a long packet (`GlTransmitPacket` @0x18959).
-5. **Pause and resume.** If the other PC does not take a packet (the app's receiver pauses about
-   every 0.4 s), the same packet goes out again with the same TxSeq: 3 times 1 s apart, then every
-   5 s, for up to 40 s in all.
-   - **Pending change (user decision P1):** once the file hardware test passes, this becomes the
-     app's behavior: no resends of our own, only a wait of up to 40 s for the peer's 0x85
-     (`GlTransmitPacketEnd` @0x18ca8..0x18dde). Not built yet.
-   - 0x85 code 0 resends it at once.
-   - Code 1 skips the file.
-   - Code 2 cancels the job.
-6. **Cancel.**
+5. **Pause and resume (sender, as the app; user decision P1 (a)).** If the other PC does not take a
+   packet (the app's receiver pauses about every 0.4 s with a type 5 abort), the sender sends
+   nothing of its own again. It keeps polling and waits up to 40 s for the other PC's 0x85
+   (`GlTransmitPacketEnd` @0x18ca8..0x18d61); without one the job ends.
+   - **Code 0** (resume): first the *backup* goes out again, the last packet that was taken, with
+     its own TxSeq, after a new grant and with a 0x84 first when it is longer than 0x800 (up to 3
+     tries, @0x18dc3). 1 ms later the packet that was not taken follows on the stream the backup
+     opened (`TransmitDataWithResp` @0x16e48). The receiver drops the backup if it already had it
+     (TxSeq check). A packet not taken 3 times ends the job.
+   - A code 0 while nothing failed resends only the backup (`ReceiveData` @0x195b6).
+   - **Code 1** skips the file; when the backup is not a 0x88 (the file's data has not started) it
+     resends like code 0 instead, as the app does (@0x18d87).
+   - **Code 2** cancels the job.
+   - A packet the gate refuses ends the job at once.
+   - The receiver here never pauses the sender: it sends no type 5 + 0x85 code 0 (the app's pacing,
+     jobpace-findings R5). **Pending user decision R5:** pause periodically like the app (every
+     ~0.4 s) or only on a backlog, or not at all.
+6. **Receiving a stream (filetest-1 wedge).** The receiver follows the job's stream packet after
+   packet, each read the length the previous packet announced ([0x04]), until the last packet, a
+   packet announcing nothing, or a failed read, like `ReceiveData` @0x18fd0..0x1921a:
+   - After 64 packets it leaves its read loop so the daemon can do other work, but the very next
+     step reads on, without a GetState poll in between (the bridge did not show the next packet of
+     the stream in GetState in the filetest-1 log, so the stream stalled).
+   - While a stream comes in, this PC transmits nothing of its own: no 0xC3, no 0x50, no acks, no
+     clipboard, no 0x42, no job packets (a SendCmd while the other PC's next packet is pending made
+     the bridge fail that packet; that started the wedge). Mouse and keyboard reports still go out.
+     The end of the stream counts as traffic at the moment it ends.
+   - A failed read ends the stream: the next read is 0x800 again, never the length announced
+     before (a long read against the sender's next 0x84 was the second failure of the wedge).
+   - Packets with a TxSeq behind the expected one are the sender's backup resent: dropped, the
+     stream followed on (@0x1922f). A gap (TxSeq ahead) cancels the job: data would be missing.
+   - Cancelling or refusing a job while its stream comes in sends the type 5 first (it ends the
+     stream), then the 0x85 code 2. A stop does the same before its 0xC2.
+7. **Cancel.**
    - The sender marks its next packet as the last one (flags 0x03) and sends no 0x07.
    - The receiver sends type 5 (abort) and then 0x85 code 2, as the app's Cancel button does. The
      partial file is removed.
@@ -121,6 +145,14 @@ ugreen-link files policy rename                       # = config set FileMode (i
   sending 0x85 code 1 (our gate allows only codes 2 and 4).
 - **Alive packets.** During a job, the PC sending it treats its own job packets as traffic, so it
   sends no 0xC3 between them.
+- **TxSeq gaps.** A received job packet whose TxSeq skips one cancels the job; the app accepts the
+  gap silently and the file would be missing data.
+- **No pacing yet.** The receiver never pauses the sender with type 5 + 0x85 code 0 (pending user
+  decision R5). Its disk writes are synchronous, so the sender is held up by the bridge instead.
+- **Nothing sent while receiving.** While a job's stream comes in, this PC sends no packets of its
+  own (the app's receiver sends them in its pauses, which ours does not make yet): moving the
+  cursor to the other PC (0x50), clipboard changes and acks wait until the job has arrived. Mouse
+  and keyboard reports to the other PC still go out.
 - **File manager integration.** There is none yet. The app's receiver detects a paste in Finder of
   a placeholder file (`~/genelink/sharelink.txt`, FSEvents on `/`). Here the paste is the
   `files paste` command or `AutoPasteDir`.
