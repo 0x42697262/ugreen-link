@@ -283,7 +283,7 @@ output, which follows the pointer):
 
 ---
 
-## 3. Upstream text (comment on KDE bug 490729, or a new bug that references it)
+## 3. Upstream text (draft only: not posted anywhere, by user decision; kept here for reference)
 
 **Title:** InputCapture: pointer position and focus keep updating while captured, so the hidden
 pointer hovers windows (enter events, previews, tooltips)
