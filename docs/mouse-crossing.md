@@ -640,6 +640,25 @@ then `qdbus6 org.kde.KWin /KWin reconfigure`). Worth an upstream KWin report: th
 filter could freeze the position (or the shake effect could ignore motion while a capture is
 active).
 
+### 15.2b The hidden pointer still hovers local windows on KDE (KWin 6.8.2)
+
+Observed (hardware, NixOS, build 0a5325f): while crossed, the hidden NixOS pointer still makes
+hover effects appear on NixOS (task manager previews, tooltips, highlights); clicks do nothing.
+
+Cause (full evidence in docs/kwin-hover-re.md): the same `processMotionInternal` order as 15.2.
+After `updatePosition` it runs `update()` (`InputDeviceHandler::update`, `src/input.cpp:3697`),
+which recomputes hover and focus and sends `wl_pointer.enter/leave/frame` with real coordinates
+(`pointer_input.cpp:654`) before the capture filter runs. The filter only stops `wl_pointer.motion`
+and buttons. Qt Quick turns an enter into hover (plasmashell previews, tooltips); titlebar buttons
+get HoverEnter. Known upstream: KDE bug 490729 (Deskflow shows the same on 6.8.2 and 6.8.3).
+
+Nothing in the portal API can freeze the pointer (barriers are only a trigger, `cursor_position`
+only applies at Release, EIS sender role is refused). Possible mitigation on our side, pending a
+decision and a hardware check: a transparent overlay layer surface while forwarding, (e) without
+keyboard focus (hover always goes to our surface), or (d) with keyboard focus and a pointer lock
+(the pointer is frozen, the capture still forwards the deltas; the lock must be dropped before
+`Release`, or KWin ignores the release position).
+
 ### 15.3 Double acceleration and the bridge mouse
 
 Both compositors send **accelerated** deltas over EIS: KWin `EisInputCaptureFilter::pointerMotion`
