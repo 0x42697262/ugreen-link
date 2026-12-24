@@ -54,9 +54,9 @@ pub const Config = struct {
     /// "6-key rollover".
     key_rollover: u8 = 6,
     /// KDE: while the cursor is on the other PC, a transparent overlay with the pointer locked keeps
-    /// the hidden local pointer from hovering windows (docs/kwin-hover-re.md option d). Off until
-    /// checked on hardware.
-    hover_guard: bool = false,
+    /// the hidden local pointer from hovering windows (docs/kwin-hover-re.md option d). On by default
+    /// (user decision; OBSERVED working on KWin 6.8.2); used only in a KDE session, 0 = off.
+    hover_guard: bool = true,
     /// Unlinked edge return: the other PC's screen size (0 x 0 = off).
     peer_w: u32 = 0,
     peer_h: u32 = 0,
@@ -169,7 +169,7 @@ pub const Key = enum {
             .IdleReleaseS => "0",
             .MouseReportMs => "10",
             .KeyRollover => "6",
-            .HoverGuard => "0",
+            .HoverGuard => "1",
             .PeerScreen => "",
             .PeerPointerGain => "1.0",
             .LogLevel => "info",
@@ -419,7 +419,7 @@ pub fn parse(text: []const u8) Parsed {
             .IdleReleaseS => out.config.idle_release_s = std.fmt.parseInt(u32, f, 10) catch 0,
             .MouseReportMs => out.config.mouse_report_ms = std.fmt.parseInt(u32, f, 10) catch 10,
             .KeyRollover => out.config.key_rollover = if (std.mem.eql(u8, f, "1")) 1 else 6,
-            .HoverGuard => out.config.hover_guard = f[0] == '1',
+            .HoverGuard => out.config.hover_guard = f[0] != '0',
             .PointerScale => out.config.pointer_scale_pct = parseScalePct(f) orelse 100,
             .PeerPointerGain => out.config.peer_gain_pct = parseScalePct(f) orelse 100,
             .PeerScreen => {
@@ -850,11 +850,12 @@ test "KeyRollover: 6 or 1, default 6 (user decision; hardware-proven)" {
     try testing.expectEqualStrings("6", normalize(.KeyRollover, "6").?.file());
 }
 
-test "HoverGuard: off by default" {
-    try testing.expect(!parse("").config.hover_guard);
+test "HoverGuard: on by default (user decision, hardware-proven on KDE); 0 is the opt-out" {
+    try testing.expect(parse("").config.hover_guard);
     try testing.expect(parse("[ugreen-link]\nHoverGuard=1\n").config.hover_guard);
-    try testing.expect(!parse("HoverGuard=1\n").config.hover_guard); // wrong section
-    try testing.expectEqualStrings("0", Key.HoverGuard.default());
+    try testing.expect(!parse("[ugreen-link]\nHoverGuard=0\n").config.hover_guard);
+    try testing.expect(parse("HoverGuard=0\n").config.hover_guard); // wrong section: default
+    try testing.expectEqualStrings("1", Key.HoverGuard.default());
 }
 
 /// A path in RAM-backed or per-boot storage (lost at reboot): /tmp, /run, /dev/shm.

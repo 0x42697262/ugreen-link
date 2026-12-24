@@ -64,6 +64,16 @@ pub fn monoMs(_: ?*anyopaque) u64 {
 }
 
 /// "2026-12-21T10:35:39.021Z" for the current wall-clock time.
+/// A KDE Plasma session (KWin): `XDG_CURRENT_DESKTOP` lists KDE, or `KDE_FULL_SESSION=true`.
+pub fn isKdeSession(current_desktop: ?[]const u8, kde_full_session: ?[]const u8) bool {
+    if (current_desktop) |d| {
+        var it = std.mem.splitScalar(u8, d, ':');
+        while (it.next()) |n| if (std.ascii.eqlIgnoreCase(n, "KDE")) return true;
+    }
+    if (kde_full_session) |k| return std.mem.eql(u8, k, "true");
+    return false;
+}
+
 pub fn isoNow(buf: []u8) []const u8 {
     var ts: linux.timespec = undefined;
     _ = linux.clock_gettime(.REALTIME, &ts);
@@ -303,6 +313,9 @@ pub fn Daemon(comptime Provider: type) type {
         peer_offers: bool = false,
         /// `files auto on`: AutoPasteDir may take offers until the link goes down.
         auto_armed: bool = false,
+        /// Tests: the desktop name instead of $XDG_CURRENT_DESKTOP (hover guard: KDE only).
+        desktop: ?[]const u8 = null,
+        guard_skip_logged: bool = false,
         /// Tests: the environment for the default PasteDir (else $XDG_DOWNLOAD_DIR, $HOME, user-dirs.dirs).
         download_env: ?config.DownloadEnv = null,
         last_auto: ?u64 = null,
@@ -615,8 +628,16 @@ pub fn Daemon(comptime Provider: type) type {
         /// `HoverGuard`: on = connect the guard (once) and let the wrapper map it on activation.
         fn applyHoverGuard(self: *Self) void {
             const gb = self.opts.hover_guard orelse return;
-            gb.setEnabled(self.cfg.hover_guard);
-            if (!self.cfg.hover_guard) return;
+            // Only KWin needs it (the hidden pointer hovers windows there); Hyprland freezes the
+            // pointer during a capture itself, and an overlay there would only take the focus.
+            const kde = isKdeSession(self.desktop orelse posix.getenv("XDG_CURRENT_DESKTOP"), if (self.desktop != null) null else posix.getenv("KDE_FULL_SESSION"));
+            const on = self.cfg.hover_guard and kde;
+            gb.setEnabled(on);
+            if (self.cfg.hover_guard and !kde and !self.guard_skip_logged) {
+                self.guard_skip_logged = true;
+                self.log("hover guard: not a KDE session (XDG_CURRENT_DESKTOP={s}); not used", .{self.desktop orelse posix.getenv("XDG_CURRENT_DESKTOP") orelse "unset"});
+            }
+            if (!on) return;
             if (gb.guard.state == .off) gb.guard.connect() catch |e| self.log("hover guard: cannot connect to the compositor ({s}); crossing works without it", .{@errorName(e)});
         }
 
@@ -4280,6 +4301,7 @@ test "mouse + HoverGuard=1: the overlay maps and locks on crossing; on return th
     d.mouse_started = false;
     d.opts.hover_guard = &gb;
     d.cfg.hover_guard = true;
+    d.desktop = "KDE";
     guard.log_ctx = d;
     guard.log_fn = D.sessLog;
     d.applyHoverGuard();
@@ -4363,6 +4385,7 @@ test "mouse + HoverGuard=1 (G6-H1): a button press on the overlay while forwardi
     d.mouse_started = false;
     d.opts.hover_guard = &gb;
     d.cfg.hover_guard = true;
+    d.desktop = "KDE";
     guard.log_ctx = d;
     guard.log_fn = D.sessLog;
     d.applyHoverGuard();
@@ -4656,4 +4679,38 @@ test "replies are strict JSON (no duplicate keys) with crossing and the hover gu
         };
         p.deinit();
     }
+}
+
+test "HoverGuard default on, KDE only: on Hyprland (or any non-KDE desktop) the guard stays off and never connects" {
+    try testing.expect(isKdeSession("KDE", null));
+    try testing.expect(isKdeSession("ubuntu:KDE", null));
+    try testing.expect(isKdeSession(null, "true"));
+    try testing.expect(!isKdeSession("Hyprland", null));
+    try testing.expect(!isKdeSession("GNOME", "false"));
+    try testing.expect(!isKdeSession(null, null));
+    const r = try TestRig.create();
+    defer r.destroy();
+    var fb = capture.FakeBackend{};
+    var guard = hoverguard.HoverGuard.init(testing.allocator, .{});
+    defer guard.deinit();
+    var gb = hoverguard.GuardedBackend{ .inner = fb.backend(), .guard = &guard };
+    const d = r.d[0];
+    try testing.expect(d.cfg.hover_guard); // the default
+    d.opts.hover_guard = &gb;
+    d.desktop = "Hyprland";
+    d.applyHoverGuard();
+    try testing.expect(!gb.enabled);
+    try testing.expectEqual(hoverguard.State.off, guard.state); // no Wayland connection made
+    // KDE: on (connected to a fake compositor first, so the test never reaches a real desktop).
+    const sp = try wayland_clip.FakeCompositor.socketPair();
+    var fake = hoverguard.TestCompositor.init(testing.allocator, sp[1]);
+    defer fake.deinit();
+    guard.connectFd(sp[0]);
+    d.desktop = "KDE";
+    d.applyHoverGuard();
+    try testing.expect(gb.enabled);
+    // HoverGuard=0: off on KDE too.
+    d.cfg.hover_guard = false;
+    d.applyHoverGuard();
+    try testing.expect(!gb.enabled);
 }
