@@ -288,6 +288,10 @@ pub fn Daemon(comptime Provider: type) type {
         rx_buf: []u8,
         cfg: config.Config = .{},
         listen_fd: posix.fd_t = -1,
+        /// Only clients running as this user are served (SO_PEERCRED on accept); set by `listen`.
+        own_uid: u32 = 0,
+        /// A refused client was logged already (one line per daemon run).
+        refused_logged: bool = false,
         signal_fd: ?posix.fd_t = null,
         uevent_fd: ?posix.fd_t = null,
         clients: [max_clients]?*Client = [_]?*Client{null} ** max_clients,
@@ -431,6 +435,7 @@ pub fn Daemon(comptime Provider: type) type {
 
         /// Bind the control socket. AlreadyRunning -> exit 7.
         pub fn listen(self: *Self) ipc.ListenError!void {
+            self.own_uid = linux.getuid();
             self.listen_fd = try ipc.listen(self.opts.socket_path);
         }
 
@@ -728,6 +733,17 @@ pub fn Daemon(comptime Provider: type) type {
         fn acceptClients(self: *Self) void {
             while (true) {
                 const fd = posix.accept(self.listen_fd, null, null, posix.SOCK.NONBLOCK | posix.SOCK.CLOEXEC) catch return;
+                // Deny by default: the socket's permissions keep other users out; this check holds
+                // even if they do not (a client of another uid, or one whose uid is unknown).
+                const uid = ipc.peerUid(fd);
+                if (uid == null or uid.? != self.own_uid) {
+                    if (!self.refused_logged) {
+                        self.refused_logged = true;
+                        if (uid) |u| self.log("control socket: refused a client running as uid {d} (not this user)", .{u}) else self.log("control socket: refused a client whose uid is unknown", .{});
+                    }
+                    posix.close(fd);
+                    continue;
+                }
                 const slot = for (&self.clients) |*c| {
                     if (c.* == null) break c;
                 } else {
@@ -2597,6 +2613,31 @@ pub const TestRig = struct {
 
 fn has(hay: []const u8, needle: []const u8) bool {
     return std.mem.indexOf(u8, hay, needle) != null;
+}
+
+/// The daemon closed the connection without a reply.
+fn expectRefused(res: anyerror![]const u8) !void {
+    if (res) |_| return error.TestUnexpectedResult else |e| try testing.expect(e == error.EndOfStream or e == error.ConnectionResetByPeer);
+}
+
+test "control socket: a client running as another user is refused on accept (SO_PEERCRED), logged once; this user is served" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    r.runUntil(600);
+    var logbuf: [16 * 1024]u8 = undefined;
+    var lw = std.Io.Writer.fixed(&logbuf);
+    r.d[0].opts.quiet = false;
+    r.d[0].log_out = &lw;
+    defer r.d[0].log_out = null;
+    var buf: [8192]u8 = undefined;
+    // Pretend the daemon runs as someone else: our own client is then "another user".
+    r.d[0].own_uid = linux.getuid() +% 1;
+    try expectRefused(r.request(0, "{\"id\":1,\"cmd\":\"status\"}", 200, &buf));
+    try expectRefused(r.request(0, "{\"id\":2,\"cmd\":\"status\"}", 200, &buf));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, lw.buffered(), "control socket: refused a client running as uid"));
+    r.d[0].own_uid = linux.getuid();
+    const ok = try r.request(0, "{\"id\":3,\"cmd\":\"status\"}", 200, &buf);
+    try testing.expect(has(ok, "\"id\":3,\"ok\":true"));
 }
 
 test "daemons on both sides link up; status over the socket shows role, link, last GetState and counters" {
