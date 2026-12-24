@@ -188,6 +188,39 @@ pub const Config = struct {
     stray_release_ms: u64 = 100,
     /// More activations than this within one second: a loop; close the session.
     max_activations_per_s: u32 = 20,
+    /// The compositor, for reading its Disabled (`DisabledWhy`): on Hyprland a Disabled while
+    /// nothing is captured is never the escape bind.
+    compositor: Compositor = .other,
+};
+
+pub const Compositor = enum { other, hyprland };
+
+/// Why the compositor disabled capturing. The portal's Disabled carries no reason; this is read
+/// from what came around it (docs/mouse-crossing.md "Disabled and the re-arm"; Hyprland
+/// `src/protocols/InputCapture.cpp`, xdph `src/portals/InputCapture.cpp`).
+pub const DisabledWhy = enum {
+    /// Our own Disable came back (the link or the device went away; Hyprland answers every
+    /// Disable with a Disabled). Nothing was captured, so nothing was escaped from.
+    own,
+    /// A screen change: a zones signal within 2 s before or 1 s after it (Hyprland: a monitor
+    /// connected or removed, monitor rules, mirroring, a config reload; DPMS, suspend, the lock
+    /// screen and a VT switch disable capturing only through one of these).
+    screen_change,
+    /// Hyprland, while nothing was captured and no screen change: not the escape bind
+    /// (`release_input_capture` only acts on an active capture).
+    not_capturing,
+    /// The compositor's escape: Hyprland's `release_input_capture` bind (Deactivated, then
+    /// Disabled, no screen change), KWin's Meta+Shift+Esc.
+    escape,
+
+    pub fn text(self: DisabledWhy) []const u8 {
+        return switch (self) {
+            .own => "our own Disable came back (link or device gone); nothing was captured",
+            .screen_change => "a screen change (monitor added, removed or reconfigured); setting it up again",
+            .not_capturing => "nothing was captured and no screen change: not the escape bind; setting it up again",
+            .escape => "the compositor's escape (Hyprland release_input_capture bind, KWin Meta+Shift+Esc)",
+        };
+    }
 };
 
 /// The session side: where the reports go.
@@ -307,6 +340,17 @@ pub const Capture = struct {
     zones_at: ?u64 = null,
     /// A Disabled that may still turn out to be a screen change (decided 1 s later).
     disabled_at: ?u64 = null,
+    /// Something was captured when that Disabled came.
+    disabled_capturing: bool = false,
+    /// The compositor's Deactivated of our active capture (Hyprland sends it right before the
+    /// Disabled of its escape bind or a layout change).
+    deactivated_at: ?u64 = null,
+    /// We called Disable (link policy, device lost) and have not enabled since.
+    own_disabled: bool = false,
+    /// Hyprland: the last times a Disabled while nothing was captured was set up again (more than
+    /// three within a minute is taken as the escape).
+    resetups: [3]u64 = .{ 0, 0, 0 },
+    n_resetups: usize = 0,
     /// The last session's permission: presented from a stored token, and remembered for next time.
     permission_restored: bool = false,
     permission_remembered: bool = false,
@@ -394,6 +438,7 @@ pub const Capture = struct {
     fn startBackend(self: *Capture) void {
         self.waiting_since = null;
         self.disabled_at = null;
+        self.own_disabled = false;
         self.counters.starts += 1;
         self.state = .starting;
         self.reason = .none;
@@ -413,6 +458,23 @@ pub const Capture = struct {
         self.enabled = false;
         self.barriers_pending = false;
         self.log("off ({s})", .{why.name()});
+    }
+
+    fn logDisabled(self: *Capture, why: DisabledWhy) void {
+        self.log("capturing disabled ({s}): {s}", .{ @tagName(why), why.text() });
+    }
+
+    /// Hyprland: a Disabled while nothing was captured is set up again, at most three times a
+    /// minute.
+    fn noteResetup(self: *Capture, now: u64) bool {
+        if (self.n_resetups == 3 and now -| self.resetups[0] <= 60_000) {
+            self.n_resetups = 0;
+            return false;
+        }
+        std.mem.copyForwards(u64, self.resetups[0..2], self.resetups[1..3]);
+        self.resetups[2] = now;
+        self.n_resetups = @min(self.n_resetups + 1, 3);
+        return true;
     }
 
     fn setBarriers(self: *Capture) void {
@@ -444,11 +506,15 @@ pub const Capture = struct {
             return;
         };
         self.enabled = true;
+        self.own_disabled = false;
         self.state = .armed;
     }
 
     fn disableBackend(self: *Capture) void {
-        if (self.enabled) self.backend.disable() catch {};
+        if (self.enabled) {
+            self.backend.disable() catch {};
+            self.own_disabled = true;
+        }
         self.needs_barriers = true;
         self.enabled = false;
         if (self.state != .off and self.state != .starting) self.state = .idle;
@@ -471,13 +537,17 @@ pub const Capture = struct {
                 self.waiting_since = null;
                 const n = @min(zs.len, self.zones.len);
                 // A real screen change (not the first zones of a session).
-                const changed = self.n_zones > 0 and (n != self.n_zones or !std.mem.eql(u8, std.mem.sliceAsBytes(self.zones[0..n]), std.mem.sliceAsBytes(zs[0..n])));
+                const again = self.n_zones > 0;
                 @memcpy(self.zones[0..n], zs[0..n]);
                 self.n_zones = n;
-                if (changed) self.zones_at = now;
-                if (changed and self.disabled_at != null) {
+                // Any zones signal after the first counts as a screen change for a Disabled, even
+                // with the same zones: Hyprland's layout change (which disables capturing) makes
+                // xdph send ZonesChanged at the next wl_output done, also when nothing moved (a
+                // monitor that came back, DPMS hotplug, a config reload).
+                if (again) self.zones_at = now;
+                if (again and self.disabled_at != null) {
                     self.disabled_at = null;
-                    self.log("capturing was disabled after a screen change: setting it up again", .{});
+                    self.logDisabled(.screen_change);
                 }
                 if (self.state == .pending or self.state == .crossing or self.state == .forwarding) {
                     // The compositor suspends capturing on a zone change. Release too: harmless if
@@ -506,24 +576,36 @@ pub const Capture = struct {
                     // own must not leave the capture on.
                     self.endForwarding(.compositor, true);
                     self.state = if (self.enabled) .armed else .idle;
+                    self.deactivated_at = now;
                 }
             },
             .disabled => {
+                // Something was captured: now, or until the compositor's Deactivated just before
+                // (Hyprland sends both at once for its escape bind and a layout change).
+                const capturing = self.state == .pending or self.state == .crossing or self.state == .forwarding or
+                    (if (self.deactivated_at) |d| now -| d <= 500 else false);
+                self.deactivated_at = null;
                 // Forwarding ends at once (releases first), whatever the reason.
                 self.endForwarding(.escaped, false);
-                self.enabled = false;
                 self.needs_barriers = true;
+                if (self.own_disabled and !capturing) {
+                    // The answer to our own Disable: nothing to escape from, nothing to change
+                    // (the link or device coming back enables capturing again).
+                    self.logDisabled(.own);
+                    return;
+                }
+                self.enabled = false;
                 if (self.state != .off and self.state != .starting) self.state = .idle;
                 // Hyprland also disables the session after a monitor layout change (with
-                // ZonesChanged): then set it up again (gate N6). Otherwise it is the compositor's
-                // escape (KWin Meta+Shift+Esc, Hyprland release_input_capture): off until
-                // `mouse enable` (D5), decided in `tick` when no zone change follows within 1 s.
+                // ZonesChanged): then set it up again (gate N6). Otherwise decided in `tick` when
+                // no zones signal follows within 1 s (`DisabledWhy`).
                 if (self.zones_at) |z| if (now -| z <= 2000) {
-                    self.log("capturing was disabled after a screen change: setting it up again", .{});
+                    self.logDisabled(.screen_change);
                     if (self.n_zones > 0) self.setBarriers();
                     return;
                 };
                 self.disabled_at = now;
+                self.disabled_capturing = capturing;
             },
             .closed => |why| {
                 self.endForwarding(.session_closed, false);
@@ -1060,6 +1142,15 @@ pub const Capture = struct {
         if (self.disabled_at) |d| {
             if (now -| d >= 1000) {
                 self.disabled_at = null;
+                if (self.cfg.compositor == .hyprland and !self.disabled_capturing) {
+                    if (self.noteResetup(now)) {
+                        self.logDisabled(.not_capturing);
+                        if (self.n_zones > 0) self.setBarriers();
+                        return now + 1000;
+                    }
+                    self.log("capturing was disabled while nothing was captured four times within a minute: treated as the escape", .{});
+                }
+                self.logDisabled(.escape);
                 self.wanted = false;
                 self.backend.stop();
                 self.goOff(.escaped);
@@ -1121,11 +1212,13 @@ pub const Capture = struct {
                     wake = @min(wake, due);
                 }
             },
-            .off => if (self.retry_at) |r| {
-                if (now >= r) {
-                    self.retry_at = null;
-                    if (self.wanted) self.startBackend();
-                } else wake = @min(wake, r);
+            .off => {
+                if (self.retry_at) |r| {
+                    if (now >= r) {
+                        self.retry_at = null;
+                        if (self.wanted) self.startBackend();
+                    } else wake = @min(wake, r);
+                }
             },
             else => {},
         }
@@ -2369,6 +2462,80 @@ test "capture (gate E2): user motion during the slam goes out after it and is tr
     try testing.expectEqual(@as(i64, -(1920 + 254)), slam);
     try testing.expectEqual(@as(i64, 100), user);
     try testing.expectEqual(@as(f64, 100), r.cap.virt.?);
+}
+
+
+// ---- Disabled reasons and the automatic re-arm (docs/mouse-crossing.md "Disabled and the re-arm")
+
+test "capture (rearm): the Disabled answering our own Disable (link lost while armed) is not the escape; the relink arms again" {
+    var r = Rig{};
+    try r.arm(.{});
+    r.cap.setLink(10, true, false);
+    try testing.expectEqual(FakeBackend.Call.disable, r.fb.last());
+    try testing.expectEqual(State.idle, r.cap.state);
+    // Hyprland answers every Disable with a Disabled.
+    r.cap.onEvent(20, .{ .disabled = {} });
+    _ = r.cap.tick(5000);
+    try testing.expectEqual(State.idle, r.cap.state);
+    try testing.expect(r.cap.wanted);
+    r.cap.setLink(6000, true, true);
+    try testing.expect(r.cap.barriers_pending);
+    r.cap.onEvent(6001, .{ .barriers_set = .{ .failed = 0 } });
+    try testing.expectEqual(State.armed, r.cap.state);
+}
+
+test "capture (Hyprland): a Disabled while nothing is captured is set up again; after the Deactivated of a capture it is the escape; KWin unchanged" {
+    var r = Rig{};
+    try r.arm(.{ .compositor = .hyprland });
+    r.cap.onEvent(10, .{ .disabled = {} });
+    _ = r.cap.tick(1011);
+    try testing.expect(r.cap.state != .off);
+    try testing.expect(r.cap.barriers_pending);
+    r.cap.onEvent(1012, .{ .barriers_set = .{ .failed = 0 } });
+    try testing.expectEqual(State.armed, r.cap.state);
+    // release_input_capture: Deactivated, then Disabled (one dispatch), no zones signal.
+    try r.crossRight(2000, 5);
+    r.cap.onEvent(2001, .{ .deactivated = .{ .activation_id = 5 } });
+    try testing.expectEqual(State.armed, r.cap.state);
+    r.cap.onEvent(2001, .{ .disabled = {} });
+    _ = r.cap.tick(3002);
+    try testing.expectEqual(State.off, r.cap.state);
+    try testing.expectEqual(Reason.escaped, r.cap.reason);
+    // More than three set-ups within a minute: the escape after all (no endless loop).
+    var h = Rig{};
+    try h.arm(.{ .compositor = .hyprland });
+    var t: u64 = 10;
+    for (0..3) |_| {
+        h.cap.onEvent(t, .{ .disabled = {} });
+        _ = h.cap.tick(t + 1001);
+        h.cap.onEvent(t + 1002, .{ .barriers_set = .{ .failed = 0 } });
+        try testing.expectEqual(State.armed, h.cap.state);
+        t += 2000;
+    }
+    h.cap.onEvent(t, .{ .disabled = {} });
+    _ = h.cap.tick(t + 1001);
+    try testing.expectEqual(State.off, h.cap.state);
+    // Another compositor (KWin): a Disabled alone is the escape, as before.
+    var k = Rig{};
+    try k.arm(.{});
+    k.cap.onEvent(10, .{ .disabled = {} });
+    _ = k.cap.tick(1011);
+    try testing.expectEqual(State.off, k.cap.state);
+    try testing.expectEqual(Reason.escaped, k.cap.reason);
+}
+
+test "capture (N6, Hyprland): a zones signal with the same zones after the Disabled is a screen change, not the escape" {
+    var r = Rig{};
+    try r.arm(.{ .compositor = .hyprland });
+    try r.crossRight(1, 3);
+    r.cap.onEvent(10, .{ .deactivated = .{ .activation_id = 3 } });
+    r.cap.onEvent(10, .{ .disabled = {} });
+    r.cap.onEvent(30, .{ .zones = &screen });
+    try testing.expect(r.cap.barriers_pending);
+    r.cap.onEvent(31, .{ .barriers_set = .{ .failed = 0 } });
+    _ = r.cap.tick(3000);
+    try testing.expectEqual(State.armed, r.cap.state);
+    try testing.expect(r.cap.wanted);
 }
 
 const LogSink = struct {

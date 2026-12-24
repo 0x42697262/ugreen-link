@@ -862,3 +862,26 @@ mid-forwarding).
   an adaptive profile reads as a fast movement), and a 100 Hz report rate (the app's pace).
   Flat profile on both PCs (setup-mouse.md step 3); `MouseReportMs` (default 10, 4..20) for a
   higher rate.
+
+### 15.8 Why the compositor disabled capturing (p3-rearm)
+
+Hardware (CachyOS/Hyprland, a1733ec): `mouse: off (escaped)`, then off for hours until a manual
+`mouse enable`. The portal's `Disabled` carries no reason, so it is read from what comes around it
+(`capture.DisabledWhy`, logged as `capturing disabled (<why>): ...`). SOURCE: Hyprland
+`src/protocols/InputCapture.cpp`, `src/state/MonitorLayoutController.cpp`,
+`src/protocols/XDGOutput.cpp`; xdph `src/portals/InputCapture.cpp`, `src/core/PortalManager.cpp`.
+
+Hyprland sends Disabled in exactly three cases:
+
+| Cause | What we see | Read as |
+|---|---|---|
+| our own `Disable` (the link or the device went away: `disableBackend`) | Disabled only (Hyprland's `disable()` answers every Disable request with `sendDisabled`) | `own`: nothing changes; the relink or reopen enables capturing again. **Before p3-rearm this was taken for the escape**: a link loss while armed ended in `off (escaped)`, the likely cause of the hardware finding |
+| a monitor layout change (`layoutChanged`: a monitor connected or removed, monitor rules, mirroring, a config reload; DPMS, suspend, the lock screen and a VT switch only through a monitor hotplug) | Deactivated (if captured), Disabled, then ZonesChanged at the next `wl_output.done` (xdph emits it for every done, **also when the zones stay the same**) | `screen_change`: set up again. Any zones signal within 2 s before or 1 s after counts, not only one with different zones |
+| the escape bind (`release_input_capture` → `forceRelease`: acts only on an active capture) | Deactivated, then Disabled, no zones signal | `escape`: off (escaped) |
+
+So on Hyprland a Disabled while nothing was captured (no Deactivated of ours within 500 ms) and no
+zones signal is never the escape bind: `not_capturing`, set up again (more than three times within a
+minute: taken as the escape, so no loop). On other compositors (KWin) a Disabled with no screen
+change stays the escape. The compositor is detected from `XDG_CURRENT_DESKTOP` /
+`HYPRLAND_INSTANCE_SIGNATURE`. Hyprland's lock screen, DPMS and session lock do not disable
+capturing by themselves.

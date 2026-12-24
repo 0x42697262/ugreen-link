@@ -74,6 +74,17 @@ pub fn isKdeSession(current_desktop: ?[]const u8, kde_full_session: ?[]const u8)
     return false;
 }
 
+/// A Hyprland session: `XDG_CURRENT_DESKTOP` lists Hyprland, or `HYPRLAND_INSTANCE_SIGNATURE` is
+/// set (capture: Hyprland's Disabled is read more precisely, `capture.DisabledWhy`).
+pub fn isHyprlandSession(current_desktop: ?[]const u8, instance_signature: ?[]const u8) bool {
+    if (current_desktop) |d| {
+        var it = std.mem.splitScalar(u8, d, ':');
+        while (it.next()) |n| if (std.ascii.eqlIgnoreCase(n, "Hyprland")) return true;
+    }
+    if (instance_signature) |sig| return sig.len > 0;
+    return false;
+}
+
 /// "2026-12-21T10:35:39.021Z" for the current wall-clock time.
 pub fn isoNow(buf: []u8) []const u8 {
     var ts: linux.timespec = undefined;
@@ -519,6 +530,8 @@ pub fn Daemon(comptime Provider: type) type {
             if (self.mouse) |*m| {
                 if (!self.mouse_started) {
                     self.mouse_started = true;
+                    const hypr = isHyprlandSession(self.desktop orelse posix.getenv("XDG_CURRENT_DESKTOP"), if (self.desktop != null) null else posix.getenv("HYPRLAND_INSTANCE_SIGNATURE"));
+                    m.cfg.compositor = if (hypr) .hyprland else .other;
                     if (self.cfg.mouse_crossing and !self.stopping) m.enable(now);
                 }
                 m.setEdge(now, edgeFor(self.sess.arrangement));
@@ -2131,7 +2144,9 @@ pub fn Daemon(comptime Provider: type) type {
         fn applyMouseConfig(self: *Self, old: config.Config) void {
             const m = if (self.mouse) |*x| x else return;
             const edge = m.cfg.edge;
+            const compositor = m.cfg.compositor;
             m.cfg = mouseConfig(self.cfg, edge);
+            m.cfg.compositor = compositor;
             applyMouseOut(m, self.cfg);
             const now = self.clock.now();
             if (self.cfg.mouse_crossing and !old.mouse_crossing) m.enable(now);
@@ -3096,6 +3111,37 @@ fn crossMouse(r: *TestRig, fb: *capture.FakeBackend, m: *capture.Capture, id: u3
     try testing.expectEqual(capture.State.forwarding, m.state);
     // Let the first report (the push beyond the resistance) go out.
     r.runUntil(r.bridge.now + 20);
+}
+
+test "mouse: the compositor comes from the session (Hyprland: a Disabled while nothing is captured is set up again; elsewhere the escape); a config reload keeps it" {
+    try testing.expect(isHyprlandSession("Hyprland", null));
+    try testing.expect(isHyprlandSession("foo:hyprland", null));
+    try testing.expect(isHyprlandSession(null, "abc_123"));
+    try testing.expect(!isHyprlandSession("KDE", null));
+    try testing.expect(!isHyprlandSession(null, ""));
+    try testing.expect(!isHyprlandSession(null, null));
+    for ([_]struct { []const u8, capture.Compositor, capture.State }{
+        .{ "Hyprland", .hyprland, .armed },
+        .{ "KDE", .other, .off },
+    }) |c| {
+        const r = try TestRig.create();
+        defer r.destroy();
+        var fb = capture.FakeBackend{};
+        const m = withMouse(r, 0, &fb, .{});
+        r.d[0].desktop = c[0];
+        try armMouse(r, &fb, m);
+        try testing.expectEqual(c[1], m.cfg.compositor);
+        fb.push(.{ .disabled = {} });
+        r.runUntil(r.bridge.now + 1500);
+        if (c[2] == .armed) {
+            fb.push(.{ .barriers_set = .{ .failed = 0 } });
+            r.runUntil(r.bridge.now + 5);
+        }
+        try testing.expectEqual(c[2], m.state);
+        const old = r.d[0].cfg;
+        r.d[0].applyMouseConfig(old);
+        try testing.expectEqual(c[1], m.cfg.compositor);
+    }
 }
 
 test "mouse: crossing forwards motion and keys as type-2 reports; RShift+RAlt brings input back" {
