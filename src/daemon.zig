@@ -4498,6 +4498,10 @@ test "files paste without DIR (user decision G3-F4): a new 0700 folder per paste
     var nb: [64]u8 = undefined;
     const sub = try onlySubdir(bd, &nb);
     try testing.expectEqual(@as(usize, 15), sub.len); // YYYYmmdd-HHMMSS
+    // Local time, today (the re-test: the name was UTC): same date and hour as local now.
+    var lb: [15]u8 = undefined;
+    const local_now = localtime.nowStamp(&lb);
+    try testing.expectEqualStrings(local_now[0..9], sub[0..9]);
     const st = try bd.statFile(sub);
     try testing.expectEqual(@as(u32, 0o700), @as(u32, @intCast(st.mode & 0o777)));
     var fb: [64]u8 = undefined;

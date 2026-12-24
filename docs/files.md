@@ -211,7 +211,8 @@ ugreen-link files policy rename                       # = config set FileMode (i
   its start), 100 000 entries each, 1 GiB and 5 % of the inodes kept free. AutoPasteDir must be
   private (only you can write to it).
 - `files paste` without DIR (user decision G3-F4) pastes into a **new private folder per paste**:
-  `<PasteDir>/<YYYYmmdd-HHMMSS>/` (0700, created exclusively; a second one in the same second gets
+  `<PasteDir>/<YYYYmmdd-HHMMSS>/` (in local time: the TZif zone of `$TZ`, else /etc/localtime;
+  0700, created exclusively; a second one in the same second gets
   `-2`), with the rename policy forced and the 1 GiB / 5 % inode reserve. The folder is printed.
   `PasteDir` defaults to `$XDG_DOWNLOAD_DIR/ugreen-link` (xdg-user-dirs; fallback
   `~/Downloads/ugreen-link`, created 0700). A PasteDir under /tmp, /run or /dev/shm (also through
