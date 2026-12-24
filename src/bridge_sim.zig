@@ -35,6 +35,7 @@ const packet = @import("packet.zig");
 const transport = @import("transport.zig");
 const session = @import("session.zig");
 const hidout = @import("hidout.zig");
+const throttle_mb = @import("throttle.zig").mb;
 
 /// The longest packet the model carries (clipboard tests cap their packets at this).
 pub const long_max: usize = 0x2000;
@@ -2023,6 +2024,9 @@ const JobRecorder = struct {
     /// 0x88 packets seen, and those whose bytes are not `FakeJob`'s (byte-exact check).
     data_seen: usize = 0,
     bad: usize = 0,
+    /// Every delivered job packet, whole (header and all), hashed in order: two runs that deliver
+    /// the same bytes give the same hash.
+    hash: std.hash.Wyhash = std.hash.Wyhash.init(0),
     /// A slow disk: each packet takes this long to write (the clock moves on inside the read
     /// loop, as the daemon's synchronous writes do), the 0x07 (sync and rename) `end_delay_ms`.
     bridge: ?*Bridge = null,
@@ -2047,6 +2051,7 @@ const JobRecorder = struct {
     }
     fn packetFn(p: *anyopaque, _: u32, pkt: []const u8) void {
         const self = cast(p);
+        self.hash.update(pkt);
         if (self.n < self.types.len) {
             self.types[self.n] = pkt[0x0C];
             self.seqs[self.n] = pkt[0x0F];
@@ -2305,6 +2310,10 @@ test "file job (S1, S2): a packet not taken is not sent again on our own; 0x85 c
     // is skipped (unchanged).
     var rec2 = JobRecorder{};
     h.sess(0).job_sink = rec2.sink();
+    // S3: a sender polls only between packets more than the busy poll interval apart (back to
+    // back it reads nothing until its stream stops, as the app); this injected 0x85 comes with no
+    // type 5 before it, so the packets go 15 ms apart for the sender to see it.
+    h.sess(1).timing.job_gap = 15;
     var job2 = FakeJob{ .chunks = 200 };
     try h.sess(1).requestJob(job2.source());
     while (rec2.n < 5) h.runUntil(h.bridge.now + 1);
@@ -3173,7 +3182,11 @@ test "S2: an 0x85 code 0 with nothing failed resends only the backup (a new gran
     const jb = try testing.allocator.alloc(u8, 4 * long_max);
     defer testing.allocator.free(jb);
     jobRig(h, jb);
-    h.sess(1).timing.job_gap = 5;
+    // More than the busy poll interval apart: the sender polls between its packets (S3: back to
+    // back it would read the injected 0x85 only after its stream ended). The job then streams for
+    // more than 400 ms: receiver pacing off, only this test's 0x85.
+    h.sess(1).timing.job_gap = 25;
+    h.sess(0).timing.pace_ms = 0;
     var rec = JobRecorder{};
     h.sess(0).job_sink = rec.sink();
     try testing.expect(h.runFor(5_000, bothConnected));
@@ -4133,4 +4146,284 @@ test "R5 (gate P3 r7 I3): a code 0 allowed by a type 5 does not survive a link d
     h.runUntil(h.bridge.now + 500);
     try testing.expect(!h.sess(0).connected);
     try testing.expect(!h.sess(0).t.?.resume_armed);
+}
+
+// ---- FileRateLimit and S3 (docs/files.md "Throttling") ----------------------------------------
+
+const RateRun = struct {
+    ms: u64,
+    hash: u64,
+    n: usize,
+    bytes: usize,
+    bad: usize,
+    data_seen: usize,
+    rx: session.Counters,
+    tx: session.Counters,
+    from: [2]usize,
+    /// The sender's GetStates during the job, and its other commands (op, packet type, TxSeq,
+    /// code) hashed in order.
+    tx_polls: usize,
+    tx_wire: u64,
+};
+
+/// Link up, then side 1 sends a FakeJob of `chunks` 0x88s (8168 bytes each) to side 0; until it
+/// has arrived. `delay_ms`: the receiver's disk per packet.
+fn rateRun(h: *Harness, chunks: u32, delay_ms: u64) !RateRun {
+    var rec = JobRecorder{ .bridge = h.bridge, .delay_ms = delay_ms };
+    h.sess(0).job_sink = rec.sink();
+    defer h.sess(0).job_sink = null;
+    if (!h.runFor(5_000, bothConnected)) return error.TestNotLinked;
+    const from = [2]usize{ h.side(0).n_log, h.side(1).n_log };
+    var job = FakeJob{ .chunks = chunks };
+    try h.sess(1).requestJob(job.source());
+    const t0 = h.bridge.now;
+    runJob(h, 400_000);
+    if (h.sess(1).job_req != .sent or h.sess(0).job_in != null) return error.TestJobNotDone;
+    const t1 = h.bridge.now;
+    var polls: usize = 0;
+    var wire = std.hash.Wyhash.init(0);
+    for (h.side(1).commands()[from[1]..]) |c| {
+        if (c.op == 4) {
+            polls += 1;
+            continue;
+        }
+        wire.update(&.{ c.op, c.detail, c.seq, c.code, @intFromBool(c.failed) });
+    }
+    return .{ .ms = t1 - t0, .hash = rec.hash.final(), .n = rec.n, .bytes = rec.bytes, .bad = rec.bad, .data_seen = rec.data_seen, .rx = h.sess(0).counters, .tx = h.sess(1).counters, .from = from, .tx_polls = polls, .tx_wire = wire.final() };
+}
+
+fn rateHarness(rx: session.Settings, tx: session.Settings, jb: []u8) !*Harness {
+    const h = try Harness.create(testing.allocator, .{ rx, tx });
+    jobRig(h, jb);
+    h.sess(1).timing.job_retry = 1000;
+    return h;
+}
+
+fn expectAbout(want_ms: u64, got_ms: u64) !void {
+    if (got_ms * 100 < want_ms * 85 or got_ms * 100 > want_ms * 115) {
+        std.debug.print("took {d} ms, expected {d} ms +-15%\n", .{ got_ms, want_ms });
+        return error.TestNotWithin15Percent;
+    }
+}
+
+const rate_chunks: u32 = 500;
+const rate_bytes: u64 = @as(u64, rate_chunks) * (long_max - packet.data_offset);
+
+test "FileRateLimit (send side): a job limited to L MB/s takes size / L (within 15%); data packets wait whole, never split; the receiver gets the same bytes as unlimited" {
+    const jb = try testing.allocator.alloc(u8, 4 * long_max);
+    defer testing.allocator.free(jb);
+    // Unlimited: the simulated link runs at about 8 MB/s.
+    const hu = try rateHarness(.{}, .{}, jb);
+    defer hu.destroy();
+    const u = try rateRun(hu, rate_chunks, 0);
+    try testing.expectEqual(@as(u64, 0), u.tx.rate_waits);
+    // Limited to 2 MB/s on the sending side (the receiver as is: pacing on, no limit).
+    const hl = try rateHarness(.{}, .{ .file_rate_mbps = 2 }, jb);
+    defer hl.destroy();
+    const l = try rateRun(hl, rate_chunks, 0);
+    const want = rate_bytes * 1000 / (2 * throttle_mb);
+    try expectAbout(want, l.ms);
+    try testing.expect(u.ms * 2 < want); // the limit is what slowed it down
+    try testing.expect(l.tx.rate_waits > 0);
+    // Every packet arrived once, byte for byte the same as the unlimited run.
+    try testing.expectEqual(@as(usize, rate_chunks), l.data_seen);
+    try testing.expectEqual(@as(usize, 0), l.bad);
+    try testing.expectEqual(u.n, l.n);
+    try testing.expectEqual(u.hash, l.hash);
+    try testing.expectEqual(rate_bytes, l.bytes);
+    // Nothing on the wire but job packets (and the receiver's pauses): no extra packet shapes.
+    try testing.expectEqual(@as(u64, 0), l.tx.refused);
+    try testing.expectEqual(@as(u64, 0), l.rx.rate_pauses);
+    try testing.expectEqual(l.rx.pauses, l.rx.code0_sent);
+    // Both PCs at the same limit (ours on both sides, at the default): the sender keeps to it, so
+    // the receiver never pauses it for the rate (only its 400 ms timer), and the time is the same.
+    const hb = try rateHarness(.{ .file_rate_mbps = 2 }, .{ .file_rate_mbps = 2 }, jb);
+    defer hb.destroy();
+    const b = try rateRun(hb, rate_chunks, 0);
+    try expectAbout(want, b.ms);
+    try testing.expectEqual(@as(u64, 0), b.rx.rate_pauses);
+    try testing.expect(b.rx.pauses <= b.ms / 400);
+    try testing.expectEqual(u.hash, b.hash);
+}
+
+test "FileRateLimit (receive side): data running ahead of L MB/s pauses the sender with type 5 + 0x85 code 0 only; the job takes size / L (within 15%); ReceiverPacing=0 leaves the receive side unlimited" {
+    const jb = try testing.allocator.alloc(u8, 4 * long_max);
+    defer testing.allocator.free(jb);
+    const hu = try rateHarness(.{}, .{}, jb);
+    defer hu.destroy();
+    const u = try rateRun(hu, rate_chunks, 0);
+    const h = try rateHarness(.{ .file_rate_mbps = 2 }, .{}, jb);
+    defer h.destroy();
+    const r = try rateRun(h, rate_chunks, 0);
+    const want = rate_bytes * 1000 / (2 * throttle_mb);
+    try expectAbout(want, r.ms);
+    try testing.expectEqual(@as(usize, rate_chunks), r.data_seen);
+    try testing.expectEqual(@as(usize, 0), r.bad);
+    try testing.expectEqual(u.hash, r.hash);
+    // The bucket paused it: one pause per 200..400 kB of data (the receive bucket holds 200 ms
+    // worth, 400 kB; it resumes half full and fills on while the sender comes back), no timer
+    // pauses in between.
+    try testing.expect(r.rx.rate_pauses >= rate_bytes / 400_000);
+    try testing.expect(r.rx.rate_pauses <= rate_bytes / 200_000);
+    try testing.expectEqual(r.rx.pauses, r.rx.rate_pauses);
+    // Every pause is a type 5 followed by an 0x85 code 0 (nothing else of ours mid-stream), and the
+    // sender's packet not taken comes back after the code 0 (backup first).
+    var seen: [128]PauseSeen = undefined;
+    const n = try pausesSeen(h, 0, r.from, &seen);
+    try testing.expectEqual(r.rx.pauses, n);
+    try testing.expectEqual(r.rx.pauses, r.rx.code0_sent);
+    try testing.expectEqual(r.rx.pauses, h.side(0).aborts);
+    try testing.expectEqual(r.rx.pauses, h.side(0).mid_chain_aborts);
+    try testing.expectEqual(@as(usize, 0), h.side(0).mid_chain_send_cmds);
+    try testing.expectEqual(@as(usize, 0), h.side(0).mid_chain_type0);
+    // The code 0 waits until the bucket is half full again: about 100 ms after it ran dry, plus
+    // the grant (a pause without the limit sends it within a grant, about 10 ms).
+    for (seen[0..n]) |p| {
+        try testing.expect(p.t85 - p.t5 >= 95);
+        try testing.expect(p.t85 - p.t5 <= 150);
+        try testing.expectEqual(p.failed_seq, p.next_seq);
+    }
+    // Every type 0 of the receiver during the job: its 0x85s (code 0 per pause, code 4 for the end).
+    for (h.side(0).commands()[r.from[0]..]) |c| if (c.op == 0 and !c.failed) {
+        try testing.expectEqual(@as(u8, 0x85), c.detail);
+        try testing.expect(c.code == 0 or c.code == 4);
+    };
+    // ReceiverPacing=0: no app-shaped way to slow the sender, so no limit on this side.
+    const hp = try rateHarness(.{ .file_rate_mbps = 2, .receiver_pacing = false }, .{}, jb);
+    defer hp.destroy();
+    const p = try rateRun(hp, rate_chunks, 0);
+    try testing.expect(p.ms * 2 < want);
+    try testing.expectEqual(@as(u64, 0), p.rx.pauses);
+    try testing.expectEqual(@as(usize, 0), hp.side(0).aborts);
+    try testing.expectEqual(u.hash, p.hash);
+}
+
+test "FileRateLimit: a limit above what the link does changes nothing on the wire (same commands, same time, no waits, no pauses)" {
+    const jb = try testing.allocator.alloc(u8, 4 * long_max);
+    defer testing.allocator.free(jb);
+    const hu = try rateHarness(.{}, .{}, jb);
+    defer hu.destroy();
+    const u = try rateRun(hu, 200, 0);
+    const hl = try rateHarness(.{ .file_rate_mbps = 10000 }, .{ .file_rate_mbps = 10000 }, jb);
+    defer hl.destroy();
+    const l = try rateRun(hl, 200, 0);
+    try testing.expectEqual(u.ms, l.ms);
+    try testing.expectEqual(u.tx_wire, l.tx_wire);
+    try testing.expectEqual(u.tx_polls, l.tx_polls);
+    try testing.expectEqual(u.hash, l.hash);
+    try testing.expectEqual(@as(u64, 0), l.tx.rate_waits);
+    try testing.expectEqual(@as(u64, 0), l.rx.rate_pauses);
+    try testing.expectEqual(u.rx.pauses, l.rx.pauses);
+}
+
+test "S3: no GetState between the packets of our active job stream (a 300-packet send polls far less); everything else on the wire stays the same; polling resumes after the stream" {
+    const jb = try testing.allocator.alloc(u8, 4 * long_max);
+    defer testing.allocator.free(jb);
+    for ([_]u64{ 0, 400 }) |pace| {
+        var runs: [2]RateRun = undefined;
+        for (0..2) |k| {
+            const h = try rateHarness(.{}, .{}, jb);
+            defer h.destroy();
+            h.sess(0).timing.pace_ms = pace;
+            h.sess(1).timing.poll_during_own_stream = k == 0;
+            runs[k] = try rateRun(h, 300, if (pace == 0) 1 else 3);
+            // Polling goes on after the job.
+            const g0 = h.side(1).count(4, null);
+            h.runUntil(h.bridge.now + 200);
+            try testing.expect(h.side(1).count(4, null) >= g0 + 9);
+        }
+        const before = runs[0];
+        const s3 = runs[1];
+        try testing.expectEqual(@as(u64, 0), before.tx.polls_skipped);
+        try testing.expect(s3.tx.polls_skipped > 0);
+        try testing.expectEqual(before.hash, s3.hash);
+        try testing.expectEqual(@as(usize, 0), s3.bad);
+        if (pace == 0) {
+            // Without pauses the stream never stops: no GetState during it at all, and the same
+            // commands otherwise, at the same times.
+            try testing.expect(before.tx_polls >= 15);
+            try testing.expect(s3.tx_polls <= 2);
+            try testing.expectEqual(before.tx_wire, s3.tx_wire);
+            try testing.expectEqual(before.ms, s3.ms);
+        } else {
+            // With the receiver's pauses, it polls while paused only (the 0x85 comes that way).
+            try testing.expect(s3.tx_polls * 3 < before.tx_polls);
+            try testing.expect(s3.rx.pauses > 0);
+            try testing.expectEqual(s3.rx.pauses, s3.rx.code0_sent);
+        }
+    }
+}
+
+test "FileRateLimit + S3: a short wait for the bucket inside the active stream sleeps until the next packet (no busy loop, no poll); a new limit applies to the running job at once" {
+    const jb = try testing.allocator.alloc(u8, 4 * long_max);
+    defer testing.allocator.free(jb);
+    // 8168 bytes at 2 MB/s: about 4 ms per packet, less than the busy poll interval.
+    const h = try rateHarness(.{}, .{ .file_rate_mbps = 2 }, jb);
+    defer h.destroy();
+    var rec = JobRecorder{};
+    h.sess(0).job_sink = rec.sink();
+    try testing.expect(h.runFor(5_000, bothConnected));
+    var job = FakeJob{ .chunks = 2000 };
+    try h.sess(1).requestJob(job.source());
+    // Past the bucket's first 200 kB: the packets now wait for it.
+    var i: usize = 0;
+    while (rec.data_seen < 60 and i < 100_000) : (i += 1) h.runUntil(h.bridge.now + 1);
+    var checked: usize = 0;
+    i = 0;
+    while (checked < 20 and i < 10_000) : (i += 1) {
+        h.runUntil(h.bridge.now + 1);
+        const s = h.sess(1);
+        const j = s.job_out orelse break;
+        const now = h.bridge.now;
+        if (!j.active or j.paused_since != null or s.tx != null or s.job_next_at <= now + 1) continue;
+        const g0 = h.side(1).count(4, null);
+        const w = s.step(now);
+        // Woken for the packet, not at once, and no GetState meanwhile.
+        try testing.expectEqual(s.job_next_at, w);
+        try testing.expectEqual(g0, h.side(1).count(4, null));
+        checked += 1;
+    }
+    try testing.expectEqual(@as(usize, 20), checked);
+    // Unlimited from now on: the rest goes at the link's speed (about 1 packet per ms, not 4 ms).
+    const left = 2000 - rec.data_seen;
+    var st = h.sess(1).settings;
+    st.file_rate_mbps = 0;
+    h.sess(1).applySettings(st);
+    const t0 = h.bridge.now;
+    runJob(h, 400_000);
+    try testing.expectEqual(session.RequestState.sent, h.sess(1).job_req);
+    try testing.expectEqual(@as(usize, 0), rec.bad);
+    try testing.expect(h.bridge.now - t0 < left * 2);
+}
+
+test "FileRateLimit (receive side): the pause comes when the data written has run ahead of the bucket (below zero), not before: a bucket at exactly zero still takes the next 0x88" {
+    const jb = try testing.allocator.alloc(u8, 4 * long_max);
+    defer testing.allocator.free(jb);
+    for ([_]i64{ 0, -1 }) |start_tokens| {
+        const h = try rateHarness(.{ .file_rate_mbps = 1 }, .{}, jb);
+        defer h.destroy();
+        h.sess(0).timing.rx_rounds = 16;
+        try testing.expect(h.runFor(3_000, bothConnected));
+        const s = h.side(0);
+        const S0 = h.sess(0);
+        var rec = JobRecorder{};
+        try scriptedJob(h, &rec, 700);
+        s.deliver(packet.fileInfo(700, 2, 48, FakeJob.times, &FakeJob.fname, 0x800, false));
+        s.deliver(jobData16(700, 3, 0, 0x800));
+        s.deliver(jobData16(700, 4, 1, 0x800));
+        s.deliver(jobData16(700, 5, 2, 0x800));
+        s.deliver(packet.fileEnd(700, 6, .ok));
+        // The bucket as it is now, frozen (no refill during the test: its clock is ahead).
+        S0.rx_bucket.tokens = start_tokens;
+        S0.rx_bucket.last = h.bridge.now + 10_000;
+        S0.pace_start = h.bridge.now + 10_000; // no timer pause
+        S0.next_poll = h.bridge.now;
+        h.runUntil(h.bridge.now + 1);
+        try testing.expectEqual(@as(u64, 1), S0.counters.rate_pauses);
+        try testing.expectEqual(@as(usize, 1), s.aborts);
+        // At zero the first 0x88 is taken (then the bucket is 16 below zero: pause before the
+        // second); below zero the pause comes before the first.
+        try testing.expectEqual(@as(usize, if (start_tokens == 0) 1 else 0), rec.data_seen);
+        try testing.expectEqual(start_tokens - 16 * @as(i64, @intCast(rec.data_seen)), S0.rx_bucket.tokens);
+    }
 }

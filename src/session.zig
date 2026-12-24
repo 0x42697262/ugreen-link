@@ -14,6 +14,7 @@ const std = @import("std");
 const protocol = @import("protocol.zig");
 const packet = @import("packet.zig");
 const transport = @import("transport.zig");
+const throttle = @import("throttle.zig");
 
 /// The app's timing, in milliseconds.
 pub const Timing = struct {
@@ -65,6 +66,10 @@ pub const Timing = struct {
     /// then 0x85 code 0). The app: whole seconds > 0 (`setg`) or `cmpl $0x61a81` (>= 400001 us),
     /// i.e. more than 0.4 s. 0 = off (so is `Settings.receiver_pacing` false).
     pace_ms: u64 = 400,
+    /// S3 off: poll GetState between the packets of our own active job stream too (the behavior
+    /// before S3; tests and the benchmark compare both). The app does not (`GlTransmitPacket`
+    /// @0x18a7c pauses polling while its stream is active).
+    poll_during_own_stream: bool = false,
 };
 
 /// Local settings (ini keys).
@@ -90,6 +95,11 @@ pub const Settings = struct {
     /// Pause the sender of a job we receive about every 0.4 s, as the app does (`ReceiverPacing`,
     /// user decision R5 (a); `Timing.pace_ms`).
     receiver_pacing: bool = true,
+    /// `FileRateLimit` in MB (10^6 bytes) per second, 0 = unlimited: our job's 0x88 data waits for
+    /// the token bucket before it goes out (whole packets, never split), and the job we receive is
+    /// paused (R5: type 5, then 0x85 code 0 once the bucket has refilled) when its data runs ahead.
+    /// The receive side needs `receiver_pacing`. The daemon's default is 50; 0 here (tests).
+    file_rate_mbps: u32 = 0,
 };
 
 /// `GlGetHbConnectionStatus` @0x16664.
@@ -172,6 +182,12 @@ pub const Counters = struct {
     /// 0x85 code 0 resumes sent after them.
     pauses: u64 = 0,
     code0_sent: u64 = 0,
+    /// FileRateLimit: pauses of the received job because its data ran ahead of the bucket (also
+    /// counted in `pauses`), and our job packets held back for the bucket.
+    rate_pauses: u64 = 0,
+    rate_waits: u64 = 0,
+    /// S3: polls left out while our job stream went out back to back.
+    polls_skipped: u64 = 0,
 };
 
 pub const Peer = struct {
@@ -523,6 +539,14 @@ pub fn Session(comptime Bus: type) type {
         /// We paused this job stream (our type 5 passed): its 0x85 code 0 goes out next
         /// (`SetPausedStreamId` @0x54ae, sent by `ReceiveFileData` @0x4cbe).
         pace_resume: ?u32 = null,
+        /// FileRateLimit buckets: our job's data (`tx_bucket`) and the data of the job we receive
+        /// (`rx_bucket`); reset (full) at each job start.
+        tx_bucket: throttle.TokenBucket = .{},
+        rx_bucket: throttle.TokenBucket = .{},
+        /// The paused job's 0x85 code 0 waits for the receive bucket until then (FileRateLimit).
+        pace_resume_at: ?u64 = null,
+        /// The payload of the paused job's next 0x88 (the code 0 waits until the bucket holds it).
+        pace_need: u64 = 0,
         paste_req: RequestState = .idle,
         paste_err: ?anyerror = null,
         announce_req: RequestState = .idle,
@@ -972,6 +996,7 @@ pub fn Session(comptime Bus: type) type {
             if (self.job_out != null) return error.Busy;
             if (self.job_buf == null) return error.NoBuffer;
             self.job_out = .{ .src = src };
+            self.tx_bucket = self.newBucket();
             self.job_req = .pending;
             self.job_err = null;
             self.counters.jobs_out += 1;
@@ -1065,8 +1090,30 @@ pub fn Session(comptime Bus: type) type {
 
         fn clearPace(self: *Self) void {
             self.pace_resume = null;
+            self.pace_resume_at = null;
             self.pace_start = null;
             self.job_file_left = 0;
+        }
+
+        /// A full bucket at the configured `FileRateLimit` (depth: 100 ms worth, at least one of
+        /// our largest packets).
+        fn newBucket(self: *const Self) throttle.TokenBucket {
+            return throttle.TokenBucket.init(self.settings.file_rate_mbps, self.timing.max_packet);
+        }
+
+        /// The receive bucket holds twice as much (200 ms worth) and a pause resumes at half of it:
+        /// a sender limited to the same rate bursts at most its own depth (100 ms worth) after a
+        /// pause, which then never runs this bucket dry, and the bucket keeps filling while the
+        /// sender comes back (no time lost). One full bucket would pause such a sender after every
+        /// burst; resuming at one packet would pause every few packets.
+        fn newRxBucket(self: *const Self) throttle.TokenBucket {
+            return throttle.TokenBucket.initMs(self.settings.file_rate_mbps, self.timing.max_packet, 2 * throttle.depth_ms);
+        }
+
+        /// The received job is rate limited: a limit is set and pacing (R5) is on. Without pacing
+        /// there is no app-shaped way to slow the sender, so the receive side is not limited.
+        fn rxLimited(self: *const Self) bool {
+            return self.paceMs() != 0 and self.rx_bucket.limited();
         }
 
         /// The pacing limit in effect (0 = off).
@@ -1079,14 +1126,23 @@ pub fn Session(comptime Bus: type) type {
         /// receive and more than `pace_ms` passed since `CommandStartTime`. (The app's other two
         /// reasons, no free chunk in the writer ring and a writer error, cannot happen here: the
         /// writes are synchronous.)
-        fn paceDue(self: *const Self, stream: u32, now: u64) bool {
+        /// FileRateLimit adds a second reason, ours: the data written ran ahead of the limit (the
+        /// receive bucket is below zero). The pause is the same (type 5, then 0x85 code 0), so the
+        /// sender sees nothing the app's receiver would not send (the app pauses on a full writer ring
+        /// the same way, @0x53e8). Below zero, not "too few for the next packet": a sender that keeps
+        /// to the same limit itself (ours, at its default) is then never paused for it.
+        fn paceDue(self: *Self, stream: u32, now: u64) ?PaceWhy {
             const ms = self.paceMs();
-            if (ms == 0) return false;
-            const s = self.job_in orelse return false;
-            if (s != stream or self.job_file_left == 0 or self.pace_resume != null) return false;
-            const start = self.pace_start orelse return false;
-            return self.freshNow(now) -| start > ms;
+            if (ms == 0) return null;
+            const s = self.job_in orelse return null;
+            if (s != stream or self.job_file_left == 0 or self.pace_resume != null) return null;
+            const t = self.freshNow(now);
+            if (self.pace_start) |start| if (t -| start > ms) return .timer;
+            if (self.rxLimited() and self.rx_bucket.level(t) < 0) return .rate;
+            return null;
         }
+
+        const PaceWhy = enum { timer, rate };
 
         /// The pause (@0x542c..0x54ae): type 5 ends the job's stream (`GlAbortTransfer`: the peer's
         /// packet on its way fails, so it waits for our 0x85); the ring is drained at once (synchronous
@@ -1095,9 +1151,11 @@ pub fn Session(comptime Bus: type) type {
         /// Returns true when the stream ended (the type 5 passed). A failed type 5 is a job error and
         /// no 0x85 goes out (@0x5539: return 3); nothing ended the stream, so it is followed on and
         /// its packets dropped as a refused job's.
-        fn pauseIncoming(self: *Self, now: u64) bool {
+        fn pauseIncoming(self: *Self, now: u64, why: PaceWhy, next_len: u32) bool {
             const s = self.job_in.?;
             self.counters.pauses += 1;
+            if (why == .rate) self.counters.rate_pauses += 1;
+            self.pace_need = @min(self.job_file_left, next_len -| packet.data_offset);
             self.t.?.abortTransfer() catch |e| {
                 self.cmdError("AbortTransfer (pause)", e);
                 if (self.lost) return true;
@@ -1135,6 +1193,16 @@ pub fn Session(comptime Bus: type) type {
             if (j.pending == null and j.stream != 0) {
                 j.pending = j.src.next(j.src.ctx, self.job_buf.?, j.stream, j.seq) orelse return self.finishJob(null);
             }
+            // FileRateLimit: a data packet waits until the bucket holds its payload; it is sent as
+            // built (never split or changed), and nothing more is read from the file meanwhile.
+            if (j.pending) |p| if (dataBytes(p)) |n| {
+                const w = self.tx_bucket.waitMs(now, n);
+                if (w > 0) {
+                    self.counters.rate_waits += 1;
+                    self.job_next_at = now + w;
+                    return;
+                }
+            };
             // The 0x44 (stream not assigned yet) and any packet of an inactive stream need a grant.
             if (j.stream == 0 or !j.active) return self.startTx(.job, now);
             self.sendJobPacket(now);
@@ -1187,6 +1255,7 @@ pub fn Session(comptime Bus: type) type {
             self.counters.packets_out += 1;
             self.counters.job_packets_out += 1;
             self.alive_time = now;
+            if (dataBytes(p)) |n| self.tx_bucket.take(now, n);
             if (j.fails > 0) self.counters.job_resends += 1;
             // The backup: a copy of the last packet that went out, with its TxSeq (@0x18e1e..0x18e3a).
             if (self.job_backup) |b| if (b.len >= p.len) {
@@ -1346,7 +1415,13 @@ pub fn Session(comptime Bus: type) type {
         /// (`SetHbConfigOnDefaultValue` @0x1670e..0x1678b).
         pub fn applySettings(self: *Self, s: Settings) void {
             const changed = s.arrangement != self.settings.arrangement or s.clipboard != self.settings.clipboard;
+            const rate_changed = s.file_rate_mbps != self.settings.file_rate_mbps;
             self.settings = s;
+            // A new FileRateLimit applies to running jobs at once (full buckets at the new rate).
+            if (rate_changed) {
+                self.tx_bucket = self.newBucket();
+                self.rx_bucket = self.newRxBucket();
+            }
             if (!self.connected or changed) {
                 self.arrangement = s.arrangement;
                 self.clipboard = s.clipboard;
@@ -1456,9 +1531,16 @@ pub fn Session(comptime Bus: type) type {
                 if (self.lost) return;
             };
             if (now >= self.next_poll) {
-                self.poll(now);
-                if (self.lost) return;
-                now = self.freshNow(now);
+                if (self.ownStreamBusy(now)) {
+                    // S3: no GetState between the type 0s of our active job stream (the app pauses
+                    // polling while its stream is active, `GlTransmitPacket` @0x18a7c, and resumes
+                    // when the stream ends or a packet is not taken, @0x18c5a). The poll stays due.
+                    self.counters.polls_skipped += 1;
+                } else {
+                    self.poll(now);
+                    if (self.lost) return;
+                    now = self.freshNow(now);
+                }
             }
             self.sendHid(now);
             if (self.lost) return;
@@ -1473,7 +1555,9 @@ pub fn Session(comptime Bus: type) type {
                 self.abortIncoming(now);
             };
             // Receiver pacing (R5): the check runs before every read of the job's next 0x88.
-            if (self.rx_chain != null and self.paceDue(self.rx_chain_stream, now)) _ = self.pauseIncoming(now);
+            if (self.rx_chain) |len| if (self.paceDue(self.rx_chain_stream, now)) |why| {
+                _ = self.pauseIncoming(now, why, len);
+            };
             if (self.lost) return;
             if (self.rx_chain != null) {
                 self.counters.chain_resumes += 1;
@@ -1515,12 +1599,23 @@ pub fn Session(comptime Bus: type) type {
             return @max(now, c.now());
         }
 
+        /// S3: our job stream is active and its next packet goes within the busy poll interval (back
+        /// to back, or a short FileRateLimit wait): no GetState in between. Anything else of ours
+        /// that needs a grant (tx), a packet not taken, a backup resend or a longer wait polls again.
+        fn ownStreamBusy(self: *const Self, now: u64) bool {
+            if (self.timing.poll_during_own_stream) return false;
+            const j = self.job_out orelse return false;
+            return self.connected and j.active and j.stream != 0 and j.paused_since == null and j.resend_backup == 0 and
+                self.tx == null and !self.hid_pending and self.job_next_at <= now + self.timing.poll_busy;
+        }
+
         fn nextWake(self: *const Self, now: u64) u64 {
             if (self.t == null or self.lost) return now + 1000;
             var w: u64 = switch (self.phase) {
                 .idle => now + 1000,
                 .inquiry, .init_switch, .init_flush => self.deadline,
-                .running => self.next_poll,
+                // S3: a poll left out stays due; the next job packet sets the time.
+                .running => if (self.ownStreamBusy(now)) @max(self.job_next_at, now) else self.next_poll,
             };
             // Mid-way through a peer stream: its next packet is read at once.
             if (self.phase == .running and self.rx_chain != null) return now;
@@ -1535,6 +1630,9 @@ pub fn Session(comptime Bus: type) type {
                 if (self.hid_req == .pending) w = @min(w, self.hid_next_at);
                 if (self.cad_pos != null) w = @min(w, self.hid_next_at);
                 if (self.clip_send != null and self.tx == null) w = @min(w, self.clip_next_at);
+                if (self.pace_resume_at) |at| if (self.tx == null) {
+                    w = @min(w, at);
+                };
                 if (self.job_out) |j| {
                     if (j.paused_since) |p| {
                         w = @min(w, p + self.timing.job_retry * self.timing.job_tries);
@@ -1669,9 +1767,20 @@ pub fn Session(comptime Bus: type) type {
             if (self.pace_resume) |s| {
                 if (!self.connected or self.job_in != s) {
                     self.pace_resume = null;
+                    self.pace_resume_at = null;
                 } else {
-                    self.startTx(.job_resume, now);
-                    return;
+                    // FileRateLimit: the code 0 waits until the receive bucket is half full again
+                    // (100 ms worth; at least the next packet), like the app's wait for a drained
+                    // writer ring (@0x543e..0x5473). More than the next packet needs keeps the pauses
+                    // few; the bucket keeps filling while the sender comes back (its grant, the
+                    // backup), so that time is not lost (`newRxBucket`).
+                    const w = if (self.rxLimited()) self.rx_bucket.waitMs(now, @max(@as(u64, @intCast(self.rx_bucket.depth)) / 2, self.pace_need)) else 0;
+                    if (w == 0) {
+                        self.pace_resume_at = null;
+                        self.startTx(.job_resume, now);
+                        return;
+                    }
+                    self.pace_resume_at = now + w;
                 }
             }
             if (self.cancel_in) |s| {
@@ -1814,7 +1923,10 @@ pub fn Session(comptime Bus: type) type {
                     self.announce_err = error.NoGrant;
                 },
                 .job_cancel => self.clearCancel(),
-                .job_resume => self.pace_resume = null,
+                .job_resume => {
+                    self.pace_resume = null;
+                    self.pace_resume_at = null;
+                },
                 else => {},
             }
         }
@@ -2034,8 +2146,8 @@ pub fn Session(comptime Bus: type) type {
                 // Receiver pacing (R5, `GlReceiveAndWriteFile` @0x536b..0x54ae): the job's next
                 // packet is a 0x88 and the time is up: type 5 ends the stream here (the one thing of
                 // ours that goes out mid-stream); the 0x85 code 0 follows once it has ended.
-                if (self.paceDue(h.stream_id, now)) {
-                    if (self.pauseIncoming(now)) return data_received;
+                if (self.paceDue(h.stream_id, now)) |why| {
+                    if (self.pauseIncoming(now, why, h.next_size)) return data_received;
                 }
                 len = h.next_size;
                 chained = true;
@@ -2191,6 +2303,8 @@ pub fn Session(comptime Bus: type) type {
                         self.job_rx_seq = nextSeq(h.tx_seq);
                         self.job_file_left = 0;
                         self.pace_resume = null;
+                        self.pace_resume_at = null;
+                        self.rx_bucket = self.newRxBucket();
                         self.paste_req = .idle;
                         self.counters.jobs_in += 1;
                         self.log("file job: receiving stream {d}", .{h.stream_id});
@@ -2238,7 +2352,11 @@ pub fn Session(comptime Bus: type) type {
                 if (self.pace_start == null and h.ty != .file_end) self.pace_start = self.freshNow(now);
                 switch (h.ty) {
                     .file_info => self.job_file_left = if (buf.len >= 0x18) std.mem.readInt(u64, buf[0x10..0x18], .little) else 0,
-                    .data => self.job_file_left -|= if (packet.dataPayload(buf)) |d| d.len else self.job_file_left,
+                    .data => {
+                        self.job_file_left -|= if (packet.dataPayload(buf)) |d| d.len else self.job_file_left;
+                        // FileRateLimit: the bytes written count against the receive bucket.
+                        if (dataBytes(buf)) |n| self.rx_bucket.take(self.freshNow(now), n);
+                    },
                     else => self.job_file_left = 0,
                 }
                 if (self.job_sink) |s| s.packet(s.ctx, h.stream_id, buf);
@@ -2423,6 +2541,12 @@ pub fn Session(comptime Bus: type) type {
             l.func(l.ctx, msg);
         }
     };
+}
+
+/// The file bytes a job packet carries (a 0x88's payload), or null for any other packet.
+fn dataBytes(p: []const u8) ?u64 {
+    if (p.len < packet.data_offset or p[0x0C] != @intFromEnum(packet.Type.data)) return null;
+    return (packet.dataPayload(p) orelse return null).len;
 }
 
 pub fn isRefusal(e: anyerror) bool {
