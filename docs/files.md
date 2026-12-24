@@ -212,8 +212,9 @@ ugreen-link files policy rename                       # = config set FileMode (i
   private (only you can write to it).
 - `files paste` without DIR (user decision G3-F4) pastes into a **new private folder per paste**:
   `<PasteDir>/<YYYYmmdd-HHMMSS>/` (in local time: the TZif zone of `$TZ`, else /etc/localtime;
-  0700, created exclusively; a second one in the same second gets
-  `-2`), with the rename policy forced and the 1 GiB / 5 % inode reserve. The folder is printed.
+  after the zone's last transition its POSIX TZ footer rule applies, so slim zone files and
+  dates after 2037 get DST right; 0700, created exclusively; a second one in the same second
+  gets `-2`), with the rename policy forced and the 1 GiB / 5 % inode reserve. The folder is printed.
   `PasteDir` defaults to `$XDG_DOWNLOAD_DIR/ugreen-link` (xdg-user-dirs; fallback
   `~/Downloads/ugreen-link`, created 0700). A PasteDir under /tmp, /run or /dev/shm (also through
   a symlink) is refused unless `AllowVolatilePasteDir=1`: those are RAM and lost at reboot. With an
