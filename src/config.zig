@@ -57,6 +57,9 @@ pub const Config = struct {
     /// the hidden local pointer from hovering windows (docs/kwin-hover-re.md option d). Off until
     /// checked on hardware.
     hover_guard: bool = false,
+    /// Receiver pacing (user decision R5 (a)): pause the sender of a file job we receive about every
+    /// 0.4 s with type 5 + 0x85 code 0, as the app does. Default on; 0 turns it off if it misbehaves.
+    receiver_pacing: bool = true,
     /// Unlinked edge return: the other PC's screen size (0 x 0 = off).
     peer_w: u32 = 0,
     peer_h: u32 = 0,
@@ -127,6 +130,7 @@ pub const Key = enum {
     MouseReportMs,
     KeyRollover,
     HoverGuard,
+    ReceiverPacing,
     PeerScreen,
     PeerPointerGain,
     LogLevel,
@@ -170,6 +174,7 @@ pub const Key = enum {
             .MouseReportMs => "10",
             .KeyRollover => "6",
             .HoverGuard => "0",
+            .ReceiverPacing => "1",
             .PeerScreen => "",
             .PeerPointerGain => "1.0",
             .LogLevel => "info",
@@ -243,7 +248,7 @@ pub fn normalize(key: Key, v: []const u8) ?Value {
             out.len = s.len;
             out.static_name = @tagName(k);
         },
-        .AllowVolatilePasteDir, .AllowExtendedKmKeys, .AllowSocketHid, .AllowPeerCtrlAltDel, .MouseCrossing, .MouseCrossingUnlinked, .AppReturnHotkey, .HoverGuard => {
+        .AllowVolatilePasteDir, .AllowExtendedKmKeys, .AllowSocketHid, .AllowPeerCtrlAltDel, .MouseCrossing, .MouseCrossingUnlinked, .AppReturnHotkey, .HoverGuard, .ReceiverPacing => {
             const b = parseBool(t) orelse return null;
             out.set(if (b) "1" else "0", if (b) "on" else "off");
         },
@@ -420,6 +425,7 @@ pub fn parse(text: []const u8) Parsed {
             .MouseReportMs => out.config.mouse_report_ms = std.fmt.parseInt(u32, f, 10) catch 10,
             .KeyRollover => out.config.key_rollover = if (std.mem.eql(u8, f, "1")) 1 else 6,
             .HoverGuard => out.config.hover_guard = f[0] == '1',
+            .ReceiverPacing => out.config.receiver_pacing = f[0] == '1',
             .PointerScale => out.config.pointer_scale_pct = parseScalePct(f) orelse 100,
             .PeerPointerGain => out.config.peer_gain_pct = parseScalePct(f) orelse 100,
             .PeerScreen => {
@@ -763,6 +769,7 @@ test "Value: the display name survives the copy for every key (no slice into a d
         .{ .MouseReportMs, "5", "5" },
         .{ .KeyRollover, "6", "6" },
         .{ .HoverGuard, "1", "on" },
+        .{ .ReceiverPacing, "0", "off" },
         .{ .PeerScreen, "2560 x 1440", "2560x1440" },
         .{ .PeerScreen, "off", "off" },
         .{ .PeerPointerGain, "0.8", "0.80" },
@@ -815,6 +822,17 @@ test "MouseReportMs: 4..20, default 10" {
     try testing.expect(normalize(.MouseReportMs, "3") == null);
     try testing.expect(normalize(.MouseReportMs, "21") == null);
     try testing.expectEqualStrings("4", normalize(.MouseReportMs, "4").?.file());
+}
+
+test "ReceiverPacing: on by default (user decision R5 (a)); 0 turns it off" {
+    try testing.expect(parse("").config.receiver_pacing);
+    try testing.expectEqualStrings("1", Key.ReceiverPacing.default());
+    try testing.expect(!parse("[ugreen-link]\nReceiverPacing=0\n").config.receiver_pacing);
+    try testing.expect(parse("[ugreen-link]\nReceiverPacing=1\n").config.receiver_pacing);
+    try testing.expect(parse("ReceiverPacing=0\n").config.receiver_pacing); // wrong section
+    try testing.expect(parse("[ugreen-link]\nReceiverPacing=2\n").config.receiver_pacing); // invalid: default
+    try testing.expectEqualStrings("0", normalize(.ReceiverPacing, "off").?.file());
+    try testing.expectEqual(Section.ugreen_link, Key.ReceiverPacing.section());
 }
 
 test "AllowPeerCtrlAltDel: off by default" {

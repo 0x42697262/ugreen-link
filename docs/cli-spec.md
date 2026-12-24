@@ -454,6 +454,8 @@ IdleReleaseS=0
 KeyRollover=6
 # KDE: lock the hidden pointer under a transparent overlay while on the other PC (mouse-crossing.md 15.2b)
 HoverGuard=0
+# 0 | 1: receiver pacing for file jobs (type 5 + 0x85 code 0 about every 0.4 s, as the app; docs/files.md)
+ReceiverPacing=1
 # unlinked edge return: the other PC's screen, e.g. 1920x1080 (off = no tracking)
 PeerScreen=
 # unlinked edge return: the other PC's pixels per forwarded pixel (1.0 with a flat profile)

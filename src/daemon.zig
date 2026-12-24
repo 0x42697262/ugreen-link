@@ -374,6 +374,7 @@ pub fn Daemon(comptime Provider: type) type {
                 .hid_all_up_on_open = cfg.mouse_crossing,
                 .stream_gap_ms = @max(4, @min(20, cfg.mouse_report_ms)),
                 .allow_peer_cad = cfg.allow_peer_cad,
+                .receiver_pacing = cfg.receiver_pacing,
             };
         }
 
@@ -3934,6 +3935,30 @@ test "settings (gate P3 r2 D2-1): AllowPeerCtrlAltDel reaches the session, off b
     var c: config.Config = .{};
     c.allow_peer_cad = true;
     try testing.expect(D.settingsFrom(c).allow_peer_cad);
+}
+
+test "ReceiverPacing (R5): reaches the session, on by default; config set + config_reload turn it off and on" {
+    const D = Daemon(SimProvider);
+    try testing.expect(D.settingsFrom(.{}).receiver_pacing);
+    var c: config.Config = .{};
+    c.receiver_pacing = false;
+    try testing.expect(!D.settingsFrom(c).receiver_pacing);
+    const r = try TestRig.create();
+    defer r.destroy();
+    r.runUntil(1_000);
+    try testing.expect(r.d[0].sess.settings.receiver_pacing);
+    var cb: [std.fs.max_path_bytes]u8 = undefined;
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try r.tmp.dir.realpath(".", &pb);
+    const cfg = try std.fmt.bufPrint(&cb, "{s}/config.ini", .{root});
+    r.d[0].opts.config_path = cfg;
+    var buf: [4096]u8 = undefined;
+    try config.save(cfg, .ReceiverPacing, "0");
+    try testing.expect(has(try r.request(0, "{\"id\":1,\"cmd\":\"config_reload\"}", 100, &buf), "\"reloaded\":true"));
+    try testing.expect(!r.d[0].sess.settings.receiver_pacing);
+    try config.save(cfg, .ReceiverPacing, "1");
+    try testing.expect(has(try r.request(0, "{\"id\":2,\"cmd\":\"config_reload\"}", 100, &buf), "\"reloaded\":true"));
+    try testing.expect(r.d[0].sess.settings.receiver_pacing);
 }
 
 test "clipboard (gate P3 r2 C2-1, C2-3): a slow local read does not go out over the peer's newer text; failed reads are counted" {

@@ -1012,6 +1012,7 @@ test "config set and mouse hotkey print the value cleanly (no garbage after it)"
         .{ &.{ "set", "AutoPasteDir", "/tmp/x" }, "AutoPasteDir=/tmp/x\n" },
         .{ &.{ "set", "BoundaryMode", "top" }, "BoundaryMode=2 (top)\n" },
         .{ &.{ "set", "ReturnHotkey", "none" }, "ReturnHotkey= (none)\n" },
+        .{ &.{ "set", "ReceiverPacing", "off" }, "ReceiverPacing=0 (off)\n" },
     };
     for (cases) |c| {
         var ob: [512]u8 = undefined;
