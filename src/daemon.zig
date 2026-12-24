@@ -1041,6 +1041,12 @@ pub fn Daemon(comptime Provider: type) type {
         fn cmdReload(self: *Self, cl: *Client, id: i64) void {
             var buf: [64 * 1024]u8 = undefined;
             const p = config.loadFrom(self.opts.config_path, &buf);
+            if (p.version_error) |w| {
+                var mb: [320]u8 = undefined;
+                const msg = std.fmt.bufPrint(&mb, "config line {d}: {s}; the running settings stay", .{ w.line, w.message }) catch "the config file cannot be used; the running settings stay";
+                self.log("{s}", .{msg});
+                return self.replyErr(cl, id, .config, msg);
+            }
             if (p.warning) |w| self.log("config line {d}: {s}", .{ w.line, w.message });
             const old = self.cfg;
             self.cfg = p.config;
@@ -3180,6 +3186,22 @@ test "G2: the hid socket command is refused unless [ugreen-link] AllowSocketHid=
     try testing.expect(has(ok, "\"reloaded\":true"));
     const s = try r.request(0, "{\"id\":3,\"cmd\":\"hid\",\"args\":{\"kind\":\"key\",\"usage\":4}}", 200, &buf);
     try testing.expect(has(s, "\"sent\":2"));
+}
+
+test "config_reload (4.4): a file from a newer ugreen-link is refused with code config; the running settings stay" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    r.runUntil(600);
+    var buf: [4096]u8 = undefined;
+    try r.tmp.dir.writeFile(.{ .sub_path = "config.ini", .data = "[ugreen-link]\nConfigVersion=5\nAllowSocketHid=1\n" });
+    var cb: [std.fs.max_path_bytes]u8 = undefined;
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try r.tmp.dir.realpath(".", &pb);
+    r.d[0].opts.config_path = try std.fmt.bufPrint(&cb, "{s}/config.ini", .{root});
+    const e = try r.request(0, "{\"id\":1,\"cmd\":\"config_reload\"}", 100, &buf);
+    try testing.expect(has(e, "\"code\":\"config\""));
+    try testing.expect(has(e, "newer ugreen-link"));
+    try testing.expect(!r.d[0].cfg.allow_socket_hid);
 }
 
 /// Linked rig, client A presses a key, client B stops the daemon `delay_ms` after the press.

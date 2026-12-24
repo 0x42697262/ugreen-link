@@ -26,6 +26,7 @@ pub const Exit = struct {
     pub const no_daemon: u8 = 3;
     pub const timeout: u8 = 8;
     pub const canceled: u8 = 10;
+    pub const config: u8 = 12;
 };
 
 pub const client_commands = [_][]const u8{ "status", "switch", "hotkey", "config", "arrangement", "mouse", "clipboard", "files", "watch", "stop", "version" };
@@ -402,6 +403,10 @@ fn cmdConfig(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out:
             return Exit.usage;
         };
         config.save(path, k, v.file()) catch |e| {
+            if (e == error.NewerVersion) {
+                try err.print("config: {s} was written by a newer ugreen-link or has a broken ConfigVersion line; not changing it (upgrade ugreen-link, or fix or remove that line)\n", .{path});
+                return Exit.config;
+            }
             try err.print("config: cannot write {s} ({s})\n", .{ path, @errorName(e) });
             return Exit.failed;
         };
@@ -1007,6 +1012,25 @@ test "mouse status line, also in status" {
     var w = std.Io.Writer.fixed(&buf);
     try printStatus(&w, v);
     try testing.expect(std.mem.indexOf(u8, w.buffered(), "mouse       : mouse crossing: off (edge: right, backend: portal, reason: escaped, last return: hotkey, crossings: 4)\n") != null);
+}
+
+test "config set refuses a file written by a newer ugreen-link (exit 12), leaving it as it is" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmp.dir.realpath(".", &pb);
+    var sb: [std.fs.max_path_bytes]u8 = undefined;
+    var cb: [std.fs.max_path_bytes]u8 = undefined;
+    const g = Global{ .socket = try std.fmt.bufPrint(&sb, "{s}/none.sock", .{root}), .config_path = try std.fmt.bufPrint(&cb, "{s}/config.ini", .{root}) };
+    try tmp.dir.writeFile(.{ .sub_path = "config.ini", .data = "[ugreen-link]\nConfigVersion=2\n" });
+    var ob: [512]u8 = undefined;
+    var o = std.Io.Writer.fixed(&ob);
+    var eb: [1024]u8 = undefined;
+    var e = std.Io.Writer.fixed(&eb);
+    try testing.expectEqual(Exit.config, try run(testing.allocator, g, "config", &.{ "set", "KmKey", "R_ALT" }, &o, &e));
+    try testing.expect(std.mem.indexOf(u8, e.buffered(), "newer ugreen-link") != null);
+    var rb: [256]u8 = undefined;
+    try testing.expectEqualStrings("[ugreen-link]\nConfigVersion=2\n", try tmp.dir.readFile("config.ini", &rb));
 }
 
 test "config set and mouse hotkey print the value cleanly (no garbage after it)" {

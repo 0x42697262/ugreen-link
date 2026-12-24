@@ -5,11 +5,18 @@
 //! app:0x100005ac0), so a file copied from macOS works. ugreen-link-only keys live in a
 //! `[ugreen-link]` section. Keys are accepted in any order; unknown keys are ignored and kept
 //! when the file is edited.
+//!
+//! Versioned (guidelines 4.4): `ConfigVersion` in `[ugreen-link]` (`constants.config_version`).
+//! A file without it is version 0 and is migrated on read (`migrate`); a newer one is refused.
 
 const std = @import("std");
 const protocol = @import("protocol.zig");
 const capture = @import("capture.zig");
 const throttle = @import("throttle.zig");
+const constants = @import("constants.zig");
+
+/// The version key in `[ugreen-link]` (managed by ugreen-link; not a `config set` key).
+pub const version_key = "ConfigVersion";
 
 pub const Config = struct {
     /// BoundaryMode: 0 Left, 1 Right, 2 Top, 3 Down (app default 0).
@@ -113,7 +120,18 @@ pub const Parsed = struct {
     config: Config = .{},
     /// First problem found, if any (the key is then left at its default).
     warning: ?Warning = null,
+    /// `ConfigVersion` as found (0 = none: written before versioning).
+    version: u32 = 0,
+    /// The file cannot be used: written by a newer ugreen-link, or a broken `ConfigVersion`.
+    version_error: ?Warning = null,
 };
+
+/// Bring a config read from an older file version up to `constants.config_version`. Version 0
+/// (no `ConfigVersion`) means the same as version 1; later default changes add their step here.
+pub fn migrate(from: u32, cfg: Config) Config {
+    _ = from;
+    return cfg;
+}
 
 pub const Section = enum { top, ugreen_link };
 
@@ -432,6 +450,15 @@ pub fn parse(text: []const u8) Parsed {
             continue;
         }
         const sec = e.section orelse continue;
+        if (sec == .ugreen_link and std.ascii.eqlIgnoreCase(e.key, version_key)) {
+            const n = std.fmt.parseInt(u32, e.value, 10) catch 0;
+            if (n == 0) {
+                out.version_error = .{ .line = e.line, .message = "ConfigVersion must be a whole number from 1 up; fix or remove the line" };
+            } else if (n > constants.config_version) {
+                out.version_error = .{ .line = e.line, .message = "the file was written by a newer ugreen-link (ConfigVersion above " ++ std.fmt.comptimePrint("{d}", .{constants.config_version}) ++ "); upgrade ugreen-link, or remove the ConfigVersion line to use the file anyway" };
+            } else out.version = n;
+            continue;
+        }
         const key = Key.parse(e.key) orelse continue;
         if (key.section() != sec) continue;
         const v = normalize(key, e.value) orelse {
@@ -486,6 +513,7 @@ pub fn parse(text: []const u8) Parsed {
             else => {},
         }
     }
+    out.config = migrate(out.version, out.config);
     return out;
 }
 
@@ -507,7 +535,11 @@ pub fn rawValue(text: []const u8, key: Key) ?[]const u8 {
 /// key line (or at the top); a missing `[ugreen-link]` key goes at the end of that section,
 /// which is created at the end of the file when needed. Everything else is kept.
 pub fn withKey(out: *std.Io.Writer, text: []const u8, key: Key, value: []const u8) std.Io.Writer.Error!void {
-    const want = key.section();
+    return withName(out, text, @tagName(key), key.section(), value);
+}
+
+/// `withKey` for any key name in `want` (also `version_key`).
+fn withName(out: *std.Io.Writer, text: []const u8, key_name: []const u8, want: Section, value: []const u8) std.Io.Writer.Error!void {
     // Pass 1: where to insert if the key is missing.
     var lines = std.mem.splitScalar(u8, text, '\n');
     var section: ?Section = .top;
@@ -533,14 +565,14 @@ pub fn withKey(out: *std.Io.Writer, text: []const u8, key: Key, value: []const u
         if (line.len == 0 or line[0] == '#' or line[0] == ';') continue;
         const eq = std.mem.indexOfScalar(u8, line, '=') orelse continue;
         last_in_section = idx;
-        if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, line[0..eq], " \t"), @tagName(key))) present = true;
+        if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, line[0..eq], " \t"), key_name)) present = true;
     }
     // A trailing newline gives one empty last element; do not emit an extra line for it.
     const ends_nl = text.len > 0 and text[text.len - 1] == '\n';
     const emit_lines = if (text.len == 0) 0 else if (ends_nl) n_lines - 1 else n_lines;
 
     if (!present and want == .top and last_in_section == null) {
-        try out.print("{s}={s}\n", .{ @tagName(key), value });
+        try out.print("{s}={s}\n", .{ key_name, value });
     }
     lines = std.mem.splitScalar(u8, text, '\n');
     section = .top;
@@ -555,20 +587,20 @@ pub fn withKey(out: *std.Io.Writer, text: []const u8, key: Key, value: []const u
             section = if (std.ascii.eqlIgnoreCase(name, "ugreen-link")) .ugreen_link else null;
         } else if (section == want and line.len > 0 and line[0] != '#' and line[0] != ';') {
             if (std.mem.indexOfScalar(u8, line, '=')) |eq| {
-                if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, line[0..eq], " \t"), @tagName(key))) {
-                    try out.print("{s}={s}\n", .{ @tagName(key), value });
+                if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, line[0..eq], " \t"), key_name)) {
+                    try out.print("{s}={s}\n", .{ key_name, value });
                     replaced = true;
                 }
             }
         }
         if (!replaced) try out.print("{s}\n", .{raw});
         if (!present and last_in_section != null and idx == last_in_section.?) {
-            try out.print("{s}={s}\n", .{ @tagName(key), value });
+            try out.print("{s}={s}\n", .{ key_name, value });
         }
     }
     if (!present and !section_seen) {
         if (emit_lines > 0) try out.writeAll("\n");
-        try out.print("[ugreen-link]\n{s}={s}\n", .{ @tagName(key), value });
+        try out.print("[ugreen-link]\n{s}={s}\n", .{ key_name, value });
     }
 }
 
@@ -596,7 +628,7 @@ pub fn load(file_buf: []u8) Parsed {
     return loadFrom(null, file_buf);
 }
 
-pub const SaveError = error{ NoPath, ReadFailed, WriteFailed, TooLarge };
+pub const SaveError = error{ NoPath, ReadFailed, WriteFailed, TooLarge, NewerVersion };
 
 /// Set one key in the file at `p` (default path when null), creating the file and its
 /// directory when needed. Written through a temporary file and rename.
@@ -609,9 +641,19 @@ pub fn save(p_opt: ?[]const u8, key: Key, value: []const u8) SaveError!void {
         error.FileTooBig => return error.TooLarge,
         else => return error.ReadFailed,
     };
-    var out_buf: [72 * 1024]u8 = undefined;
+    // Never rewrite a file this build cannot read (a newer or broken ConfigVersion).
+    const parsed = parse(text);
+    if (parsed.version_error != null) return error.NewerVersion;
+    // A file without ConfigVersion gets it with this edit (migrated: it means the same).
+    var ver_buf: [72 * 1024]u8 = undefined;
+    var vw = std.Io.Writer.fixed(&ver_buf);
+    const base = if (parsed.version == 0) blk: {
+        withName(&vw, text, version_key, .ugreen_link, std.fmt.comptimePrint("{d}", .{constants.config_version})) catch return error.TooLarge;
+        break :blk vw.buffered();
+    } else text;
+    var out_buf: [80 * 1024]u8 = undefined;
     var w = std.Io.Writer.fixed(&out_buf);
-    withKey(&w, text, key, value) catch return error.TooLarge;
+    withKey(&w, base, key, value) catch return error.TooLarge;
     if (std.fs.path.dirname(p)) |d| std.fs.cwd().makePath(d) catch return error.WriteFailed;
     var tbuf: [std.fs.max_path_bytes + 8]u8 = undefined;
     const tmp = std.fmt.bufPrint(&tbuf, "{s}.tmp", .{p}) catch return error.NoPath;
@@ -620,6 +662,40 @@ pub fn save(p_opt: ?[]const u8, key: Key, value: []const u8) SaveError!void {
 }
 
 const testing = std.testing;
+
+test "ConfigVersion (4.4): none = version 0, read as 1; a newer or broken one is an error that names the fix" {
+    const old = parse("KmKey=2\n[ugreen-link]\nMouseCrossing=1\n");
+    try testing.expectEqual(@as(u32, 0), old.version);
+    try testing.expect(old.version_error == null);
+    try testing.expect(old.config.mouse_crossing);
+    const v1 = parse("[ugreen-link]\nConfigVersion=1\n");
+    try testing.expectEqual(@as(u32, 1), v1.version);
+    try testing.expect(v1.version_error == null);
+    const newer = parse("[ugreen-link]\nMouseCrossing=1\nConfigVersion=2\n");
+    try testing.expectEqual(@as(usize, 3), newer.version_error.?.line);
+    try testing.expect(std.mem.indexOf(u8, newer.version_error.?.message, "newer ugreen-link") != null);
+    try testing.expect(parse("[ugreen-link]\nConfigVersion=one\n").version_error != null);
+    try testing.expect(parse("[ugreen-link]\nConfigVersion=0\n").version_error != null);
+    // Only in [ugreen-link]: a top-level ConfigVersion is someone else's key.
+    try testing.expect(parse("ConfigVersion=9\n").version_error == null);
+}
+
+test "ConfigVersion (4.4): a save adds it once, never rewrites a newer file" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmp.dir.realpath(".", &pb);
+    var cb: [std.fs.max_path_bytes]u8 = undefined;
+    const p = try std.fmt.bufPrint(&cb, "{s}/config.ini", .{root});
+    try save(p, .KmKey, "2");
+    try save(p, .MouseCrossing, "1");
+    var rb: [4096]u8 = undefined;
+    try testing.expectEqualStrings("KmKey=2\n[ugreen-link]\nConfigVersion=1\nMouseCrossing=1\n", try std.fs.cwd().readFile(p, &rb));
+    const newer = "[ugreen-link]\nConfigVersion=7\n";
+    try std.fs.cwd().writeFile(.{ .sub_path = p, .data = newer });
+    try testing.expectError(error.NewerVersion, save(p, .KmKey, "3"));
+    try testing.expectEqualStrings(newer, try std.fs.cwd().readFile(p, &rb));
+}
 
 test "AllowExtendedKmKeys: off by default, on only in [ugreen-link]" {
     try testing.expect(!parse("").config.allow_extended_km_keys);

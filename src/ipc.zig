@@ -21,6 +21,8 @@ pub const ErrorCode = enum(u8) {
     refused = 9,
     canceled = 10,
     mismatch = 11,
+    /// The config file cannot be used (a newer or broken version, invalid values).
+    config = 12,
 
     pub fn exitCode(self: ErrorCode) u8 {
         return @intFromEnum(self);

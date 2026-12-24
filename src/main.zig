@@ -84,6 +84,7 @@ const ExitCode = enum(u8) {
     busy = 7,
     timeout = 8,
     refused = 9,
+    config = 12,
 };
 
 fn exitCodeFor(e: anyerror) ExitCode {
@@ -233,6 +234,10 @@ fn runDaemon(comptime P: type, provider: *P, g: cli.Global, args: []const []cons
     };
     var cbuf: [64 * 1024]u8 = undefined;
     const parsed = config.loadFrom(g.config_path, &cbuf);
+    if (parsed.version_error) |w| {
+        try err.print("daemon: config line {d}: {s}\n", .{ w.line, w.message });
+        return @intFromEnum(ExitCode.config);
+    }
     if (parsed.warning) |w| try err.print("warning: config line {d}: {s}\n", .{ w.line, w.message });
 
     // Interface 0 stays detached for the daemon's whole life: every blockable signal stays
@@ -1597,6 +1602,25 @@ test "top-level dispatch: usage, --version, unknown command, daemon argument err
     try std.testing.expectEqual(@as(u8, 2), try runAll(&.{ "daemon", "--bogus" }, &o, &e, .{ .config = .{} }));
     // Global options before the command still reach `debug`.
     try std.testing.expectEqual(@as(u8, 0), try runAll(&.{ "--json", "debug", "keys" }, &o, &e, .{ .config = .{} }));
+}
+
+test "daemon command: a config file from a newer ugreen-link stops the start (exit 12) with the line and the fix" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmp.dir.realpath(".", &pb);
+    try tmp.dir.writeFile(.{ .sub_path = "config.ini", .data = "KmKey=1\n[ugreen-link]\nConfigVersion=9\n" });
+    var sb: [std.fs.max_path_bytes]u8 = undefined;
+    var cb: [std.fs.max_path_bytes]u8 = undefined;
+    const bridge = try std.testing.allocator.create(ugreen.bridge_sim.Bridge);
+    defer std.testing.allocator.destroy(bridge);
+    bridge.* = .{};
+    var prov = daemon_mod.SimProvider{ .bridge = bridge, .side = 0 };
+    var eb: [1024]u8 = undefined;
+    var e = std.Io.Writer.fixed(&eb);
+    const g = cli.Global{ .socket = try std.fmt.bufPrint(&sb, "{s}/run/control.sock", .{root}), .config_path = try std.fmt.bufPrint(&cb, "{s}/config.ini", .{root}), .quiet = true };
+    try std.testing.expectEqual(@as(u8, 12), try runDaemon(daemon_mod.SimProvider, &prov, g, &.{"--wait"}, &e));
+    try std.testing.expect(std.mem.indexOf(u8, e.buffered(), "config line 3: the file was written by a newer ugreen-link") != null);
 }
 
 /// Child: `ugreen-link daemon --wait` on a simulated bridge with no device present.

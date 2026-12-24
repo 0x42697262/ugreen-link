@@ -7,6 +7,7 @@ pub const device = @import("device.zig");
 pub const transport = @import("transport.zig");
 pub const gate = @import("gate.zig");
 pub const config = @import("config.zig");
+pub const constants = @import("constants.zig");
 pub const packet = @import("packet.zig");
 pub const session = @import("session.zig");
 pub const bridge_sim = @import("bridge_sim.zig");

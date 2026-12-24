@@ -83,6 +83,7 @@ as `{"ok":false,"error":{…}}` on stdout so scripts need one parser.
 | 9 | refused | The transport allowlist rejected a command (should never happen from normal commands) |
 | 10 | canceled | A transfer was canceled (by this side or the peer) |
 | 11 | mismatch | Device reports MisMatch (INQUIRY check or peer version check failed) |
+| 12 | config | The config file cannot be used (written by a newer ugreen-link, or invalid); every problem is on stderr |
 
 ### Value names (from the app's UI strings)
 
@@ -433,6 +434,12 @@ them (`BoundaryMode=%d\nClipboardMode=%d\nFileMode=%d\nKmKey=%d`), so a file cop
 works. Unlike the app, we accept the keys in any order and ignore unknown keys. ugreen-link-only
 settings live in a `[ugreen-link]` section.
 
+Versioned (guidelines 4.4; `src/constants.zig`): `ConfigVersion=1` in `[ugreen-link]`, added by the
+first `config set` (it is not a `config set` key). A file without it is version 0 and means the same
+as version 1. A newer `ConfigVersion` (or a broken one) stops the daemon start with exit 12, is
+refused by `config_reload` (code `config`, the running settings stay) and by `config set` (exit 12,
+the file is not touched); the message names the line and the fix (upgrade, or remove the line).
+
 ```ini
 BoundaryMode=0
 ClipboardMode=1
@@ -440,6 +447,8 @@ FileMode=1
 KmKey=1
 
 [ugreen-link]
+# the file format version (managed by ugreen-link)
+ConfigVersion=1
 # 0 | 1: allow all 27 KM hotkeys of the firmware table, not only the 6 macOS menu keys
 AllowExtendedKmKeys=0
 # 0 | 1: allow the daemon's `hid` socket command (keyboard/mouse input into the other PC)
