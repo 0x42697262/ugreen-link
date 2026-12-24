@@ -602,7 +602,7 @@ pub const Capture = struct {
                 self.log("capture session ready ({s}{s})", .{ self.backend.name(), if (r.restored) ", restored" else "" });
                 self.permission_restored = r.restored;
                 self.permission_remembered = r.remembered;
-                if (r.token_error) |e| self.log("the restore token could not be saved ({s}): the desktop may ask for the permission again at the next start", .{@errorName(e)});
+                if (r.token_error) |e| self.log("restore token problem ({s}): the desktop may ask for the permission again", .{@errorName(e)});
                 if (!r.remembered and r.token_error == null) self.log("the permission is not remembered: the desktop may ask again at the next start (KDE: tick \"Allow the application to do this without asking next time\")", .{});
                 // The zones must follow within `answer_ms`.
                 self.waiting_since = now;
@@ -2803,7 +2803,7 @@ test "capture: a restore token that could not be saved is logged with its error"
     r.cap.setLink(0, true, true);
     r.cap.enable(0);
     r.cap.onEvent(0, .{ .ready = .{ .restored = false, .token_error = error.NotDir } });
-    try testing.expect(std.mem.indexOf(u8, LogSink.text(), "mouse: the restore token could not be saved (NotDir)") != null);
+    try testing.expect(std.mem.indexOf(u8, LogSink.text(), "mouse: restore token problem (NotDir)") != null);
     try testing.expect(std.mem.indexOf(u8, LogSink.text(), "is not remembered") == null);
 }
 

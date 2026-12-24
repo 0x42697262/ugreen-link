@@ -17,6 +17,7 @@ const std = @import("std");
 const posix = std.posix;
 const linux = std.os.linux;
 const dbus = @import("dbus.zig");
+const constants = @import("constants.zig");
 const eis = @import("eis.zig");
 const cb = @import("capture_backend.zig");
 
@@ -37,6 +38,9 @@ const capabilities: u32 = 3;
 /// Bounds for a zone from the portal: larger values are dropped.
 const max_zone_size: u32 = 1 << 16;
 const max_zone_offset: u32 = 1 << 20;
+
+/// The token file's first line: this, then `constants.token_version`.
+const token_magic = "ugreen-link-token ";
 
 pub const Options = struct {
     app_id: []const u8 = default_app_id,
@@ -829,6 +833,9 @@ pub const PortalBackend = struct {
 
     // ---- restore token ---------------------------------------------------------------------
 
+    /// Read the restore token: `ugreen-link-token 1` then the token (`constants.token_version`),
+    /// or the token alone (version 0, before versioning; rewritten as version 1 at the next
+    /// save). A newer version is removed (`token_error`): the desktop asks once more.
     fn loadToken(self: *PortalBackend) void {
         self.token_len = 0;
         const p = self.opts.token_path orelse return;
@@ -837,8 +844,20 @@ pub const PortalBackend = struct {
         const f = std.fs.File{ .handle = fd };
         defer f.close();
         const n = f.readAll(&self.token_buf) catch return;
-        const t = std.mem.trim(u8, self.token_buf[0..n], " \t\r\n");
-        if (t.len == 0 or t.len == self.token_buf.len) return;
+        if (n == self.token_buf.len) return;
+        var body = self.token_buf[0..n];
+        if (std.mem.startsWith(u8, body, token_magic)) {
+            const nl = std.mem.indexOfScalar(u8, body, '\n') orelse body.len;
+            const ver = std.fmt.parseInt(u32, std.mem.trim(u8, body[token_magic.len..nl], " \t\r"), 10) catch 0;
+            if (ver == 0 or ver > constants.token_version) {
+                self.token_error = error.TokenFileFromNewerVersion;
+                std.fs.cwd().deleteFile(p) catch {};
+                return;
+            }
+            body = body[@min(nl + 1, body.len)..];
+        }
+        const t = std.mem.trim(u8, body, " \t\r\n");
+        if (t.len == 0) return;
         std.mem.copyForwards(u8, self.token_buf[0..t.len], t);
         self.token_len = t.len;
     }
@@ -871,7 +890,10 @@ pub const PortalBackend = struct {
         // An existing file keeps its mode on open: make it 0600.
         try posix.fchmod(fd, 0o600);
         const f = std.fs.File{ .handle = fd };
+        var hb: [32]u8 = undefined;
+        try f.writeAll(try std.fmt.bufPrint(&hb, "{s}{d}\n", .{ token_magic, constants.token_version }));
         try f.writeAll(t);
+        try f.writeAll("\n");
     }
 };
 
@@ -1411,7 +1433,7 @@ test "portal: the restore token is saved 0600 and passed to the next Start" {
     const st = try std.fs.cwd().statFile(tpath);
     try testing.expectEqual(@as(u32, 0o600), @as(u32, @intCast(st.mode & 0o777)));
     var b: [64]u8 = undefined;
-    try testing.expectEqualStrings("tok-2", try std.fs.cwd().readFile(tpath, &b));
+    try testing.expectEqualStrings("ugreen-link-token 1\ntok-2\n", try std.fs.cwd().readFile(tpath, &b));
     var r2 = Rig{};
     try r2.init(.{ .token_path = tpath });
     defer r2.deinit();
@@ -1620,6 +1642,44 @@ test "portal (4.6): a restore token that cannot be saved is an error on the read
     try k.pump();
     try testing.expect(k.lastOf(.ready).?.ready.token_error == null);
     try testing.expect(k.lastOf(.ready).?.ready.remembered);
+}
+
+test "portal (4.4): the token file is versioned; a version 0 file (token alone) still works; a newer one is removed" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmp.dir.realpath(".", &pbuf);
+    var tb: [std.fs.max_path_bytes]u8 = undefined;
+    const tpath = try std.fmt.bufPrint(&tb, "{s}/inputcapture.token", .{root});
+    // Version 0: presented as it is, then saved as version 1.
+    try std.fs.cwd().writeFile(.{ .sub_path = tpath, .data = "legacy-tok\n" });
+    var r = Rig{};
+    try r.init(.{ .token_path = tpath });
+    defer r.deinit();
+    try r.pb.start();
+    try r.pump();
+    try testing.expectEqualStrings("legacy-tok", r.fp.last_restore_token.?[0..r.fp.last_restore_len]);
+    var rb: [256]u8 = undefined;
+    try testing.expectEqualStrings("ugreen-link-token 1\ntok-2\n", try std.fs.cwd().readFile(tpath, &rb));
+    // Version 1 reads back.
+    var k = Rig{};
+    try k.init(.{ .token_path = tpath });
+    defer k.deinit();
+    try k.pb.start();
+    try k.pump();
+    try testing.expectEqualStrings("tok-2", k.fp.last_restore_token.?[0..k.fp.last_restore_len]);
+    try testing.expect(k.lastOf(.ready).?.ready.token_error == null);
+    // A newer version: not presented, removed, reported.
+    try std.fs.cwd().writeFile(.{ .sub_path = tpath, .data = "ugreen-link-token 2\nfuture\n" });
+    var n = Rig{};
+    try n.init(.{ .token_path = tpath });
+    defer n.deinit();
+    n.fp.no_token = true;
+    try n.pb.start();
+    try n.pump();
+    try testing.expect(n.fp.last_restore_token == null);
+    try testing.expectEqual(@as(?anyerror, error.TokenFileFromNewerVersion), n.lastOf(.ready).?.ready.token_error);
+    try testing.expectError(error.FileNotFound, std.fs.cwd().statFile(tpath));
 }
 
 test "portal (gate N3): the portal is D-Bus-activated before its owner is asked" {
