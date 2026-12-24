@@ -10,6 +10,7 @@ const std = @import("std");
 const posix = std.posix;
 const linux = std.os.linux;
 const protocol = @import("protocol.zig");
+const constants = @import("constants.zig");
 const packet = @import("packet.zig");
 const session = @import("session.zig");
 const transport = @import("transport.zig");
@@ -186,8 +187,10 @@ pub const Tracer = struct {
     /// The command type of the last CBW (its data phase is read with it).
     last_ty: u8 = 0,
 
+    /// Starts the file with its format line (guidelines 4.4): `# ugreen-link trace N (...)`.
     pub fn init(self: *Tracer) void {
         self.fw = self.file.writer(&self.buf);
+        self.w().print("# ugreen-link trace {d} (ugreen-link {s}{s})\n", .{ constants.trace_version, version, if (self.payloads) ", with payloads" else ", payloads redacted" }) catch {};
     }
 
     pub fn hook(self: *Tracer) transport.Trace {
@@ -2903,6 +2906,7 @@ test "trace lines: CBW, data and CSW with trailing zeros elided" {
     f.close();
     var rb: [4096]u8 = undefined;
     const text = try tmp.dir.readFile("t.log", &rb);
+    try testing.expect(std.mem.startsWith(u8, text, "# ugreen-link trace 1 (ugreen-link " ++ version ++ ", payloads redacted)\n"));
     try testing.expect(has(text, "CBW tag=00000001 len=1 dir=in cdb=f2090400000000010000000000000000"));
     try testing.expect(has(text, "IN  1: 80"));
     try testing.expect(has(text, "CSW status=0 residue=0"));
