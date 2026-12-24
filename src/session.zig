@@ -113,6 +113,9 @@ pub const Counters = struct {
     get_state: u64 = 0,
     /// Commands not sent because the transport owes a Reset Recovery (G6-T1).
     recovery_waits: u64 = 0,
+    /// Owed resets that ran, and how many of them early for a key release (G7-T2).
+    owed_resets: u64 = 0,
+    early_resets: u64 = 0,
     /// SendCmds tried again after a failed CSW (ours, not app-evidenced; G6-W1).
     send_cmd_retries: u64 = 0,
     /// Bulk-Only Reset Recoveries the transport sent (logged as they happen).
@@ -603,6 +606,7 @@ pub fn Session(comptime Bus: type) type {
         /// The link is gone: nothing queued for the old link may go out on a new one (gate G1).
         fn linkDown(self: *Self) void {
             self.connected = false;
+            self.disarmResume();
             self.n_acks = 0;
             self.orien_pending = false;
             self.rx_chain = null;
@@ -746,6 +750,9 @@ pub fn Session(comptime Bus: type) type {
                 // (a release above all) and try again once the reset has run.
                 if (e == error.RecoveryPending) {
                     self.noteRecoveryPending("IssueHidCmd");
+                    // A release with something held on the other PC: let the owed reset run early
+                    // (once per episode), or the other PC auto-repeats the key for up to 10 s (G7-T2).
+                    if (@hasField(T, "release_waiting") and self.hid_aborting and self.hid_held.any()) t.release_waiting = true;
                     self.hid_next_at = now + recovery_retry_ms;
                     return;
                 }
@@ -1046,6 +1053,14 @@ pub fn Session(comptime Bus: type) type {
         fn clearCancel(self: *Self) void {
             self.cancel_in = null;
             self.cancel_aborted = false;
+            self.disarmResume();
+        }
+
+        /// No 0x85 code 0 stays allowed past the pause it belongs to (gate P3 r7 I3).
+        fn disarmResume(self: *Self) void {
+            if (@hasField(T, "resume_armed")) if (self.t) |t| {
+                t.resume_armed = false;
+            };
         }
 
         fn clearPace(self: *Self) void {
@@ -1377,6 +1392,7 @@ pub fn Session(comptime Bus: type) type {
         /// Do the work that is due at `now`; returns the time of the next work.
         pub fn step(self: *Self, now: u64) u64 {
             self.stepInner(now);
+            self.noteOwedResets();
             self.checkStatus();
             return self.nextWake(now);
         }
@@ -2338,6 +2354,19 @@ pub fn Session(comptime Bus: type) type {
                 self.cmdError("FlushCmdReq", e);
                 return e;
             };
+        }
+
+        /// An owed Reset Recovery that ran at the top of a command (gate P3 r7 I4): count and log it
+        /// like the others, and the end of the wait.
+        fn noteOwedResets(self: *Self) void {
+            const t = self.t orelse return;
+            if (!@hasField(T, "owed_resets_run")) return;
+            if (t.owed_resets_run == self.counters.owed_resets) return;
+            self.counters.owed_resets = t.owed_resets_run;
+            self.counters.bot_resets = t.recoveries;
+            self.recovery_wait_logged = false;
+            self.log("Bulk-Only reset recovery sent to the bridge (owed{s}; {d} so far)", .{ if (t.early_resets > self.counters.early_resets) " early, for a key release" else "", t.recoveries });
+            self.counters.early_resets = t.early_resets;
         }
 
         /// One log line per wait for an owed Reset Recovery (polls would repeat it every few ms).

@@ -89,6 +89,8 @@ pub fn monotonicMs() u64 {
 /// storm, every few seconds on both PCs, after the bridge firmware wedged; the macOS app never
 /// resets the bridge itself, jobpace-findings 5).
 pub const reset_min_gap_ms: u64 = 10_000;
+/// The owed reset before a key release (G7-T2): this long after the last reset, once per episode.
+pub const release_reset_gap_ms: u64 = 500;
 
 /// Bulk-Only state machine. `Bus` provides:
 ///   fn bulk(*Bus, ep: u8, buf: []u8, timeout_ms: u32) usbfs.Error!usbfs.BulkResult
@@ -117,6 +119,15 @@ pub fn Transport(comptime Bus: type) type {
         /// (at most one per `reset_min_gap_ms`), no CBW goes out: the next one could be taken as
         /// the tail of a half-sent data stage (G6-T1).
         owed_reset: bool = false,
+        /// A key or button is held on the other PC and its release waits for the owed reset: the
+        /// reset may run after `release_reset_gap_ms` instead of `reset_min_gap_ms`, once per owed
+        /// episode (gate P3 r7 G7-T2: the other PC auto-repeats a held key).
+        release_waiting: bool = false,
+        early_reset_used: bool = false,
+        /// Owed resets run early for a release (within `reset_min_gap_ms` of the last one).
+        early_resets: u64 = 0,
+        /// Owed resets that ran at the top of a command (I4: logged by the session).
+        owed_resets_run: u64 = 0,
         /// Time source for the rate limit (tests); null = CLOCK_MONOTONIC.
         clock: ?Clock = null,
         /// Our last type 5 passed and no 0x85 code 0 or 2 went out since: one 0x85 code 0 may go
@@ -143,13 +154,24 @@ pub fn Transport(comptime Bus: type) type {
             // The pipes may be out of phase: run the owed Reset Recovery first, or send nothing.
             if (self.owed_reset) {
                 const now = self.nowMs();
-                if (self.last_reset_at) |l| if (now -| l < reset_min_gap_ms) return error.RecoveryPending;
+                const early = self.release_waiting and !self.early_reset_used;
+                const gap = if (early) release_reset_gap_ms else reset_min_gap_ms;
+                if (self.last_reset_at) |l| if (now -| l < gap) return error.RecoveryPending;
+                if (early) {
+                    self.early_reset_used = true;
+                    if (self.last_reset_at) |l| if (now -| l < reset_min_gap_ms) {
+                        self.early_resets += 1;
+                    };
+                }
                 self.last_reset_at = now;
+                self.owed_resets_run += 1;
                 self.resetRecovery() catch |e| {
                     if (e == error.DeviceLost) return e;
                     return error.RecoveryPending;
                 };
                 self.owed_reset = false;
+                self.early_reset_used = false;
+                self.release_waiting = false;
             }
             const out: ?[]const u8 = if (req.direction == .out)
                 (req.fixedOut() orelse io.out orelse return error.BufferTooSmall)
@@ -1047,6 +1069,11 @@ test "0x85 code 0 (receiver pacing R5): only right after our own type 5 that pas
     try x.abortTransfer();
     try testing.expectError(error.CommandFailed, x.transmitPacket(&resume_pkt));
     try testing.expectError(error.PacketNotAllowed, x.transmitPacket(&resume_pkt));
+    // G7-M1 T-abortdisarm: a type 5 that passed, then one that failed: no code 0 armed.
+    var y = fake(&(pass ++ [_]FakeBus.Step{ .{ .out = .{} }, .{ .csw = .{ .status = .failed } } }));
+    try y.abortTransfer();
+    try testing.expectError(error.CommandFailed, y.abortTransfer());
+    try testing.expectError(error.PacketNotAllowed, y.transmitPacket(&resume_pkt));
 }
 
 test "extended KM keys are refused by the transport unless the policy opts in" {
@@ -1273,4 +1300,33 @@ test "T1, G6-T1: a failed Reset Recovery stays owed and is tried again every 10 
     u.bus.clear_halt_err = error.DeviceLost;
     try testing.expectError(error.DeviceLost, u.flushCmdReq());
     try testing.expect(!u.owed_reset);
+}
+
+test "G7-T2: the early reset for a waiting key release runs once per owed episode; a failed one waits the full 10 s" {
+    var clk = TestClock{};
+    var t = fake(&.{
+        .{ .out = .{} }, .{ .fail = error.Timeout }, // reset
+        .{ .out = .{} }, .{ .fail = error.Timeout }, // 1 s later: skipped, owed
+        .{ .out = .{} }, .{ .in = .{ .data = &.{0} } }, .{ .csw = .{} }, // after the owed reset
+    });
+    t.clock = clk.clock();
+    try testing.expectError(error.Timeout, t.flushCmdReq());
+    clk.ms += 1_000;
+    try testing.expectError(error.Timeout, t.flushCmdReq());
+    try testing.expect(t.owed_reset);
+    // A release waits: the owed reset may run early (500 ms after the last), and it fails.
+    t.release_waiting = true;
+    t.bus.clear_halt_err = error.Timeout;
+    try testing.expectError(error.RecoveryPending, t.getState());
+    try testing.expectEqual(@as(usize, 2), t.bus.resets);
+    try testing.expectEqual(@as(u64, 1), t.early_resets);
+    // Not early again in this episode: 1 s later still nothing, not even a reset.
+    clk.ms += 1_000;
+    try testing.expectError(error.RecoveryPending, t.getState());
+    try testing.expectEqual(@as(usize, 2), t.bus.resets);
+    // 10 s after the failed one: the owed reset runs, then the command.
+    clk.ms += reset_min_gap_ms;
+    _ = try t.getState();
+    try testing.expectEqual(@as(usize, 3), t.bus.resets);
+    try testing.expect(!t.owed_reset and !t.release_waiting);
 }
