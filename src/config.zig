@@ -116,15 +116,84 @@ pub const Warning = struct {
     message: []const u8,
 };
 
+/// Something in the config file that cannot be used (guidelines 4.3: the daemon does not start
+/// with any). `key` and `value` are slices of the file text (empty when not about one line's key).
+pub const Problem = struct {
+    line: usize,
+    key: []const u8 = "",
+    value: []const u8 = "",
+    message: []const u8,
+
+    /// "line 12: EdgeResistance=5000: allowed 0..2000 (pixels)".
+    pub fn format(self: Problem, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        if (self.line > 0) try w.print("line {d}: ", .{self.line});
+        if (self.key.len > 0) try w.print("{s}={s}: ", .{ self.key, self.value });
+        try w.writeAll(self.message);
+    }
+};
+
+/// The most problems kept; more are counted in `Parsed.more`.
+pub const max_problems = 16;
+
 pub const Parsed = struct {
     config: Config = .{},
-    /// First problem found, if any (the key is then left at its default).
-    warning: ?Warning = null,
+    /// Every problem found (a key with a problem keeps its default meanwhile).
+    problems: [max_problems]Problem = undefined,
+    n_problems: usize = 0,
+    /// Problems beyond `max_problems`.
+    more: usize = 0,
     /// `ConfigVersion` as found (0 = none: written before versioning).
     version: u32 = 0,
     /// The file cannot be used: written by a newer ugreen-link, or a broken `ConfigVersion`.
     version_error: ?Warning = null,
+
+    pub fn ok(self: *const Parsed) bool {
+        return self.n_problems == 0 and self.more == 0;
+    }
+
+    pub fn list(self: *const Parsed) []const Problem {
+        return self.problems[0..self.n_problems];
+    }
+
+    fn add(self: *Parsed, p: Problem) void {
+        if (self.n_problems == max_problems) {
+            self.more += 1;
+            return;
+        }
+        self.problems[self.n_problems] = p;
+        self.n_problems += 1;
+    }
+
+    /// Every problem, one per line, each starting with `prefix`.
+    pub fn report(self: *const Parsed, w: *std.Io.Writer, prefix: []const u8) std.Io.Writer.Error!void {
+        for (self.list()) |p| try w.print("{s}{f}\n", .{ prefix, p });
+        if (self.more > 0) try w.print("{s}... and {d} more\n", .{ prefix, self.more });
+    }
 };
+
+/// What a key accepts (for the problem message).
+pub fn allowed(key: Key) []const u8 {
+    return switch (key) {
+        .BoundaryMode => "allowed left, right, top, down (or 0..3)",
+        .ClipboardMode => "allowed off, on (or 0, 1)",
+        .FileMode => "allowed ignore, overwrite, rename (or 0..2)",
+        .KmKey => "allowed a KM hotkey (L_CTRL, L_SHIFT, L_ALT, R_CTRL, R_SHIFT, R_ALT; the others of `debug keys` with AllowExtendedKmKeys=1), its number, or none (8)",
+        .AllowExtendedKmKeys, .AllowSocketHid, .AllowPeerCtrlAltDel, .AllowVolatilePasteDir, .MouseCrossing, .MouseCrossingUnlinked, .AppReturnHotkey, .HoverGuard, .ReceiverPacing => "allowed 0 or 1 (also off/on, no/yes, false/true)",
+        .ClipboardBackend => "allowed auto, wayland, x11, none",
+        .AutoPasteDir, .PasteDir => "allowed an absolute path (starting with /), or empty",
+        .ReturnHotkey => "allowed none, or 2 to 4 different keys joined by + (LCTRL, LSHIFT, LALT, LMETA, RCTRL, RSHIFT, RALT, RMETA, ESC, F1..F12, SCROLLLOCK, PAUSE)",
+        .EdgeResistance => "allowed 0..2000 (pixels)",
+        .PointerScale, .PeerPointerGain => "allowed 0.10..10.00 (at most two decimals)",
+        .ScrollStep => "allowed 1..1000 (pixels per wheel click)",
+        .IdleReleaseS, .RearmAfterEscapeS => "allowed 0..86400 (seconds; 0 = never)",
+        .MouseReportMs => "allowed 4..20 (milliseconds)",
+        .KeyRollover => "allowed 1 or 6",
+        .FileIoPriority => "allowed idle, low, normal",
+        .FileRateLimit => "allowed off (0) or 1..10000 (MB/s)",
+        .PeerScreen => "allowed off, or WIDTHxHEIGHT with each side 16..65535",
+        .LogLevel => "allowed error, warn, info, debug",
+    };
+}
 
 /// Bring a config read from an older file version up to `constants.config_version`. Version 0
 /// (no `ConfigVersion`) means the same as version 1; later default changes add their step here.
@@ -446,7 +515,7 @@ pub fn parse(text: []const u8) Parsed {
     var it = LineIter.init(text);
     while (it.next()) |e| {
         if (e.header_error) {
-            if (out.warning == null) out.warning = .{ .line = e.line, .message = "unterminated section header" };
+            out.add(.{ .line = e.line, .message = "unterminated section header (a line starting with [ needs a closing ])" });
             continue;
         }
         const sec = e.section orelse continue;
@@ -457,15 +526,21 @@ pub fn parse(text: []const u8) Parsed {
             } else if (n > constants.config_version) {
                 out.version_error = .{ .line = e.line, .message = "the file was written by a newer ugreen-link (ConfigVersion above " ++ std.fmt.comptimePrint("{d}", .{constants.config_version}) ++ "); upgrade ugreen-link, or remove the ConfigVersion line to use the file anyway" };
             } else out.version = n;
+            if (out.version_error) |ve| out.add(.{ .line = ve.line, .key = e.key, .value = e.value, .message = ve.message });
             continue;
         }
-        const key = Key.parse(e.key) orelse continue;
-        if (key.section() != sec) continue;
+        // Unknown keys: refused in [ugreen-link] (a typo must not pass silently); tolerated at the
+        // top level, which the macOS app owns.
+        const key = Key.parse(e.key) orelse {
+            if (sec == .ugreen_link) out.add(.{ .line = e.line, .key = e.key, .value = e.value, .message = "unknown key (see `ugreen-link config get` for the keys)" });
+            continue;
+        };
+        if (key.section() != sec) {
+            if (sec == .ugreen_link) out.add(.{ .line = e.line, .key = e.key, .value = e.value, .message = "this key belongs at the top of the file, above [ugreen-link]" });
+            continue;
+        }
         const v = normalize(key, e.value) orelse {
-            if (out.warning == null) out.warning = .{ .line = e.line, .message = switch (key) {
-                .AllowExtendedKmKeys => "AllowExtendedKmKeys must be 0 or 1; using 0",
-                else => "invalid value; using the default",
-            } };
+            out.add(.{ .line = e.line, .key = e.key, .value = e.value, .message = allowed(key) });
             continue;
         };
         const f = v.file();
@@ -617,9 +692,11 @@ pub fn path(buf: []u8) ?[]const u8 {
 pub fn loadFrom(p_opt: ?[]const u8, file_buf: []u8) Parsed {
     var pbuf: [std.fs.max_path_bytes]u8 = undefined;
     const p = p_opt orelse (path(&pbuf) orelse return .{});
-    const text = std.fs.cwd().readFile(p, file_buf) catch |e| return switch (e) {
-        error.FileNotFound => .{},
-        else => .{ .warning = .{ .line = 0, .message = "cannot read the config file; using defaults" } },
+    const text = std.fs.cwd().readFile(p, file_buf) catch |e| {
+        if (e == error.FileNotFound) return .{};
+        var out = Parsed{};
+        out.add(.{ .line = 0, .message = if (e == error.FileTooBig) "the config file is too large (64 KiB at most)" else "the config file cannot be read" });
+        return out;
     };
     return parse(text);
 }
@@ -662,6 +739,40 @@ pub fn save(p_opt: ?[]const u8, key: Key, value: []const u8) SaveError!void {
 }
 
 const testing = std.testing;
+
+test "fail fast (4.3): every problem is collected with its line, key, value and what is allowed; unknown keys in [ugreen-link] too" {
+    const p = parse("BoundaryMode=9\nSomethingMacOS=1\n[ugreen-link]\nEdgeResistance=5000\nMousCrossing=1\nKmKey=2\nPointerScale=0.5\n[bad\n");
+    try testing.expect(!p.ok());
+    try testing.expectEqual(@as(usize, 5), p.n_problems);
+    var b: [2048]u8 = undefined;
+    var w = std.Io.Writer.fixed(&b);
+    try p.report(&w, "> ");
+    const t = w.buffered();
+    try testing.expect(std.mem.indexOf(u8, t, "> line 1: BoundaryMode=9: allowed left, right, top, down (or 0..3)\n") != null);
+    try testing.expect(std.mem.indexOf(u8, t, "> line 4: EdgeResistance=5000: allowed 0..2000 (pixels)\n") != null);
+    try testing.expect(std.mem.indexOf(u8, t, "> line 5: MousCrossing=1: unknown key") != null);
+    try testing.expect(std.mem.indexOf(u8, t, "> line 6: KmKey=2: this key belongs at the top of the file") != null);
+    try testing.expect(std.mem.indexOf(u8, t, "> line 8: unterminated section header") != null);
+    // Unknown top-level keys belong to the macOS app: not a problem. Valid values still apply.
+    try testing.expect(std.mem.indexOf(u8, t, "SomethingMacOS") == null);
+    try testing.expectEqual(@as(u32, 50), p.config.pointer_scale_pct);
+    // More than max_problems: counted.
+    var many: [4096]u8 = undefined;
+    var mw = std.Io.Writer.fixed(&many);
+    try mw.writeAll("[ugreen-link]\n");
+    for (0..max_problems + 3) |i| try mw.print("Nope{d}=1\n", .{i});
+    const m = parse(mw.buffered());
+    try testing.expectEqual(@as(usize, max_problems), m.n_problems);
+    try testing.expectEqual(@as(usize, 3), m.more);
+    // Every key says what it allows.
+    inline for (@typeInfo(Key).@"enum".fields) |f| try testing.expect(std.mem.startsWith(u8, allowed(@enumFromInt(f.value)), "allowed "));
+    // A file that cannot be read is a problem too (a directory here).
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    var fb: [1024]u8 = undefined;
+    try testing.expect(!loadFrom(try tmp.dir.realpath(".", &pb), &fb).ok());
+}
 
 test "ConfigVersion (4.4): none = version 0, read as 1; a newer or broken one is an error that names the fix" {
     const old = parse("KmKey=2\n[ugreen-link]\nMouseCrossing=1\n");
@@ -712,7 +823,7 @@ test "AllowExtendedKmKeys: off by default, on only in [ugreen-link]" {
 test "bad values warn and stay off" {
     const p = parse("[ugreen-link]\nAllowExtendedKmKeys=maybe\n");
     try testing.expect(!p.config.allow_extended_km_keys);
-    try testing.expectEqual(@as(usize, 2), p.warning.?.line);
+    try testing.expectEqual(@as(usize, 2), p.problems[0].line);
 }
 
 test "app keys: the macOS ini as written by updateSetupIni, any order, defaults" {
@@ -730,7 +841,7 @@ test "app keys: the macOS ini as written by updateSetupIni, any order, defaults"
     try testing.expectEqual(@as(u32, 0), parse("[ugreen-link]\nBoundaryMode=3\n").config.boundary_mode);
     const bad = parse("BoundaryMode=7\n");
     try testing.expectEqual(@as(u32, 0), bad.config.boundary_mode);
-    try testing.expect(bad.warning != null);
+    try testing.expect(!bad.ok());
     try testing.expectEqual(protocol.KmKey.L_SHIFT, parse("").config.km_key.?);
 }
 
@@ -828,7 +939,7 @@ test "mouse keys: defaults off, values parsed and bounded, bad values keep the d
     // Top-level copies are ignored (the keys live in [ugreen-link]).
     try testing.expect(!parse("MouseCrossing=1\n").config.mouse_crossing);
     const bad = parse("[ugreen-link]\nEdgeResistance=5000\nPointerScale=20\nScrollStep=0\nReturnHotkey=A+B\nIdleReleaseS=-1\n");
-    try testing.expect(bad.warning != null);
+    try testing.expect(!bad.ok());
     try testing.expectEqual(@as(u32, 40), bad.config.edge_resistance);
     try testing.expectEqual(@as(u32, 100), bad.config.pointer_scale_pct);
     try testing.expectEqual(@as(u32, 15), bad.config.scroll_step);
@@ -913,7 +1024,7 @@ test "RearmAfterEscapeS: 60 s by default, 0 = never, 0..86400; a bad value keeps
     try testing.expectEqual(@as(u32, 0), parse("[ugreen-link]\nRearmAfterEscapeS=0\n").config.rearm_after_escape_s);
     try testing.expectEqual(@as(u32, 300), parse("[ugreen-link]\nRearmAfterEscapeS=300\n").config.rearm_after_escape_s);
     const bad = parse("[ugreen-link]\nRearmAfterEscapeS=86401\n");
-    try testing.expect(bad.warning != null);
+    try testing.expect(!bad.ok());
     try testing.expectEqual(@as(u32, 60), bad.config.rearm_after_escape_s);
     try testing.expectEqual(@as(u32, 60), parse("[ugreen-link]\nRearmAfterEscapeS=-1\n").config.rearm_after_escape_s);
 }
@@ -972,7 +1083,7 @@ test "FileIoPriority (idle | low | normal, default idle) and FileRateLimit (MB/s
     const bad = parse("[ugreen-link]\nFileRateLimit=10001\nFileIoPriority=realtime\n");
     try testing.expectEqual(@as(u32, 50), bad.config.file_rate_limit);
     try testing.expectEqual(throttle.IoLevel.idle, bad.config.file_io_priority);
-    try testing.expect(bad.warning != null);
+    try testing.expect(!bad.ok());
     try testing.expectEqual(@as(u32, 50), parse("FileRateLimit=5\n").config.file_rate_limit); // wrong section
     try testing.expectEqualStrings("0", normalize(.FileRateLimit, "off").?.file());
     try testing.expectEqualStrings("0", normalize(.FileRateLimit, "unlimited").?.file());
@@ -1004,7 +1115,7 @@ test "AllowPeerCtrlAltDel: off by default" {
 test "AutoPasteDir must be absolute and fit (gate P3 F-9); MouseReportMs out of range is the default" {
     const rel = parse("[ugreen-link]\nAutoPasteDir=Incoming\n");
     try testing.expect(rel.config.autoPasteDir() == null);
-    try testing.expect(rel.warning != null);
+    try testing.expect(!rel.ok());
     var long: [300]u8 = undefined;
     @memset(&long, 'a');
     long[0] = '/';

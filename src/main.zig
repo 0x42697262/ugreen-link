@@ -234,11 +234,12 @@ fn runDaemon(comptime P: type, provider: *P, g: cli.Global, args: []const []cons
     };
     var cbuf: [64 * 1024]u8 = undefined;
     const parsed = config.loadFrom(g.config_path, &cbuf);
-    if (parsed.version_error) |w| {
-        try err.print("daemon: config line {d}: {s}\n", .{ w.line, w.message });
+    // Fail fast (guidelines 4.3, user decision D-2): every problem, then no start.
+    if (!parsed.ok()) {
+        try parsed.report(err, "daemon: config ");
+        try err.writeAll("daemon: not started; fix the config file (`ugreen-link config path`), or set the values with `ugreen-link config set`\n");
         return @intFromEnum(ExitCode.config);
     }
-    if (parsed.warning) |w| try err.print("warning: config line {d}: {s}\n", .{ w.line, w.message });
 
     // Interface 0 stays detached for the daemon's whole life: every blockable signal stays
     // blocked (safety.md); TERM/INT/HUP/QUIT arrive through a signalfd for a clean stop.
@@ -319,7 +320,7 @@ fn run(args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer, env: 
     const sub = args[1];
     const rest = args[2..];
 
-    const cfg = env.loadConfig(err);
+    const cfg = env.loadConfig(err) orelse return .config;
     if (std.mem.eql(u8, sub, "keys")) return cmdKeys(out, cfg, hasFlag(rest, "--extended"));
     if (std.mem.eql(u8, sub, "find")) return cmdFind(out, err);
     if (std.mem.eql(u8, sub, "dragprobe")) {
@@ -809,12 +810,14 @@ pub const Env = struct {
     /// `--socket PATH` (for `debug hid`, which goes through a running daemon).
     socket: ?[]const u8 = null,
 
-    fn loadConfig(self: Env, err: *std.Io.Writer) config.Config {
+    /// The config, or null after its problems were written (fail fast, as the daemon).
+    fn loadConfig(self: Env, err: *std.Io.Writer) ?config.Config {
         if (self.config) |c| return c;
-        var buf: [16 * 1024]u8 = undefined;
+        var buf: [64 * 1024]u8 = undefined;
         const p = config.loadFrom(self.config_path, &buf);
-        if (p.warning) |w| {
-            err.print("warning: config line {d}: {s}\n", .{ w.line, w.message }) catch {};
+        if (!p.ok()) {
+            p.report(err, "config ") catch {};
+            return null;
         }
         return p.config;
     }
@@ -1620,7 +1623,36 @@ test "daemon command: a config file from a newer ugreen-link stops the start (ex
     var e = std.Io.Writer.fixed(&eb);
     const g = cli.Global{ .socket = try std.fmt.bufPrint(&sb, "{s}/run/control.sock", .{root}), .config_path = try std.fmt.bufPrint(&cb, "{s}/config.ini", .{root}), .quiet = true };
     try std.testing.expectEqual(@as(u8, 12), try runDaemon(daemon_mod.SimProvider, &prov, g, &.{"--wait"}, &e));
-    try std.testing.expect(std.mem.indexOf(u8, e.buffered(), "config line 3: the file was written by a newer ugreen-link") != null);
+    try std.testing.expect(std.mem.indexOf(u8, e.buffered(), "daemon: config line 3: ConfigVersion=9: the file was written by a newer ugreen-link") != null);
+}
+
+test "fail fast (4.3, D-2): the daemon does not start with an invalid value; every problem is listed (exit 12); debug commands too" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmp.dir.realpath(".", &pb);
+    try tmp.dir.writeFile(.{ .sub_path = "config.ini", .data = "KmKey=1\n[ugreen-link]\nScrollStep=0\nFileRateLimit=fast\n" });
+    var sb: [std.fs.max_path_bytes]u8 = undefined;
+    var cb: [std.fs.max_path_bytes]u8 = undefined;
+    const bridge = try std.testing.allocator.create(ugreen.bridge_sim.Bridge);
+    defer std.testing.allocator.destroy(bridge);
+    bridge.* = .{};
+    var prov = daemon_mod.SimProvider{ .bridge = bridge, .side = 0 };
+    var eb: [2048]u8 = undefined;
+    var e = std.Io.Writer.fixed(&eb);
+    const cfg = try std.fmt.bufPrint(&cb, "{s}/config.ini", .{root});
+    const g = cli.Global{ .socket = try std.fmt.bufPrint(&sb, "{s}/run/control.sock", .{root}), .config_path = cfg, .quiet = true };
+    try std.testing.expectEqual(@as(u8, 12), try runDaemon(daemon_mod.SimProvider, &prov, g, &.{"--wait"}, &e));
+    try std.testing.expect(std.mem.indexOf(u8, e.buffered(), "daemon: config line 3: ScrollStep=0: allowed 1..1000") != null);
+    try std.testing.expect(std.mem.indexOf(u8, e.buffered(), "daemon: config line 4: FileRateLimit=fast: allowed off (0) or 1..10000") != null);
+    try std.testing.expect(std.mem.indexOf(u8, e.buffered(), "daemon: not started") != null);
+    // The socket was never created.
+    try std.testing.expectError(error.FileNotFound, std.fs.cwd().statFile(g.socket.?));
+    var ob: [1024]u8 = undefined;
+    var o = std.Io.Writer.fixed(&ob);
+    e.end = 0;
+    try std.testing.expectEqual(@as(u8, 12), try runAll(&.{ "--config", cfg, "debug", "keys" }, &o, &e, .{}));
+    try std.testing.expect(std.mem.indexOf(u8, e.buffered(), "config line 3: ScrollStep=0") != null);
 }
 
 /// Child: `ugreen-link daemon --wait` on a simulated bridge with no device present.

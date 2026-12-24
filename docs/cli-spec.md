@@ -435,8 +435,18 @@ Exit codes: 0, 2, 4, 5, 7, 8, 9, 1.
 
 `~/.config/ugreen-link/config.ini`. The four app keys sit at the top level, exactly as the app writes
 them (`BoundaryMode=%d\nClipboardMode=%d\nFileMode=%d\nKmKey=%d`), so a file copied from macOS
-works. Unlike the app, we accept the keys in any order and ignore unknown keys. ugreen-link-only
-settings live in a `[ugreen-link]` section.
+works. Unlike the app, we accept the keys in any order and ignore unknown top-level keys (the app
+owns that part). ugreen-link-only settings live in a `[ugreen-link]` section.
+
+Validated at start, fail fast (guidelines 4.3, user decision D-2): every problem is collected (an
+invalid value with its line, key, value and what is allowed; an unknown or misplaced key inside
+`[ugreen-link]`; an unterminated section header; an unreadable file), and then:
+- `daemon` does not start: it prints every problem (`daemon: config line 4: EdgeResistance=5000:
+  allowed 0..2000 (pixels)`) and exits 12; so does every `debug` command;
+- `config_reload` keeps the running settings and answers code `config` with the list;
+- `config get` and the offline `hotkey` show the values and the problems, and exit 12;
+- `config set` validates its own value (exit 2) and writes it; the file's other problems follow as
+  warnings, so a file can be fixed one key at a time.
 
 Versioned (guidelines 4.4; `src/constants.zig`): `ConfigVersion=1` in `[ugreen-link]`, added by the
 first `config set` (it is not a `config set` key). A file without it is version 0 and means the same

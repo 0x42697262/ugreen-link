@@ -326,7 +326,12 @@ fn cmdHotkey(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out:
             return Exit.ok;
         } else |_| {}
         var buf: [64 * 1024]u8 = undefined;
-        const c = config.loadFrom(g.config_path, &buf).config;
+        const parsed = config.loadFrom(g.config_path, &buf);
+        if (!parsed.ok()) {
+            try parsed.report(err, "config ");
+            return Exit.config;
+        }
+        const c = parsed.config;
         const name = if (c.km_key) |k| @tagName(k) else "none";
         const idx: u8 = if (c.km_key) |k| k.index() else 8;
         if (g.json) try out.print("{{\"KmKey\":{d},\"name\":\"{s}\"}}\n", .{ idx, name }) else try out.print("hotkey: {s} (config file; daemon not running)\n", .{name});
@@ -406,6 +411,12 @@ fn cmdConfig(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out:
             } else try out.print("{s}={s}\n", .{ @tagName(k), v.file() });
         }
         if (g.json) try out.writeAll("}\n");
+        // An invalid value shows its default above; the problems say what to fix (exit 12).
+        const parsed = config.parse(text);
+        if (!parsed.ok()) {
+            try parsed.report(err, "config ");
+            return Exit.config;
+        }
         return Exit.ok;
     }
     if (args.len == 3 and std.mem.eql(u8, args[0], "set")) {
@@ -425,6 +436,13 @@ fn cmdConfig(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out:
             try err.print("config: cannot write {s} ({s})\n", .{ path, @errorName(e) });
             return Exit.failed;
         };
+        // The other problems of the file (the daemon will not start or reload until they are fixed).
+        var after_buf: [64 * 1024]u8 = undefined;
+        const after = config.loadFrom(path, &after_buf);
+        if (!after.ok()) {
+            try after.report(err, "warning: config ");
+            try err.writeAll("warning: the daemon refuses this file until these are fixed\n");
+        }
         notifyReload(alloc, g);
         if (g.json) {
             try out.print("{{\"{s}\":{{\"value\":", .{@tagName(k)});
@@ -1091,6 +1109,35 @@ test "config set refuses a file written by a newer ugreen-link (exit 12), leavin
     try testing.expect(std.mem.indexOf(u8, e.buffered(), "newer ugreen-link") != null);
     var rb: [256]u8 = undefined;
     try testing.expectEqualStrings("[ugreen-link]\nConfigVersion=2\n", try tmp.dir.readFile("config.ini", &rb));
+}
+
+test "fail fast (4.3): config get and the offline hotkey report the file's problems (exit 12); config set warns about the others" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmp.dir.realpath(".", &pb);
+    var sb: [std.fs.max_path_bytes]u8 = undefined;
+    var cb: [std.fs.max_path_bytes]u8 = undefined;
+    const g = Global{ .socket = try std.fmt.bufPrint(&sb, "{s}/none.sock", .{root}), .config_path = try std.fmt.bufPrint(&cb, "{s}/config.ini", .{root}) };
+    try tmp.dir.writeFile(.{ .sub_path = "config.ini", .data = "KmKey=77\n[ugreen-link]\nScrollStep=15\n" });
+    var ob: [16384]u8 = undefined;
+    var o = std.Io.Writer.fixed(&ob);
+    var eb: [2048]u8 = undefined;
+    var e = std.Io.Writer.fixed(&eb);
+    try testing.expectEqual(Exit.config, try run(testing.allocator, g, "config", &.{}, &o, &e));
+    try testing.expect(std.mem.indexOf(u8, e.buffered(), "config line 1: KmKey=77: allowed a KM hotkey") != null);
+    e.end = 0;
+    try testing.expectEqual(Exit.config, try run(testing.allocator, g, "hotkey", &.{}, &o, &e));
+    try testing.expect(std.mem.indexOf(u8, e.buffered(), "KmKey=77") != null);
+    // Setting another key works, and says what is still wrong.
+    e.end = 0;
+    try testing.expectEqual(Exit.ok, try run(testing.allocator, g, "config", &.{ "set", "ScrollStep", "20" }, &o, &e));
+    try testing.expect(std.mem.indexOf(u8, e.buffered(), "warning: config line 1: KmKey=77") != null);
+    // Fixed: no more problems.
+    e.end = 0;
+    try testing.expectEqual(Exit.ok, try run(testing.allocator, g, "config", &.{ "set", "KmKey", "R_ALT" }, &o, &e));
+    try testing.expectEqualStrings("", e.buffered());
+    try testing.expectEqual(Exit.ok, try run(testing.allocator, g, "config", &.{}, &o, &e));
 }
 
 test "config set and mouse hotkey print the value cleanly (no garbage after it)" {

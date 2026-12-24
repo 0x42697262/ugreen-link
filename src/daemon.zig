@@ -1046,13 +1046,16 @@ pub fn Daemon(comptime Provider: type) type {
         fn cmdReload(self: *Self, cl: *Client, id: i64) void {
             var buf: [64 * 1024]u8 = undefined;
             const p = config.loadFrom(self.opts.config_path, &buf);
-            if (p.version_error) |w| {
-                var mb: [320]u8 = undefined;
-                const msg = std.fmt.bufPrint(&mb, "config line {d}: {s}; the running settings stay", .{ w.line, w.message }) catch "the config file cannot be used; the running settings stay";
-                self.log("{s}", .{msg});
-                return self.replyErr(cl, id, .config, msg);
+            if (!p.ok()) {
+                // Fail fast: the running settings stay; the reply lists every problem.
+                var mb: [4096]u8 = undefined;
+                var mw = std.Io.Writer.fixed(&mb);
+                mw.writeAll("the config file has problems; the running settings stay. ") catch {};
+                for (p.list(), 0..) |pr, i| mw.print("{s}{f}", .{ if (i > 0) "; " else "", pr }) catch break;
+                if (p.more > 0) mw.print("; ... and {d} more", .{p.more}) catch {};
+                self.log("{s}", .{mw.buffered()});
+                return self.replyErr(cl, id, .config, mw.buffered());
             }
-            if (p.warning) |w| self.log("config line {d}: {s}", .{ w.line, w.message });
             const old = self.cfg;
             self.cfg = p.config;
             self.applyMouseConfig(old);
@@ -3207,6 +3210,22 @@ test "config_reload (4.4): a file from a newer ugreen-link is refused with code 
     const e = try r.request(0, "{\"id\":1,\"cmd\":\"config_reload\"}", 100, &buf);
     try testing.expect(has(e, "\"code\":\"config\""));
     try testing.expect(has(e, "newer ugreen-link"));
+    try testing.expect(!r.d[0].cfg.allow_socket_hid);
+}
+
+test "config_reload (4.3): invalid values are refused with every problem listed; the running settings stay" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    r.runUntil(600);
+    var buf: [8192]u8 = undefined;
+    try r.tmp.dir.writeFile(.{ .sub_path = "config.ini", .data = "[ugreen-link]\nAllowSocketHid=1\nEdgeResistance=-4\nTypo=1\n" });
+    var cb: [std.fs.max_path_bytes]u8 = undefined;
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try r.tmp.dir.realpath(".", &pb);
+    r.d[0].opts.config_path = try std.fmt.bufPrint(&cb, "{s}/config.ini", .{root});
+    const e = try r.request(0, "{\"id\":1,\"cmd\":\"config_reload\"}", 100, &buf);
+    try testing.expect(has(e, "\"code\":\"config\""));
+    try testing.expect(has(e, "line 3: EdgeResistance=-4: allowed 0..2000 (pixels); line 4: Typo=1: unknown key"));
     try testing.expect(!r.d[0].cfg.allow_socket_hid);
 }
 
