@@ -60,6 +60,11 @@ ugreen-link files policy rename                       # = config set FileMode (i
    It sends 0x41 format 1, which says "I have files" without any names.
 2. **The paste.** The other PC sends 0x42. It accepts a job only within 10 s of its own 0x42; any
    other 0x44 is refused.
+   - A 0x42 that has not gone out yet (waiting for the link, or for its grant) is dropped when the
+     paste ends: the daemon's 10 s limit, `files cancel`, or the session's own relink limit (6 s
+     from the link drop, checked between DpConnect attempts). If its grant comes after that, the
+     request is closed with FlushCmdReq and nothing is sent (gate P3 r6 I2).
+   - `files paste` without DIR removes the new folder again when the 0x42 cannot be queued.
 3. **The job.** The PC with the files sends it on one stream, with TxSeq 1, 2, …, 255, 1, …:
    1. 0x44: the totals.
    2. For each folder, 0x87; for each file, 0x86 followed by its 0x88 data.
@@ -104,7 +109,10 @@ ugreen-link files policy rename                       # = config set FileMode (i
    - Cancelling or refusing a job while its stream comes in sends the type 5 first (it ends the
      stream), then the 0x85 code 2. A stop does the same before its 0xC2.
 7. **Cancel.**
-   - The sender marks its next packet as the last one (flags 0x03) and sends no 0x07.
+   - The sender marks its next packet as the last one (flags 0x03) and sends no 0x07. A cancel
+     while a packet waits for the other PC's 0x85, or while the backup resend after a code 0
+     waits for its grant, drops the backup and the packet not taken: the cancelled packet goes
+     instead, with the TxSeq the dropped one had.
    - The receiver sends type 5 (abort) and then 0x85 code 2, as the app's Cancel button does. The
      partial file is removed.
 

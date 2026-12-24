@@ -466,7 +466,7 @@ from a single `debug hid` batch to the crossing stream.
 | `PointerScale` | 1.0 | multiplier on captured motion |
 | `ScrollStep` | 15 | smooth-scroll units per wheel click |
 | `IdleReleaseS` | 0 | return after N s without input while forwarding (0 = off) |
-| `HoverGuard` | 0 | KDE: overlay + pointer lock while on the other PC, so the hidden pointer hovers nothing (section 15.2b; turn on after the hardware check) |
+| `HoverGuard` | 0 | KDE: overlay + pointer lock while on the other PC, so the hidden pointer hovers nothing (section 15.2b; OBSERVED working on NixOS/KDE 6.8.2: the lock holds, no shake cursor) |
 | `KeyRollover` | 6 | keys held per report: 6 = the bridge descriptor's six slots (default, user decision; not app-evidenced; OBSERVED working on the hardware: the CM691 forwards multi-key reports, game diagonals A+W and S+D held; docs/safety.md "6-key rollover"), 1 = the app (only the newest of overlapping keys is held on the peer) |
 | `PeerScreen`, `PeerPointerGain` | empty, 1.0 | unlinked edge return (M5) |
 
@@ -666,11 +666,22 @@ hardware): `src/hoverguard.zig`. A `GuardedBackend` sits between the capture and
 - `Deactivated`, `Disabled`, a closed session, zone changes, `stop` and `disable` take it down at
   once; the daemon loop also takes it down whenever the capture is not pending, crossing or
   forwarding. A daemon crash removes it with the Wayland connection.
+- a capture that ends with no signal (a portal-side drop) is detected by input (gate P3 r6
+  G6-H1): during a real capture KWin hands buttons and keys to EIS, never to a surface, so a
+  `wl_pointer.button` or `wl_keyboard.key` press on the overlay means the compositor is not
+  capturing. The guard removes the overlay in the same dispatch, counts it
+  (`hover_guard.counters.uncaptured_input`), logs `a button press reached the overlay`, and the
+  daemon ends forwarding with `capture_lost` (the releases go to the other PC, then the portal
+  Release). The first click or key after such a drop is used up for this; the next one reaches
+  the desktop. Releases alone do not count (a button held from before the overlay).
 - Cost: the focused NixOS window is inactive while the cursor is on the other PC (focus returns
   on unmap). Risk: a hung (not crashed) daemon leaves the overlay up; Alt+Tab breaks the lock, then
   `pkill ugreen-link` from a terminal (or another TTY, Ctrl+Alt+F3).
 - Check first with `ugreen-link debug dragprobe overlay --on-capture --hover-guard --lock`
   (reports/p3-hoverguard.md). Status: `ugreen-link --json mouse` shows `hover_guard`.
+- **OBSERVED on hardware** (NixOS, KDE Plasma 6.8.2, build 509216d, `HoverGuard=1`): while
+  crossed into CachyOS, shaking the mouse no longer grows the NixOS cursor: the pointer lock holds
+  and the shake-cursor effect stays off. The default stays `HoverGuard=0` until the user decides.
 
 ### 15.3 Double acceleration and the bridge mouse
 
