@@ -465,3 +465,10 @@ When the session sends them (src/session.zig `pauseIncoming`, the `job_resume` t
 What a peer can make us do: nothing new. A pause is our own timer on a job we asked for (our 0x42);
 a peer cannot cause more than one type 5 + 0x85 code 0 per `pace_ms` of its own streaming, and the
 code 0 names only the stream we are receiving.
+
+`FileRateLimit` (docs/files.md "Throttling") adds no shape and no gate change: on the receive side
+it is a second reason for the same pause (the received data ran ahead of the limit, in place of the
+app's full writer ring, @0x53e8), with the same type 5 → 0x85 code 0 order the transport enforces;
+a peer streaming faster than the limit causes at most one pause per 100 ms worth of its data. On
+the send side it only delays our own next job packet (unchanged bytes). S3 (no GetState between
+the packets of our active stream) removes commands, it adds none.

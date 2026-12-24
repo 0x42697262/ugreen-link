@@ -21,6 +21,7 @@ ugreen-link files paste . --policy rename --no-wait   # rename copies; do not wa
 ugreen-link files status                              # what is offered, the running job, its progress
 ugreen-link files cancel                              # stop the running job (either side)
 ugreen-link files policy rename                       # = config set FileMode (ignore | overwrite | rename)
+ugreen-link files limit 20                            # = config set FileRateLimit (MB/s; off = unlimited)
 ```
 
 - **What gets offered:** `send` replaces the previous offer, which lasts until the daemon stops.
@@ -129,7 +130,8 @@ ugreen-link files policy rename                       # = config set FileMode (i
    10 ms plus one grant on each side, and every byte arrives once. A failed type 5 ends the job
    with an error and sends no 0x85 (x5539); the stream is followed to its end and dropped.
    Cancelling during a pause sends only the 0x85 code 2 (the stream is already stopped, no second
-   type 5, no code 0).
+   type 5, no code 0). `FileRateLimit` adds a second reason for the same pause, ours: the received
+   data ran ahead of the limit; its code 0 then waits until the limit allows more ("Throttling").
 8. **Sending while receiving.** The pauses are when this PC's own packets go out during a job: a
    0x50 (moving the cursor to the other PC), a clipboard change, acks or a 0x53 asked for while the
    job's stream came in go out in the next pause, before the 0x85 code 0, so within about 0.4 s
@@ -142,6 +144,76 @@ ugreen-link files policy rename                       # = config set FileMode (i
      instead, with the TxSeq the dropped one had.
    - The receiver sends type 5 (abort) and then 0x85 code 2, as the app's Cancel button does. The
      partial file is removed.
+
+## Throttling
+
+A 200 MB job at the link's full speed (about 115 MB/s) made the desktop of the receiving PC lag:
+the disk was busy with a burst of writes. None of this is in the app, which copies as fast as it
+can. Four things keep a transfer in the background. Defaults first; each can be changed in
+`[ugreen-link]` (`ugreen-link config set KEY VALUE`; a running daemon applies it at once).
+
+| Key | Default | Values |
+|---|---|---|
+| `FileRateLimit` | `50` | MB (10^6 bytes) per second, 1..10000; `0` or `off` = unlimited. Also `ugreen-link files limit [MBps\|off]`. |
+| `FileIoPriority` | `idle` | `idle`, `low`, `normal` |
+| `ReceiverPacing` | `1` | the receive side of the limit needs it (item 7 above) |
+
+1. **Disk I/O priority (`FileIoPriority`).** While a job runs, sending or receiving, the daemon
+   thread's I/O priority is lowered with the raw `ioprio_set` syscall (`IOPRIO_WHO_PROCESS`, who 0 =
+   this thread): `idle` = `IOPRIO_CLASS_IDLE` (the disk serves the file job only when nobody else
+   needs it), `low` = best effort level 7 (the lowest normal level; use it if `idle` stalls a
+   transfer on a disk that is always busy), `normal` = left alone. The value from before
+   (`ioprio_get`) is put back when the job ends, fails or is cancelled. If the kernel refuses (EPERM
+   in a sandbox, for example) the daemon logs it once and the job runs at the normal priority.
+   - It covers disk I/O only. The USB traffic to the bridge (usbfs) is not block I/O, so the link
+     itself is not slowed down. Reads, `sync_file_range` and `fsync` run at the lower priority; the
+     kernel's own writeback threads write much of the received data, which is why the limit and
+     the writeback cadence below matter more for writes.
+   - The **CPU** priority is deliberately left alone: the same loop forwards the mouse and keyboard
+     to the other PC (a report every few ms) and answers the bridge's grants; a lower nice value
+     would let any busy process delay the cursor. The daemon's own CPU during a transfer is small
+     (item 4).
+2. **Bandwidth cap (`FileRateLimit`).** A token bucket: the limit in bytes per second, holding at
+   most 100 ms worth (at least one packet; 5 MB at the default), full at the start of each job. Only
+   file data (the 0x88 payload) counts.
+   - **Sending:** before each 0x88 of our job goes out, it waits until the bucket holds its payload.
+     The packet goes out as it was built, never split or changed; nothing more is read from the
+     file meanwhile, so reads keep to the limit too. The wait is a gap between two packets of the
+     open stream (as the app's own file reads make), about 6 ms per 0x80000 packet at 50 MB/s
+     against a 115 MB/s link.
+   - **Receiving:** when the data written runs ahead of the bucket (it is below zero), the next
+     0x88 is preceded by the R5 pause: type 5, and the 0x85 code 0 only once the bucket is half full
+     again (and holds at least the next packet). That is the app-exact way to slow a sender: the
+     app's receiver pauses the same way when its writer ring is full and waits until it has drained
+     (`GlReceiveAndWriteFile` @0x53e8, @0x543e..0x5473), so an app sender sees nothing new. The
+     receive bucket holds 200 ms worth, so a sender that keeps to the same limit (ours, at the
+     default) is never paused for it; an app sender (no limit) is paused about once per 100..200 ms
+     worth of data. Pauses for the rate count in `rate_pauses` (also in `pauses`).
+   - **Without pacing (`ReceiverPacing=0`) the receive side is not limited:** there is no other
+     app-shaped way to slow the sender down. The sending side's limit applies regardless.
+   - Tested in the simulator (`bridge_sim.zig`, "FileRateLimit"): a job limited to L takes size / L
+     (within 15%) on the sending and on the receiving side, the receiver gets byte-identical data,
+     the receiving side pauses only with type 5 + 0x85 code 0, and a limit above the link's speed
+     changes nothing on the wire.
+3. **Writeback.** The receiver starts writeback every 4 MiB of a file (`sync_file_range` with
+   `SYNC_FILE_RANGE_WRITE` only, never the WAIT flags, so the loop never waits for the disk) and
+   drops the pages written back two steps (8 MiB) behind from the page cache
+   (`posix_fadvise(POSIX_FADV_DONTNEED)` through the raw `fadvise64` syscall); after the final fsync
+   the rest of a file of 4 MiB or more is dropped too. Dirty data stays at a few MiB instead of
+   piling up until the kernel flushes hundreds of MB at once, and a large transfer does not push the
+   desktop's working set out of the page cache. The sender reads with `POSIX_FADV_SEQUENTIAL`
+   (more read-ahead) and drops what it has read, 4 MiB at a time behind the read position and the
+   rest when the file is closed. Files under 4 MiB are not touched.
+4. **Polling while sending (S3, as the app).** While our job stream goes out back to back, no
+   GetState goes between its packets: the app pauses its polling while its own stream is active
+   (`GlTransmitPacket` @0x18a7c) and resumes when the stream ends or a packet is not taken
+   (@0x18c5a). Here polling resumes as soon as anything else needs the bridge (a transmit of ours,
+   a packet not taken, a backup resend) or the next packet is more than one busy poll interval
+   (10 ms) away (a long `FileRateLimit` wait). Nothing else changes on the wire. In the simulator a
+   200 MB send (0x80000 packets, 4 ms each) issues 11 GetStates instead of 98 (6.8/s instead of
+   59.9/s). The daemon's own CPU per MB did not change measurably in that benchmark (about 0.35 ms
+   per MB for both sessions and the simulated bridge, mostly copying): GetState polling was never a
+   CPU cost that matters; the lag came from the disk.
 
 ## Safety
 
@@ -185,6 +257,10 @@ ugreen-link files policy rename                       # = config set FileMode (i
 - **Pacing.** As the app's (type 5 + 0x85 code 0 about every 0.4 s), but only the timer: the app
   also pauses when its writer ring is full or its writer failed, which cannot happen with the
   synchronous writes here. A slow disk therefore holds the sender up in the bridge between pauses.
+  `FileRateLimit` adds a pause of the same shape when the received data runs ahead of the limit
+  (in place of the app's full ring).
+- **Throttling.** The app has none: no bandwidth cap, no I/O priority, no writeback cadence (see
+  "Throttling"). The packets on the wire are the app's; only their timing changes.
 - **Sending while receiving.** This PC's own packets (0x50, clipboard, acks) wait for the next
   pause, so at most about 0.4 s plus the pause; the app's receiver sends them from other threads
   while its paste thread is paused, which comes to the same. With `ReceiverPacing=0` they wait
@@ -197,8 +273,11 @@ ugreen-link files policy rename                       # = config set FileMode (i
 
 - A temporary `.name.ugreen-part-N` file left by a crash (power loss, `kill -9`) is not cleaned up;
   delete it by hand.
-- Each file is synced before it is published. Writeback starts every 16 MiB while it arrives, so
+- Each file is synced before it is published. Writeback starts every 4 MiB while it arrives, so
   little is left at the end; a slow disk (USB stick) can still hold the daemon's loop briefly.
+- `FileIoPriority` takes effect at the next job when changed during one (`FileRateLimit` applies
+  at once). With `idle` on a disk that something else keeps busy all the time, a job can crawl; use
+  `low` then.
 - Parent folders are never made implicitly: each folder needs its own 0x87 first (as the app sends
   them), else the job is cancelled. At most 64 levels. More than 1024 free inodes are needed
   (filesystems that report no inode count pass). Automatic pastes keep 1 GiB free.

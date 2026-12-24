@@ -235,6 +235,7 @@ Shortcut commands with the app's menu names (each is `config set` + live apply):
 | `ugreen-link arrangement left\|right\|top\|down` | `config set BoundaryMode …` | Monitor Arrangement (phase 2 setting, phase 3b effect) |
 | `ugreen-link clipboard share on\|off` | `config set ClipboardMode …` | Share Clipboard (phase 3) |
 | `ugreen-link files policy ignore\|overwrite\|rename` | `config set FileMode …` | Duplicate Filename Policy (phase 3) |
+| `ugreen-link files limit [MBps\|off]` | `config set FileRateLimit …` (no value: `config get FileRateLimit`) | none (ours: transfer bandwidth cap) |
 
 ### 3.6 `watch` (phase 2)
 
@@ -306,6 +307,7 @@ ugreen-link files cancel
 ugreen-link files status
 ugreen-link files auto on|off                       # AutoPasteDir takes offers (this link only)
 ugreen-link files policy ignore|overwrite|rename     # = config set FileMode
+ugreen-link files limit [MBps|off]                   # = config set FileRateLimit (off = 0 = unlimited)
 ```
 
 Phase 3c implements this; details and differences from the app: docs/files.md. `send` offers
@@ -340,6 +342,15 @@ Error messages reuse the app's strings (`Ui.strings`): "Not enough space on disk
 "write file time out", "Filename is too long", "File size is larger than 4GB".
 
 Exit codes: 0, 6, 7 (transfer already running), 8 (peer timeout), 10 (canceled), 1 (I/O error).
+
+`files limit` (ours; the app has no cap) shows or sets `[ugreen-link] FileRateLimit`, the most a
+file job moves per second in MB (10^6 bytes), both directions: `files limit 20`, `files limit off`
+(= 0, unlimited), `files limit` alone prints the current value (`FileRateLimit=50`). Allowed
+1..10000; anything else is a usage error (exit 2). Like `config set`, it works without a daemon and
+a running daemon applies it at once, also to a job in progress. `files status` shows it with the
+disk I/O priority: `limit: 50 MB/s, disk I/O priority: idle` (JSON: `"rate_limit_mbps":50,
+"io_priority":"idle"`). The receiving side's limit needs `ReceiverPacing=1`. Details:
+docs/files.md "Throttling".
 
 ### 3.11 `cad` (phase 3)
 
@@ -457,6 +468,12 @@ KeyRollover=6
 HoverGuard=1
 # 0 | 1: receiver pacing for file jobs (type 5 + 0x85 code 0 about every 0.4 s, as the app; docs/files.md)
 ReceiverPacing=1
+# idle | low | normal: disk I/O priority of the daemon thread while a file job runs (idle = IOPRIO_CLASS_IDLE,
+# low = best effort level 7, normal = unchanged); the CPU priority is never lowered (docs/files.md "Throttling")
+FileIoPriority=idle
+# file jobs at most this many MB (10^6 bytes) per second, sending and receiving (0 = unlimited; 1..10000);
+# `ugreen-link files limit`; the receiving side needs ReceiverPacing=1
+FileRateLimit=50
 # unlinked edge return: the other PC's screen, e.g. 1920x1080 (off = no tracking)
 PeerScreen=
 # unlinked edge return: the other PC's pixels per forwarded pixel (1.0 with a flat profile)
