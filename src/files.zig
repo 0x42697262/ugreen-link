@@ -59,9 +59,29 @@ const max_depth: usize = 64;
 /// Free inodes a filesystem must keep before we create a file or folder on it (ours, F2-2).
 const inode_margin: u64 = 1024;
 /// Written bytes after which writeback of a received file is started (`sync_file_range`), so
-/// the fsync at its end has little left to do (ours, F2-7).
-const range_sync_step: u64 = 16 << 20;
-const sync_file_range_write: usize = 2; // SYNC_FILE_RANGE_WRITE
+/// the fsync at its end has little left to do (ours, F2-7), and dirty pages never pile up into a
+/// burst that stalls the desktop (docs/files.md "Throttling"). Also the step in which the sender
+/// drops the pages it has read.
+pub const range_sync_step: u64 = 4 << 20;
+const sync_file_range_write: usize = 2; // SYNC_FILE_RANGE_WRITE (never the WAIT flags)
+/// A received file's pages are dropped from the page cache (POSIX_FADV_DONTNEED) this many steps
+/// behind the writeback start: written back by then, so the drop frees them without waiting.
+const drop_behind_steps: u64 = 2;
+
+/// Tests: every writeback / page-cache call is reported here (it still runs).
+pub const FsCall = struct { op: enum { sync_range, fadvise }, fd: fd_t, off: u64, len: u64, flag: usize };
+var test_fs_hook: ?*const fn (c: FsCall) void = null;
+
+/// posix_fadvise through the raw fadvise64 syscall (no libc); errors are ignored (it is advice).
+fn fadvise(fd: fd_t, off: u64, len: u64, advice: usize) void {
+    if (builtin.is_test) if (test_fs_hook) |h| h(.{ .op = .fadvise, .fd = fd, .off = off, .len = len, .flag = advice });
+    _ = linux.fadvise(fd, @intCast(off), @intCast(len), advice);
+}
+
+fn syncRange(fd: fd_t, off: u64, len: u64) usize {
+    if (builtin.is_test) if (test_fs_hook) |h| h(.{ .op = .sync_range, .fd = fd, .off = off, .len = len, .flag = sync_file_range_write });
+    return linux.syscall4(.sync_file_range, @bitCast(@as(isize, fd)), off, len, sync_file_range_write);
+}
 
 /// Test hooks (read only in test builds): use the fallbacks of kernels or filesystems without
 /// openat2 / renameat2(RENAME_NOREPLACE) / hard links. `test_openat2_errno`: openat2 is not
@@ -595,6 +615,11 @@ pub const Sender = struct {
     idx: usize = 0,
     fd: ?fd_t = null,
     remaining: u64 = 0,
+    /// The open file's size, bytes read from it, and how far its pages were dropped from the page
+    /// cache (POSIX_FADV_DONTNEED behind the read position, one `range_sync_step` at a time).
+    file_size: u64 = 0,
+    read_off: u64 = 0,
+    dropped: u64 = 0,
     end_status: packet.FileEndStatus = .ok,
     cancelled: bool = false,
     // Progress, read by the daemon.
@@ -629,7 +654,11 @@ pub const Sender = struct {
     }
 
     fn closeFile(self: *Sender) void {
-        if (self.fd) |fd| closeFd(fd);
+        if (self.fd) |fd| {
+            // A large file's last pages read leave the page cache too (len 0 = to the end).
+            if (self.file_size >= range_sync_step and self.read_off > self.dropped) fadvise(fd, self.dropped, 0, linux.POSIX_FADV.DONTNEED);
+            closeFd(fd);
+        }
         self.fd = null;
     }
 
@@ -762,6 +791,11 @@ pub const Sender = struct {
                             if (e.size > 0) {
                                 self.fd = fd;
                                 self.remaining = e.size;
+                                self.file_size = e.size;
+                                self.read_off = 0;
+                                self.dropped = 0;
+                                // Read once from start to end: more read-ahead, no cache kept.
+                                fadvise(fd, 0, 0, linux.POSIX_FADV.SEQUENTIAL);
                                 self.phase = .data;
                             } else {
                                 closeFd(fd);
@@ -788,6 +822,11 @@ pub const Sender = struct {
                 }
                 self.remaining -= n;
                 self.bytes_done +|= n;
+                self.read_off += n;
+                if (self.read_off - self.dropped >= range_sync_step) {
+                    fadvise(self.fd.?, self.dropped, self.read_off - self.dropped, linux.POSIX_FADV.DONTNEED);
+                    self.dropped = self.read_off;
+                }
                 // Not the last chunk: the next 0x88's length; the last: 0x800 (@0x15f18..0x15f4c).
                 const next_len = if (self.remaining > 0) self.dataLen(self.remaining) else packet.min_len;
                 const p = packet.fileData(buf, stream, seq, dst, next_len, cancelling);
@@ -860,6 +899,8 @@ const OpenFile = struct {
     written: u64,
     /// Bytes whose writeback was started (`Receiver.rangeSync`), a multiple of `range_sync_step`.
     synced: u64 = 0,
+    /// Bytes dropped from the page cache (`drop_behind_steps` behind `synced`).
+    dropped: u64 = 0,
     times: packet.FileTimes,
 
     fn tmpName(f: *const OpenFile) [:0]const u8 {
@@ -919,6 +960,9 @@ pub const Receiver = struct {
     /// kernel or filesystem refused it (ENOSYS / EINVAL / ESPIPE: not tried again in this job).
     range_syncs: u32 = 0,
     range_sync_off: bool = false,
+    /// POSIX_FADV_DONTNEED calls on received files (behind the writeback, and the rest after the
+    /// final fsync of a file of at least one step).
+    range_drops: u32 = 0,
     /// Entries, files and announced file bytes so far, checked against the 0x44 (F-2).
     entries_seen: usize = 0,
     files_seen: u32 = 0,
@@ -1065,11 +1109,19 @@ pub const Receiver = struct {
         while (f.written - f.synced >= range_sync_step) {
             if (!self.range_sync_off) {
                 self.range_syncs +|= 1;
-                const rc = linux.syscall4(.sync_file_range, @bitCast(@as(isize, f.fd)), f.synced, range_sync_step, sync_file_range_write);
+                const rc = syncRange(f.fd, f.synced, range_sync_step);
                 switch (errno(rc)) {
                     .NOSYS, .INVAL, .SPIPE => self.range_sync_off = true,
                     else => {},
                 }
+            }
+            // The step written back two steps ago leaves the page cache (DONTNEED starts writeback
+            // of anything still dirty without waiting, then drops the clean pages).
+            if (f.synced >= drop_behind_steps * range_sync_step) {
+                const off = f.synced - drop_behind_steps * range_sync_step;
+                fadvise(f.fd, off, range_sync_step, linux.POSIX_FADV.DONTNEED);
+                self.range_drops +|= 1;
+                f.dropped = off + range_sync_step;
             }
             f.synced += range_sync_step;
         }
@@ -1114,6 +1166,11 @@ pub const Receiver = struct {
             .NOSPC, .DQUOT => return error.no_space,
             else => return error.write_error,
         };
+        // All clean now: a large file's rest leaves the page cache too (len 0 = to the end).
+        if (f.size >= range_sync_step) {
+            fadvise(f.fd, f.dropped, 0, linux.POSIX_FADV.DONTNEED);
+            self.range_drops +|= 1;
+        }
         closeFd(f.fd);
         f.fd = -1;
         try self.publish(f);
@@ -3214,7 +3271,7 @@ test "Receiver: min_free is kept free on top of the job and per-file checks (F2-
     try expectListing(tmp.dir, "a");
 }
 
-test "Receiver: writeback is started every 16 MiB of a large file, contents stay exact (F2-7)" {
+test "Receiver: writeback is started every 4 MiB of a large file, contents stay exact (F2-7)" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const target = try tmpPath(&tmp, "");
@@ -3222,7 +3279,7 @@ test "Receiver: writeback is started every 16 MiB of a large file, contents stay
     const chunk = try testing.allocator.alloc(u8, 65536 + 7);
     defer testing.allocator.free(chunk);
     const Case = struct { size: u64, syncs: u32 };
-    for ([_]Case{ .{ .size = 40 << 20, .syncs = 2 }, .{ .size = 16 << 20, .syncs = 1 }, .{ .size = (16 << 20) - 1, .syncs = 0 } }) |c| {
+    for ([_]Case{ .{ .size = 40 << 20, .syncs = 10 }, .{ .size = 16 << 20, .syncs = 4 }, .{ .size = (16 << 20) - 1, .syncs = 3 } }) |c| {
         var r = try Receiver.init(testing.allocator, target, .overwrite);
         defer r.deinit();
         try testing.expectEqual(Action.ok, r.begin(.{ .total = c.size, .files = 1, .skip = 1 }));
@@ -3242,6 +3299,137 @@ test "Receiver: writeback is started every 16 MiB of a large file, contents stay
         defer testing.allocator.free(got);
         try testing.expectEqual(c.size, got.len);
         for (got, 0..) |b, i| if (b != @as(u8, @truncate(i *% 2654435761 >> 13))) return error.TestUnexpectedResult;
+    }
+}
+
+const FsLog = struct {
+    var calls: [512]FsCall = undefined;
+    var n: usize = 0;
+    fn record(c: FsCall) void {
+        if (n < calls.len) calls[n] = c;
+        n += 1;
+    }
+    fn start() void {
+        n = 0;
+        test_fs_hook = record;
+    }
+    fn stop() void {
+        test_fs_hook = null;
+    }
+};
+
+test "Receiver: writeback every 4 MiB (sync_file_range WRITE only, never WAIT), pages dropped two steps behind with DONTNEED, the rest after the final fsync" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const target = try tmpPath(&tmp, "");
+    defer testing.allocator.free(target);
+    const chunk = try testing.allocator.alloc(u8, 65536 + 7);
+    defer testing.allocator.free(chunk);
+    @memset(chunk, 0x3C);
+    const mib: u64 = 1 << 20;
+    FsLog.start();
+    defer FsLog.stop();
+    for ([_]u64{ 18 * mib + 5, mib }) |size| {
+        FsLog.n = 0;
+        var r = try Receiver.init(testing.allocator, target, .overwrite);
+        defer r.deinit();
+        try testing.expectEqual(Action.ok, r.begin(.{ .total = size, .files = 1, .skip = 1 }));
+        try testing.expectEqual(Action.ok, fileEntry(&r, L("\\big"), size));
+        const fd = r.file.?.fd;
+        var off: u64 = 0;
+        while (off < size) {
+            const n: usize = @intCast(@min(chunk.len, size - off));
+            try testing.expectEqual(Action.ok, r.data(chunk[0..n]));
+            off += n;
+        }
+        try testing.expectEqual(@as(u32, 1), r.files_done);
+        if (size < range_sync_step) {
+            // A small file: no writeback calls, no drops (its fsync does it all).
+            try testing.expectEqual(@as(usize, 0), FsLog.n);
+            continue;
+        }
+        const Want = struct { op: @TypeOf(FsLog.calls[0].op), off: u64, len: u64, flag: usize };
+        const S = range_sync_step;
+        const dn = linux.POSIX_FADV.DONTNEED;
+        const want = [_]Want{
+            .{ .op = .sync_range, .off = 0, .len = S, .flag = 2 },
+            .{ .op = .sync_range, .off = S, .len = S, .flag = 2 },
+            .{ .op = .sync_range, .off = 2 * S, .len = S, .flag = 2 },
+            .{ .op = .fadvise, .off = 0, .len = S, .flag = dn },
+            .{ .op = .sync_range, .off = 3 * S, .len = S, .flag = 2 },
+            .{ .op = .fadvise, .off = S, .len = S, .flag = dn },
+            .{ .op = .fadvise, .off = 2 * S, .len = 0, .flag = dn },
+        };
+        try testing.expectEqual(want.len, FsLog.n);
+        for (want, FsLog.calls[0..want.len]) |w, c| {
+            try testing.expectEqual(w.op, c.op);
+            try testing.expectEqual(w.off, c.off);
+            try testing.expectEqual(w.len, c.len);
+            try testing.expectEqual(w.flag, c.flag);
+            try testing.expectEqual(fd, c.fd);
+        }
+        try testing.expectEqual(@as(u32, 4), r.range_syncs);
+        try testing.expectEqual(@as(u32, 3), r.range_drops);
+        const got = try tmp.dir.readFileAlloc(testing.allocator, "big", 32 << 20);
+        defer testing.allocator.free(got);
+        try testing.expectEqual(size, got.len);
+        for (got) |b| try testing.expectEqual(@as(u8, 0x3C), b);
+    }
+}
+
+test "Sender: POSIX_FADV_SEQUENTIAL at open, DONTNEED behind the read position every 4 MiB and the rest at close; small files only SEQUENTIAL" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const mib: usize = 1 << 20;
+    const big = try testing.allocator.alloc(u8, 10 * mib + 3);
+    defer testing.allocator.free(big);
+    for (big, 0..) |*b, i| b.* = @truncate(i *% 7);
+    try tmp.dir.writeFile(.{ .sub_path = "big", .data = big });
+    try tmp.dir.writeFile(.{ .sub_path = "small", .data = big[0 .. mib / 2] });
+    const chunk: u32 = packet.max_len - packet.data_offset;
+    const buf = try testing.allocator.alloc(u8, packet.max_len);
+    defer testing.allocator.free(buf);
+    FsLog.start();
+    defer FsLog.stop();
+    for ([_][]const u8{ "big", "small" }) |name| {
+        const p = try tmpPath(&tmp, name);
+        defer testing.allocator.free(p);
+        var offer = try Offer.init(testing.allocator, &.{p});
+        defer offer.deinit();
+        var s = try Sender.init(&offer, chunk);
+        defer s.deinit();
+        FsLog.n = 0;
+        var got: u64 = 0;
+        var seq: u8 = 1;
+        // The drops never pass the read position.
+        while (s.next(buf, 1, seq)) |pk| : (seq +%= 1) {
+            if (pk[0x0C] == 0x88) got += packet.dataPayload(pk).?.len;
+            for (FsLog.calls[0..@min(FsLog.n, FsLog.calls.len)]) |c| if (c.op == .fadvise and c.len != 0) {
+                try testing.expect(c.off + c.len <= got);
+            };
+        }
+        const size: u64 = if (name.len == 3) big.len else mib / 2;
+        try testing.expectEqual(size, got);
+        const calls = FsLog.calls[0..FsLog.n];
+        try testing.expect(calls.len >= 1);
+        try testing.expectEqual(linux.POSIX_FADV.SEQUENTIAL, calls[0].flag);
+        try testing.expectEqual(@as(u64, 0), calls[0].off);
+        try testing.expectEqual(@as(u64, 0), calls[0].len);
+        if (size < range_sync_step) {
+            try testing.expectEqual(@as(usize, 1), calls.len);
+            continue;
+        }
+        // Contiguous DONTNEED ranges from 0, each at least one step, then the rest to the end.
+        var next: u64 = 0;
+        for (calls[1..], 1..) |c, i| {
+            try testing.expectEqual(FsCall{ .op = .fadvise, .fd = calls[0].fd, .off = next, .len = c.len, .flag = linux.POSIX_FADV.DONTNEED }, c);
+            if (i + 1 < calls.len) {
+                try testing.expect(c.len >= range_sync_step);
+                next += c.len;
+            } else try testing.expectEqual(@as(u64, 0), c.len);
+        }
+        try testing.expectEqual(@as(usize, 4), calls.len); // 2 steps of 9 chunks (4.7 MB), then the rest
+        try testing.expect(next < size);
     }
 }
 
