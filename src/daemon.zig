@@ -63,7 +63,6 @@ pub fn monoMs(_: ?*anyopaque) u64 {
     return @as(u64, @intCast(ts.sec)) * 1000 + @as(u64, @intCast(ts.nsec)) / 1_000_000;
 }
 
-/// "2026-12-21T10:35:39.021Z" for the current wall-clock time.
 /// A KDE Plasma session (KWin): `XDG_CURRENT_DESKTOP` lists KDE, or `KDE_FULL_SESSION=true`.
 pub fn isKdeSession(current_desktop: ?[]const u8, kde_full_session: ?[]const u8) bool {
     if (current_desktop) |d| {
@@ -74,6 +73,7 @@ pub fn isKdeSession(current_desktop: ?[]const u8, kde_full_session: ?[]const u8)
     return false;
 }
 
+/// "2026-12-21T10:35:39.021Z" for the current wall-clock time.
 pub fn isoNow(buf: []u8) []const u8 {
     var ts: linux.timespec = undefined;
     _ = linux.clock_gettime(.REALTIME, &ts);
@@ -4479,6 +4479,9 @@ test "files paste without DIR (user decision G3-F4): a new 0700 folder per paste
     var a = try r.request(0, "{\"id\":1,\"cmd\":\"files\",\"args\":{\"action\":\"paste\",\"policy\":\"overwrite\"}}", 100, &buf);
     try testing.expect(has(a, "\"code\":\"usage\""));
     _ = try r.request(1, try std.fmt.bufPrint(&req, "{{\"id\":2,\"cmd\":\"files\",\"args\":{{\"action\":\"send\",\"paths\":[\"{s}\"]}}}}", .{p}), 100, &buf);
+    // Local now before the paste (the folder is named between this and the check below).
+    var lb0: [15]u8 = undefined;
+    const local_before = localtime.nowStamp(&lb0);
     a = try r.request(0, "{\"id\":3,\"cmd\":\"files\",\"args\":{\"action\":\"paste\"}}", 100, &buf);
     try testing.expect(has(a, "\"pasting\":true"));
     var want: [std.fs.max_path_bytes]u8 = undefined;
@@ -4498,10 +4501,12 @@ test "files paste without DIR (user decision G3-F4): a new 0700 folder per paste
     var nb: [64]u8 = undefined;
     const sub = try onlySubdir(bd, &nb);
     try testing.expectEqual(@as(usize, 15), sub.len); // YYYYmmdd-HHMMSS
-    // Local time, today (the re-test: the name was UTC): same date and hour as local now.
+    // Local time, today (the re-test: the name was UTC): the date of local now before or after
+    // the paste (either: the test may cross midnight, gate 7 I5). The offset itself is pinned
+    // with fixture zones in localtime.zig (G7-M1 L-utc).
     var lb: [15]u8 = undefined;
-    const local_now = localtime.nowStamp(&lb);
-    try testing.expectEqualStrings(local_now[0..9], sub[0..9]);
+    const local_after = localtime.nowStamp(&lb);
+    if (!std.mem.eql(u8, local_before[0..9], sub[0..9])) try testing.expectEqualStrings(local_after[0..9], sub[0..9]);
     const st = try bd.statFile(sub);
     try testing.expectEqual(@as(u32, 0o700), @as(u32, @intCast(st.mode & 0o777)));
     var fb: [64]u8 = undefined;

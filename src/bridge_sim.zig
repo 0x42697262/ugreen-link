@@ -3873,6 +3873,7 @@ test "R5: a cancel during a pause sends no second type 5 and no 0x85 code 0, onl
     h.sess(0).job_sink = rec2.sink();
     h.side(0).fail_abort = 1;
     const n0 = h.side(0).n_log;
+    const dropped0 = h.sess(0).counters.dropped;
     var job2 = FakeJob{ .chunks = 100 };
     _ = countEvents(h.sess(0), .job_end);
     try h.sess(1).requestJob(job2.source());
@@ -3888,6 +3889,8 @@ test "R5: a cancel during a pause sends no second type 5 and no 0x85 code 0, onl
     try testing.expectEqual(@as(u64, 0), h.sess(0).counters.code0_sent);
     try testing.expect(rec2.data_seen < 100);
     try testing.expectEqual(@as(usize, 0), h.side(0).wrong_len_reads);
+    // G7-M1 S-norefuse: the rest of the stream is consumed as a refused job's, not dropped as strays.
+    try testing.expectEqual(dropped0, h.sess(0).counters.dropped);
     try testing.expect(bothConnected(h));
 }
 
@@ -4008,4 +4011,126 @@ test "R5: CommandStartTime: more than 400 ms pauses, exactly 400 does not; a dup
     try testing.expectEqual(@as(u64, 3), S0.counters.code0_sent);
     try testing.expectEqual(@as(u64, 0), S0.counters.refused);
     try testing.expect(bothConnected(h));
+}
+
+test "G7-T2: a key held on the other PC whose release meets an owed reset goes up within about 0.5 s, not 10 s; nothing held: no early reset" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    h.hosts[1].running = false; // ForceConnected
+    h.runUntil(1_000);
+    const s = h.side(0);
+    // T0: one HID error -> a reset (nothing held).
+    var buf: [8]protocol.HidReport = undefined;
+    try h.sess(0).requestHid(try protocol.mouseMove(10, 0, 0, 0, &buf));
+    s.fail_hid = 1;
+    h.runUntil(h.bridge.now + 100);
+    try testing.expectEqual(@as(usize, 1), s.resets);
+    // T0 + 1 s: crossed, a key held; the next report fails: the reset is owed (skipped).
+    h.runUntil(h.bridge.now + 1_000);
+    var ts = TestStream{};
+    try h.sess(0).attachStream(ts.src());
+    ts.out.keyEvent(30, true);
+    h.runUntil(h.bridge.now + 30);
+    try testing.expect(h.sess(0).hid_held.key);
+    ts.out.keyEvent(48, true);
+    s.fail_hid = 1;
+    const t_fail = h.bridge.now;
+    while (h.sess(0).hid_held.key and h.bridge.now < t_fail + 12_000) h.runUntil(h.bridge.now + 1);
+    try testing.expect(!h.sess(0).hid_held.key);
+    try testing.expect(h.bridge.now - t_fail <= 700); // not the 10 s rate limit
+    try testing.expectEqualSlices(u8, &protocol.keyReport(0, 0), &lastHid(s));
+    try testing.expectEqual(@as(usize, 2), s.resets);
+    try testing.expectEqual(@as(u64, 1), h.sess(0).counters.early_resets);
+    // Nothing held: a new owed reset waits the full 10 s (no early reset).
+    h.runUntil(h.bridge.now + 200);
+    try h.sess(0).requestHid(try protocol.mouseMove(10, 0, 0, 0, &buf));
+    s.fail_hid = 1;
+    const t2 = h.bridge.now;
+    while (s.resets == 2 and h.bridge.now < t2 + 15_000) h.runUntil(h.bridge.now + 1);
+    try testing.expect(h.bridge.now - t2 >= 9_000);
+    try testing.expectEqual(@as(u64, 1), h.sess(0).counters.early_resets);
+}
+
+test "owed reset wait (gate P3 r7 G7-M1 S-pendlog): one log line, no error counted, during the whole wait" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    h.hosts[1].running = false;
+    h.runUntil(1_000);
+    const Count = struct {
+        n_wait: usize = 0,
+        fn f(ctx: ?*anyopaque, msg: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (std.mem.indexOf(u8, msg, "waiting for the owed") != null) self.n_wait += 1;
+        }
+    };
+    var c = Count{};
+    h.sess(0).logger = .{ .ctx = &c, .func = Count.f };
+    const s = h.side(0);
+    var buf: [8]protocol.HidReport = undefined;
+    try h.sess(0).requestHid(try protocol.mouseMove(10, 0, 0, 0, &buf));
+    s.fail_hid = 1;
+    h.runUntil(h.bridge.now + 500); // reset
+    try h.sess(0).requestHid(try protocol.mouseMove(10, 0, 0, 0, &buf));
+    s.fail_hid = 1;
+    h.runUntil(h.bridge.now + 50); // owed
+    const errs = h.sess(0).counters.errors;
+    h.runUntil(h.bridge.now + 5_000); // polls keep meeting the owed reset
+    try testing.expect(h.sess(0).counters.recovery_waits > 10);
+    try testing.expectEqual(@as(usize, 1), c.n_wait);
+    try testing.expectEqual(errs, h.sess(0).counters.errors);
+}
+
+test "R5 (gate P3 r7 G7-M1 S-grantjob): the job ends while the 0x85 code 0 waits for its grant: no code 0 goes out" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    const jb = try testing.allocator.alloc(u8, 4 * long_max);
+    defer testing.allocator.free(jb);
+    jobRig(h, jb);
+    h.sess(0).timing.rx_rounds = 16;
+    var rec = JobRecorder{ .bridge = h.bridge, .delay_ms = 250 };
+    h.sess(0).job_sink = rec.sink();
+    try testing.expect(h.runFor(3_000, bothConnected));
+    // From here the peer is scripted and does not poll: no grant for side 0 until we allow it.
+    h.hosts[1].running = false;
+    h.bridge.grant_needs_peer = true;
+    h.bridge.peer_active_ms = 0;
+    const s = h.side(0);
+    const dname = FakeJob.dname;
+    const fname = FakeJob.fname;
+    var chunk: [16]u8 = undefined;
+    for (&chunk, 0..) |*b, i| b.* = @truncate(3 * 31 + i);
+    var dbuf: [0x800]u8 = undefined;
+    s.deliver(packet.sendFiles(600, 16, 1));
+    s.deliver(packet.folderInfo(600, 2, &dname, false));
+    s.deliver(packet.folderInfo(600, 3, &dname, false));
+    s.deliver(packet.fileInfo(600, 4, 16, FakeJob.times, &fname, 0x800, false));
+    const d = packet.fileData(&dbuf, 600, 5, &chunk, 0x800, false);
+    var data: packet.Packet = undefined;
+    @memcpy(&data, d[0..0x800]);
+    s.deliver(data);
+    h.runUntil(h.bridge.now + 1_500);
+    try testing.expectEqual(@as(u64, 1), h.sess(0).counters.pauses);
+    try testing.expect(h.sess(0).tx != null); // the code 0's SendCmd waits for its grant
+    // The sender gives up (its cancelled last packet) before the grant.
+    var cancel = packet.fileEnd(600, 6, .ok);
+    cancel[0x0E] = 0x03;
+    s.deliver(cancel);
+    h.runUntil(h.bridge.now + 300);
+    try testing.expect(h.sess(0).job_in == null);
+    const n0 = s.n_log;
+    h.bridge.grant_needs_peer = false;
+    h.runUntil(h.bridge.now + 1_000);
+    for (s.commands()[n0..]) |cm| try testing.expect(!(cm.op == 0 and cm.detail == 0x85 and cm.code == 0));
+    try testing.expectEqual(@as(u64, 0), h.sess(0).counters.code0_sent);
+}
+
+test "R5 (gate P3 r7 I3): a code 0 allowed by a type 5 does not survive a link drop" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    try testing.expect(h.runFor(3_000, bothConnected));
+    h.sess(0).t.?.resume_armed = true; // a type 5 passed; its 0x85 not sent yet
+    h.sess(1).beginStop();
+    h.runUntil(h.bridge.now + 500);
+    try testing.expect(!h.sess(0).connected);
+    try testing.expect(!h.sess(0).t.?.resume_armed);
 }

@@ -1222,3 +1222,10 @@ test "status and mouse end to end through the CLI with a large reply (crossing +
         }
     }
 }
+
+test "parseReply tolerates duplicate keys, last wins (gate P3 r7 G7-M1 CLI-dup)" {
+    var r = try parseReply(testing.allocator, "{\"ok\":true,\"result\":{\"a\":0,\"a\":1}}");
+    defer r.deinit();
+    try testing.expect(r.ok);
+    try testing.expectEqual(@as(?i64, 1), int(r.body, &.{"a"}));
+}

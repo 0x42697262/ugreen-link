@@ -2646,3 +2646,18 @@ test "capture (switch-twice-2): a key or button press under a hidden capture rel
     b.cap.onEvent(1000, .{ .button = .{ .code = 0x110, .pressed = true } });
     try testing.expectEqual(b0 + 1, b.fb.count(.release));
 }
+
+test "captureLost (gate P3 r7 G7-M1 C-fwdonly): also in pending and crossing the capture comes home" {
+    var r = Rig{};
+    try r.arm(.{});
+    r.cap.onEvent(1000, .{ .activated = .{ .activation_id = 7, .cursor = null, .barrier_id = 1 } });
+    try testing.expectEqual(State.pending, r.cap.state);
+    const before = r.fb.count(.release);
+    r.cap.captureLost(1010);
+    try testing.expectEqual(State.armed, r.cap.state);
+    try testing.expectEqual(Reason.capture_lost, r.cap.last_return);
+    try testing.expectEqual(before + 1, r.fb.count(.release));
+    // Armed (not capturing): nothing.
+    r.cap.captureLost(1020);
+    try testing.expectEqual(before + 1, r.fb.count(.release));
+}
