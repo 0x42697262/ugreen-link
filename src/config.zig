@@ -47,6 +47,10 @@ pub const Config = struct {
     scroll_step: u32 = 15,
     /// Return after this many seconds without input while forwarding (0 = never).
     idle_release_s: u32 = 0,
+    /// After the compositor's escape (or another off that is not the user's), crossing comes back
+    /// on by itself after this many seconds without captured input, or earlier at a device reopen
+    /// or relink (0 = never: off until `mouse enable`).
+    rearm_after_escape_s: u32 = 60,
     /// Crossing: one mouse/keyboard report per this many ms (the app's pace is the poll interval,
     /// about 10 ms; 4..20 allowed). Lower = smoother remote cursor, more USB commands.
     mouse_report_ms: u32 = 10,
@@ -134,6 +138,7 @@ pub const Key = enum {
     PointerScale,
     ScrollStep,
     IdleReleaseS,
+    RearmAfterEscapeS,
     MouseReportMs,
     KeyRollover,
     HoverGuard,
@@ -180,6 +185,7 @@ pub const Key = enum {
             .PointerScale => "1.0",
             .ScrollStep => "15",
             .IdleReleaseS => "0",
+            .RearmAfterEscapeS => "60",
             .MouseReportMs => "10",
             .KeyRollover => "6",
             .HoverGuard => "1",
@@ -300,7 +306,7 @@ pub fn normalize(key: Key, v: []const u8) ?Value {
             out.set(t, "");
             out.name_is_file = true;
         },
-        .EdgeResistance, .ScrollStep, .IdleReleaseS, .MouseReportMs => {
+        .EdgeResistance, .ScrollStep, .IdleReleaseS, .RearmAfterEscapeS, .MouseReportMs => {
             const lim: struct { u32, u32 } = switch (key) {
                 .EdgeResistance => .{ 0, 2000 },
                 .MouseReportMs => .{ 4, 20 },
@@ -452,6 +458,7 @@ pub fn parse(text: []const u8) Parsed {
             .EdgeResistance => out.config.edge_resistance = std.fmt.parseInt(u32, f, 10) catch 40,
             .ScrollStep => out.config.scroll_step = std.fmt.parseInt(u32, f, 10) catch 15,
             .IdleReleaseS => out.config.idle_release_s = std.fmt.parseInt(u32, f, 10) catch 0,
+            .RearmAfterEscapeS => out.config.rearm_after_escape_s = std.fmt.parseInt(u32, f, 10) catch 60,
             .MouseReportMs => out.config.mouse_report_ms = std.fmt.parseInt(u32, f, 10) catch 10,
             .KeyRollover => out.config.key_rollover = if (std.mem.eql(u8, f, "1")) 1 else 6,
             .HoverGuard => out.config.hover_guard = f[0] != '0',
@@ -798,6 +805,7 @@ test "Value: the display name survives the copy for every key (no slice into a d
         .{ .PointerScale, "0.5", "0.50" },
         .{ .ScrollStep, "30", "30" },
         .{ .IdleReleaseS, "600", "600" },
+        .{ .RearmAfterEscapeS, "0", "0" },
         .{ .MouseReportMs, "5", "5" },
         .{ .KeyRollover, "6", "6" },
         .{ .HoverGuard, "1", "on" },
@@ -821,6 +829,16 @@ test "Value: the display name survives the copy for every key (no slice into a d
         for (samples) |s| found = found or @intFromEnum(s[0]) == f.value;
         try testing.expect(found);
     }
+}
+
+test "RearmAfterEscapeS: 60 s by default, 0 = never, 0..86400; a bad value keeps the default" {
+    try testing.expectEqual(@as(u32, 60), parse("").config.rearm_after_escape_s);
+    try testing.expectEqual(@as(u32, 0), parse("[ugreen-link]\nRearmAfterEscapeS=0\n").config.rearm_after_escape_s);
+    try testing.expectEqual(@as(u32, 300), parse("[ugreen-link]\nRearmAfterEscapeS=300\n").config.rearm_after_escape_s);
+    const bad = parse("[ugreen-link]\nRearmAfterEscapeS=86401\n");
+    try testing.expect(bad.warning != null);
+    try testing.expectEqual(@as(u32, 60), bad.config.rearm_after_escape_s);
+    try testing.expectEqual(@as(u32, 60), parse("[ugreen-link]\nRearmAfterEscapeS=-1\n").config.rearm_after_escape_s);
 }
 
 test "PeerScreen and PeerPointerGain: parsed, bounded, off by default" {

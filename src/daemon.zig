@@ -2340,6 +2340,7 @@ pub fn mouseConfig(cfg: config.Config, edge: capture.Edge) capture.Config {
         .hotkey = cfg.return_hotkey,
         .app_hotkey = cfg.app_return_hotkey,
         .idle_release_ms = @as(u64, cfg.idle_release_s) * 1000,
+        .rearm_after_ms = @as(u64, cfg.rearm_after_escape_s) * 1000,
         .peer_w = cfg.peer_w,
         .peer_h = cfg.peer_h,
         .peer_gain = @as(f64, @floatFromInt(cfg.peer_gain_pct)) / 100.0,
@@ -3300,6 +3301,9 @@ test "mouse: a config reload switches crossing off and on, and applies the setti
     try testing.expect(mouseConfig(.{ .app_return_hotkey = true }, .right).app_hotkey);
     try testing.expectEqualSlices(u32, &.{ 54, 100 }, mouseConfig(.{}, .right).hotkey.?.slice());
     try testing.expect(mouseConfig(.{ .return_hotkey = null }, .right).hotkey == null);
+    // RearmAfterEscapeS in ms (60 s by default, 0 = never).
+    try testing.expectEqual(@as(u64, 60_000), mouseConfig(.{}, .right).rearm_after_ms);
+    try testing.expectEqual(@as(u64, 0), mouseConfig(.{ .rearm_after_escape_s = 0 }, .right).rearm_after_ms);
     const pc = mouseConfig(.{ .peer_w = 2560, .peer_h = 1440, .peer_gain_pct = 80 }, .right);
     try testing.expectEqual(@as(u32, 2560), pc.peer_w);
     try testing.expectEqual(@as(u32, 1440), pc.peer_h);

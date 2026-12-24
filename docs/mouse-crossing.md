@@ -466,6 +466,7 @@ from a single `debug hid` batch to the crossing stream.
 | `PointerScale` | 1.0 | multiplier on captured motion |
 | `ScrollStep` | 15 | smooth-scroll units per wheel click |
 | `IdleReleaseS` | 0 | return after N s without input while forwarding (0 = off) |
+| `RearmAfterEscapeS` | 60 | re-arm after an off that is not the user's (section "Disabled and the re-arm"); 0 = never |
 | `HoverGuard` | 1 | KDE only (skipped on Hyprland and other desktops): overlay + pointer lock while on the other PC, so the hidden pointer hovers nothing (section 15.2b; OBSERVED working on NixOS/KDE 6.8.2: the lock holds, no shake cursor) |
 | `KeyRollover` | 6 | keys held per report: 6 = the bridge descriptor's six slots (default, user decision; not app-evidenced; OBSERVED working on the hardware: the CM691 forwards multi-key reports, game diagonals A+W and S+D held; docs/safety.md "6-key rollover"), 1 = the app (only the newest of overlapping keys is held on the peer) |
 | `PeerScreen`, `PeerPointerGain` | empty, 1.0 | unlinked edge return (M5) |
@@ -569,7 +570,7 @@ Summary of the RE pass done for this design; full notes with addresses: `docs/mo
 | D2 | Crossing model | one cursor, as the app does (section 2); the "own devices" alternative needs a packet with no evidence |
 | D3 | `MouseCrossing` default | 0: the user runs `ugreen-link mouse enable` once (it shows KDE's dialog and creates a remote keyboard) |
 | D4 | Crossing into a peer without ugreen-link | opt-in `MouseCrossingUnlinked=1`, default off (loop hazard, 5.1) |
-| D5 | Meta+Shift+Esc | treat as "off until `mouse enable`"; the hotkey only returns and stays armed |
+| D5 | Meta+Shift+Esc | treat as "off until `mouse enable`"; the hotkey only returns and stays armed. Since p3-rearm: off until `mouse enable` or the automatic re-arm (`RearmAfterEscapeS`, default 60 s; 0 = the old behavior) |
 | D6 | App id for the portal | a reverse-DNS id plus a NoDisplay `.desktop` file, e.g. `io.github.ugreen_link.UgreenLink`; enables the restore token (no dialog after the first time) |
 | D7 | `mouse jump` in cli-spec | drop it (InputCapture cannot activate on demand); a RemoteDesktop-portal variant would add another dialog |
 | D8 | Report slot | 10 ms now; lower (down to 2 ms) only after measuring the round trip |
@@ -863,7 +864,7 @@ mid-forwarding).
   Flat profile on both PCs (setup-mouse.md step 3); `MouseReportMs` (default 10, 4..20) for a
   higher rate.
 
-### 15.8 Why the compositor disabled capturing (p3-rearm)
+### 15.8 Disabled and the re-arm (p3-rearm)
 
 Hardware (CachyOS/Hyprland, a1733ec): `mouse: off (escaped)`, then off for hours until a manual
 `mouse enable`. The portal's `Disabled` carries no reason, so it is read from what comes around it
@@ -885,3 +886,15 @@ minute: taken as the escape, so no loop). On other compositors (KWin) a Disabled
 change stays the escape. The compositor is detected from `XDG_CURRENT_DESKTOP` /
 `HYPRLAND_INSTANCE_SIGNATURE`. Hyprland's lock screen, DPMS and session lock do not disable
 capturing by themselves.
+
+**Re-arm** (`RearmAfterEscapeS`, default 60; 0 = never, the old behavior): after an off that is not
+the user's, crossing comes back by itself (a new capture session, logged as `re-arming crossing: it
+was off (<reason>) for N s; <trigger>`):
+- `escaped`: after 60 s without captured input (input while waiting starts the 60 s again), or
+  5 s after a device reopen or relink;
+- `activation_loop` (the third within a minute) and `no_barrier`: only at a device reopen or relink
+  (a timer would only repeat them);
+- never after `mouse disable`, `MouseCrossing=0`, `denied` or `unavailable`, and never when the last
+  session's permission was not remembered (a new session could show KDE's dialog; the log says so);
+- a re-armed session that goes off the same way before it armed doubles the cooldown (at most 64x);
+  arming resets it.

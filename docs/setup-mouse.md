@@ -76,7 +76,9 @@ In this order:
 1. **Right Shift + Right Alt** (`ReturnHotkey`; the app's Left Shift + Left Alt only with
    `AppReturnHotkey=1`, because Left Shift is the switch's KM hotkey).
 2. Move the cursor back over the edge (linked; or unlinked with `PeerScreen`).
-3. The compositor's escape (section 1.4). Crossing is then off until `ugreen-link mouse enable`.
+3. The compositor's escape (section 1.4). Crossing is then off for `RearmAfterEscapeS` (60 s
+   without captured input, or 5 s after the bridge is reopened or relinked), then comes back by
+   itself; `ugreen-link mouse enable` brings it back at once, `ugreen-link mouse disable` keeps it off.
 4. From the other PC's own keyboard: `ssh <this-pc> pkill -TERM -f 'ugreen-link daemon'`. Whenever
    the daemon ends, the compositor gives the input back.
 5. A key or button stuck on the other PC: press it again there, or restart this PC's daemon (it
@@ -94,6 +96,7 @@ In this order:
 | `PointerScale` | 1.0 | multiplier on forwarded motion |
 | `ScrollStep` | 15 | touchpad scroll pixels per wheel click |
 | `IdleReleaseS` | 0 | return after this many idle seconds (0 = never) |
+| `RearmAfterEscapeS` | 60 | after the compositor's escape, crossing comes back on by itself after this many seconds (0 = never) |
 | `MouseReportMs` | 10 | one report to the other PC per this many ms while crossed (4..20); 10 is the app's pace (its poll interval); 5 gives a smoother remote cursor |
 | `PeerScreen` | off | unlinked: the other PC's screen, e.g. `1920x1080` (edge return) |
 | `PeerPointerGain` | 1.0 | unlinked: the other PC's pixels per forwarded pixel (1.0 with a flat profile) |
@@ -105,7 +108,7 @@ In this order:
 | `off (reason: unavailable)` | no InputCapture portal on this desktop | see the support table |
 | `off (reason: denied)` | Deny was pressed, or the dialog was closed (Escape, or it went unnoticed at a daemon start) | `ugreen-link mouse enable`, then Allow with "without asking next time" ticked |
 | `permission: this run only` | allowed without "without asking next time" | allow once more with the box ticked (`ugreen-link mouse disable`, then `enable`) |
-| `off (reason: escaped)` | the compositor's escape was used | `ugreen-link mouse enable` |
+| `off (reason: escaped)` | the compositor's escape was used (the log line `capturing disabled (escape)` says why it was read as one) | wait for the re-arm (`RearmAfterEscapeS`, 60 s), or `ugreen-link mouse enable` |
 | `off (reason: no_barrier)` | no screen edge on the configured side | check `arrangement` |
 | `off (reason: capture_stuck)` | input kept arriving after a release | reopens by itself after 5 s; send the log |
 | `last return: capture_lost` | a press reached the hover-guard overlay: the compositor had stopped capturing without telling us | nothing; the cursor is back; send the log if it repeats |
