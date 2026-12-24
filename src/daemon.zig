@@ -292,6 +292,8 @@ pub const Tracer = struct {
 // ---------------------------------------------------------------------------------------------
 
 pub const max_clients = 16;
+/// Ends every control-socket reply (guidelines 4.4; `constants.socket_protocol`).
+pub const protocol_field = std.fmt.comptimePrint(",\"socket_protocol\":{d}", .{constants.socket_protocol});
 /// Reopen delay after the device vanished (udev applies the ACL on the new node first).
 pub const reopen_delay_ms: u64 = 300;
 /// Fallback rescan while there is no device.
@@ -813,7 +815,7 @@ pub fn Daemon(comptime Provider: type) type {
                 const slot = for (&self.clients) |*c| {
                     if (c.* == null) break c;
                 } else {
-                    _ = posix.write(fd, "{\"id\":0,\"ok\":false,\"error\":{\"code\":\"busy\",\"message\":\"too many clients\"}}\n") catch {};
+                    _ = posix.write(fd, "{\"id\":0,\"ok\":false,\"error\":{\"code\":\"busy\",\"message\":\"too many clients\"}" ++ protocol_field ++ "}\n") catch {};
                     posix.close(fd);
                     continue;
                 };
@@ -895,7 +897,7 @@ pub fn Daemon(comptime Provider: type) type {
         fn replyOk(self: *Self, cl: *Client, id: i64, result: []const u8) void {
             var b: std.Io.Writer.Allocating = .init(self.alloc);
             defer b.deinit();
-            b.writer.print("{{\"id\":{d},\"ok\":true,\"result\":{s}}}", .{ id, result }) catch return;
+            b.writer.print("{{\"id\":{d},\"ok\":true,\"result\":{s}" ++ protocol_field ++ "}}", .{ id, result }) catch return;
             self.send(cl, b.written());
         }
 
@@ -910,7 +912,7 @@ pub fn Daemon(comptime Provider: type) type {
             s.objectField("message") catch return;
             s.write(msg) catch return;
             s.endObject() catch return;
-            b.writer.writeAll("}") catch return;
+            b.writer.writeAll(protocol_field ++ "}") catch return;
             self.send(cl, b.written());
         }
 

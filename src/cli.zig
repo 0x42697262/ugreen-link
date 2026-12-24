@@ -6,6 +6,7 @@ const std = @import("std");
 const ugreen = @import("ugreen");
 const ipc = ugreen.ipc;
 const config = ugreen.config;
+const constants = ugreen.constants;
 const protocol = ugreen.protocol;
 const daemon = ugreen.daemon;
 const posix = std.posix;
@@ -39,6 +40,8 @@ pub fn isClientCommand(name: []const u8) bool {
 const Reply = struct {
     arena: std.heap.ArenaAllocator,
     ok: bool,
+    /// `socket_protocol` of the daemon (null: a daemon from before versioning).
+    protocol: ?i64 = null,
     /// `result` or `error` object.
     body: std.json.Value,
     raw_body: []const u8,
@@ -73,10 +76,20 @@ fn parseReply(alloc: std.mem.Allocator, line: []const u8) !Reply {
     const ok_v = v.object.get("ok") orelse return error.BadReply;
     const ok = ok_v == .bool and ok_v.bool;
     const body = v.object.get(if (ok) "result" else "error") orelse .null;
+    const proto: ?i64 = if (v.object.get("socket_protocol")) |p| (if (p == .integer) p.integer else -1) else null;
     // Re-serialize the body for --json output.
     var w: std.Io.Writer.Allocating = .init(arena.allocator());
     std.json.Stringify.value(body, .{}, &w.writer) catch return error.BadReply;
-    return .{ .arena = arena, .ok = ok, .body = body, .raw_body = w.written() };
+    return .{ .arena = arena, .ok = ok, .protocol = proto, .body = body, .raw_body = w.written() };
+}
+
+/// A daemon that speaks another control protocol (an upgrade with the old daemon still running):
+/// a clear error instead of misread replies (guidelines 4.4).
+fn checkProtocol(r: *Reply, err: *std.Io.Writer) !void {
+    if (r.protocol) |p| if (p == constants.socket_protocol) return;
+    try err.print("error: the running daemon speaks control protocol {d}, this ugreen-link speaks {d} (an upgrade with the old daemon still running): run `ugreen-link stop`, then start the daemon again\n", .{ r.protocol orelse 0, constants.socket_protocol });
+    r.deinit();
+    return error.ProtocolMismatch;
 }
 
 /// One request, one reply. NoDaemon -> exit 3 (printed here).
@@ -97,7 +110,9 @@ fn call(alloc: std.mem.Allocator, g: Global, req: []const u8, err: *std.Io.Write
     ipc.writeAll(fd, "\n") catch return error.ConnectFailed;
     var lr = ipc.LineReader{ .fd = fd };
     const line = (lr.next() catch return error.ConnectFailed) orelse return error.ConnectFailed;
-    return parseReply(alloc, line);
+    var r = try parseReply(alloc, line);
+    try checkProtocol(&r, err);
+    return r;
 }
 
 fn callExit(e: anyerror) u8 {
@@ -809,6 +824,7 @@ fn cmdWatch(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out: 
         if (first) {
             first = false;
             var r = parseReply(alloc, line) catch return Exit.failed;
+            checkProtocol(&r, err) catch return Exit.failed;
             defer r.deinit();
             if (!r.ok) return failReply(&r, g, out, err);
             continue;
@@ -1012,6 +1028,46 @@ test "mouse status line, also in status" {
     var w = std.Io.Writer.fixed(&buf);
     try printStatus(&w, v);
     try testing.expect(std.mem.indexOf(u8, w.buffered(), "mouse       : mouse crossing: off (edge: right, backend: portal, reason: escaped, last return: hotkey, crossings: 4)\n") != null);
+}
+
+/// A stand-in daemon on `path` that answers one request with `reply`.
+const OneShot = struct {
+    fd: posix.fd_t,
+    reply: []const u8,
+    fn serve(self: *OneShot) void {
+        const c = posix.accept(self.fd, null, null, posix.SOCK.CLOEXEC) catch return;
+        defer posix.close(c);
+        var lr = ipc.LineReader{ .fd = c };
+        _ = (lr.next() catch return) orelse return;
+        ipc.writeAll(c, self.reply) catch {};
+    }
+};
+
+test "socket protocol (4.4): a daemon speaking another control protocol (or none) is a clear error, not a misread reply" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmp.dir.realpath(".", &pb);
+    const replies = [_]struct { []const u8, u8, []const u8 }{
+        .{ "{\"id\":1,\"ok\":true,\"result\":{\"version\":\"0.1\"}}\n", Exit.failed, "speaks control protocol 0, this ugreen-link speaks 1" },
+        .{ "{\"id\":1,\"ok\":true,\"result\":{\"version\":\"9\"},\"socket_protocol\":2}\n", Exit.failed, "speaks control protocol 2" },
+        .{ "{\"id\":1,\"ok\":true,\"result\":{\"version\":\"0.2.0\",\"protocol\":\"x\",\"app\":\"1\"},\"socket_protocol\":1}\n", Exit.ok, "" },
+    };
+    for (replies, 0..) |c, k| {
+        var sb: [std.fs.max_path_bytes]u8 = undefined;
+        const sock = try std.fmt.bufPrint(&sb, "{s}/run{d}/control.sock", .{ root, k });
+        var srv = OneShot{ .fd = try ipc.listen(sock), .reply = c[0] };
+        defer posix.close(srv.fd);
+        const th = try std.Thread.spawn(.{}, OneShot.serve, .{&srv});
+        var ob: [2048]u8 = undefined;
+        var o = std.Io.Writer.fixed(&ob);
+        var eb: [1024]u8 = undefined;
+        var e = std.Io.Writer.fixed(&eb);
+        const code = try run(testing.allocator, .{ .socket = sock }, "version", &.{}, &o, &e);
+        th.join();
+        try testing.expectEqual(c[1], code);
+        if (c[2].len > 0) try testing.expect(std.mem.indexOf(u8, e.buffered(), c[2]) != null);
+    }
 }
 
 test "config set refuses a file written by a newer ugreen-link (exit 12), leaving it as it is" {

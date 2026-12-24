@@ -46,6 +46,10 @@ delivers it:
   `{"id":1,"cmd":"switch","args":{}}` → `{"id":1,"ok":true,"result":{…}}` or
   `{"id":1,"ok":false,"error":{"code":"not_linked","message":"…"}}`.
   `watch` keeps the connection open and streams events, one JSON object per line.
+- Versioned (guidelines 4.4): every reply ends with `"socket_protocol":1`
+  (`constants.socket_protocol`). Within one number, changes are additive only (new fields, new
+  commands). The CLI checks the number on every reply; another number, or none (a daemon from
+  before versioning), is an error: "run `ugreen-link stop`, then start the daemon again" (exit 1).
 - The `--json` output of every client command is the `result` object (or the `error` object) of
   that reply, so scripts see the same shape either way.
 
