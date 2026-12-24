@@ -108,6 +108,7 @@ In this order:
 | `off (reason: escaped)` | the compositor's escape was used | `ugreen-link mouse enable` |
 | `off (reason: no_barrier)` | no screen edge on the configured side | check `arrangement` |
 | `off (reason: capture_stuck)` | input kept arriving after a release | reopens by itself after 5 s; send the log |
+| `last return: capture_lost` | a press reached the hover-guard overlay: the compositor had stopped capturing without telling us | nothing; the cursor is back; send the log if it repeats |
 | `idle` | no device, or not linked and `MouseCrossingUnlinked=0` | check `ugreen-link status` |
 | `starting` for more than 30 s | the portal does not answer | `ugreen-link mouse disable`, send the log |
 
