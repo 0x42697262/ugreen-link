@@ -28,6 +28,9 @@ pub const Error = usbfs.Error || gate.Error || protocol.EncodeError || error{
     CommandFailed,
     /// CSW status 2.
     PhaseError,
+    /// A Reset Recovery is owed (the pipes are in an unknown phase) and the rate limit holds it:
+    /// no CBW goes out until it has run (gate P3 r6 G6-T1).
+    RecoveryPending,
     /// The command passed but returned fewer data bytes than the response needs.
     ShortData,
 };
@@ -110,9 +113,10 @@ pub fn Transport(comptime Bus: type) type {
         /// one failed and no command passed since. The command's own error is returned as is.
         resets_skipped: u64 = 0,
         last_reset_at: ?u64 = null,
-        /// The last Reset Recovery failed (other than with a lost device): no further reset until
-        /// a command passes again.
-        reset_failed: bool = false,
+        /// A Reset Recovery is owed: one was skipped by the rate limit, or failed. Until it has run
+        /// (at most one per `reset_min_gap_ms`), no CBW goes out: the next one could be taken as
+        /// the tail of a half-sent data stage (G6-T1).
+        owed_reset: bool = false,
         /// Time source for the rate limit (tests); null = CLOCK_MONOTONIC.
         clock: ?Clock = null,
 
@@ -132,6 +136,17 @@ pub fn Transport(comptime Bus: type) type {
         /// Send an encoded request. `gate.checkCbw` on the final CBW bytes and the data-out
         /// slice is the last check before the wire; the data phases use what it returns.
         fn runInner(self: *Self, req: *const protocol.Request, io: Io) Error!Completion {
+            // The pipes may be out of phase: run the owed Reset Recovery first, or send nothing.
+            if (self.owed_reset) {
+                const now = self.nowMs();
+                if (self.last_reset_at) |l| if (now -| l < reset_min_gap_ms) return error.RecoveryPending;
+                self.last_reset_at = now;
+                self.resetRecovery() catch |e| {
+                    if (e == error.DeviceLost) return e;
+                    return error.RecoveryPending;
+                };
+                self.owed_reset = false;
+            }
             const out: ?[]const u8 = if (req.direction == .out)
                 (req.fixedOut() orelse io.out orelse return error.BufferTooSmall)
             else
@@ -197,7 +212,6 @@ pub fn Transport(comptime Bus: type) type {
             }
             switch (csw.status) {
                 .passed => {
-                    self.reset_failed = false;
                     return .{ .actual_in = actual_in, .residue = csw.residue };
                 },
                 .failed => return error.CommandFailed,
@@ -245,21 +259,23 @@ pub fn Transport(comptime Bus: type) type {
             return if (self.clock) |c| c.now() else monotonicMs();
         }
 
-        /// Reset Recovery, rate-limited (T1): at most one per `reset_min_gap_ms`, none after a
-        /// failed one until a command passes. A skipped one is counted in `resets_skipped`; the
-        /// caller then returns the command's own error.
+        /// Reset Recovery, rate-limited (T1): at most one per `reset_min_gap_ms`. A skipped or failed
+        /// one is owed: the next command runs it first once the gap has passed, and sends nothing
+        /// before (G6-T1). The caller returns the command's own error.
         fn recover(self: *Self, cause: anyerror) usbfs.Error!void {
             const now = self.nowMs();
-            if (self.reset_failed or (if (self.last_reset_at) |l| now -| l < reset_min_gap_ms else false)) {
-                self.resets_skipped += 1;
-                return;
-            }
-            self.last_reset_at = now;
             self.recovery_cause = cause;
+            if (self.last_reset_at) |l| if (now -| l < reset_min_gap_ms) {
+                self.resets_skipped += 1;
+                self.owed_reset = true;
+                return;
+            };
+            self.last_reset_at = now;
             self.resetRecovery() catch |e| {
-                if (e != error.DeviceLost) self.reset_failed = true;
+                if (e != error.DeviceLost) self.owed_reset = true;
                 return e;
             };
+            self.owed_reset = false;
         }
 
         /// Bulk-Only Mass Storage Reset + clear-halt on both endpoints, unconditionally.
@@ -1149,62 +1165,66 @@ const TestClock = struct {
     }
 };
 
-test "T1: Reset Recovery at most once per 10 s; a skipped one returns the command's own error and is counted" {
+test "T1, G6-T1: Reset Recovery at most once per 10 s; a skipped one is owed: no CBW goes out until it has run" {
     var clk = TestClock{};
     var t = fake(&.{
         .{ .out = .{} }, .{ .fail = error.Timeout }, // reset
-        .{ .out = .{} }, .{ .fail = error.Timeout }, // 9.999 s later: skipped
-        .{ .out = .{ .stall = true } }, // CBW stall, same window: skipped
-        .{ .out = .{} }, .{ .csw = .{ .status = .phase_error } }, // phase error: skipped
-        .{ .out = .{} }, .{ .fail = error.Timeout }, // 10 s after the first: reset again
+        .{ .out = .{} }, .{ .fail = error.Timeout }, // 1 s later: skipped, owed
+        // (nothing consumed while the reset is owed)
+        .{ .out = .{} }, .{ .in = .{ .data = &.{0} } }, .{ .csw = .{} }, // after the owed reset
     });
     t.clock = clk.clock();
     try testing.expectError(error.Timeout, t.flushCmdReq());
     try testing.expectEqual(@as(usize, 1), t.bus.resets);
-    clk.ms += reset_min_gap_ms - 1;
+    clk.ms += 1_000;
     try testing.expectError(error.Timeout, t.flushCmdReq());
-    try testing.expectError(error.CbwFailed, t.flushCmdReq());
-    try testing.expectError(error.PhaseError, t.flushCmdReq());
     try testing.expectEqual(@as(usize, 1), t.bus.resets);
-    try testing.expectEqual(@as(u64, 1), t.recoveries);
-    try testing.expectEqual(@as(u64, 3), t.resets_skipped);
+    try testing.expectEqual(@as(u64, 1), t.resets_skipped);
+    try testing.expect(t.owed_reset);
+    // Within the 10 s: nothing at all goes out (no CBW that could finish a half-sent data stage).
+    const pos = t.bus.pos;
+    try testing.expectError(error.RecoveryPending, t.getState());
+    clk.ms += reset_min_gap_ms - 1_001;
+    try testing.expectError(error.RecoveryPending, t.flushCmdReq());
+    try testing.expectEqual(pos, t.bus.pos);
+    try testing.expectEqual(@as(usize, 1), t.bus.resets);
+    // 10 s after the last reset: the owed one runs first, then the command.
     clk.ms += 1;
-    try testing.expectError(error.Timeout, t.flushCmdReq());
+    _ = try t.getState();
     try testing.expectEqual(@as(usize, 2), t.bus.resets);
-    try testing.expectEqual(@as(u64, 2), t.recoveries);
-    try testing.expectEqual(@as(u64, 3), t.resets_skipped);
+    try testing.expect(!t.owed_reset);
 }
 
-test "T1: after a Reset Recovery that failed, none until a command passes again (also after 10 s)" {
+test "T1, G6-T1: a failed Reset Recovery stays owed and is tried again every 10 s; nothing goes out meanwhile" {
     var clk = TestClock{};
     var t = fake(&.{
         .{ .out = .{} }, .{ .fail = error.Timeout }, // reset; its clear-halt fails
-        .{ .out = .{} }, .{ .fail = error.Timeout }, // 20 s later: still skipped
-        .{ .out = .{} }, .{ .csw = .{ .status = .failed } }, // CSW 1: not a passed command
-        .{ .out = .{} }, .{ .fail = error.Timeout }, // still skipped
-        .{ .out = .{} }, .{ .in = .{ .data = &.{0} } }, .{ .csw = .{} }, // GetState passes
-        .{ .out = .{} }, .{ .fail = error.Timeout }, // reset again
+        .{ .out = .{} }, .{ .in = .{ .data = &.{0} } }, .{ .csw = .{} }, // after the reset works
     });
     t.clock = clk.clock();
     t.bus.clear_halt_err = error.Timeout;
     try testing.expectError(error.Timeout, t.flushCmdReq());
     try testing.expectEqual(@as(usize, 1), t.bus.resets);
-    try testing.expect(t.reset_failed);
-    clk.ms += 2 * reset_min_gap_ms;
-    try testing.expectError(error.Timeout, t.flushCmdReq());
-    try testing.expectError(error.CommandFailed, t.flushCmdReq());
-    try testing.expectError(error.Timeout, t.flushCmdReq());
-    try testing.expectEqual(@as(usize, 1), t.bus.resets);
-    try testing.expectEqual(@as(u64, 2), t.resets_skipped);
-    _ = try t.getState();
-    try testing.expect(!t.reset_failed);
-    try testing.expectError(error.Timeout, t.flushCmdReq());
+    try testing.expect(t.owed_reset);
+    const pos = t.bus.pos;
+    try testing.expectError(error.RecoveryPending, t.getState());
+    // 10 s later the owed reset is tried again; it fails again: still nothing sent.
+    t.bus.clear_halt_err = error.Timeout; // one-shot in the fake
+    clk.ms += reset_min_gap_ms;
+    try testing.expectError(error.RecoveryPending, t.getState());
     try testing.expectEqual(@as(usize, 2), t.bus.resets);
-    // A reset that finds the device gone is reported as DeviceLost and does not block later ones.
+    try testing.expectEqual(pos, t.bus.pos);
+    // Next time it works: then the command goes out.
+    t.bus.clear_halt_err = null;
+    clk.ms += reset_min_gap_ms;
+    _ = try t.getState();
+    try testing.expectEqual(@as(usize, 3), t.bus.resets);
+    try testing.expect(!t.owed_reset);
+    // A reset that finds the device gone is reported as DeviceLost and owes nothing.
     var clk2 = TestClock{};
     var u = fake(&.{ .{ .out = .{} }, .{ .fail = error.Timeout } });
     u.clock = clk2.clock();
     u.bus.clear_halt_err = error.DeviceLost;
     try testing.expectError(error.DeviceLost, u.flushCmdReq());
-    try testing.expect(!u.reset_failed);
+    try testing.expect(!u.owed_reset);
 }
