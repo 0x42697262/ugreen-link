@@ -103,7 +103,7 @@ pub const LinkStatus = enum {
 
 pub const Counters = struct {
     get_state: u64 = 0,
-    /// SendCmds tried again after a failed CSW (`GlIssueScsiCommand` @0x8da4).
+    /// SendCmds tried again after a failed CSW (ours, not app-evidenced; G6-W1).
     send_cmd_retries: u64 = 0,
     /// Bulk-Only Reset Recoveries the transport sent (logged as they happen).
     bot_resets: u64 = 0,
@@ -236,8 +236,10 @@ pub const Tx = struct {
     kind: TxKind,
     deadline: u64,
     send_cmds: u32,
-    /// SendCmd answered CommandFailed: try it again at this time (`GlIssueScsiCommand`
-    /// @0x8da4..0x8dd2: up to 3 tries, usleep(100000) between; filetest-1 bug 3).
+    /// SendCmd answered CommandFailed: try it again at this time (filetest-1 bug 3). NOT
+    /// app-evidenced: the retry loop of `GlIssueScsiCommand` @0x8da4..0x8dd2 tests
+    /// `GetLastError() == 2`, which is never set (gate P3 r6 G6-W1); the nearest app behavior is
+    /// SendCmd's re-issue when woken without a grant (@0x187c7..0x187e9).
     retry_cmd_at: ?u64 = null,
     cmd_fails: u8 = 0,
 };
@@ -1648,8 +1650,8 @@ pub fn Session(comptime Bus: type) type {
             t.sendCmd() catch |e| {
                 self.cmdError("SendCmd", e);
                 if (self.lost) return;
-                // A failed CSW is tried again 100 ms later, up to 3 tries, as the app's
-                // GlIssueScsiCommand does (GetLastError() == 2); the link stays.
+                // A failed CSW is tried again 100 ms later, up to 3 tries; the link stays. Ours,
+                // not app-evidenced (G6-W1: the app's `== 2` retry is dead code).
                 if (e == error.CommandFailed and self.tx.?.cmd_fails + 1 < send_cmd_tries) {
                     self.tx.?.cmd_fails += 1;
                     self.tx.?.retry_cmd_at = now + send_cmd_retry_ms;

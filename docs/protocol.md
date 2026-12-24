@@ -85,7 +85,7 @@ Checksum in one line: `cdb[1] = (-(sum(cdb[0..15]) with cdb[1]=0)) & 0xFF`.
 | CDB length on the wire | 16 (`SetCommandDescriptorBlock(…, 0x10)`) | OBSERVED @0x9201; cap (CBW CDB length 16) |
 | Direction arg | 0 → data-out, 1 → data-in, 2 → none | OBSERVED @0x8ce2 |
 | Timeout | 6000 ms | OBSERVED @0x9275 |
-| Retries | up to 3 when `GetLastError()==2`, 100 ms apart | OBSERVED @0x8d9e..0x8dd2 |
+| Retries | a loop for `GetLastError()==2`, 100 ms apart, is present but dead: `mTaskStatus` is only ever set to 0, 1, 3 or 4 (@0x932e, @0x9356, @0x9375, @0x8dcb; gate P3 r6 G6-W1). ugreen-link's SendCmd retry after a failed CSW is its own, not the app's | OBSERVED @0x8d9e..0x8dd2 |
 
 ### 3.2 Command table
 
