@@ -3643,3 +3643,122 @@ test "R5: a cancel during a pause sends no second type 5 and no 0x85 code 0, onl
     try testing.expectEqual(@as(usize, 0), h.side(0).wrong_len_reads);
     try testing.expect(bothConnected(h));
 }
+
+/// An 0x800 job data packet with 16 bytes in `JobRecorder`'s pattern for data packet `index`.
+fn jobData16(stream: u32, seq: u8, index: u32, next: u32) packet.Packet {
+    var chunk: [16]u8 = undefined;
+    for (&chunk, 0..) |*b, i| b.* = @truncate((3 + index) * 31 + i);
+    var buf: [0x800]u8 = undefined;
+    const d = packet.fileData(&buf, stream, seq, &chunk, next, false);
+    var p: packet.Packet = undefined;
+    @memcpy(&p, d[0..0x800]);
+    return p;
+}
+
+/// Accept a job `stream` from a scripted peer (its 0x44 read and taken).
+fn scriptedJob(h: *Harness, rec: *JobRecorder, stream: u32) !void {
+    rec.* = .{ .bridge = h.bridge };
+    h.sess(0).job_sink = rec.sink();
+    h.side(0).deliver(packet.sendFiles(stream, 32, 1));
+    h.runUntil(h.bridge.now + 300);
+    if (h.sess(0).job_in != stream) return error.TestJobNotAccepted;
+}
+
+test "R5: CommandStartTime: more than 400 ms pauses, exactly 400 does not; a duplicate 0x44 does not restart it; the check also runs when a stream left after rx_rounds is taken up (nothing read after the type 5); a stale pause sends nothing" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    const jb = try testing.allocator.alloc(u8, 4 * long_max);
+    defer testing.allocator.free(jb);
+    jobRig(h, jb);
+    h.sess(0).timing.rx_rounds = 16;
+    try testing.expect(h.runFor(3_000, bothConnected));
+    const s = h.side(0);
+    const S0 = h.sess(0);
+    const fname = FakeJob.fname;
+    var rec = JobRecorder{};
+    // Exactly 400 ms at both checks (before each 0x88): no pause.
+    try scriptedJob(h, &rec, 500);
+    s.deliver(packet.fileInfo(500, 2, 32, FakeJob.times, &fname, 0x800, false));
+    s.deliver(jobData16(500, 3, 0, 0x800));
+    s.deliver(jobData16(500, 4, 1, 0x800));
+    s.deliver(packet.fileEnd(500, 5, .ok));
+    S0.pace_start = h.bridge.now - 400;
+    S0.next_poll = h.bridge.now;
+    h.runUntil(h.bridge.now + 1);
+    try testing.expectEqual(@as(u64, 0), S0.counters.pauses);
+    try testing.expectEqualSlices(u8, &.{ 0x44, 0x86, 0x88, 0x88, 0x07 }, rec.types[0..rec.n]);
+    try testing.expectEqual(@as(usize, 0), rec.bad);
+    // 401 ms: a pause before the 0x88; the type 5 dropped it, the backup brings it back.
+    try scriptedJob(h, &rec, 501);
+    s.deliver(packet.fileInfo(501, 2, 16, FakeJob.times, &fname, 0x800, false));
+    s.deliver(jobData16(501, 3, 0, 0x800));
+    S0.pace_start = h.bridge.now - 401;
+    S0.next_poll = h.bridge.now;
+    h.runUntil(h.bridge.now + 1);
+    try testing.expectEqual(@as(u64, 1), S0.counters.pauses);
+    try testing.expect(S0.pace_start == null);
+    h.runUntil(h.bridge.now + 300);
+    try testing.expectEqual(@as(u64, 1), S0.counters.code0_sent);
+    s.deliver(jobData16(501, 3, 0, 0x800));
+    s.deliver(packet.fileEnd(501, 4, .ok));
+    h.runUntil(h.bridge.now + 300);
+    try testing.expectEqualSlices(u8, &.{ 0x44, 0x86, 0x88, 0x07 }, rec.types[0..rec.n]);
+    try testing.expect(S0.job_in == null);
+    // A duplicate 0x44 (an app sender's backup) does not restart CommandStartTime: 300 ms + the
+    // 0x86's 150 ms of writing is past 400.
+    try scriptedJob(h, &rec, 502);
+    rec.delay_ms = 150;
+    s.deliver(packet.sendFiles(502, 32, 1));
+    s.deliver(packet.fileInfo(502, 2, 16, FakeJob.times, &fname, 0x800, false));
+    s.deliver(jobData16(502, 3, 0, 0x800));
+    S0.pace_start = h.bridge.now - 300;
+    S0.next_poll = h.bridge.now;
+    h.runUntil(h.bridge.now + 1);
+    try testing.expectEqual(@as(u64, 1), S0.counters.job_dups);
+    try testing.expectEqual(@as(u64, 2), S0.counters.pauses);
+    h.runUntil(h.bridge.now + 300);
+    s.deliver(jobData16(502, 3, 0, 0x800));
+    s.deliver(packet.fileEnd(502, 4, .ok));
+    h.runUntil(h.bridge.now + 300);
+    try testing.expect(S0.job_in == null);
+    try testing.expectEqual(@as(u64, 2), S0.counters.code0_sent);
+    // One packet per step: the stream is left after the 0x86 and taken up 200 ms later; the check
+    // runs before that read, the type 5 goes out, and nothing more is read until the 0x85 code 0.
+    S0.timing.rx_rounds = 1;
+    try scriptedJob(h, &rec, 503);
+    s.deliver(packet.fileInfo(503, 2, 16, FakeJob.times, &fname, 0x800, false));
+    s.deliver(jobData16(503, 3, 0, 0x800));
+    S0.pace_start = h.bridge.now - 300;
+    S0.next_poll = h.bridge.now;
+    h.runUntil(h.bridge.now + 1);
+    try testing.expectEqual(@as(?u32, 0x800), S0.rx_chain);
+    try testing.expectEqual(@as(u64, 2), S0.counters.pauses);
+    const n0 = s.n_log;
+    const fr = s.failed_reads;
+    h.bridge.setTime(h.bridge.now + 200);
+    h.runUntil(h.bridge.now + 300);
+    try testing.expectEqual(@as(u64, 3), S0.counters.pauses);
+    try testing.expectEqual(@as(u64, 3), S0.counters.code0_sent);
+    try testing.expectEqual(fr, s.failed_reads);
+    var after5 = false;
+    for (s.commands()[n0..]) |c| {
+        if (c.op == 5) after5 = true;
+        if (c.op == 0 and c.detail == 0x85 and c.code == 0) break;
+        if (after5) try testing.expect(c.op != 1);
+    }
+    try testing.expect(after5);
+    s.deliver(jobData16(503, 3, 0, 0x800));
+    s.deliver(packet.fileEnd(503, 4, .ok));
+    h.runUntil(h.bridge.now + 300);
+    try testing.expect(S0.job_in == null);
+    try testing.expectEqual(@as(usize, 0), rec.bad);
+    // A pause left over for a job that is gone: no SendCmd, no 0x85.
+    const sc = s.count(3, null);
+    S0.pace_resume = 777;
+    h.runUntil(h.bridge.now + 300);
+    try testing.expect(S0.pace_resume == null);
+    try testing.expectEqual(sc, s.count(3, null));
+    try testing.expectEqual(@as(u64, 3), S0.counters.code0_sent);
+    try testing.expectEqual(@as(u64, 0), S0.counters.refused);
+    try testing.expect(bothConnected(h));
+}

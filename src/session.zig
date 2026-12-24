@@ -1054,7 +1054,6 @@ pub fn Session(comptime Bus: type) type {
             if (ms == 0) return false;
             const s = self.job_in orelse return false;
             if (s != stream or self.job_file_left == 0 or self.pace_resume != null) return false;
-            if (self.cancel_in != null) return false;
             const start = self.pace_start orelse return false;
             return self.freshNow(now) -| start > ms;
         }
@@ -1629,6 +1628,18 @@ pub fn Session(comptime Bus: type) type {
                 self.startTx(.chg_orien, now);
                 return;
             }
+            // Receiver pacing (R5): the paused job's 0x85 code 0, now that its stream has ended
+            // (`ReceiveFileData` @0x4c6f..0x4cd4). Packets queued above (0x50, acks, clipboard,
+            // 0x53) used the pause first. Before a cancel of another stream: the code 0 answers the
+            // pause's type 5, the cancel brings its own.
+            if (self.pace_resume) |s| {
+                if (!self.connected or self.job_in != s) {
+                    self.pace_resume = null;
+                } else {
+                    self.startTx(.job_resume, now);
+                    return;
+                }
+            }
             if (self.cancel_in) |s| {
                 if (!self.connected) {
                     self.clearCancel();
@@ -1646,17 +1657,6 @@ pub fn Session(comptime Bus: type) type {
                         self.log("file job: cancelling the received stream {d}", .{s});
                     }
                     self.startTx(.job_cancel, now);
-                    return;
-                }
-            }
-            // Receiver pacing (R5): the paused job's 0x85 code 0, now that its stream has ended
-            // (`ReceiveFileData` @0x4c6f..0x4cd4). Packets queued above (0x50, acks, clipboard,
-            // 0x53) used the pause first.
-            if (self.pace_resume) |s| {
-                if (!self.connected or self.job_in != s) {
-                    self.pace_resume = null;
-                } else {
-                    self.startTx(.job_resume, now);
                     return;
                 }
             }
