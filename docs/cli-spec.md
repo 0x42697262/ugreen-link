@@ -452,8 +452,9 @@ ScrollStep=15
 IdleReleaseS=0
 # keys held per keyboard report while crossed: 6 (default; hardware-proven, not app-evidenced) or 1 (the app)
 KeyRollover=6
-# KDE: lock the hidden pointer under a transparent overlay while on the other PC (mouse-crossing.md 15.2b)
-HoverGuard=0
+# KDE only: lock the hidden pointer under a transparent overlay while on the other PC (mouse-crossing.md
+# 15.2b); 1 by default (hardware-proven), 0 = off; ignored on Hyprland and other desktops
+HoverGuard=1
 # unlinked edge return: the other PC's screen, e.g. 1920x1080 (off = no tracking)
 PeerScreen=
 # unlinked edge return: the other PC's pixels per forwarded pixel (1.0 with a flat profile)

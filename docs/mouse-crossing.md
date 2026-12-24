@@ -466,7 +466,7 @@ from a single `debug hid` batch to the crossing stream.
 | `PointerScale` | 1.0 | multiplier on captured motion |
 | `ScrollStep` | 15 | smooth-scroll units per wheel click |
 | `IdleReleaseS` | 0 | return after N s without input while forwarding (0 = off) |
-| `HoverGuard` | 0 | KDE: overlay + pointer lock while on the other PC, so the hidden pointer hovers nothing (section 15.2b; OBSERVED working on NixOS/KDE 6.8.2: the lock holds, no shake cursor) |
+| `HoverGuard` | 1 | KDE only (skipped on Hyprland and other desktops): overlay + pointer lock while on the other PC, so the hidden pointer hovers nothing (section 15.2b; OBSERVED working on NixOS/KDE 6.8.2: the lock holds, no shake cursor) |
 | `KeyRollover` | 6 | keys held per report: 6 = the bridge descriptor's six slots (default, user decision; not app-evidenced; OBSERVED working on the hardware: the CM691 forwards multi-key reports, game diagonals A+W and S+D held; docs/safety.md "6-key rollover"), 1 = the app (only the newest of overlapping keys is held on the peer) |
 | `PeerScreen`, `PeerPointerGain` | empty, 1.0 | unlinked edge return (M5) |
 
@@ -655,8 +655,8 @@ and buttons. Qt Quick turns an enter into hover (plasmashell previews, tooltips)
 get HoverEnter. Known upstream: KDE bug 490729 (Deskflow shows the same on 6.8.2 and 6.8.3).
 
 Nothing in the portal API can freeze the pointer (barriers are only a trigger, `cursor_position`
-only applies at Release, EIS sender role is refused). Mitigation (user decision H1 = option d; `HoverGuard=1`, off by default until checked on
-hardware): `src/hoverguard.zig`. A `GuardedBackend` sits between the capture and the portal:
+only applies at Release, EIS sender role is refused). Mitigation (user decision H1 = option d; `HoverGuard=1`, **on by default** since it was confirmed
+on hardware; used only in a KDE session, see below): `src/hoverguard.zig`. A `GuardedBackend` sits between the capture and the portal:
 - on `Activated` it maps a transparent full-output overlay layer surface (overlay layer,
   keyboard_interactivity on_demand, exclusive zone -1, namespace `ugreen-link-hover-guard`) and
   locks the pointer on it (`zwp_locked_pointer_v1`, oneshot). A locked pointer does not move, so
@@ -681,7 +681,12 @@ hardware): `src/hoverguard.zig`. A `GuardedBackend` sits between the capture and
   (reports/p3-hoverguard.md). Status: `ugreen-link --json mouse` shows `hover_guard`.
 - **OBSERVED on hardware** (NixOS, KDE Plasma 6.8.2, build 509216d, `HoverGuard=1`): while
   crossed into CachyOS, shaking the mouse no longer grows the NixOS cursor: the pointer lock holds
-  and the shake-cursor effect stays off. The default stays `HoverGuard=0` until the user decides.
+  and the shake-cursor effect stays off; hover previews and tooltips no longer appear. On that
+  evidence the user made `HoverGuard=1` the default; `HoverGuard=0` turns it off.
+- **KDE only:** the daemon uses the guard only when `XDG_CURRENT_DESKTOP` lists `KDE` (or
+  `KDE_FULL_SESSION=true`). Elsewhere it stays off and makes no Wayland connection (one log line:
+  `hover guard: not a KDE session (...)`): Hyprland freezes the pointer during a capture itself
+  (`CPointerManager::move`), and an overlay there would only take the keyboard focus.
 
 ### 15.3 Double acceleration and the bridge mouse
 
