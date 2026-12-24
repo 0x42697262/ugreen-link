@@ -1034,12 +1034,16 @@ test "mouse status line, also in status" {
 const OneShot = struct {
     fd: posix.fd_t,
     reply: []const u8,
+    /// Connections without a request (a client's "is a daemon there?" probe) are skipped.
     fn serve(self: *OneShot) void {
-        const c = posix.accept(self.fd, null, null, posix.SOCK.CLOEXEC) catch return;
-        defer posix.close(c);
-        var lr = ipc.LineReader{ .fd = c };
-        _ = (lr.next() catch return) orelse return;
-        ipc.writeAll(c, self.reply) catch {};
+        for (0..4) |_| {
+            const c = posix.accept(self.fd, null, null, posix.SOCK.CLOEXEC) catch return;
+            defer posix.close(c);
+            var lr = ipc.LineReader{ .fd = c };
+            _ = (lr.next() catch continue) orelse continue;
+            ipc.writeAll(c, self.reply) catch {};
+            return;
+        }
     }
 };
 
@@ -1051,7 +1055,7 @@ test "socket protocol (4.4): a daemon speaking another control protocol (or none
     const replies = [_]struct { []const u8, u8, []const u8 }{
         .{ "{\"id\":1,\"ok\":true,\"result\":{\"version\":\"0.1\"}}\n", Exit.failed, "speaks control protocol 0, this ugreen-link speaks 1" },
         .{ "{\"id\":1,\"ok\":true,\"result\":{\"version\":\"9\"},\"socket_protocol\":2}\n", Exit.failed, "speaks control protocol 2" },
-        .{ "{\"id\":1,\"ok\":true,\"result\":{\"version\":\"0.2.0\",\"protocol\":\"x\",\"app\":\"1\"},\"socket_protocol\":1}\n", Exit.ok, "" },
+        .{ "{\"id\":1,\"ok\":true,\"result\":{\"stopping\":true},\"socket_protocol\":1}\n", Exit.ok, "" },
     };
     for (replies, 0..) |c, k| {
         var sb: [std.fs.max_path_bytes]u8 = undefined;
@@ -1063,7 +1067,7 @@ test "socket protocol (4.4): a daemon speaking another control protocol (or none
         var o = std.Io.Writer.fixed(&ob);
         var eb: [1024]u8 = undefined;
         var e = std.Io.Writer.fixed(&eb);
-        const code = try run(testing.allocator, .{ .socket = sock }, "version", &.{}, &o, &e);
+        const code = try run(testing.allocator, .{ .socket = sock }, "stop", &.{}, &o, &e);
         th.join();
         try testing.expectEqual(c[1], code);
         if (c[2].len > 0) try testing.expect(std.mem.indexOf(u8, e.buffered(), c[2]) != null);
