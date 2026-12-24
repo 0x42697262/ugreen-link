@@ -60,6 +60,11 @@ pub const Timing = struct {
     /// on at its announced length in the very next step, without a GetState in between, and
     /// nothing of ours is transmitted until it ends (filetest-1 wedge; jobpace-findings R1, R3).
     rx_rounds: usize = 64,
+    /// Receiver pacing (R5, `GlReceiveAndWriteFile` @0x536b..0x54b3): before reading the next 0x88
+    /// of the job we receive, more than this since `CommandStartTime` pauses the sender (type 5,
+    /// then 0x85 code 0). The app: whole seconds > 0 (`setg`) or `cmpl $0x61a81` (>= 400001 us),
+    /// i.e. more than 0.4 s. 0 = off (so is `Settings.receiver_pacing` false).
+    pace_ms: u64 = 400,
 };
 
 /// Local settings (ini keys).
@@ -82,6 +87,9 @@ pub const Settings = struct {
     stream_gap_ms: u64 = hid_gap_ms,
     /// Type Ctrl+Alt+Delete when the peer sends 0x52 (`AllowPeerCtrlAltDel`; the app always does).
     allow_peer_cad: bool = false,
+    /// Pause the sender of a job we receive about every 0.4 s, as the app does (`ReceiverPacing`,
+    /// user decision R5 (a); `Timing.pace_ms`).
+    receiver_pacing: bool = true,
 };
 
 /// `GlGetHbConnectionStatus` @0x16664.
@@ -155,6 +163,10 @@ pub const Counters = struct {
     resets_skipped: u64 = 0,
     /// Steps that read on in a peer stream left after `rx_rounds` (no GetState in between).
     chain_resumes: u64 = 0,
+    /// Receiver pacing (R5): pauses (a type 5 ended the job's stream before its next 0x88) and the
+    /// 0x85 code 0 resumes sent after them.
+    pauses: u64 = 0,
+    code0_sent: u64 = 0,
 };
 
 pub const Peer = struct {
@@ -203,13 +215,15 @@ pub const TxKind = enum {
     paste_files,
     job,
     job_cancel,
+    /// 0x85 code 0 after our pause of the job we receive (R5).
+    job_resume,
 
     pub fn ty(self: TxKind) packet.Type {
         return switch (self) {
             .clip_files => .clipboard,
             .paste_files => .paste_files,
             .job => .send_files,
-            .job_cancel => .response,
+            .job_cancel, .job_resume => .response,
             .connect => .dp_connect,
             .alive => .dp_alive,
             .disconnect => .dp_disconnect,
@@ -488,6 +502,16 @@ pub fn Session(comptime Bus: type) type {
         cancel_in: ?u32 = null,
         /// The type 5 for `cancel_in` went out already (it ended the stream we were reading).
         cancel_aborted: bool = false,
+        /// Receiver pacing (R5). `s_tvCommandStart` (@0x11108): set on every command packet
+        /// received (@0x1940b) and, while null, on the first 0x86..0x88 delivered (@0x19582); null
+        /// after a pause (`ClearCmmandStartTime` @0x54ae).
+        pace_start: ?u64 = null,
+        /// Data bytes of the current file of `job_in` still to come: while > 0 the job's next packet
+        /// is a 0x88, the only read the app's pacing check runs before (@0x536b).
+        job_file_left: u64 = 0,
+        /// We paused this job stream (our type 5 passed): its 0x85 code 0 goes out next
+        /// (`SetPausedStreamId` @0x54ae, sent by `ReceiveFileData` @0x4cbe).
+        pace_resume: ?u32 = null,
         paste_req: RequestState = .idle,
         paste_err: ?anyerror = null,
         announce_req: RequestState = .idle,
@@ -548,6 +572,7 @@ pub fn Session(comptime Bus: type) type {
             // A job does not outlive its device (gate P3 r3 G3-F1): end it now, nothing of it goes out
             // on the next link.
             self.clearCancel();
+            self.clearPace();
             self.job_refused = null;
             if (self.job_in != null) {
                 self.job_in = null;
@@ -575,6 +600,7 @@ pub fn Session(comptime Bus: type) type {
             self.rx_chain = null;
             self.chain_got = false;
             self.clearCancel();
+            self.clearPace();
             self.job_refused = null;
             if (self.job_in != null) {
                 self.job_in = null;
@@ -994,11 +1020,70 @@ pub fn Session(comptime Bus: type) type {
             self.job_refused = s;
             self.cancel_in = s;
             self.cancel_aborted = false;
+            // Paused already: the stream is stopped, so `GlAbortTransfer` returns without sending
+            // (TransferStop set, @0x196d9); only the 0x85 code 2 goes out, no code 0.
+            if (self.pace_resume == s) {
+                self.pace_resume = null;
+                self.cancel_aborted = true;
+            }
         }
 
         fn clearCancel(self: *Self) void {
             self.cancel_in = null;
             self.cancel_aborted = false;
+        }
+
+        fn clearPace(self: *Self) void {
+            self.pace_resume = null;
+            self.pace_start = null;
+            self.job_file_left = 0;
+        }
+
+        /// The pacing limit in effect (0 = off).
+        fn paceMs(self: *const Self) u64 {
+            return if (self.settings.receiver_pacing) self.timing.pace_ms else 0;
+        }
+
+        /// Receiver pacing (R5), the check `GlReceiveAndWriteFile` runs before every
+        /// `ReceiveFileData` (@0x536b..0x53c0): the next packet of `stream` is a 0x88 of the job we
+        /// receive and more than `pace_ms` passed since `CommandStartTime`. (The app's other two
+        /// reasons, no free chunk in the writer ring and a writer error, cannot happen here: the
+        /// writes are synchronous.)
+        fn paceDue(self: *const Self, stream: u32, now: u64) bool {
+            const ms = self.paceMs();
+            if (ms == 0) return false;
+            const s = self.job_in orelse return false;
+            if (s != stream or self.job_file_left == 0 or self.pace_resume != null) return false;
+            if (self.cancel_in != null) return false;
+            const start = self.pace_start orelse return false;
+            return self.freshNow(now) -| start > ms;
+        }
+
+        /// The pause (@0x542c..0x54ae): type 5 ends the job's stream (`GlAbortTransfer`: the peer's
+        /// packet on its way fails, so it waits for our 0x85); the ring is drained at once (synchronous
+        /// writes); `SetPausedStreamId`, `ClearCmmandStartTime`. The 0x85 code 0 goes out with the next
+        /// transmit slot, after the stream ended (`ReceiveFileData` @0x4cbe; `aliveProc`).
+        /// Returns true when the stream ended (the type 5 passed). A failed type 5 is a job error and
+        /// no 0x85 goes out (@0x5539: return 3); nothing ended the stream, so it is followed on and
+        /// its packets dropped as a refused job's.
+        fn pauseIncoming(self: *Self, now: u64) bool {
+            const s = self.job_in.?;
+            self.counters.pauses += 1;
+            self.t.?.abortTransfer() catch |e| {
+                self.cmdError("AbortTransfer (pause)", e);
+                if (self.lost) return true;
+                self.log("file job: the pause of stream {d} failed; job ended", .{s});
+                self.job_in = null;
+                self.job_refused = s;
+                self.clearPace();
+                self.push(.{ .job_end = .{ .incoming = true, .err = e } });
+                return false;
+            };
+            self.rx_chain = null;
+            self.chainEnded(now);
+            self.pace_start = null;
+            self.pace_resume = s;
+            return true;
         }
 
         /// Our job (`SendfilesProcess` @0x132d7 with `TransmitDataWithResp` @0x16dc5 per packet).
@@ -1354,6 +1439,9 @@ pub fn Session(comptime Bus: type) type {
             if (self.cancel_in) |c| if (c == self.rx_chain_stream and !self.cancel_aborted) {
                 self.abortIncoming(now);
             };
+            // Receiver pacing (R5): the check runs before every read of the job's next 0x88.
+            if (self.rx_chain != null and self.paceDue(self.rx_chain_stream, now)) _ = self.pauseIncoming(now);
+            if (self.lost) return;
             if (self.rx_chain != null) {
                 self.counters.chain_resumes += 1;
                 const got = self.receive(now);
@@ -1561,6 +1649,17 @@ pub fn Session(comptime Bus: type) type {
                     return;
                 }
             }
+            // Receiver pacing (R5): the paused job's 0x85 code 0, now that its stream has ended
+            // (`ReceiveFileData` @0x4c6f..0x4cd4). Packets queued above (0x50, acks, clipboard,
+            // 0x53) used the pause first.
+            if (self.pace_resume) |s| {
+                if (!self.connected or self.job_in != s) {
+                    self.pace_resume = null;
+                } else {
+                    self.startTx(.job_resume, now);
+                    return;
+                }
+            }
             if (self.announce_req == .pending) {
                 if (!self.connected) {
                     self.announce_req = .failed;
@@ -1634,7 +1733,7 @@ pub fn Session(comptime Bus: type) type {
         /// `GlTransmitPacket` step 2: SendCmd(0x10), then wait up to 4 s for GetState bit 7.
         fn startTx(self: *Self, kind: TxKind, now: u64) void {
             // While disconnected only 0xC1 and 0xC2 may be sent (@0x188c1).
-            if (!self.connected and (kind == .alive or kind == .mouse_cross or kind == .chg_orien or kind == .ack or kind == .clipboard or kind == .clip_files or kind == .paste_files or kind == .job or kind == .job_cancel)) return;
+            if (!self.connected and (kind == .alive or kind == .mouse_cross or kind == .chg_orien or kind == .ack or kind == .clipboard or kind == .clip_files or kind == .paste_files or kind == .job or kind == .job_cancel or kind == .job_resume)) return;
             self.tx = .{ .kind = kind, .deadline = now + self.timing.grant_timeout, .send_cmds = 0 };
             self.issueSendCmd(now);
         }
@@ -1681,6 +1780,7 @@ pub fn Session(comptime Bus: type) type {
                     self.announce_err = error.NoGrant;
                 },
                 .job_cancel => self.clearCancel(),
+                .job_resume => self.pace_resume = null,
                 else => {},
             }
         }
@@ -1700,6 +1800,14 @@ pub fn Session(comptime Bus: type) type {
                 return;
             }
             if (tx.kind == .job) return self.jobGranted(now);
+            if (tx.kind == .job_resume and (self.pace_resume == null or self.job_in != self.pace_resume)) {
+                // The job ended (or was cancelled) while waiting for the grant: no code 0.
+                self.tx = null;
+                self.last_tx_end = now;
+                self.pace_resume = null;
+                self.cmdFlush() catch {};
+                return;
+            }
             // Another stream goes out: our job stream is no longer the active one.
             if (self.job_out) |*j| j.active = false;
             const id = self.stream_ids.next();
@@ -1714,6 +1822,7 @@ pub fn Session(comptime Bus: type) type {
                 .clip_files => packet.clipFiles(id),
                 .paste_files => packet.pasteFiles(id),
                 .job_cancel => packet.response(id, packet.resp_cancel, self.cancel_in orelse 0),
+                .job_resume => packet.response(id, packet.resp_resume, self.pace_resume.?),
                 .job => unreachable,
             };
             t.transmitPacket(&pkt) catch |e| {
@@ -1758,6 +1867,10 @@ pub fn Session(comptime Bus: type) type {
                     self.counters.paste_out += 1;
                 },
                 .job_cancel => self.clearCancel(),
+                .job_resume => {
+                    self.counters.code0_sent += 1;
+                    self.pace_resume = null;
+                },
                 .job => unreachable,
                 .ack => {
                     self.counters.acks_out += 1;
@@ -1875,6 +1988,12 @@ pub fn Session(comptime Bus: type) type {
                     self.abortIncoming(now);
                     return data_received;
                 };
+                // Receiver pacing (R5, `GlReceiveAndWriteFile` @0x536b..0x54ae): the job's next
+                // packet is a 0x88 and the time is up: type 5 ends the stream here (the one thing of
+                // ours that goes out mid-stream); the 0x85 code 0 follows once it has ended.
+                if (self.paceDue(h.stream_id, now)) {
+                    if (self.pauseIncoming(now)) return data_received;
+                }
                 len = h.next_size;
                 chained = true;
                 self.rx_chain_stream = h.stream_id;
@@ -1896,6 +2015,11 @@ pub fn Session(comptime Bus: type) type {
                     return false;
                 }
             }
+            // `CommandStartTime` (R5): every command packet sets it (@0x19405..0x19415; 0x50 and
+            // 0xC3 are handled before, @0x190c8..0x1912c, and a duplicate is dropped before,
+            // @0x1922f).
+            if (@intFromEnum(h.ty) & 0x40 != 0 and h.ty != .mouse_cross and h.ty != .dp_alive and !self.jobSeqBehind(h))
+                self.pace_start = self.freshNow(now);
             // End of a sequenced stream: acknowledge it with 0x85 code 4 (@0x19154..0x191d3).
             if (h.flags & (packet.flag_last | packet.flag_sequenced) == (packet.flag_last | packet.flag_sequenced) and h.stream_id != 0) {
                 if (self.n_acks < self.acks.len) {
@@ -1938,7 +2062,8 @@ pub fn Session(comptime Bus: type) type {
                 },
                 .data => {
                     self.alive_time = now;
-                    if (self.jobPacket(buf, h)) return true;
+                    if (self.jobPacket(buf, h, now)) return true;
+                    if (self.pace_start == null) self.pace_start = self.freshNow(now);
                     const d = packet.dataPayload(buf) orelse return false;
                     if (self.clip_sink) |s| s.data(s.ctx, h.stream_id, d, h.last());
                     return true;
@@ -2021,6 +2146,8 @@ pub fn Session(comptime Bus: type) type {
                     if (ok) {
                         self.job_in = h.stream_id;
                         self.job_rx_seq = nextSeq(h.tx_seq);
+                        self.job_file_left = 0;
+                        self.pace_resume = null;
                         self.paste_req = .idle;
                         self.counters.jobs_in += 1;
                         self.log("file job: receiving stream {d}", .{h.stream_id});
@@ -2033,7 +2160,7 @@ pub fn Session(comptime Bus: type) type {
                 },
                 .folder_info, .file_info, .file_end => {
                     self.alive_time = now;
-                    if (!self.jobPacket(buf, h)) self.counters.dropped += 1;
+                    if (!self.jobPacket(buf, h, now)) self.counters.dropped += 1;
                     return true;
                 },
                 // A longer packet of a stream follows; `receive` reads its length next.
@@ -2058,11 +2185,19 @@ pub fn Session(comptime Bus: type) type {
         }
 
         /// A packet of the job we receive (to the sink) or refused (dropped). False: not a job's.
-        fn jobPacket(self: *Self, buf: []const u8, h: packet.Header) bool {
+        fn jobPacket(self: *Self, buf: []const u8, h: packet.Header, now: u64) bool {
             if (h.stream_id == 0) return false;
             if (self.job_in == h.stream_id) {
                 if (!self.jobSeqOk(h)) return true;
                 self.counters.job_packets_in += 1;
+                // R5: `CommandStartTime`, while unset, from the first 0x86..0x88 (@0x19582..0x195ac);
+                // what the job's next packet is (a 0x88 while the file has data left).
+                if (self.pace_start == null and h.ty != .file_end) self.pace_start = self.freshNow(now);
+                switch (h.ty) {
+                    .file_info => self.job_file_left = if (buf.len >= 0x18) std.mem.readInt(u64, buf[0x10..0x18], .little) else 0,
+                    .data => self.job_file_left -|= if (packet.dataPayload(buf)) |d| d.len else self.job_file_left,
+                    else => self.job_file_left = 0,
+                }
                 if (self.job_sink) |s| s.packet(s.ctx, h.stream_id, buf);
                 if (h.last()) {
                     self.job_in = null;
@@ -2082,6 +2217,13 @@ pub fn Session(comptime Bus: type) type {
         /// code 0) and is dropped; its [0x04] is still followed. Delivered: expected = TxSeq + 1
         /// (255 -> 1). A gap means packets are missing: unlike the app (it accepts gaps), the job
         /// is cancelled. False: the packet is not delivered.
+        /// A sequenced packet of the job we receive with a TxSeq behind the expected one (a duplicate).
+        fn jobSeqBehind(self: *const Self, h: packet.Header) bool {
+            if (self.job_in != h.stream_id or h.flags & packet.flag_sequenced == 0) return false;
+            const d: i8 = @bitCast(h.tx_seq -% self.job_rx_seq);
+            return d < 0;
+        }
+
         fn jobSeqOk(self: *Self, h: packet.Header) bool {
             if (h.flags & packet.flag_sequenced == 0) return true;
             const d: i8 = @bitCast(h.tx_seq -% self.job_rx_seq);

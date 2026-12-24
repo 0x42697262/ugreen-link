@@ -57,6 +57,11 @@ pub const Cmd = struct {
     detail: u8 = 0,
     /// Type 1: the read length.
     len: u32 = 0,
+    /// Type 0: the packet's TxSeq ([0x0F]) and, for a 0x85, its code ([0x0D]).
+    seq: u8 = 0,
+    code: u8 = 0,
+    /// The command answered a failed CSW.
+    failed: bool = false,
 };
 
 pub const Side = struct {
@@ -90,8 +95,12 @@ pub const Side = struct {
     /// The peer sent a type 5 abort: this side's next type-0 fails (`GlAbortTransfer` @0x19689;
     /// how the bridge does it is not known, files-re UNKNOWN a).
     abort_next: bool = false,
-    /// Type-5 commands this side sent.
+    /// Type-5 commands this side sent, and those it sent mid-way through a peer stream (the one
+    /// thing a receiver sends then: it ends the stream).
     aborts: usize = 0,
+    mid_chain_aborts: usize = 0,
+    /// The next `fail_abort` type 5 commands of this side answer a failed CSW and do nothing.
+    fail_abort: usize = 0,
     /// The next `fail_type0` type-0 transmits fail after their grant (a peer that does not take them).
     fail_type0: usize = 0,
     /// With `fail_type0`: only type-0s of this packet type count (0: any), and the first
@@ -337,6 +346,8 @@ pub const Bridge = struct {
             },
             0 => {
                 c.detail = out[0x0C];
+                c.seq = out[0x0F];
+                c.code = out[0x0D];
                 if (s.mid_chain) s.mid_chain_type0 += 1;
                 const fail_it = (s.granted or s.stream_open) and s.failThis(out[0x0C]) and !s.passOne();
                 const peer = &self.sides[side ^ 1];
@@ -436,8 +447,12 @@ pub const Bridge = struct {
                     s.n_hid += 1;
                 }
             },
-            5 => {
+            5 => if (s.fail_abort > 0) {
+                s.fail_abort -= 1;
+                s.status = .failed;
+            } else {
                 s.aborts += 1;
+                if (s.mid_chain) s.mid_chain_aborts += 1;
                 self.sides[side ^ 1].abort_next = true;
                 // This side leaves the stream: the packets of it on their way fail (the abort
                 // also drops a buffered one, `GlAbortTransfer` @0x1977c..0x1979b).
@@ -453,6 +468,7 @@ pub const Bridge = struct {
             },
             else => @panic("bridge sim: command type the gate should have refused"),
         }
+        c.failed = s.status != .passed;
         s.record(c);
     }
 
@@ -2242,6 +2258,7 @@ test "file job (S1, S2): a packet not taken is not sent again on our own; 0x85 c
     defer testing.allocator.free(jb);
     jobRig(h, jb);
     h.sess(1).timing.job_retry = 1000; // waits up to 40 s for the 0x85
+    h.sess(0).timing.pace_ms = 0; // receiver pacing off: only this test's 0x85s
     var rec = JobRecorder{};
     h.sess(0).job_sink = rec.sink();
     try testing.expect(h.runFor(5_000, bothConnected));
@@ -2907,7 +2924,7 @@ test "bridge model (filetest-1): a SendCmd mid-way through a peer stream fails t
     try testing.expect(!s1.stream_open);
 }
 
-test "R1/R3 (filetest-1 wedge): a 300-packet job with the read loop limit hit again and again arrives byte-exact; the receiver sends nothing mid-stream, no packet is sent again without an 0x85, no 0xC3 right after a long last write" {
+test "R1/R3 (filetest-1 wedge), receiver pacing off: a 300-packet job with the read loop limit hit again and again arrives byte-exact; the receiver sends nothing mid-stream, no packet is sent again without an 0x85, no 0xC3 right after a long last write" {
     const h = try Harness.create(testing.allocator, .{ .{}, .{} });
     defer h.destroy();
     const jb = try testing.allocator.alloc(u8, 4 * long_max);
@@ -2917,6 +2934,8 @@ test "R1/R3 (filetest-1 wedge): a 300-packet job with the read loop limit hit ag
     // 8 packets, bit 4 is not raised for the stream's next packet, the disk is slow (20 ms per
     // packet, 3.5 s for the last one: longer than the 3 s 0xC3 rule).
     h.sess(0).timing.rx_rounds = 8;
+    // Receiver pacing off (pace_ms = 0): the behavior before R5 (it is tested on below).
+    h.sess(0).timing.pace_ms = 0;
     h.bridge.hide_chain_bit4 = true;
     var rec = JobRecorder{ .bridge = h.bridge, .delay_ms = 20, .end_delay_ms = 3_500 };
     h.sess(0).job_sink = rec.sink();
@@ -2952,6 +2971,9 @@ test "R1/R3 (filetest-1 wedge): a 300-packet job with the read loop limit hit ag
     try testing.expectEqual(@as(usize, 0), h.side(0).wrong_len_reads);
     // ... and no GetState either: the next packet is read at once.
     try testing.expectEqual(@as(usize, 0), h.side(0).mid_chain_polls);
+    // No pause (pacing off): no type 5, no 0x85 code 0.
+    try testing.expectEqual(@as(u64, 0), h.sess(0).counters.pauses);
+    try testing.expectEqual(@as(usize, 0), h.side(0).aborts);
     // The sender never had a packet refused, so nothing was sent again.
     try testing.expectEqual(@as(u64, 0), h.sess(1).counters.job_resends);
     try testing.expectEqual(@as(u64, 0), h.sess(1).counters.errors);
@@ -3277,4 +3299,347 @@ test "T1 (session): a second Bulk-Only reset within 10 s is skipped, counted and
     h.runUntil(h.bridge.now + 100);
     try testing.expectEqual(@as(usize, 2), h.side(0).resets);
     try testing.expectEqual(@as(u64, 2), h.sess(0).counters.bot_resets);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Receiver pacing (R5, user decision (a)): type 5 + 0x85 code 0 about every 0.4 s of a job
+// ---------------------------------------------------------------------------------------------
+
+/// What one pause looked like on the wire.
+const PauseSeen = struct {
+    /// Times of the receiver's type 5 and its 0x85 code 0.
+    t5: u64,
+    t85: u64,
+    /// The sender's type 0 that failed after the type 5, and the two job packets after it: the
+    /// backup (its TxSeq) and the one that failed (TxSeq + 1).
+    failed_seq: u8,
+    failed_type: u8,
+    backup_seq: u8,
+    next_seq: u8,
+    /// Last 0x88 TxSeq the sender got through before the type 5.
+    before_seq: u8,
+};
+
+/// Walk both command logs: every type 5 of side `rx` (from index `from[rx]`) with what followed.
+fn pausesSeen(h: *Harness, rx: u1, from: [2]usize, out: []PauseSeen) !usize {
+    const r = h.side(rx).commands()[from[rx]..];
+    const s = h.side(rx ^ 1).commands()[from[rx ^ 1]..];
+    var n: usize = 0;
+    for (r, 0..) |c, ri| {
+        if (c.op != 5) continue;
+        var p = PauseSeen{ .t5 = c.t, .t85 = 0, .failed_seq = 0, .failed_type = 0, .backup_seq = 0, .next_seq = 0, .before_seq = 0 };
+        // The receiver's next type 0 that passed is the 0x85 code 0.
+        for (r[ri + 1 ..]) |d| if (d.op == 0 and !d.failed) {
+            if (d.detail != 0x85 or d.code != 0) return error.TestNoCode0AfterType5;
+            p.t85 = d.t;
+            break;
+        };
+        if (p.t85 == 0) return error.TestNoCode0;
+        // The sender: its last 0x88 that passed before the type 5, the first type 0 that failed at
+        // or after it, then the job packets that passed after that failure.
+        var si: usize = 0;
+        while (si < s.len and s[si].t <= c.t) : (si += 1) {
+            if (s[si].op == 0 and !s[si].failed and s[si].detail == 0x88) p.before_seq = s[si].seq;
+        }
+        // Back up over commands of the same millisecond (the failure is caused by the type 5).
+        while (si > 0 and s[si - 1].t == c.t) si -= 1;
+        while (si < s.len and !(s[si].op == 0 and s[si].failed)) : (si += 1) {}
+        if (si == s.len) return error.TestNoFailedType0;
+        if (s[si].t < p.t5) return error.TestFailureBeforeType5;
+        p.failed_seq = s[si].seq;
+        p.failed_type = s[si].detail;
+        var k: usize = 0;
+        for (s[si + 1 ..]) |d| {
+            if (d.op != 0 or d.failed or d.detail == 0x84) continue;
+            if (d.t < p.t85) return error.TestResentBeforeCode0;
+            if (k == 0) p.backup_seq = d.seq else p.next_seq = d.seq;
+            k += 1;
+            if (k == 2) break;
+        }
+        if (k < 2) return error.TestNoResend;
+        if (n == out.len) return error.TestTooManyPauses;
+        out[n] = p;
+        n += 1;
+    }
+    return n;
+}
+
+fn runJob(h: *Harness, limit: usize) void {
+    var i: usize = 0;
+    while ((h.sess(1).job_req == .pending or h.sess(0).job_in != null) and i < limit) : (i += 1) h.runUntil(h.bridge.now + 1);
+}
+
+test "R5 receiver pacing: a 300-packet job arrives byte-exact; the receiver pauses about every 400 ms of streaming (type 5, then 0x85 code 0); each pause brings the backup (dropped as a duplicate) and the failed packet; nothing else of ours mid-stream" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    const jb = try testing.allocator.alloc(u8, 4 * long_max);
+    defer testing.allocator.free(jb);
+    jobRig(h, jb);
+    h.sess(1).timing.job_retry = 1000; // the app sender waits up to 40 x 1 s for the 0x85
+    // A disk taking 10 ms per packet: the job streams for about 3.5 s.
+    var rec = JobRecorder{ .bridge = h.bridge, .delay_ms = 10 };
+    h.sess(0).job_sink = rec.sink();
+    try testing.expect(h.runFor(5_000, bothConnected));
+    // On by default, 400 ms (the app's limit).
+    try testing.expect(h.sess(0).settings.receiver_pacing);
+    try testing.expectEqual(@as(u64, 400), h.sess(0).timing.pace_ms);
+    const from = [2]usize{ h.side(0).n_log, h.side(1).n_log };
+    var job = FakeJob{ .chunks = 300 };
+    try h.sess(1).requestJob(job.source());
+    const t0 = h.bridge.now;
+    runJob(h, 100_000);
+    const t1 = h.bridge.now;
+    // Complete and byte-exact: every packet once, in order (the recorder checks each 0x88's bytes
+    // against its place in the file, so a lost or doubled packet shows as `bad`).
+    try testing.expectEqual(session.RequestState.sent, h.sess(1).job_req);
+    try testing.expectEqual(@as(usize, 300), rec.data_seen);
+    try testing.expectEqual(@as(usize, 300 * job.chunk), rec.bytes);
+    try testing.expectEqual(@as(usize, 0), rec.bad);
+    try testing.expectEqual(@as(u64, 303), h.sess(0).counters.job_packets_in); // + the 0x44
+    try testing.expect(h.sess(0).job_in == null);
+    // Pauses about every 400 ms of job time.
+    const c = h.sess(0).counters;
+    var seen: [64]PauseSeen = undefined;
+    const n = try pausesSeen(h, 0, from, &seen);
+    // 3.3 s of streaming: 7 pauses, one per 400 ms of streaming plus the pause itself (~40 ms).
+    try testing.expect(n >= 6);
+    try testing.expectEqual(c.pauses, n);
+    try testing.expectEqual(c.pauses, c.code0_sent);
+    try testing.expectEqual(c.pauses, h.side(0).aborts);
+    try testing.expect(n >= (t1 - t0) / 500 and n <= (t1 - t0) / 400);
+    // The first pause more than 400 ms after the 0x44 (CommandStartTime), then every 400 ms after
+    // the stream came back (the first 0x88 taken after a pause sets it again).
+    try testing.expect(seen[0].t5 - t0 > 400);
+    for (seen[0..n], 0..) |p, k| {
+        if (k > 0) {
+            const gap = p.t5 - seen[k - 1].t5;
+            try testing.expect(gap > 400 and gap <= 500);
+        }
+        // The 0x85 code 0 right after the type 5 (one grant).
+        try testing.expect(p.t85 > p.t5 and p.t85 - p.t5 <= 50);
+        // The sender's next packet failed; after the code 0 the backup (the last packet taken,
+        // its own TxSeq) and then the failed packet went out.
+        try testing.expectEqual(session.nextSeq(p.before_seq), p.failed_seq);
+        try testing.expectEqual(@as(u8, 0x88), p.failed_type); // paused only before a 0x88
+        try testing.expectEqual(p.before_seq, p.backup_seq);
+        try testing.expectEqual(p.failed_seq, p.next_seq);
+    }
+    // Every backup was a duplicate here (the type 5 always came before the sender's next packet),
+    // dropped by TxSeq; the sender sent two packets again per pause and nothing else again.
+    try testing.expectEqual(c.pauses, c.job_dups);
+    try testing.expectEqual(2 * c.pauses, h.sess(1).counters.job_resends);
+    // Nothing of the receiver mid-stream except the type 5s, each of which ended the stream.
+    try testing.expectEqual(c.pauses, h.side(0).mid_chain_aborts);
+    try testing.expectEqual(@as(usize, 0), h.side(0).mid_chain_send_cmds);
+    try testing.expectEqual(@as(usize, 0), h.side(0).mid_chain_type0);
+    try testing.expectEqual(@as(usize, 0), h.side(0).wrong_len_reads);
+    try testing.expectEqual(@as(u64, 0), c.refused);
+    try testing.expectEqual(@as(u64, 0), h.sess(1).counters.refused);
+    try testing.expect(h.side(0).n_log < h.side(0).log.len and h.side(1).n_log < h.side(1).log.len);
+    try testing.expect(bothConnected(h));
+}
+
+test "R5 receiver pacing off (ReceiverPacing=0 or pace_ms 0): the same job, no type 5, no 0x85 code 0, nothing sent again" {
+    for (0..2) |mode| {
+        const h = try Harness.create(testing.allocator, .{ .{ .receiver_pacing = mode != 0 }, .{} });
+        defer h.destroy();
+        const jb = try testing.allocator.alloc(u8, 4 * long_max);
+        defer testing.allocator.free(jb);
+        jobRig(h, jb);
+        if (mode != 0) h.sess(0).timing.pace_ms = 0;
+        var rec = JobRecorder{ .bridge = h.bridge, .delay_ms = 10 };
+        h.sess(0).job_sink = rec.sink();
+        try testing.expect(h.runFor(5_000, bothConnected));
+        var job = FakeJob{ .chunks = 300 };
+        try h.sess(1).requestJob(job.source());
+        const t0 = h.bridge.now;
+        runJob(h, 100_000);
+        try testing.expect(h.bridge.now - t0 > 3_000);
+        try testing.expectEqual(session.RequestState.sent, h.sess(1).job_req);
+        try testing.expectEqual(@as(usize, 300), rec.data_seen);
+        try testing.expectEqual(@as(usize, 0), rec.bad);
+        try testing.expectEqual(@as(u64, 0), h.sess(0).counters.pauses);
+        try testing.expectEqual(@as(u64, 0), h.sess(0).counters.code0_sent);
+        try testing.expectEqual(@as(usize, 0), h.side(0).aborts);
+        for (h.side(0).commands()) |cm| try testing.expect(!(cm.op == 0 and cm.detail == 0x85 and cm.code == 0));
+        try testing.expectEqual(@as(u64, 0), h.sess(0).counters.job_dups);
+        try testing.expectEqual(@as(u64, 0), h.sess(1).counters.job_resends);
+        try testing.expectEqual(@as(usize, 0), h.side(0).mid_chain_send_cmds);
+    }
+}
+
+test "R5: the pause comes only before a 0x88 (not before 0x87, 0x86, 0x07); a packet our type 5 dropped comes back as the backup and is taken (no gap)" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    const jb = try testing.allocator.alloc(u8, 4 * long_max);
+    defer testing.allocator.free(jb);
+    jobRig(h, jb);
+    h.sess(0).timing.rx_rounds = 16;
+    // Each packet takes 250 ms to write: past 400 ms at the second 0x87 already.
+    var rec = JobRecorder{ .bridge = h.bridge, .delay_ms = 250 };
+    h.sess(0).job_sink = rec.sink();
+    try testing.expect(h.runFor(3_000, bothConnected));
+    const s = h.side(0);
+    const dname = FakeJob.dname;
+    const fname = FakeJob.fname;
+    var chunk: [16]u8 = undefined;
+    for (&chunk, 0..) |*b, i| b.* = @truncate(3 * 31 + i); // what the recorder expects of data 0
+    var dbuf: [0x800]u8 = undefined;
+    // An app sender's job: 0x44, 0x87, 0x87, 0x86 (16 bytes), 0x88, (0x07 later).
+    s.deliver(packet.sendFiles(500, 16, 1));
+    s.deliver(packet.folderInfo(500, 2, &dname, false));
+    s.deliver(packet.folderInfo(500, 3, &dname, false));
+    s.deliver(packet.fileInfo(500, 4, 16, FakeJob.times, &fname, 0x800, false));
+    const d = packet.fileData(&dbuf, 500, 5, &chunk, 0x800, false);
+    var data: packet.Packet = undefined;
+    @memcpy(&data, d[0..0x800]);
+    s.deliver(data);
+    const n0 = s.n_log;
+    h.runUntil(h.bridge.now + 1_500);
+    // One pause, after the 0x86 (not after the second 0x87, though 500 ms had passed there): the
+    // type 5 dropped the 0x88 waiting in the bridge; then the 0x85 code 0 to stream 500.
+    try testing.expectEqual(@as(u64, 1), h.sess(0).counters.pauses);
+    try testing.expectEqual(@as(usize, 1), s.aborts);
+    try testing.expectEqualSlices(u8, &.{ 0x44, 0x87, 0x87, 0x86 }, rec.types[0..rec.n]);
+    try testing.expectEqual(@as(usize, 0), s.inbox_len);
+    try testing.expectEqual(@as(u64, 1), h.sess(0).counters.code0_sent);
+    var code0: ?packet.Packet = null;
+    for (s.commands()[n0..]) |c| if (c.op == 0 and c.detail == 0x85) {
+        code0 = s.last_sent;
+    };
+    const r = packet.parseResponse(&(code0 orelse return error.TestNoCode0)).?;
+    try testing.expectEqual(@as(u8, 0), r.code);
+    try testing.expectEqual(@as(u32, 500), r.target);
+    // The sender resends its backup (the 0x88 the type 5 dropped, TxSeq 5), then the 0x07: the
+    // backup is taken, not a duplicate; the job completes.
+    _ = countEvents(h.sess(0), .job_end);
+    s.deliver(data);
+    s.deliver(packet.fileEnd(500, 6, .ok));
+    h.runUntil(h.bridge.now + 1_000);
+    try testing.expectEqualSlices(u8, &.{ 0x44, 0x87, 0x87, 0x86, 0x88, 0x07 }, rec.types[0..rec.n]);
+    try testing.expectEqual(@as(usize, 0), rec.bad);
+    try testing.expectEqual(@as(u64, 0), h.sess(0).counters.job_dups);
+    var why: ?anyerror = error.TestNoEnd;
+    while (h.sess(0).nextEvent()) |e| switch (e) {
+        .job_end => |j| why = j.err,
+        else => {},
+    };
+    try testing.expectEqual(@as(?anyerror, null), why);
+    // No further pause: after the pause CommandStartTime was cleared, and no 0x88 was left.
+    try testing.expectEqual(@as(u64, 1), h.sess(0).counters.pauses);
+    try testing.expect(bothConnected(h));
+}
+
+test "R5: a 0x50 and a clipboard text asked for on the receiving PC mid-job go out in a pause (before the 0x85 code 0), not at the end of the job; nothing mid-stream" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    const jb = try testing.allocator.alloc(u8, 4 * long_max);
+    defer testing.allocator.free(jb);
+    jobRig(h, jb);
+    h.sess(1).timing.job_retry = 1000;
+    const cb = try testing.allocator.alloc(u8, long_max);
+    defer testing.allocator.free(cb);
+    h.sess(0).clip_buf = cb;
+    var clip = ClipRecorder{};
+    h.sess(1).clip_sink = clip.sink();
+    var rec = JobRecorder{ .bridge = h.bridge, .delay_ms = 10 };
+    h.sess(0).job_sink = rec.sink();
+    try testing.expect(h.runFor(5_000, bothConnected));
+    var job = FakeJob{ .chunks = 200 };
+    try h.sess(1).requestJob(job.source());
+    var w: usize = 0;
+    while (rec.data_seen < 10 and w < 20_000) : (w += 1) h.runUntil(h.bridge.now + 1);
+    try testing.expect(h.sess(0).rx_chain != null); // mid-stream
+    const pauses0 = h.sess(0).counters.pauses;
+    try h.sess(0).requestMouseCross(11, 22);
+    var text: [0x3000]u8 = undefined;
+    for (&text, 0..) |*b, i| b.* = @truncate(i * 5 + 3);
+    text[text.len - 2] = 0;
+    text[text.len - 1] = 0;
+    try h.sess(0).requestClipboard(&text);
+    var cross_done_in_job = false;
+    var clip_done_in_job = false;
+    w = 0;
+    while ((h.sess(1).job_req == .pending or h.sess(0).job_in != null) and w < 100_000) : (w += 1) {
+        h.runUntil(h.bridge.now + 1);
+        if (h.sess(0).cross_req == .sent and h.sess(0).job_in != null) cross_done_in_job = true;
+        if (h.sess(0).clip_req == .sent and h.sess(0).job_in != null) clip_done_in_job = true;
+    }
+    try testing.expect(cross_done_in_job and clip_done_in_job);
+    try testing.expectEqual(session.RequestState.sent, h.sess(1).job_req);
+    try testing.expectEqual(@as(usize, 200), rec.data_seen);
+    try testing.expectEqual(@as(usize, 0), rec.bad);
+    // The peer got both.
+    const c = nextCross(h, 1) orelse return error.TestNoCross;
+    try testing.expectEqual(@as(u16, 11), c.x);
+    try testing.expectEqualSlices(u8, &text, clip.data[0..clip.len]);
+    // On the wire: after a type 5 of the receiver and before its 0x85 code 0.
+    var last5: ?u64 = null;
+    var last85: ?u64 = null;
+    var in_pause = [2]bool{ false, false };
+    for (h.side(0).commands()) |cm| {
+        if (cm.op == 5) last5 = cm.t;
+        if (cm.op == 0 and !cm.failed and cm.detail == 0x85 and cm.code == 0) last85 = cm.t;
+        if (cm.op == 0 and !cm.failed and (cm.detail == 0x50 or cm.detail == 0x41)) {
+            const p = last5 != null and (last85 == null or last85.? < last5.?);
+            in_pause[@intFromBool(cm.detail == 0x41)] = p;
+        }
+    }
+    try testing.expect(in_pause[0] and in_pause[1]);
+    try testing.expect(h.sess(0).counters.pauses > pauses0);
+    try testing.expectEqual(@as(usize, 0), h.side(0).mid_chain_send_cmds);
+    try testing.expectEqual(@as(usize, 0), h.side(0).mid_chain_type0);
+    try testing.expect(bothConnected(h));
+}
+
+test "R5: a cancel during a pause sends no second type 5 and no 0x85 code 0, only the code 2; a failed type 5 ends the job with no 0x85 at all" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    const jb = try testing.allocator.alloc(u8, 4 * long_max);
+    defer testing.allocator.free(jb);
+    jobRig(h, jb);
+    var rec = JobRecorder{ .bridge = h.bridge, .delay_ms = 10 };
+    h.sess(0).job_sink = rec.sink();
+    try testing.expect(h.runFor(5_000, bothConnected));
+    var job = FakeJob{ .chunks = 200 };
+    try h.sess(1).requestJob(job.source());
+    var w: usize = 0;
+    while (h.sess(0).pace_resume == null and w < 20_000) : (w += 1) h.runUntil(h.bridge.now + 1);
+    try testing.expect(h.sess(0).pace_resume != null); // paused, code 0 not out yet
+    try testing.expectEqual(@as(usize, 1), h.side(0).aborts);
+    h.sess(0).cancelIncoming();
+    h.runUntil(h.bridge.now + 2_000);
+    try testing.expectEqual(@as(usize, 1), h.side(0).aborts);
+    try testing.expectEqual(@as(u64, 0), h.sess(0).counters.code0_sent);
+    var codes = [_]usize{0} ** 5;
+    for (h.side(0).commands()) |cm| if (cm.op == 0 and !cm.failed and cm.detail == 0x85 and cm.code < 5) {
+        codes[cm.code] += 1;
+    };
+    try testing.expectEqual(@as(usize, 0), codes[0]);
+    try testing.expectEqual(@as(usize, 1), codes[2]);
+    try testing.expectEqual(@as(?anyerror, error.PeerCanceled), h.sess(1).job_err);
+    try testing.expectEqual(@as(u64, 0), h.sess(0).counters.refused);
+    try testing.expect(bothConnected(h));
+    // A type 5 the bridge fails: the job ends here with that error, no 0x85 goes out; the stream is
+    // followed to its end and dropped.
+    var rec2 = JobRecorder{ .bridge = h.bridge, .delay_ms = 10 };
+    h.sess(0).job_sink = rec2.sink();
+    h.side(0).fail_abort = 1;
+    const n0 = h.side(0).n_log;
+    var job2 = FakeJob{ .chunks = 100 };
+    _ = countEvents(h.sess(0), .job_end);
+    try h.sess(1).requestJob(job2.source());
+    runJob(h, 100_000);
+    try testing.expectEqual(@as(usize, 0), h.side(0).fail_abort);
+    var why: ?anyerror = error.TestNoEnd;
+    while (h.sess(0).nextEvent()) |e| switch (e) {
+        .job_end => |j| why = j.err,
+        else => {},
+    };
+    try testing.expectEqual(@as(?anyerror, error.CommandFailed), why);
+    for (h.side(0).commands()[n0..]) |cm| try testing.expect(!(cm.op == 0 and cm.detail == 0x85 and cm.code != 4));
+    try testing.expectEqual(@as(u64, 0), h.sess(0).counters.code0_sent);
+    try testing.expect(rec2.data_seen < 100);
+    try testing.expectEqual(@as(usize, 0), h.side(0).wrong_len_reads);
+    try testing.expect(bothConnected(h));
 }
