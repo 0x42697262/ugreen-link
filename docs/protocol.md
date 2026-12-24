@@ -325,9 +325,12 @@ and `DoDisConnectDevice`). OBSERVED.
 | 3 | local only: transmit error / device changed | OBSERVED @0x18d81 |
 | 4 | end-of-stream ack (automatic) | OBSERVED @0x191bb |
 
-- Flow control (INFERRED from @0x536b..0x5557): a receiver that cannot keep up issues **type 5**
-  `GlAbortTransfer`, marks the stream paused, and later sends 0x85 code 0; the sender's type-0 fails with
-  a protocol timeout, it waits for the 0x85 and resends. The sequence check drops duplicates.
+- Flow control (OBSERVED @0x536b..0x54b3, jobpace-findings 1): before every 0x88 read of a file job the
+  receiver issues **type 5** `GlAbortTransfer` when more than 0.4 s passed since `CommandStartTime`, its
+  writer ring has no free chunk, or its writer failed; marks the stream paused, waits until 15 ring
+  chunks are free, and sends 0x85 code 0 before its next read (@0x4cbe). The sender's type 0 fails, it
+  waits for the 0x85, resends its backup and then the failed packet; the sequence check drops the
+  backup if it was already taken. ugreen-link does the same (12c).
 
 ## 8. Packet catalog
 
@@ -585,7 +588,8 @@ Receiver (`PasteFilesProcess` @0x12bcc), OBSERVED unless noted:
 ### 8.12 0x89 and flow control
 
 0x89 (sent only by another build): the receiver issues type 5, waits 1 s, sends 0x85 code 0.
-OBSERVED @0x12de2..0x12e0e. Receiver throttling: see 7.5.
+OBSERVED @0x12de2..0x12e0e. Receiver throttling: see 7.5 and 12c. ugreen-link does not act on a
+received 0x89 (dropped).
 
 ## 9. HID injection and mouse crossing
 
@@ -761,9 +765,36 @@ ranking: jobpace-findings (`/var/tmp/jobpace-findings.md`, section 6). What chan
   that failed until a command passes again; skipped ones return the command's own error and are
   counted (`resets_skipped`). filetest-1 had two resets per 8.5 s cycle on both PCs after the
   wedge; the app never resets the bridge itself (jobpace-findings 5).
-- **Not done (user decision R5 pending):** the app receiver's pacing, type 5 + 0x85 code 0 about
-  every 0.4 s of streaming or on a backlog (`GlReceiveAndWriteFile` @0x536b..0x54b3). Our
-  receiver never pauses a sender.
+- Receiver pacing: 12c.
+
+## 12c. Receiver pacing (implemented; user decision R5 (a))
+
+The app receiver's pacing, app-exact as far as a synchronous writer allows
+(`GlReceiveAndWriteFile` @0x536b..0x54b3; jobpace-findings 1). On by default,
+`[ugreen-link] ReceiverPacing=0` turns it off (`Timing.pace_ms` = 400, 0 = off).
+
+- **CommandStartTime** (`s_tvCommandStart` @0x11108): set to now by every command packet received
+  (type & 0x40, @0x19405; not 0x50 and 0xC3, handled before at @0x190c8..0x1912c, and not a
+  duplicate, dropped at @0x1922f) and, while unset, by the first 0x86..0x88 taken
+  (@0x193c9 -> @0x19582..0x195ac). Unset at each pause (`ClearCmmandStartTime` @0x54ae).
+- **The check** runs before each read whose packet is the job's next **0x88** (the app runs it
+  before every `ReceiveFileData`; here: the last 0x86 announced data and not all of it came yet):
+  more than 400 ms since CommandStartTime (`setg` on whole seconds, `cmpl $0x61a81` on the
+  microseconds). The app's other reasons (no free chunk in the writer ring after one 10 ms retry,
+  writer error) cannot happen with synchronous writes.
+- **The pause:** type 5 (it ends the stream: the only thing of ours sent while a peer stream is
+  mid-way); the wait for 15 free chunks and the 10 ms on StreamPausedEvent are empty here; then the
+  0x85 code 0 (target = the job's StreamId, no TxSeq; 8.4) with a SendCmd and grant once the
+  stream has ended. Other packets of ours waiting (0x50, acks, clipboard, 0x53) go first in the
+  pause. A failed type 5 is a job error with no 0x85 (@0x5539). A cancel during a pause sends only
+  the 0x85 code 2 (`GlAbortTransfer` returns without sending while TransferStop is set, @0x196d9).
+- **The gate** allows the 0x85 code 0 only in that shape and only right after our own type 5 that
+  passed, one per type 5 (docs/safety.md "Receiver pacing: 0x85 code 0").
+- **The sender** (ours or the app's) resends its backup (dropped by TxSeq if it was taken, taken if
+  the type 5 dropped it in the bridge) and then the failed packet (12b, S2).
+- Simulator (src/bridge_sim.zig, tests "R5 ..."): a 300-packet job of 3.3 s pauses 7 times, 440 to
+  450 ms apart, and arrives byte-exact; each pause: type 5, 10 ms later the 0x85 code 0, then the
+  sender's backup (a duplicate) and the failed packet.
 
 ## 13. Open questions
 

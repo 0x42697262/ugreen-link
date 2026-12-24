@@ -119,6 +119,10 @@ pub fn Transport(comptime Bus: type) type {
         owed_reset: bool = false,
         /// Time source for the rate limit (tests); null = CLOCK_MONOTONIC.
         clock: ?Clock = null,
+        /// Our last type 5 passed and no 0x85 code 0 or 2 went out since: one 0x85 code 0 may go
+        /// (docs/safety.md "Receiver pacing: 0x85 code 0": the app sends code 0 only after its
+        /// `GlAbortTransfer`, @0x542c -> @0x4cbe, @0x5034 -> @0x19b1d, @0x12dec -> @0x12e0e).
+        resume_armed: bool = false,
 
         pub fn execute(self: *Self, cmd: protocol.Command, io: Io) Error!Completion {
             const req = try protocol.encode(cmd);
@@ -168,6 +172,15 @@ pub fn Transport(comptime Bus: type) type {
 
             // Final gate on the exact bytes that go out.
             const chk = try gate.checkCbwWith(self.policy, &cbw, out);
+            // The order on top of the shape: an 0x85 code 0 only right after our own type 5 that
+            // passed, one per type 5; an 0x85 code 0 or 2 (the abort's answer) uses it up.
+            const cb = cbw[15..][0..cbw[14]];
+            const is_abort = cb[0] == 0xF2 and cb[2] == @intFromEnum(protocol.CommandType.abort_transfer);
+            if (out) |o| if (cb[0] == 0xF2 and cb[2] == @intFromEnum(protocol.CommandType.transmit_packet) and o.len >= 0x10 and o[0x0C] == 0x85) {
+                if (o[0x0D] == 0 and !self.resume_armed) return error.PacketNotAllowed;
+                if (o[0x0D] == 0 or o[0x0D] == 2) self.resume_armed = false;
+            };
+            if (is_abort) self.resume_armed = false;
             Trace.emit(self.trace, .{ .cbw = &cbw });
 
             var in_buf: []u8 = &.{};
@@ -212,6 +225,7 @@ pub fn Transport(comptime Bus: type) type {
             }
             switch (csw.status) {
                 .passed => {
+                    if (is_abort) self.resume_armed = true;
                     return .{ .actual_in = actual_in, .residue = csw.residue };
                 },
                 .failed => return error.CommandFailed,
@@ -1001,6 +1015,38 @@ test "GetState with no data byte: ShortData, no Reset Recovery" {
     var t = fake(&.{ .{ .out = .{} }, .{ .in = .{ .data = &.{} } }, .{ .csw = .{ .residue = 1 } } });
     try testing.expectError(error.ShortData, t.getState());
     try testing.expectEqual(@as(usize, 0), t.bus.resets);
+}
+
+test "0x85 code 0 (receiver pacing R5): only right after our own type 5 that passed, once; a code 2 uses the type 5 up, a code 4 does not" {
+    const pass = [_]FakeBus.Step{ .{ .out = .{} }, .{ .csw = .{} } };
+    const pass_out = [_]FakeBus.Step{ .{ .out = .{} }, .{ .out = .{} }, .{ .csw = .{} } };
+    const resume_pkt = packet.response(9, packet.resp_resume, 5);
+    // Without a type 5: refused before the bus.
+    var t = fake(&.{});
+    try testing.expectError(error.PacketNotAllowed, t.transmitPacket(&resume_pkt));
+    try testing.expectEqual(@as(usize, 0), t.bus.pos);
+    // Type 5 passed: one code 0 goes (the code 4 ack in between does not use it up); a second is refused.
+    var u = fake(&(pass ++ pass_out ++ pass_out));
+    try u.abortTransfer();
+    try u.transmitPacket(&packet.ackEndOfStream(8, 5));
+    try u.transmitPacket(&resume_pkt);
+    try testing.expectEqualSlices(u8, &resume_pkt, u.bus.outPayload(1));
+    try testing.expectError(error.PacketNotAllowed, u.transmitPacket(&resume_pkt));
+    try testing.expectEqual(@as(usize, 8), u.bus.pos);
+    // A failed type 5 (CSW 1): no code 0 (the app sends no 0x85 then, @0x5034..0x503e).
+    var v = fake(&.{ .{ .out = .{} }, .{ .csw = .{ .status = .failed } } });
+    try testing.expectError(error.CommandFailed, v.abortTransfer());
+    try testing.expectError(error.PacketNotAllowed, v.transmitPacket(&resume_pkt));
+    // Type 5 then the cancel (code 2): the code 0 after it is refused.
+    var w = fake(&(pass ++ pass_out));
+    try w.abortTransfer();
+    try w.transmitPacket(&packet.response(10, packet.resp_cancel, 5));
+    try testing.expectError(error.PacketNotAllowed, w.transmitPacket(&resume_pkt));
+    // A code 0 whose type 0 failed still used the type 5 up (no second try without a new one).
+    var x = fake(&(pass ++ [_]FakeBus.Step{ .{ .out = .{} }, .{ .out = .{} }, .{ .csw = .{ .status = .failed } } }));
+    try x.abortTransfer();
+    try testing.expectError(error.CommandFailed, x.transmitPacket(&resume_pkt));
+    try testing.expectError(error.PacketNotAllowed, x.transmitPacket(&resume_pkt));
 }
 
 test "extended KM keys are refused by the transport unless the policy opts in" {
