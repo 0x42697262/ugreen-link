@@ -1,0 +1,372 @@
+//! File-transfer throttling (docs/files.md "Throttling"): the daemon thread's I/O priority while a
+//! file job runs (`IoPrio`, `FileIoPriority`), and the token bucket behind `FileRateLimit`
+//! (`TokenBucket`). Ours, not the app's: the app copies as fast as the link and the disks go.
+//!
+//! The CPU priority is deliberately left alone: the same thread forwards the mouse and keyboard
+//! (HID reports every few ms) and answers the bridge's grants; a lower nice value would delay them
+//! under load. Only disk I/O is deprioritized (usbfs traffic is not block I/O, so the link itself
+//! does not slow down).
+
+const std = @import("std");
+const linux = std.os.linux;
+
+/// `FileIoPriority`.
+pub const IoLevel = enum {
+    /// IOPRIO_CLASS_IDLE: disk I/O only when no one else needs the disk.
+    idle,
+    /// IOPRIO_CLASS_BE, level 7 (the lowest best-effort level).
+    low,
+    /// Left as it is.
+    normal,
+};
+
+const ioprio_who_process: usize = 1; // IOPRIO_WHO_PROCESS (who 0 = the calling thread)
+const class_shift: u5 = 13; // IOPRIO_CLASS_SHIFT
+pub const class_none: u16 = 0;
+pub const class_be: u16 = 2;
+pub const class_idle: u16 = 3;
+
+/// IOPRIO_PRIO_VALUE(class, level).
+pub fn prioValue(class: u16, level: u16) u16 {
+    return (class << class_shift) | (level & 0x1fff);
+}
+
+pub fn prioClass(v: u16) u16 {
+    return v >> class_shift;
+}
+
+/// The value `level` sets, or null for `normal` (nothing is set).
+pub fn levelValue(level: IoLevel) ?u16 {
+    return switch (level) {
+        .idle => prioValue(class_idle, 0),
+        .low => prioValue(class_be, 7),
+        .normal => null,
+    };
+}
+
+pub const Sys = enum { get, set };
+
+/// The raw syscall (injectable: tests count the calls and fail them). Returns the kernel's raw
+/// result (a negative errno as usize on failure).
+pub const SyscallFn = *const fn (op: Sys, which: usize, who: usize, prio: usize) usize;
+
+fn rawSyscall(op: Sys, which: usize, who: usize, prio: usize) usize {
+    return switch (op) {
+        .get => linux.syscall2(.ioprio_get, which, who),
+        .set => linux.syscall3(.ioprio_set, which, who, prio),
+    };
+}
+
+/// Lowers the calling thread's I/O priority for the duration of a file job and puts the previous
+/// value back afterwards.
+pub const IoPrio = struct {
+    sys: SyscallFn = rawSyscall,
+    /// The value before `lower` while lowered (restored by `restore`).
+    saved: ?u16 = null,
+    /// A failure was logged already (EPERM in a sandbox, for example: logged once, then quiet).
+    warned: bool = false,
+
+    pub const Outcome = union(enum) {
+        /// Lowered (or restored).
+        done,
+        /// Nothing to do (`normal`, already lowered, or not lowered).
+        none,
+        /// The syscall failed with this errno; the job goes on at the current priority. `log` is
+        /// true for the first failure only.
+        failed: struct { what: []const u8, err: linux.E, log: bool },
+    };
+
+    fn errnoOf(rc: usize) ?linux.E {
+        const e = linux.E.init(rc);
+        return if (e == .SUCCESS) null else e;
+    }
+
+    fn fail(self: *IoPrio, what: []const u8, e: linux.E) Outcome {
+        const first = !self.warned;
+        self.warned = true;
+        return .{ .failed = .{ .what = what, .err = e, .log = first } };
+    }
+
+    /// Set `level` on the calling thread (ioprio_get first, for `restore`).
+    pub fn lower(self: *IoPrio, level: IoLevel) Outcome {
+        if (self.saved != null) return .none;
+        const want = levelValue(level) orelse return .none;
+        const cur = self.sys(.get, ioprio_who_process, 0, 0);
+        if (errnoOf(cur)) |e| return self.fail("ioprio_get", e);
+        const rc = self.sys(.set, ioprio_who_process, 0, want);
+        if (errnoOf(rc)) |e| return self.fail("ioprio_set", e);
+        self.saved = @truncate(cur);
+        return .done;
+    }
+
+    /// Put the value from before `lower` back. Older kernels report a thread that never set one as
+    /// class NONE with a level, which ioprio_set refuses (EINVAL): then class NONE level 0, which
+    /// is the same thing (the priority follows the nice value).
+    pub fn restore(self: *IoPrio) Outcome {
+        const old = self.saved orelse return .none;
+        self.saved = null;
+        var rc = self.sys(.set, ioprio_who_process, 0, old);
+        if (errnoOf(rc)) |e| {
+            if (e != .INVAL or prioClass(old) != class_none or old == 0) return self.fail("ioprio_set (restore)", e);
+            rc = self.sys(.set, ioprio_who_process, 0, 0);
+            if (errnoOf(rc)) |e2| return self.fail("ioprio_set (restore)", e2);
+        }
+        return .done;
+    }
+};
+
+/// Bytes per MB of `FileRateLimit` (10^6, as the progress line's MB/sec).
+pub const mb: u64 = 1_000_000;
+/// The bucket holds at least this much time's worth of bytes.
+pub const depth_ms: u64 = 100;
+
+/// A token bucket on a millisecond clock: `rate` bytes per second, at most `depth` bytes saved up.
+/// Tokens may go negative (a packet that went out without a check); it then waits longer.
+pub const TokenBucket = struct {
+    /// Bytes per second; 0 = unlimited.
+    rate: u64 = 0,
+    depth: i64 = 0,
+    tokens: i64 = 0,
+    /// The time of the last refill; null until the first use (the clock starts there).
+    last: ?u64 = null,
+
+    /// `mbps` MB/s (0 = unlimited); depth = max(100 ms worth, one packet of `packet_max` bytes).
+    /// Starts full.
+    pub fn init(mbps: u32, packet_max: u64) TokenBucket {
+        return initMs(mbps, packet_max, depth_ms);
+    }
+
+    /// The same with `ms` worth of depth (at least one packet).
+    pub fn initMs(mbps: u32, packet_max: u64, ms: u64) TokenBucket {
+        if (mbps == 0) return .{};
+        const rate = @as(u64, mbps) * mb;
+        const depth: i64 = @intCast(@max(rate * ms / 1000, packet_max));
+        return .{ .rate = rate, .depth = depth, .tokens = depth };
+    }
+
+    pub fn limited(self: *const TokenBucket) bool {
+        return self.rate != 0;
+    }
+
+    fn refill(self: *TokenBucket, now: u64) void {
+        const last = self.last orelse {
+            self.last = now;
+            return;
+        };
+        if (now <= last) return;
+        const add = (now - last) * self.rate / 1000;
+        self.last = now;
+        const t = @as(i128, self.tokens) + add;
+        self.tokens = @intCast(@min(t, self.depth));
+    }
+
+    /// Tokens at `now`.
+    pub fn level(self: *TokenBucket, now: u64) i64 {
+        if (!self.limited()) return std.math.maxInt(i64);
+        self.refill(now);
+        return self.tokens;
+    }
+
+    /// Milliseconds until `need` bytes (at most the depth) are there; 0 = now.
+    pub fn waitMs(self: *TokenBucket, now: u64, need: u64) u64 {
+        if (!self.limited()) return 0;
+        self.refill(now);
+        const n: i64 = @intCast(@min(need, @as(u64, @intCast(self.depth))));
+        if (self.tokens >= n) return 0;
+        const missing: u64 = @intCast(n - self.tokens);
+        return (missing * 1000 + self.rate - 1) / self.rate;
+    }
+
+    /// `n` bytes went (or came) through.
+    pub fn take(self: *TokenBucket, now: u64, n: u64) void {
+        if (!self.limited()) return;
+        self.refill(now);
+        self.tokens -= @intCast(@min(n, std.math.maxInt(i64) / 2));
+    }
+};
+
+// ---- tests ---------------------------------------------------------------------------------------
+
+const testing = std.testing;
+
+const FakeSys = struct {
+    var calls: [16]struct { op: Sys, which: usize, who: usize, prio: usize } = undefined;
+    var n: usize = 0;
+    /// What ioprio_get returns, and the errno of the next set / get calls (0 = success).
+    var current: usize = prioValue(class_be, 4);
+    var get_err: u16 = 0;
+    var set_errs: [4]u16 = .{ 0, 0, 0, 0 };
+    var set_i: usize = 0;
+
+    fn reset() void {
+        n = 0;
+        current = prioValue(class_be, 4);
+        get_err = 0;
+        set_errs = .{ 0, 0, 0, 0 };
+        set_i = 0;
+    }
+
+    fn errRc(e: u16) usize {
+        return @bitCast(-@as(isize, e));
+    }
+
+    fn sys(op: Sys, which: usize, who: usize, prio: usize) usize {
+        if (n < calls.len) calls[n] = .{ .op = op, .which = which, .who = who, .prio = prio };
+        n += 1;
+        switch (op) {
+            .get => return if (get_err != 0) errRc(get_err) else current,
+            .set => {
+                const e = if (set_i < set_errs.len) set_errs[set_i] else 0;
+                set_i += 1;
+                if (e != 0) return errRc(e);
+                current = prio;
+                return 0;
+            },
+        }
+    }
+};
+
+test "IoPrio: idle and low set the class on this thread (IOPRIO_WHO_PROCESS, who 0) and restore the value from before; normal sets nothing" {
+    for ([_]IoLevel{ .idle, .low }) |lvl| {
+        FakeSys.reset();
+        var p = IoPrio{ .sys = FakeSys.sys };
+        try testing.expectEqual(IoPrio.Outcome.done, p.lower(lvl));
+        try testing.expectEqual(@as(usize, 2), FakeSys.n);
+        try testing.expectEqual(Sys.get, FakeSys.calls[0].op);
+        try testing.expectEqual(Sys.set, FakeSys.calls[1].op);
+        for (FakeSys.calls[0..2]) |c| {
+            try testing.expectEqual(@as(usize, 1), c.which);
+            try testing.expectEqual(@as(usize, 0), c.who);
+        }
+        const want: usize = if (lvl == .idle) 3 << 13 else (2 << 13) | 7;
+        try testing.expectEqual(want, FakeSys.calls[1].prio);
+        // A second lower while lowered does nothing.
+        try testing.expectEqual(IoPrio.Outcome.none, p.lower(lvl));
+        try testing.expectEqual(@as(usize, 2), FakeSys.n);
+        try testing.expectEqual(IoPrio.Outcome.done, p.restore());
+        try testing.expectEqual(@as(usize, 3), FakeSys.n);
+        try testing.expectEqual(@as(usize, prioValue(class_be, 4)), FakeSys.calls[2].prio);
+        try testing.expectEqual(@as(usize, prioValue(class_be, 4)), FakeSys.current);
+        try testing.expectEqual(IoPrio.Outcome.none, p.restore());
+        try testing.expectEqual(@as(usize, 3), FakeSys.n);
+    }
+    FakeSys.reset();
+    var p = IoPrio{ .sys = FakeSys.sys };
+    try testing.expectEqual(IoPrio.Outcome.none, p.lower(.normal));
+    try testing.expectEqual(IoPrio.Outcome.none, p.restore());
+    try testing.expectEqual(@as(usize, 0), FakeSys.n);
+}
+
+test "IoPrio: EPERM on set: nothing to restore, logged once only; a failed get sets nothing; a failed restore is reported" {
+    FakeSys.reset();
+    FakeSys.set_errs = .{ @intFromEnum(linux.E.PERM), @intFromEnum(linux.E.PERM), 0, 0 };
+    var p = IoPrio{ .sys = FakeSys.sys };
+    const a = p.lower(.idle);
+    try testing.expect(a == .failed);
+    try testing.expectEqual(linux.E.PERM, a.failed.err);
+    try testing.expect(a.failed.log);
+    try testing.expect(p.saved == null);
+    try testing.expectEqual(IoPrio.Outcome.none, p.restore());
+    const b = p.lower(.idle);
+    try testing.expect(b == .failed and !b.failed.log);
+    try testing.expectEqual(@as(usize, 4), FakeSys.n); // get + set, twice; no restore
+    // A failed ioprio_get: no set (nothing to restore it to).
+    FakeSys.reset();
+    FakeSys.get_err = @intFromEnum(linux.E.PERM);
+    p = .{ .sys = FakeSys.sys };
+    try testing.expect(p.lower(.low) == .failed);
+    try testing.expectEqual(@as(usize, 1), FakeSys.n);
+    try testing.expect(p.saved == null);
+    // The restore fails (EPERM): reported, not retried, not restored again later.
+    FakeSys.reset();
+    FakeSys.set_errs = .{ 0, @intFromEnum(linux.E.PERM), 0, 0 };
+    p = .{ .sys = FakeSys.sys };
+    try testing.expectEqual(IoPrio.Outcome.done, p.lower(.idle));
+    const c = p.restore();
+    try testing.expect(c == .failed and c.failed.log);
+    try testing.expectEqual(@as(usize, 3), FakeSys.n);
+    try testing.expectEqual(IoPrio.Outcome.none, p.restore());
+}
+
+test "IoPrio: a saved class NONE with a level that ioprio_set refuses (EINVAL, older kernels) is restored as NONE level 0" {
+    FakeSys.reset();
+    FakeSys.current = prioValue(class_none, 4);
+    FakeSys.set_errs = .{ 0, @intFromEnum(linux.E.INVAL), 0, 0 };
+    var p = IoPrio{ .sys = FakeSys.sys };
+    try testing.expectEqual(IoPrio.Outcome.done, p.lower(.idle));
+    try testing.expectEqual(IoPrio.Outcome.done, p.restore());
+    try testing.expectEqual(@as(usize, 4), FakeSys.n);
+    try testing.expectEqual(@as(usize, prioValue(class_none, 4)), FakeSys.calls[2].prio);
+    try testing.expectEqual(@as(usize, 0), FakeSys.calls[3].prio);
+    // EINVAL on a value of another class is a plain failure (no second try).
+    FakeSys.reset();
+    FakeSys.set_errs = .{ 0, @intFromEnum(linux.E.INVAL), 0, 0 };
+    p = .{ .sys = FakeSys.sys };
+    _ = p.lower(.idle);
+    try testing.expect(p.restore() == .failed);
+    try testing.expectEqual(@as(usize, 3), FakeSys.n);
+}
+
+test "IoPrio: the real syscall on this thread: idle while lowered, the old value back after" {
+    var p = IoPrio{};
+    const before = linux.syscall2(.ioprio_get, 1, 0);
+    if (linux.E.init(before) != .SUCCESS) return error.SkipZigTest;
+    switch (p.lower(.idle)) {
+        .done => {},
+        .failed => return error.SkipZigTest, // a sandbox that forbids it
+        .none => return error.TestUnexpectedResult,
+    }
+    try testing.expectEqual(@as(usize, class_idle), linux.syscall2(.ioprio_get, 1, 0) >> 13);
+    try testing.expectEqual(IoPrio.Outcome.done, p.restore());
+    const after = linux.syscall2(.ioprio_get, 1, 0);
+    // Class NONE level n may come back as NONE 0 (same meaning).
+    if (prioClass(@truncate(before)) == class_none) {
+        try testing.expectEqual(class_none, prioClass(@truncate(after)));
+    } else try testing.expectEqual(before, after);
+}
+
+test "TokenBucket: rate in MB (10^6) per second, depth max(100 ms, one packet), starts full, waits whole packets" {
+    var b = TokenBucket.init(50, 0x80000);
+    try testing.expectEqual(@as(u64, 50_000_000), b.rate);
+    try testing.expectEqual(@as(i64, 5_000_000), b.depth);
+    try testing.expectEqual(@as(i64, 5_000_000), b.level(1000));
+    // A small rate: the depth is one packet.
+    const s = TokenBucket.init(1, 0x80000);
+    try testing.expectEqual(@as(i64, 0x80000), s.depth);
+    // The receive side's bucket: 200 ms worth.
+    try testing.expectEqual(@as(i64, 10_000_000), TokenBucket.initMs(50, 0x80000, 200).depth);
+    try testing.expectEqual(@as(i64, 0x80000), TokenBucket.initMs(2, 0x80000, 200).depth);
+    // Drain it, then a packet waits until it fits, never longer.
+    b.take(1000, 5_000_000);
+    try testing.expectEqual(@as(u64, 11), b.waitMs(1000, 524_288)); // 524288 / 50000 per ms = 10.49 -> 11
+    try testing.expectEqual(@as(u64, 1), b.waitMs(1010, 524_288));
+    try testing.expectEqual(@as(u64, 0), b.waitMs(1011, 524_288));
+    // Never more than the depth saved up.
+    try testing.expectEqual(@as(i64, 5_000_000), b.level(1_000_000));
+    // A need larger than the depth waits for the depth only.
+    try testing.expectEqual(@as(u64, 0), b.waitMs(1_000_000, 50_000_000));
+    // Negative after an unchecked take: waits longer.
+    b.take(1_000_000, 6_000_000);
+    try testing.expectEqual(@as(i64, -1_000_000), b.level(1_000_000));
+    try testing.expectEqual(@as(u64, 21), b.waitMs(1_000_000, 50_000));
+    // Unlimited: never waits.
+    var u = TokenBucket.init(0, 0x80000);
+    try testing.expect(!u.limited());
+    u.take(0, 1 << 40);
+    try testing.expectEqual(@as(u64, 0), u.waitMs(0, 1 << 30));
+}
+
+test "TokenBucket: over a long run the bytes let through match the rate" {
+    var b = TokenBucket.init(3, 8192);
+    var now: u64 = 0;
+    var sent: u64 = 0;
+    while (now < 10_000) {
+        const w = b.waitMs(now, 8168);
+        if (w == 0) {
+            b.take(now, 8168);
+            sent += 8168;
+        } else now += w;
+    }
+    // 10 s at 3 MB/s, plus the depth it started with (300 kB).
+    try testing.expect(sent >= 30_000_000 and sent <= 30_000_000 + 300_000 + 8168);
+}

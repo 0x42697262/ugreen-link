@@ -25,6 +25,7 @@ pub const dragprobe = @import("dragprobe.zig");
 pub const hoverguard = @import("hoverguard.zig");
 pub const localtime = @import("localtime.zig");
 pub const files = @import("files.zig");
+pub const throttle = @import("throttle.zig");
 pub const image = @import("image.zig");
 
 test {

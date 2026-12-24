@@ -23,6 +23,7 @@ const hoverguard = @import("hoverguard.zig");
 const localtime = @import("localtime.zig");
 const clipboard = @import("clipboard.zig");
 const files = @import("files.zig");
+const throttle = @import("throttle.zig");
 const image = @import("image.zig");
 const wayland_clip = @import("wayland_clip.zig");
 
@@ -323,6 +324,10 @@ pub fn Daemon(comptime Provider: type) type {
         auto_count: u32 = 0,
         auto_bytes: u64 = 0,
         xfer: Xfer = .{},
+        /// FileIoPriority: this thread's disk I/O priority is lowered while a file job runs (send or
+        /// receive) and put back after it (tests inject the syscall). The CPU priority stays: the
+        /// same loop forwards the mouse (throttle.zig).
+        ioprio: throttle.IoPrio = .{},
 
         pub fn create(alloc: std.mem.Allocator, provider: *Provider, opts: Options, cfg: config.Config) !*Self {
             const self = try alloc.create(Self);
@@ -361,6 +366,7 @@ pub fn Daemon(comptime Provider: type) type {
         }
 
         pub fn destroy(self: *Self) void {
+            self.restoreIoPriority();
             if (self.wl) |*w| w.deinit();
             self.clip.deinit();
             if (self.clip_waiting) |t| self.alloc.free(t);
@@ -389,7 +395,27 @@ pub fn Daemon(comptime Provider: type) type {
                 .stream_gap_ms = @max(4, @min(20, cfg.mouse_report_ms)),
                 .allow_peer_cad = cfg.allow_peer_cad,
                 .receiver_pacing = cfg.receiver_pacing,
+                .file_rate_mbps = cfg.file_rate_limit,
             };
+        }
+
+        /// FileIoPriority: lowered while a job runs (sender or receiver), put back when none does.
+        /// A failure (EPERM in a sandbox, say) is logged once; the job goes on as it is.
+        fn updateIoPriority(self: *Self) void {
+            if (self.sender != null or self.receiver != null) {
+                self.noteIoPrio(self.ioprio.lower(self.cfg.file_io_priority));
+            } else self.restoreIoPriority();
+        }
+
+        fn restoreIoPriority(self: *Self) void {
+            self.noteIoPrio(self.ioprio.restore());
+        }
+
+        fn noteIoPrio(self: *Self, o: throttle.IoPrio.Outcome) void {
+            switch (o) {
+                .failed => |f| if (f.log) self.log("files: {s} failed ({s}); transfers keep the current disk I/O priority (FileIoPriority)", .{ f.what, @tagName(f.err) }),
+                else => {},
+            }
         }
 
         /// Bind the control socket. AlreadyRunning -> exit 7.
@@ -1379,6 +1405,7 @@ pub fn Daemon(comptime Provider: type) type {
                 return;
             };
             self.xferBegin(.out, offer.files, offer.total);
+            self.updateIoPriority();
             self.log("files: sending {d} file(s), {d} bytes", .{ offer.files, offer.total });
         }
 
@@ -1506,6 +1533,7 @@ pub fn Daemon(comptime Provider: type) type {
             }
             self.receiver = r;
             self.xferBegin(.in, info.files, info.total);
+            self.updateIoPriority();
             return true;
         }
 
@@ -1548,6 +1576,7 @@ pub fn Daemon(comptime Provider: type) type {
         }
 
         fn onJobEnd(self: *Self, incoming: bool, err: ?anyerror) void {
+            defer self.updateIoPriority();
             if (incoming) {
                 var r = self.receiver orelse return;
                 self.receiver = null;
@@ -1753,6 +1782,10 @@ pub fn Daemon(comptime Provider: type) type {
             try s.write(self.cfg.autoPasteDir());
             try s.objectField("auto_paste_armed");
             try s.write(self.auto_armed);
+            try s.objectField("rate_limit_mbps");
+            try s.write(self.cfg.file_rate_limit);
+            try s.objectField("io_priority");
+            try s.write(@tagName(self.cfg.file_io_priority));
             const x = self.xfer;
             try s.objectField("transfer");
             try s.beginObject();
@@ -2453,6 +2486,10 @@ pub const TestRig = struct {
         return b.now;
     }
 
+    fn noIoprio(op: throttle.Sys, _: usize, _: usize, _: usize) usize {
+        return if (op == .get) throttle.prioValue(throttle.class_be, 4) else 0;
+    }
+
     pub fn create() !*TestRig {
         const r = try testing.allocator.create(TestRig);
         const br = try testing.allocator.create(bridge_sim.Bridge);
@@ -2466,6 +2503,8 @@ pub const TestRig = struct {
             r.prov[i] = .{ .bridge = r.bridge, .side = @intCast(i) };
             r.d[i] = try Daemon(SimProvider).create(testing.allocator, &r.prov[i], .{ .socket_path = r.path(i), .quiet = true }, .{});
             r.d[i].clock = .{ .ctx = r.bridge, .func = clockFn };
+            // The tests' threads keep their I/O priority (the ioprio tests use their own fake).
+            r.d[i].ioprio.sys = noIoprio;
             try r.d[i].listen();
             try r.d[i].openFirst();
         }
@@ -3989,6 +4028,207 @@ test "ReceiverPacing (R5): reaches the session, on by default; config set + conf
     try config.save(cfg, .ReceiverPacing, "1");
     try testing.expect(has(try r.request(0, "{\"id\":2,\"cmd\":\"config_reload\"}", 100, &buf), "\"reloaded\":true"));
     try testing.expect(r.d[0].sess.settings.receiver_pacing);
+}
+
+/// A fake ioprio syscall per daemon (`id`): records the calls, fails sets with `set_err`.
+fn IoRec(comptime id: u8) type {
+    return struct {
+        const tag = id;
+        var calls: [64]struct { op: throttle.Sys, prio: usize } = undefined;
+        var n: usize = 0;
+        var current: usize = throttle.prioValue(throttle.class_be, 4);
+        var set_err: u16 = 0;
+        fn reset() void {
+            n = 0;
+            current = throttle.prioValue(throttle.class_be, 4);
+            set_err = 0;
+        }
+        fn sys(op: throttle.Sys, which: usize, who: usize, prio: usize) usize {
+            std.debug.assert(which == 1 and who == 0);
+            if (n < calls.len) calls[n] = .{ .op = op, .prio = prio };
+            n += 1;
+            if (op == .get) return current;
+            if (set_err != 0) return @bitCast(-@as(isize, set_err));
+            current = prio;
+            return 0;
+        }
+    };
+}
+
+/// Send `src` from daemon 1, paste into `into` on daemon 0; run until both report the end (or
+/// `cancel_after` bytes arrived: then daemon 0 cancels). Calls `during` once while the job runs
+/// (returns whether it did: a tiny job may be over within one step).
+fn ioprioJob(r: *TestRig, src: []const u8, into: []const u8, cancel_after: ?u64, during: *const fn (*TestRig) anyerror!void) !bool {
+    var buf: [4096]u8 = undefined;
+    var req: [1024]u8 = undefined;
+    _ = try r.request(1, try std.fmt.bufPrint(&req, "{{\"id\":1,\"cmd\":\"files\",\"args\":{{\"action\":\"send\",\"paths\":[\"{s}\"]}}}}", .{src}), 100, &buf);
+    _ = try r.request(0, try std.fmt.bufPrint(&req, "{{\"id\":2,\"cmd\":\"files\",\"args\":{{\"action\":\"paste\",\"dir\":\"{s}\"}}}}", .{into}), 100, &buf);
+    var i: usize = 0;
+    while (r.d[0].receiver == null and r.d[0].xfer.state == .waiting and i < 5000) : (i += 1) r.runUntil(r.bridge.now + 1);
+    const ran = r.d[0].receiver != null and r.d[1].sender != null;
+    if (ran) try during(r);
+    if (cancel_after) |c| {
+        while (r.d[0].xfer.bytes_done < c and i < 20_000) : (i += 1) r.runUntil(r.bridge.now + 1);
+        _ = try r.request(0, "{\"id\":3,\"cmd\":\"files\",\"args\":{\"action\":\"cancel\"}}", 100, &buf);
+    }
+    i = 0;
+    while ((r.d[0].receiver != null or r.d[1].sender != null) and i < 20_000) : (i += 1) r.runUntil(r.bridge.now + 1);
+    r.runUntil(r.bridge.now + 500);
+    try testing.expect(r.d[0].receiver == null and r.d[1].sender == null);
+    return ran;
+}
+
+test "FileIoPriority: both daemons lower their thread's I/O priority while a job runs (idle by default, low = BE 7, normal = untouched) and put it back at the end, also after a cancel" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    fileRig(r);
+    const R0 = IoRec(0);
+    const R1 = IoRec(1);
+    r.d[0].ioprio.sys = R0.sys;
+    r.d[1].ioprio.sys = R1.sys;
+    var src = testing.tmpDir(.{});
+    defer src.cleanup();
+    var dst = testing.tmpDir(.{});
+    defer dst.cleanup();
+    const data = try testing.allocator.alloc(u8, 0x40000);
+    defer testing.allocator.free(data);
+    @memset(data, 0x11);
+    try src.dir.writeFile(.{ .sub_path = "f.bin", .data = data });
+    var sp: [std.fs.max_path_bytes]u8 = undefined;
+    const p = try src.dir.realpath("f.bin", &sp);
+    var dp: [std.fs.max_path_bytes]u8 = undefined;
+    const into = try dst.dir.realpath(".", &dp);
+    r.runUntil(r.bridge.now + 3_000);
+    try testing.expect(bothLinked(r));
+    try testing.expectEqual(throttle.IoLevel.idle, r.d[0].cfg.file_io_priority);
+    const Check = struct {
+        // While the job runs: lowered on both sides (get, then set).
+        fn lowered(x: *TestRig) anyerror!void {
+            const want: usize = switch (x.d[0].cfg.file_io_priority) {
+                .idle => 3 << 13,
+                .low => (2 << 13) | 7,
+                .normal => {
+                    try testing.expectEqual(@as(usize, 0), R0.n);
+                    try testing.expectEqual(@as(usize, 0), R1.n);
+                    return;
+                },
+            };
+            inline for (.{ R0, R1 }) |R| {
+                try testing.expectEqual(@as(usize, 2), R.n);
+                try testing.expectEqual(throttle.Sys.get, R.calls[0].op);
+                try testing.expectEqual(throttle.Sys.set, R.calls[1].op);
+                try testing.expectEqual(want, R.calls[1].prio);
+                try testing.expectEqual(want, R.current);
+            }
+            try testing.expect(x.d[0].ioprio.saved != null and x.d[1].ioprio.saved != null);
+        }
+    };
+    for ([_]throttle.IoLevel{ .idle, .low, .normal }) |lvl| {
+        for (r.d) |d| d.cfg.file_io_priority = lvl;
+        R0.reset();
+        R1.reset();
+        try testing.expect(try ioprioJob(r, p, into, null, Check.lowered));
+        if (lvl == .normal) {
+            try testing.expectEqual(@as(usize, 0), R0.n + R1.n);
+            continue;
+        }
+        // Put back after the job: one more set, the value from before.
+        inline for (.{ R0, R1 }) |R| {
+            try testing.expectEqual(@as(usize, 3), R.n);
+            try testing.expectEqual(throttle.Sys.set, R.calls[2].op);
+            try testing.expectEqual(@as(usize, throttle.prioValue(throttle.class_be, 4)), R.calls[2].prio);
+            try testing.expectEqual(@as(usize, throttle.prioValue(throttle.class_be, 4)), R.current);
+        }
+        try testing.expect(r.d[0].ioprio.saved == null and r.d[1].ioprio.saved == null);
+    }
+    // A job the receiver cancels (a failure for both sides): put back on both sides too.
+    for (r.d) |d| d.cfg.file_io_priority = .idle;
+    const big = try testing.allocator.alloc(u8, 0x200000);
+    defer testing.allocator.free(big);
+    @memset(big, 0x22);
+    try src.dir.writeFile(.{ .sub_path = "big.bin", .data = big });
+    var bp: [std.fs.max_path_bytes]u8 = undefined;
+    const pb = try src.dir.realpath("big.bin", &bp);
+    R0.reset();
+    R1.reset();
+    try testing.expect(try ioprioJob(r, pb, into, 0x10000, Check.lowered));
+    var buf: [4096]u8 = undefined;
+    try testing.expect(has(try r.request(0, "{\"id\":4,\"cmd\":\"files\"}", 100, &buf), "\"state\":\"canceled\""));
+    try testing.expect(has(try r.request(1, "{\"id\":5,\"cmd\":\"files\"}", 100, &buf), "\"state\":\"canceled\""));
+    inline for (.{ R0, R1 }) |R| {
+        try testing.expectEqual(@as(usize, 3), R.n);
+        try testing.expectEqual(@as(usize, throttle.prioValue(throttle.class_be, 4)), R.current);
+    }
+    // `files status` shows the limit and the priority.
+    const st = try r.request(0, "{\"id\":6,\"cmd\":\"files\"}", 100, &buf);
+    try testing.expect(has(st, "\"rate_limit_mbps\":50"));
+    try testing.expect(has(st, "\"io_priority\":\"idle\""));
+}
+
+test "FileIoPriority: ioprio_set refused (EPERM): logged once, the jobs still run, nothing to put back" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    fileRig(r);
+    const R0 = IoRec(2);
+    R0.reset();
+    R0.set_err = @intFromEnum(linux.E.PERM);
+    r.d[0].ioprio.sys = R0.sys;
+    var logbuf: [64 * 1024]u8 = undefined;
+    var lw = std.Io.Writer.fixed(&logbuf);
+    r.d[0].opts.quiet = false;
+    r.d[0].log_out = &lw;
+    var src = testing.tmpDir(.{});
+    defer src.cleanup();
+    var dst = testing.tmpDir(.{});
+    defer dst.cleanup();
+    try src.dir.writeFile(.{ .sub_path = "f.txt", .data = "hello" });
+    var sp: [std.fs.max_path_bytes]u8 = undefined;
+    const p = try src.dir.realpath("f.txt", &sp);
+    var dp: [std.fs.max_path_bytes]u8 = undefined;
+    const into = try dst.dir.realpath(".", &dp);
+    r.runUntil(r.bridge.now + 3_000);
+    const None = struct {
+        fn f(_: *TestRig) anyerror!void {}
+    };
+    var buf: [4096]u8 = undefined;
+    for (0..2) |k| {
+        try dst.dir.deleteTree("f.txt");
+        _ = try ioprioJob(r, p, into, null, None.f);
+        try testing.expect(has(try r.request(0, "{\"id\":4,\"cmd\":\"files\"}", 100, &buf), "\"state\":\"done\""));
+        var rb: [16]u8 = undefined;
+        try testing.expectEqualStrings("hello", try dst.dir.readFile("f.txt", &rb));
+        // get + the refused set per job; no restore.
+        try testing.expectEqual(2 * (k + 1), R0.n);
+        try testing.expect(r.d[0].ioprio.saved == null);
+    }
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, lw.buffered(), "ioprio_set failed (PERM)"));
+    r.d[0].log_out = null;
+}
+
+test "FileRateLimit: reaches the session (default 50 MB/s; 0 = unlimited) and a config reload changes it" {
+    const D = Daemon(SimProvider);
+    try testing.expectEqual(@as(u32, 50), D.settingsFrom(.{}).file_rate_mbps);
+    var c: config.Config = .{};
+    c.file_rate_limit = 0;
+    try testing.expectEqual(@as(u32, 0), D.settingsFrom(c).file_rate_mbps);
+    const r = try TestRig.create();
+    defer r.destroy();
+    r.runUntil(1_000);
+    try testing.expectEqual(@as(u32, 50), r.d[0].sess.settings.file_rate_mbps);
+    var cb: [std.fs.max_path_bytes]u8 = undefined;
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try r.tmp.dir.realpath(".", &pb);
+    const cfg = try std.fmt.bufPrint(&cb, "{s}/config.ini", .{root});
+    r.d[0].opts.config_path = cfg;
+    var buf: [4096]u8 = undefined;
+    try config.save(cfg, .FileRateLimit, "7");
+    try config.save(cfg, .FileIoPriority, "low");
+    try testing.expect(has(try r.request(0, "{\"id\":1,\"cmd\":\"config_reload\"}", 100, &buf), "\"reloaded\":true"));
+    try testing.expectEqual(@as(u32, 7), r.d[0].sess.settings.file_rate_mbps);
+    try testing.expectEqual(throttle.IoLevel.low, r.d[0].cfg.file_io_priority);
+    const st = try r.request(0, "{\"id\":2,\"cmd\":\"files\"}", 100, &buf);
+    try testing.expect(has(st, "\"rate_limit_mbps\":7"));
+    try testing.expect(has(st, "\"io_priority\":\"low\""));
 }
 
 test "clipboard (gate P3 r2 C2-1, C2-3): a slow local read does not go out over the peer's newer text; failed reads are counted" {

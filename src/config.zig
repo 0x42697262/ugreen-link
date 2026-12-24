@@ -9,6 +9,7 @@
 const std = @import("std");
 const protocol = @import("protocol.zig");
 const capture = @import("capture.zig");
+const throttle = @import("throttle.zig");
 
 pub const Config = struct {
     /// BoundaryMode: 0 Left, 1 Right, 2 Top, 3 Down (app default 0).
@@ -60,6 +61,12 @@ pub const Config = struct {
     /// Receiver pacing (user decision R5 (a)): pause the sender of a file job we receive about every
     /// 0.4 s with type 5 + 0x85 code 0, as the app does. Default on; 0 turns it off if it misbehaves.
     receiver_pacing: bool = true,
+    /// FileIoPriority: the daemon thread's disk I/O priority while a file job runs (idle | low |
+    /// normal; docs/files.md "Throttling"). Default idle.
+    file_io_priority: throttle.IoLevel = .idle,
+    /// FileRateLimit: file jobs at most this many MB (10^6 bytes) per second, both directions
+    /// (0 = unlimited; 1..10000). Default 50. The receive side needs ReceiverPacing.
+    file_rate_limit: u32 = default_rate_limit,
     /// Unlinked edge return: the other PC's screen size (0 x 0 = off).
     peer_w: u32 = 0,
     peer_h: u32 = 0,
@@ -131,6 +138,8 @@ pub const Key = enum {
     KeyRollover,
     HoverGuard,
     ReceiverPacing,
+    FileIoPriority,
+    FileRateLimit,
     PeerScreen,
     PeerPointerGain,
     LogLevel,
@@ -175,6 +184,8 @@ pub const Key = enum {
             .KeyRollover => "6",
             .HoverGuard => "1",
             .ReceiverPacing => "1",
+            .FileIoPriority => "idle",
+            .FileRateLimit => "50",
             .PeerScreen => "",
             .PeerPointerGain => "1.0",
             .LogLevel => "info",
@@ -187,6 +198,10 @@ const clipboard_names = [_][]const u8{ "off", "on" };
 const file_names = [_][]const u8{ "ignore", "overwrite", "rename" };
 const backend_names = [_][]const u8{ "auto", "wayland", "x11", "none" };
 const level_names = [_][]const u8{ "error", "warn", "info", "debug" };
+const io_names = [_][]const u8{ "idle", "low", "normal" };
+/// FileRateLimit default (MB/s) and its largest value.
+pub const default_rate_limit: u32 = 50;
+pub const max_rate_limit: u32 = 10000;
 
 fn indexOfName(names: []const []const u8, v: []const u8) ?usize {
     for (names, 0..) |n, i| if (std.ascii.eqlIgnoreCase(n, v)) return i;
@@ -259,6 +274,21 @@ pub fn normalize(key: Key, v: []const u8) ?Value {
         .LogLevel => {
             const i = indexOfName(&level_names, t) orelse return null;
             out.set(level_names[i], level_names[i]);
+        },
+        .FileIoPriority => {
+            const i = indexOfName(&io_names, t) orelse return null;
+            out.set(io_names[i], io_names[i]);
+        },
+        .FileRateLimit => {
+            if (std.ascii.eqlIgnoreCase(t, "off") or std.ascii.eqlIgnoreCase(t, "unlimited") or std.mem.eql(u8, t, "0")) {
+                out.set("0", "off");
+                return out;
+            }
+            const n = std.fmt.parseInt(u32, t, 10) catch return null;
+            if (n < 1 or n > max_rate_limit) return null;
+            const s = std.fmt.bufPrint(&out.buf, "{d}", .{n}) catch return null;
+            out.len = s.len;
+            out.name_is_file = true;
         },
         .ReturnHotkey => {
             if (t.len == 0 or std.ascii.eqlIgnoreCase(t, "none")) {
@@ -426,6 +456,8 @@ pub fn parse(text: []const u8) Parsed {
             .KeyRollover => out.config.key_rollover = if (std.mem.eql(u8, f, "1")) 1 else 6,
             .HoverGuard => out.config.hover_guard = f[0] != '0',
             .ReceiverPacing => out.config.receiver_pacing = f[0] == '1',
+            .FileIoPriority => out.config.file_io_priority = std.meta.stringToEnum(throttle.IoLevel, f) orelse .idle,
+            .FileRateLimit => out.config.file_rate_limit = std.fmt.parseInt(u32, f, 10) catch default_rate_limit,
             .PointerScale => out.config.pointer_scale_pct = parseScalePct(f) orelse 100,
             .PeerPointerGain => out.config.peer_gain_pct = parseScalePct(f) orelse 100,
             .PeerScreen => {
@@ -770,6 +802,9 @@ test "Value: the display name survives the copy for every key (no slice into a d
         .{ .KeyRollover, "6", "6" },
         .{ .HoverGuard, "1", "on" },
         .{ .ReceiverPacing, "0", "off" },
+        .{ .FileIoPriority, "LOW", "low" },
+        .{ .FileRateLimit, "off", "off" },
+        .{ .FileRateLimit, "25", "25" },
         .{ .PeerScreen, "2560 x 1440", "2560x1440" },
         .{ .PeerScreen, "off", "off" },
         .{ .PeerPointerGain, "0.8", "0.80" },
@@ -822,6 +857,35 @@ test "MouseReportMs: 4..20, default 10" {
     try testing.expect(normalize(.MouseReportMs, "3") == null);
     try testing.expect(normalize(.MouseReportMs, "21") == null);
     try testing.expectEqualStrings("4", normalize(.MouseReportMs, "4").?.file());
+}
+
+test "FileIoPriority (idle | low | normal, default idle) and FileRateLimit (MB/s, 0 = off, 1..10000, default 50) in [ugreen-link]" {
+    const d = parse("").config;
+    try testing.expectEqual(throttle.IoLevel.idle, d.file_io_priority);
+    try testing.expectEqual(@as(u32, 50), d.file_rate_limit);
+    try testing.expectEqualStrings("idle", Key.FileIoPriority.default());
+    try testing.expectEqualStrings("50", Key.FileRateLimit.default());
+    try testing.expectEqual(Section.ugreen_link, Key.FileIoPriority.section());
+    try testing.expectEqual(Section.ugreen_link, Key.FileRateLimit.section());
+    const c = parse("[ugreen-link]\nFileIoPriority=normal\nFileRateLimit=0\n").config;
+    try testing.expectEqual(throttle.IoLevel.normal, c.file_io_priority);
+    try testing.expectEqual(@as(u32, 0), c.file_rate_limit);
+    try testing.expectEqual(throttle.IoLevel.low, parse("[ugreen-link]\nFileIoPriority=low\n").config.file_io_priority);
+    try testing.expectEqual(@as(u32, 10000), parse("[ugreen-link]\nFileRateLimit=10000\n").config.file_rate_limit);
+    try testing.expectEqual(@as(u32, 1), parse("[ugreen-link]\nFileRateLimit=1\n").config.file_rate_limit);
+    // Invalid values: the default, with a warning.
+    const bad = parse("[ugreen-link]\nFileRateLimit=10001\nFileIoPriority=realtime\n");
+    try testing.expectEqual(@as(u32, 50), bad.config.file_rate_limit);
+    try testing.expectEqual(throttle.IoLevel.idle, bad.config.file_io_priority);
+    try testing.expect(bad.warning != null);
+    try testing.expectEqual(@as(u32, 50), parse("FileRateLimit=5\n").config.file_rate_limit); // wrong section
+    try testing.expectEqualStrings("0", normalize(.FileRateLimit, "off").?.file());
+    try testing.expectEqualStrings("0", normalize(.FileRateLimit, "unlimited").?.file());
+    try testing.expect(normalize(.FileRateLimit, "-1") == null);
+    try testing.expect(normalize(.FileRateLimit, "2.5") == null);
+    try testing.expect(normalize(.FileRateLimit, "10001") == null);
+    try testing.expectEqualStrings("normal", normalize(.FileIoPriority, "Normal").?.file());
+    try testing.expect(normalize(.FileIoPriority, "rt") == null);
 }
 
 test "ReceiverPacing: on by default (user decision R5 (a)); 0 turns it off" {

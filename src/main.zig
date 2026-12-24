@@ -28,8 +28,8 @@ const top_usage =
     \\  arrangement left|right|top|down
     \\  mouse [status | enable | disable | hotkey [CHORD|none]]
     \\  clipboard [status | share on|off | send --text TEXT | send --stdin | recv]
-    \\  files [status | send PATH... | paste [DIR] [--policy P] [--no-wait] | cancel | policy P]
-    \\                           copy files between the PCs (P: ignore, overwrite, rename)
+    \\  files [status | send PATH... | paste [DIR] [--policy P] [--no-wait] | cancel | policy P | limit [MBps|off]]
+    \\                           copy files between the PCs (P: ignore, overwrite, rename; limit: FileRateLimit)
     \\  watch [--events link,device,leds,config,switch,hotkey,mouse,cad,transfer]
     \\  stop                     stop the daemon (DpDisconnect if linked)
     \\  version

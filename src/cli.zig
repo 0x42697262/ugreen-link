@@ -427,8 +427,17 @@ fn cmdConfig(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out:
 /// (paste without DIR: a new private folder per paste under PasteDir, rename forced)
 /// (cli-spec 3.10).
 fn cmdFiles(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
-    const usage = "usage: ugreen-link files [status | send PATH... | paste [DIR] [--policy ignore|overwrite|rename] [--no-wait] | cancel | auto on|off | policy ignore|overwrite|rename]\n";
+    const usage = "usage: ugreen-link files [status | send PATH... | paste [DIR] [--policy ignore|overwrite|rename] [--no-wait] | cancel | auto on|off | policy ignore|overwrite|rename | limit [MBps|off]]\n";
     const sub: []const u8 = if (args.len == 0) "status" else args[0];
+    // `files limit [MBps|off]` = config get / set FileRateLimit (off = 0 = unlimited).
+    if (std.mem.eql(u8, sub, "limit")) {
+        if (args.len > 2) {
+            try err.writeAll(usage);
+            return Exit.usage;
+        }
+        if (args.len == 1) return cmdConfig(alloc, g, &.{ "get", "FileRateLimit" }, out, err);
+        return cmdConfig(alloc, g, &.{ "set", "FileRateLimit", args[1] }, out, err);
+    }
     if (std.mem.eql(u8, sub, "policy")) {
         if (args.len != 2) {
             try err.writeAll(usage);
@@ -593,6 +602,10 @@ fn printFilesStatus(body: std.json.Value, out: *std.Io.Writer) !void {
     };
     if (boolean(body, &.{"peer_offers"})) try out.writeAll("the other PC offers files: `ugreen-link files paste DIR`\n");
     try out.print("policy: {s}, auto paste: {s}\n", .{ str(body, &.{"policy"}), if (get(body, &.{"auto_paste_dir"})) |d| (if (d == .string) d.string else "off") else "off" });
+    if (int(body, &.{"rate_limit_mbps"})) |l| {
+        if (l == 0) try out.writeAll("limit: off") else try out.print("limit: {d} MB/s", .{l});
+        try out.print(", disk I/O priority: {s}\n", .{str(body, &.{"io_priority"})});
+    }
     const st = str(body, &.{ "transfer", "state" });
     try out.print("transfer: {s} {s}\n", .{ str(body, &.{ "transfer", "direction" }), st });
     if (std.mem.eql(u8, st, "running")) try printProgress(body, out);
@@ -1118,6 +1131,53 @@ test "files command: policy writes FileMode offline; usage errors; missing paths
     try testing.expectEqual(Exit.failed, try run(testing.allocator, g, "files", &.{ "send", "/nonexistent/x" }, &o, &e));
     try testing.expect(std.mem.indexOf(u8, e.buffered(), "File(s) not found") != null);
     try testing.expectEqual(Exit.failed, try run(testing.allocator, g, "files", &.{ "paste", "/nonexistent/dir" }, &o, &e));
+}
+
+test "files limit: = config get / set FileRateLimit (MB/s, off = 0), offline; bad values and extra words are usage errors; files status shows it" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmp.dir.realpath(".", &pb);
+    var sb: [std.fs.max_path_bytes]u8 = undefined;
+    var cb: [std.fs.max_path_bytes]u8 = undefined;
+    const g = Global{ .socket = try std.fmt.bufPrint(&sb, "{s}/none.sock", .{root}), .config_path = try std.fmt.bufPrint(&cb, "{s}/config.ini", .{root}) };
+    var eb: [2048]u8 = undefined;
+    var e = std.Io.Writer.fixed(&eb);
+    const cases = [_]struct { []const []const u8, []const u8, []const u8 }{
+        .{ &.{"limit"}, "FileRateLimit=50\n", "" },
+        .{ &.{ "limit", "20" }, "FileRateLimit=20\n", "FileRateLimit=20" },
+        .{ &.{"limit"}, "FileRateLimit=20\n", "FileRateLimit=20" },
+        .{ &.{ "limit", "off" }, "FileRateLimit=0 (off)\n", "FileRateLimit=0" },
+        .{ &.{"limit"}, "FileRateLimit=0 (off)\n", "FileRateLimit=0" },
+        .{ &.{ "limit", "10000" }, "FileRateLimit=10000\n", "FileRateLimit=10000" },
+    };
+    for (cases) |c| {
+        var ob: [256]u8 = undefined;
+        var o = std.Io.Writer.fixed(&ob);
+        try testing.expectEqual(Exit.ok, try run(testing.allocator, g, "files", c[0], &o, &e));
+        try testing.expectEqualStrings(c[1], o.buffered());
+        var fb: [256]u8 = undefined;
+        const text = std.fs.cwd().readFile(g.config_path.?, &fb) catch "";
+        try testing.expect(std.mem.indexOf(u8, text, c[2]) != null);
+        if (c[2].len > 0) try testing.expect(std.mem.indexOf(u8, text, "[ugreen-link]") != null);
+    }
+    var ob: [256]u8 = undefined;
+    var o = std.Io.Writer.fixed(&ob);
+    for ([_][]const []const u8{ &.{ "limit", "0.5" }, &.{ "limit", "10001" }, &.{ "limit", "-3" }, &.{ "limit", "5", "6" } }) |a| {
+        try testing.expectEqual(Exit.usage, try run(testing.allocator, g, "files", a, &o, &e));
+    }
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "{\"policy\":\"rename\",\"rate_limit_mbps\":50,\"io_priority\":\"idle\",\"transfer\":{\"direction\":\"in\",\"state\":\"idle\"}}", "limit: 50 MB/s, disk I/O priority: idle\n" },
+        .{ "{\"policy\":\"rename\",\"rate_limit_mbps\":0,\"io_priority\":\"normal\",\"transfer\":{\"direction\":\"in\",\"state\":\"idle\"}}", "limit: off, disk I/O priority: normal\n" },
+    }) |c| {
+        const v = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), c[0], .{});
+        var sbuf: [1024]u8 = undefined;
+        var w = std.Io.Writer.fixed(&sbuf);
+        try printFilesStatus(v, &w);
+        try testing.expect(std.mem.indexOf(u8, w.buffered(), c[1]) != null);
+    }
 }
 
 test "files paste end to end through the CLI: the last line has the real counts (filetest-1 bug 2)" {
