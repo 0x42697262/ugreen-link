@@ -41,7 +41,8 @@ if [[ "${1:-}" == "--install-udev" ]]; then
 fi
 
 STAMP="$(date +%Y%m%d-%H%M%S)"
-HOST="$(hostname -s 2>/dev/null || hostname)"
+# A label instead of the machine name (artifacts get shared): UGREEN_HWTEST_LABEL, else a short hash.
+HOST="${UGREEN_HWTEST_LABEL:-host-$( (hostname -s 2>/dev/null || hostname) | sha256sum | cut -c1-6)}"
 DIR="$HOME/ugreen-link-hwtest-$HOST-$STAMP"
 mkdir -p "$DIR"
 # The daemon creates this subdirectory 0700 (it refuses a socket in a non-private directory).

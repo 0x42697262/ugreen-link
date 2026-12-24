@@ -68,7 +68,7 @@ group rule in `share/ugreen-link/udev/`, not installed as a rule).
 
 ```nix
 # flake.nix of your system
-inputs.ugreen-link.url = "git+file:///home/chicken/Projects/ugreen-link";
+inputs.ugreen-link.url = "git+file:///home/alice/Projects/ugreen-link";
 
 # configuration.nix (with inputs passed through specialArgs)
 { inputs, pkgs, ... }:

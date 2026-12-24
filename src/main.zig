@@ -655,7 +655,7 @@ test "debug find hint: NixOS extraRules case (group-owned, not a member, no ACL)
 }
 
 test "groupName parses /etc/group" {
-    const text = "root:x:0:\nwheel:x:1:chicken\nugreen-link:x:977:\n";
+    const text = "root:x:0:\nwheel:x:1:alice\nugreen-link:x:977:\n";
     try std.testing.expectEqualStrings("ugreen-link", groupName(text, 977).?);
     try std.testing.expectEqualStrings("root", groupName(text, 0).?);
     try std.testing.expect(groupName(text, 5) == null);
