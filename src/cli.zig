@@ -66,7 +66,8 @@ fn sockPath(buf: []u8, g: Global) []const u8 {
 fn parseReply(alloc: std.mem.Allocator, line: []const u8) !Reply {
     var arena = std.heap.ArenaAllocator.init(alloc);
     errdefer arena.deinit();
-    const v = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), line, .{});
+    // Lenient on duplicate keys: a newer daemon must not make every command fail (509216d).
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), line, .{ .duplicate_field_behavior = .use_last });
     if (v != .object) return error.BadReply;
     const ok_v = v.object.get("ok") orelse return error.BadReply;
     const ok = ok_v == .bool and ok_v.bool;
@@ -1175,4 +1176,48 @@ test "files paste end to end through the CLI: the last line has the real counts 
     const text = paste.out[0..paste.out_len];
     try testing.expect(std.mem.indexOf(u8, text, "received 2 file(s), 30 bytes\n") != null);
     try testing.expect(std.mem.indexOf(u8, text, "2863311530") == null);
+}
+
+test "status and mouse end to end through the CLI with a large reply (crossing + hover guard; 509216d bug)" {
+    const D = ugreen.daemon;
+    const r = try D.TestRig.create();
+    defer r.destroy();
+    var fb = ugreen.capture.FakeBackend{};
+    const m = D.withMouse(r, 0, &fb, .{});
+    var guard = ugreen.hoverguard.HoverGuard.init(testing.allocator, .{});
+    defer guard.deinit();
+    var gb = ugreen.hoverguard.GuardedBackend{ .inner = fb.backend(), .guard = &guard };
+    r.d[0].opts.hover_guard = &gb;
+    try D.armMouse(r, &fb, m);
+    const Cli = struct {
+        g: Global,
+        cmd: []const u8,
+        code: u8 = 255,
+        done: std.atomic.Value(bool) = .init(false),
+        out: [16384]u8 = undefined,
+        out_len: usize = 0,
+        fn go(self: *@This()) void {
+            var o = std.Io.Writer.fixed(&self.out);
+            var eb: [2048]u8 = undefined;
+            var e = std.Io.Writer.fixed(&eb);
+            self.code = run(testing.allocator, self.g, self.cmd, &.{}, &o, &e) catch 254;
+            self.out_len = o.buffered().len;
+            self.done.store(true, .release);
+        }
+    };
+    for ([_][]const u8{ "status", "mouse" }) |cmd| {
+        for ([_]bool{ false, true }) |json| {
+            var c = Cli{ .g = .{ .socket = r.path(0), .json = json }, .cmd = cmd };
+            const th = try std.Thread.spawn(.{}, Cli.go, .{&c});
+            var spins: usize = 0;
+            while (!c.done.load(.acquire) and spins < 20_000) : (spins += 1) {
+                r.runUntil(r.bridge.now + 1);
+                std.Thread.sleep(50 * std.time.ns_per_us);
+            }
+            th.join();
+            if (c.code != 0) std.debug.print("{s} json={}: exit {d}\n{s}\n", .{ cmd, json, c.code, c.out[0..c.out_len] });
+            try testing.expectEqual(@as(u8, 0), c.code);
+            if (json) try testing.expect(std.mem.indexOf(u8, c.out[0..c.out_len], "\"hover_guard\"") != null);
+        }
+    }
 }

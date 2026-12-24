@@ -1280,7 +1280,7 @@ test "hid G1: a send error after a press with a button held sends the button rel
     try h.sess(0).requestHid(&.{ protocol.keyReport(0x02, 0x04), protocol.keyReport(0, 0) });
     while (s.n_hid == 2) h.runUntil(h.bridge.now + 1);
     s.fail_hid = 2;
-    h.runUntil(h.bridge.now + 100);
+    h.runUntil(h.bridge.now + 35_000); // owed resets (G6-T1) hold the retry up to 10 s
     try testing.expectEqual(@as(usize, 4), s.n_hid);
     try testing.expectEqualSlices(u8, &.{ 2, 0, 0, 0, 0, 0, 0, 0 }, &lastHid(s));
     try testing.expect(!h.sess(0).hid_held.any());
@@ -1336,7 +1336,7 @@ test "hid G1: a release that keeps failing is given up after one retry and stays
     try h.sess(0).requestHid(&.{ protocol.keyReport(0, 0x04), protocol.keyReport(0, 0) });
     while (s.n_hid == 0) h.runUntil(h.bridge.now + 1);
     s.fail_hid = 3;
-    h.runUntil(h.bridge.now + 100);
+    h.runUntil(h.bridge.now + 35_000); // owed resets (G6-T1): attempts wait for them
     try testing.expectEqual(@as(usize, 1), s.n_hid);
     try testing.expectEqual(session.RequestState.failed, h.sess(0).hid_req);
     try testing.expect(h.sess(0).hid_held.key); // shown as held; a later reopen or request clears it
@@ -1394,7 +1394,7 @@ test "hid G6: when the key release is given up, the button release is still atte
     s.fail_hid = 3; // the move, the key release, its retry
     var buf: [8]protocol.HidReport = undefined;
     try h.sess(0).requestHid(try protocol.mouseMove(10, 0, 0, 0, &buf));
-    h.runUntil(h.bridge.now + 200);
+    h.runUntil(h.bridge.now + 35_000); // owed resets (G6-T1)
     try testing.expectEqual(@as(usize, 1), s.n_hid);
     try testing.expectEqualSlices(u8, &.{ 1, 0, 0, 0, 0, 0, 0, 0 }, &s.hid_reports[0]);
     try testing.expect(h.sess(0).hid_held.key); // given up: still marked held
@@ -3277,4 +3277,251 @@ test "T1 (session): a second Bulk-Only reset within 10 s is skipped, counted and
     h.runUntil(h.bridge.now + 100);
     try testing.expectEqual(@as(usize, 2), h.side(0).resets);
     try testing.expectEqual(@as(u64, 2), h.sess(0).counters.bot_resets);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Gate P3 r6 G6-M1: test gaps (each pins a mutation that survived the gate) and I2
+// ---------------------------------------------------------------------------------------------
+
+/// A job on a linked pair whose `fail_after`+1-th 0x88 is not taken: waits until the sender paused.
+fn pausedJob(h: *Harness, rec: *JobRecorder, job: *FakeJob, fail_after: usize) !void {
+    h.sess(1).timing.job_retry = 1000; // waits up to 40 s for the 0x85
+    h.sess(0).job_sink = rec.sink();
+    try testing.expect(h.runFor(5_000, bothConnected));
+    h.side(1).fail_type0_type = 0x88;
+    h.side(1).fail_type0 = 1;
+    h.side(1).fail_type0_after = fail_after;
+    try h.sess(1).requestJob(job.source());
+    var w: usize = 0;
+    while ((h.sess(1).job_out == null or h.sess(1).job_out.?.paused_since == null) and w < 20_000) : (w += 1) h.runUntil(h.bridge.now + 1);
+    const j = h.sess(1).job_out orelse return error.TestJobEnded;
+    try testing.expect(j.paused_since != null);
+    try testing.expectEqual(@as(usize, 0), h.side(1).fail_type0);
+}
+
+test "S1 (G6-M1 S-code1b): a data packet not taken, then 0x85 code 1 with a 0x88 as the backup: the file is skipped, nothing is sent again (app @0x18db3..0x18dbb)" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    const jb = try testing.allocator.alloc(u8, 4 * long_max);
+    defer testing.allocator.free(jb);
+    jobRig(h, jb);
+    var rec = JobRecorder{};
+    var job = FakeJob{ .chunks = 5 };
+    // The third 0x88 fails: the backup is the second one.
+    try pausedJob(h, &rec, &job, 2);
+    try testing.expectEqual(@as(u8, 0x88), h.sess(1).job_backup.?[0x0C]);
+    const n0 = h.side(1).n_sent;
+    h.side(1).deliver(packet.response(900, 1, h.sess(1).job_out.?.stream));
+    h.runUntil(h.bridge.now + 1_000);
+    try testing.expectEqual(session.RequestState.sent, h.sess(1).job_req);
+    try testing.expectEqual(@as(usize, 1), job.skipped);
+    try testing.expectEqual(@as(u64, 0), h.sess(1).counters.job_resends);
+    try testing.expectEqual(@as(u64, 0), h.sess(0).counters.job_dups);
+    // After the 0x85: no 0x88 (neither the backup nor the failed packet), only the 0x07.
+    var ty: [8]u8 = undefined;
+    var sq: [8]u8 = undefined;
+    const k = sentSince(h.side(1), n0, &ty, &sq);
+    try testing.expect(std.mem.indexOfScalar(u8, ty[0..k], 0x88) == null);
+    try testing.expect(std.mem.indexOfScalar(u8, ty[0..k], 0x07) != null);
+    try testing.expectEqual(@as(usize, 2), rec.data_seen);
+    try testing.expectEqual(@as(u8, 0x07), rec.types[rec.n - 1]);
+    try testing.expect(bothConnected(h));
+}
+
+test "S2 (G6-M1 S-tries): the backup is tried 3 times (app @0x18dc3..0x18dde): two failed transmits of it, the third goes, then the failed packet" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    const jb = try testing.allocator.alloc(u8, 4 * long_max);
+    defer testing.allocator.free(jb);
+    jobRig(h, jb);
+    var rec = JobRecorder{};
+    var job = FakeJob{ .chunks = 5 };
+    try pausedJob(h, &rec, &job, 1);
+    const failed_seq = h.sess(1).job_out.?.seq;
+    const n0 = h.side(1).n_sent;
+    // The backup (a long 0x88) fails twice more.
+    h.side(1).fail_type0 = 2;
+    h.side(1).deliver(packet.response(900, 0, h.sess(1).job_out.?.stream));
+    h.runUntil(h.bridge.now + 2_000);
+    try testing.expectEqual(@as(usize, 0), h.side(1).fail_type0);
+    try testing.expectEqual(session.RequestState.sent, h.sess(1).job_req);
+    // Taken: three 0x84 (one per try), the backup with its TxSeq, then the failed packet.
+    var ty: [16]u8 = undefined;
+    var sq: [16]u8 = undefined;
+    const k = sentSince(h.side(1), n0, &ty, &sq);
+    try testing.expect(k >= 5);
+    try testing.expectEqualSlices(u8, &.{ 0x84, 0x84, 0x84, 0x88, 0x88 }, ty[0..5]);
+    try testing.expectEqualSlices(u8, &.{ failed_seq - 1, failed_seq }, sq[3..5]);
+    try testing.expectEqual(@as(u64, 2), h.sess(1).counters.job_resends);
+    try testing.expectEqual(@as(u64, 1), h.sess(0).counters.job_dups);
+    try testing.expectEqual(@as(usize, 5), rec.data_seen);
+    try testing.expectEqual(@as(usize, 0), rec.bad);
+}
+
+test "S2 (G6-M1 S-cancelresend): a cancel between the 0x85 code 0 and its grant: neither the backup nor the failed packet goes out, only the cancelled one" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    const jb = try testing.allocator.alloc(u8, 4 * long_max);
+    defer testing.allocator.free(jb);
+    jobRig(h, jb);
+    var rec = JobRecorder{};
+    var job = FakeJob{ .chunks = 20 };
+    try pausedJob(h, &rec, &job, 1);
+    const failed_seq = h.sess(1).job_out.?.seq;
+    const n0 = h.side(1).n_sent;
+    h.side(1).deliver(packet.response(900, 0, h.sess(1).job_out.?.stream));
+    // Until the 0x85 is read: the backup's SendCmd waits for its grant.
+    var w: usize = 0;
+    while (w < 5_000) : (w += 1) {
+        h.runUntil(h.bridge.now + 1);
+        if (h.sess(1).job_out) |jo| if (jo.resend_backup > 0) break;
+    }
+    try testing.expect(h.sess(1).job_out.?.resend_backup > 0);
+    try testing.expect(h.sess(1).tx != null and h.sess(1).tx.?.kind == .job);
+    try testing.expectEqual(n0, h.side(1).n_sent);
+    h.sess(1).cancelJob();
+    h.runUntil(h.bridge.now + 2_000);
+    try testing.expectEqual(@as(?anyerror, error.Canceled), h.sess(1).job_err);
+    try testing.expectEqual(@as(u64, 0), h.sess(1).counters.job_resends);
+    try testing.expectEqual(@as(u64, 0), h.sess(0).counters.job_dups);
+    // One 0x88 after the cancel: the cancelled packet, with the TxSeq the failed one had.
+    var ty: [16]u8 = undefined;
+    var sq: [16]u8 = undefined;
+    const k = sentSince(h.side(1), n0, &ty, &sq);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, ty[0..k], &.{0x88}));
+    const i = std.mem.indexOfScalar(u8, ty[0..k], 0x88).?;
+    try testing.expectEqual(failed_seq, sq[i]);
+    // The receiver got it as the last packet of the job, in sequence.
+    try testing.expectEqual(@as(u8, 0x88), rec.types[rec.n - 1]);
+    try testing.expectEqual(failed_seq, rec.seqs[rec.n - 1]);
+    try testing.expect(h.sess(0).job_in == null);
+}
+
+test "C (G6-M1 C-loopabort): a job cancelled inside the read loop gets its type 5 at once: no GetState and no SendCmd of ours between the cancel and the type 5" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    const jb = try testing.allocator.alloc(u8, 4 * long_max);
+    defer testing.allocator.free(jb);
+    jobRig(h, jb);
+    h.bridge.hide_chain_bit4 = true;
+    h.sess(0).timing.rx_rounds = 1; // one packet per step
+    // A slow disk: a GetState would be due by the third packet.
+    var rec = JobRecorder{ .bridge = h.bridge, .delay_ms = 20 };
+    h.sess(0).job_sink = rec.sink();
+    try testing.expect(h.runFor(3_000, bothConnected));
+    h.runUntil(h.bridge.now + 500);
+    const s = h.side(0);
+    const dname = FakeJob.dname;
+    // 0x44 (1), 0x87 (2), then a gap (4): the job is cancelled while its stream goes on.
+    s.deliver(packet.sendFiles(400, 0, 0));
+    s.deliver(packet.folderInfo(400, 2, &dname, false));
+    s.deliver(packet.folderInfo(400, 4, &dname, false));
+    s.deliver(packet.folderInfo(400, 5, &dname, false));
+    s.deliver(packet.fileEnd(400, 6, .ok));
+    // A transmit of ours waits for the end of the stream.
+    try h.sess(0).requestMouseCross(1, 1);
+    h.sess(0).next_poll = h.bridge.now;
+    const n = s.n_log;
+    h.runUntil(h.bridge.now + 500);
+    const cmds = s.commands()[n..];
+    var reads: usize = 0;
+    var gap_read: ?usize = null;
+    for (cmds, 0..) |c, i| if (c.op == 1) {
+        reads += 1;
+        if (reads == 3) {
+            gap_read = i;
+            break;
+        }
+    };
+    const g = gap_read orelse return error.TestNoGapRead;
+    // The very next command is the type 5.
+    try testing.expect(g + 1 < cmds.len);
+    try testing.expectEqual(@as(u8, 5), cmds[g + 1].op);
+    try testing.expectEqual(@as(usize, 0), s.mid_chain_polls);
+    try testing.expectEqual(@as(usize, 0), s.mid_chain_send_cmds);
+    try testing.expectEqual(@as(usize, 1), s.aborts);
+    try testing.expectEqualSlices(u8, &.{ 0x44, 0x87 }, rec.types[0..rec.n]);
+    // Then the 0x85 code 2 and the 0x50 that waited.
+    try testing.expect(std.mem.indexOfScalar(u8, s.sent(), 0x85) != null);
+    try testing.expectEqual(session.RequestState.sent, h.sess(0).cross_req);
+    try testing.expect(bothConnected(h));
+}
+
+test "R4 (G6-M1 R4-second44): a 0x44 with the expected TxSeq on the running job cancels it (type 5, 0x85 code 2)" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    const jb = try testing.allocator.alloc(u8, 4 * long_max);
+    defer testing.allocator.free(jb);
+    jobRig(h, jb);
+    h.bridge.hide_chain_bit4 = true;
+    h.sess(0).timing.rx_rounds = 16;
+    var rec = JobRecorder{};
+    h.sess(0).job_sink = rec.sink();
+    try testing.expect(h.runFor(3_000, bothConnected));
+    const s = h.side(0);
+    const dname = FakeJob.dname;
+    var again = packet.sendFiles(400, 0, 0);
+    again[0x0F] = 3; // not a resend (that would be TxSeq 1): a second job on the same stream
+    s.deliver(packet.sendFiles(400, 0, 0));
+    s.deliver(packet.folderInfo(400, 2, &dname, false));
+    s.deliver(again);
+    s.deliver(packet.folderInfo(400, 4, &dname, false));
+    s.deliver(packet.fileEnd(400, 5, .ok));
+    _ = countEvents(h.sess(0), .job_end);
+    h.runUntil(h.bridge.now + 500);
+    var why: ?anyerror = null;
+    while (h.sess(0).nextEvent()) |e| switch (e) {
+        .job_end => |j| why = j.err,
+        else => {},
+    };
+    try testing.expectEqual(@as(?anyerror, error.PeerError), why);
+    try testing.expect(h.sess(0).job_in == null);
+    try testing.expectEqualSlices(u8, &.{ 0x44, 0x87 }, rec.types[0..rec.n]);
+    try testing.expectEqual(@as(usize, 1), s.aborts);
+    try testing.expect(std.mem.indexOfScalar(u8, s.sent(), 0x85) != null);
+    try testing.expectEqual(@as(u64, 0), h.sess(0).counters.job_dups);
+    try testing.expect(bothConnected(h));
+}
+
+test "paste (G6-M1 P-relink2): a queued 0x42 waits at most 6 s for the link; after 13 s without a link and a relink no 0x42 goes out" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    try testing.expect(h.runFor(5_000, bothConnected));
+    const n42 = std.mem.count(u8, h.side(0).sent(), &.{0x42});
+    // The other PC stops: no grant (and so no link) for 13 s. The 0x42's SendCmd times out after
+    // 4 s (the link drops); the 6 s relink limit starts then and is checked between DpConnect
+    // attempts (each waits up to 4 s for its grant): the paste fails by about 12.2 s. (The
+    // daemon's own 10 s paste timeout ends it earlier; tested in daemon.zig.)
+    h.hosts[1].running = false;
+    h.runUntil(h.bridge.now + 300);
+    try h.sess(0).requestPaste();
+    h.runUntil(h.bridge.now + 13_000);
+    try testing.expect(!h.sess(0).connected);
+    try testing.expectEqual(session.RequestState.failed, h.sess(0).paste_req);
+    try testing.expectEqual(@as(?anyerror, error.NotLinked), h.sess(0).paste_err);
+    h.hosts[1].running = true;
+    try testing.expect(h.runFor(10_000, bothConnected));
+    h.runUntil(h.bridge.now + 1_000);
+    try testing.expectEqual(n42, std.mem.count(u8, h.side(0).sent(), &.{0x42}));
+}
+
+test "paste (gate P3 r6 I2): a 0x42 cancelled while its SendCmd waits for the grant is not sent; the request is closed with FlushCmdReq" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    try testing.expect(h.runFor(5_000, bothConnected));
+    const n42 = std.mem.count(u8, h.side(0).sent(), &.{0x42});
+    h.hosts[1].running = false; // no grant for now
+    h.runUntil(h.bridge.now + 300);
+    try h.sess(0).requestPaste();
+    h.runUntil(h.bridge.now + 50);
+    try testing.expect(h.sess(0).tx != null and h.sess(0).tx.?.kind == .paste_files);
+    const fl = h.sess(0).counters.flushes;
+    h.sess(0).cancelPaste();
+    h.hosts[1].running = true;
+    h.runUntil(h.bridge.now + 500);
+    try testing.expectEqual(n42, std.mem.count(u8, h.side(0).sent(), &.{0x42}));
+    try testing.expect(h.sess(0).tx == null);
+    try testing.expect(h.sess(0).counters.flushes > fl);
+    try testing.expectEqual(session.RequestState.failed, h.sess(0).paste_req);
+    try testing.expect(bothConnected(h));
 }

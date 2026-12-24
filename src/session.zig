@@ -103,6 +103,8 @@ pub const LinkStatus = enum {
 
 pub const Counters = struct {
     get_state: u64 = 0,
+    /// Commands not sent because the transport owes a Reset Recovery (G6-T1).
+    recovery_waits: u64 = 0,
     /// SendCmds tried again after a failed CSW (ours, not app-evidenced; G6-W1).
     send_cmd_retries: u64 = 0,
     /// Bulk-Only Reset Recoveries the transport sent (logged as they happen).
@@ -247,6 +249,8 @@ pub const Tx = struct {
 /// SendCmd tries for one transmit request before it counts as failed, and the pause between.
 pub const send_cmd_tries: u8 = 3;
 pub const send_cmd_retry_ms: u64 = 100;
+/// Try a held HID report again this long after the transport said a reset is owed.
+pub const recovery_retry_ms: u64 = 100;
 /// How long a queued 0x42 waits for the link to come back.
 pub const paste_relink_ms: u64 = 6000;
 
@@ -436,6 +440,8 @@ pub fn Session(comptime Bus: type) type {
         hid_req_multi: bool = false,
         /// A queued 0x42 waits for the link until then.
         paste_relink_until: ?u64 = null,
+        /// The wait for an owed Reset Recovery has been logged.
+        recovery_wait_logged: bool = false,
         /// Next report of a Ctrl+Alt+Delete sequence (0x52), or null.
         cad_pos: ?usize = null,
         /// When the last sequence started (one per `cad_gap_ms`).
@@ -710,6 +716,13 @@ pub fn Session(comptime Bus: type) type {
             if (self.hid_req_multi) t.policy.key_rollover = protocol.key_slots;
             defer t.policy = saved;
             t.sendHidReport(r) catch |e| {
+                // The transport owes a Reset Recovery (G6-T1): nothing was sent; keep the report
+                // (a release above all) and try again once the reset has run.
+                if (e == error.RecoveryPending) {
+                    self.noteRecoveryPending("IssueHidCmd");
+                    self.hid_next_at = now + recovery_retry_ms;
+                    return;
+                }
                 self.cmdError("IssueHidCmd", e);
                 // The report may have reached the other PC before the error: count what it
                 // would hold as held (never clear on an error). A gate refusal never reached the wire.
@@ -1193,6 +1206,9 @@ pub fn Session(comptime Bus: type) type {
                     if (j.paused_since != null and j.pending == null) {
                         j.paused_since = null;
                         j.active = false;
+                        // The failed packet is gone: its failed transmits do not count for the next
+                        // packet (job_rounds, job_resends).
+                        j.fails = 0;
                     }
                 },
                 else => {
@@ -1701,6 +1717,15 @@ pub fn Session(comptime Bus: type) type {
                 self.cmdFlush() catch {};
                 return;
             }
+            if (tx.kind == .paste_files and self.paste_req != .pending) {
+                // The 0x42 was given up (the daemon's paste timeout or a cancel) while its SendCmd
+                // waited for the grant: close the request instead of sending (gate P3 r6 I2).
+                self.tx = null;
+                self.last_tx_end = now;
+                self.log("transmit request for 0x42 closed: the paste was cancelled", .{});
+                self.cmdFlush() catch {};
+                return;
+            }
             if (tx.kind == .job) return self.jobGranted(now);
             // Another stream goes out: our job stream is no longer the active one.
             if (self.job_out) |*j| j.active = false;
@@ -2173,7 +2198,17 @@ pub fn Session(comptime Bus: type) type {
             };
         }
 
+        /// One log line per wait for an owed Reset Recovery (polls would repeat it every few ms).
+        fn noteRecoveryPending(self: *Self, what: []const u8) void {
+            self.counters.recovery_waits += 1;
+            if (self.recovery_wait_logged) return;
+            self.recovery_wait_logged = true;
+            self.log("{s}: waiting for the owed Bulk-Only reset recovery (at most one per 10 s); nothing is sent meanwhile", .{what});
+        }
+
         fn cmdError(self: *Self, what: []const u8, e: anyerror) void {
+            if (e == error.RecoveryPending) return self.noteRecoveryPending(what);
+            self.recovery_wait_logged = false;
             // A Bulk-Only Reset Recovery went to the bridge with this error (it may race a switch;
             // docs/known-issues "bridge vanishes after a switch").
             if (@hasField(T, "recoveries")) if (self.t) |t| if (t.recoveries != self.counters.bot_resets) {
@@ -2182,7 +2217,7 @@ pub fn Session(comptime Bus: type) type {
             };
             if (@hasField(T, "resets_skipped")) if (self.t) |t| if (t.resets_skipped != self.counters.resets_skipped) {
                 self.counters.resets_skipped = t.resets_skipped;
-                self.log("{s}: no Bulk-Only reset recovery ({s}; {d} skipped so far)", .{ what, if (t.reset_failed) "the last one failed" else "at most one per 10 s", t.resets_skipped });
+                self.log("{s}: no Bulk-Only reset recovery ({s}; {d} skipped so far)", .{ what, if (t.owed_reset) "owed: nothing is sent until it has run, at most one per 10 s" else "at most one per 10 s", t.resets_skipped });
             };
             switch (e) {
                 error.DeviceLost, error.Poisoned => {

@@ -20,6 +20,7 @@ const bot = @import("bot.zig");
 const capture = @import("capture.zig");
 const capture_backend = @import("capture_backend.zig");
 const hoverguard = @import("hoverguard.zig");
+const localtime = @import("localtime.zig");
 const clipboard = @import("clipboard.zig");
 const files = @import("files.zig");
 const image = @import("image.zig");
@@ -493,7 +494,7 @@ pub fn Daemon(comptime Provider: type) type {
                 }
                 wake = @min(wake, m.tick(now));
             }
-            if (self.hoverGuardWork()) |w| wake = @min(wake, @max(w, now));
+            if (self.hoverGuardWork(now)) |w| wake = @min(wake, @max(w, now));
             // The builder took a new rollover at its reset: the gate follows (G5-K4).
             if (self.mouse) |*m| if (self.sess.settings.key_rollover != m.out.rollover) self.sess.applySettings(self.settingsNow());
             if (!self.sess.hasDevice()) wake = @min(wake, @max(self.next_open, now));
@@ -620,11 +621,13 @@ pub fn Daemon(comptime Provider: type) type {
         }
 
         /// The guard's deferred Release, and its belt and braces: the overlay is never up unless
-        /// the capture is pending, crossing or forwarding.
-        fn hoverGuardWork(self: *Self) ?u64 {
+        /// the capture is pending, crossing or forwarding. A press on the overlay means the
+        /// compositor stopped capturing without a signal: forwarding ends (G6-H1).
+        fn hoverGuardWork(self: *Self, now: u64) ?u64 {
             const gb = self.opts.hover_guard orelse return null;
             gb.clock_ctx = self.clock.ctx;
             gb.clock_fn = self.clock.func;
+            if (gb.guard.takeUncaptured()) if (self.mouse) |*m| m.captureLost(now);
             if (gb.guard.engaged()) {
                 const active = if (self.mouse) |*m| (m.state == .pending or m.state == .crossing or m.state == .forwarding) else false;
                 if (!active) gb.guard.disengage();
@@ -1414,10 +1417,9 @@ pub fn Daemon(comptime Provider: type) type {
 
         /// A new folder `base/YYYYMMDD-HHMMSS[-n]` (mkdir fails if it exists: never an old one).
         fn freshFolder(base: []const u8, buf: []u8) ![]const u8 {
-            var tb: [32]u8 = undefined;
-            const iso = isoNow(&tb);
-            var stamp: [15]u8 = undefined;
-            _ = try std.fmt.bufPrint(&stamp, "{s}{s}{s}-{s}{s}{s}", .{ iso[0..4], iso[5..7], iso[8..10], iso[11..13], iso[14..16], iso[17..19] });
+            // Local time, as the user reads it (the re-test: a 09:30 paste was named 0030, UTC).
+            var stamp_buf: [15]u8 = undefined;
+            const stamp = localtime.nowStamp(&stamp_buf);
             var n: u32 = 1;
             while (n < 1000) : (n += 1) {
                 const p = if (n == 1) try std.fmt.bufPrint(buf, "{s}/{s}", .{ base, stamp }) else try std.fmt.bufPrint(buf, "{s}/{s}-{d}", .{ base, stamp, n });
@@ -1598,6 +1600,8 @@ pub fn Daemon(comptime Provider: type) type {
                 } else if (self.sender != null) {
                     self.sess.cancelJob();
                 } else if (self.xfer.state == .waiting) {
+                    // A 0x42 not out yet stays home (it was left queued before).
+                    self.sess.cancelPaste();
                     self.xferEnd(.canceled, "paste cancelled", .{});
                 } else return self.replyErr(cl, id, .usage, "no file transfer is running");
                 return self.replyOk(cl, id, "{\"canceled\":true}");
@@ -2125,10 +2129,15 @@ pub fn Daemon(comptime Provider: type) type {
                 try s.write(@tagName(gb.guard.state));
                 try s.objectField("locked");
                 try s.write(gb.guard.locked());
+                // Nested: a counter named like a field ("locked") made the reply invalid JSON
+                // (duplicate key; `status` and `mouse` failed in the CLI, 509216d).
+                try s.objectField("counters");
+                try s.beginObject();
                 inline for (@typeInfo(@TypeOf(gb.guard.counters)).@"struct".fields) |f| {
                     try s.objectField(f.name);
                     try s.write(@field(gb.guard.counters, f.name));
                 }
+                try s.endObject();
                 try s.endObject();
             }
             try s.objectField("permission");
@@ -2992,7 +3001,7 @@ test "I2: status --json reports what may still be held on the other PC" {
 
 // ---- mouse crossing (fake capture backend) --------------------------------------------------
 
-fn withMouse(r: *TestRig, i: usize, fb: *capture.FakeBackend, cfg: capture.Config) *capture.Capture {
+pub fn withMouse(r: *TestRig, i: usize, fb: *capture.FakeBackend, cfg: capture.Config) *capture.Capture {
     const D = Daemon(SimProvider);
     const d = r.d[i];
     var c = cfg;
@@ -3006,7 +3015,7 @@ fn withMouse(r: *TestRig, i: usize, fb: *capture.FakeBackend, cfg: capture.Confi
 const mouse_screen = [_]capture_backend.Zone{.{ .width = 1920, .height = 1080, .x = 0, .y = 0 }};
 
 /// Link up, then let the fake backend answer the session start: armed.
-fn armMouse(r: *TestRig, fb: *capture.FakeBackend, m: *capture.Capture) !void {
+pub fn armMouse(r: *TestRig, fb: *capture.FakeBackend, m: *capture.Capture) !void {
     r.runUntil(3_000);
     try testing.expectEqual(@as(usize, 1), fb.count(.start));
     fb.push(.{ .ready = .{ .restored = false } });
@@ -4336,6 +4345,68 @@ test "mouse + HoverGuard=1: the overlay maps and locks on crossing; on return th
     try testing.expect(!guard.engaged());
 }
 
+test "mouse + HoverGuard=1 (G6-H1): a button press on the overlay while forwarding ends forwarding (capture_lost): releases to the peer, the portal Release, local input back" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    var fb = capture.FakeBackend{};
+    const sp = try wayland_clip.FakeCompositor.socketPair();
+    var fake = hoverguard.TestCompositor.init(testing.allocator, sp[1]);
+    defer fake.deinit();
+    var guard = hoverguard.HoverGuard.init(testing.allocator, .{});
+    defer guard.deinit();
+    guard.connectFd(sp[0]);
+    var gb = hoverguard.GuardedBackend{ .inner = fb.backend(), .guard = &guard };
+    const d = r.d[0];
+    const D = Daemon(SimProvider);
+    d.mouse = capture.Capture.init(gb.backend(), .{ .ctx = d, .attach = D.mouseAttach, .detach = D.mouseDetach, .cross = D.mouseCross, .cancel_cross = D.mouseCancelCross }, .{ .cross_grace_ms = 0 });
+    d.cfg.mouse_crossing = true;
+    d.mouse_started = false;
+    d.opts.hover_guard = &gb;
+    d.cfg.hover_guard = true;
+    guard.log_ctx = d;
+    guard.log_fn = D.sessLog;
+    d.applyHoverGuard();
+    for (0..12) |_| {
+        try fake.serve();
+        guard.dispatch();
+    }
+    try testing.expectEqual(hoverguard.State.ready, guard.state);
+    const m = &d.mouse.?;
+    try armMouse(r, &fb, m);
+    try crossMouse(r, &fb, m, 1);
+    // A key held on the other PC.
+    fb.push(.{ .key = .{ .code = 30, .pressed = true } });
+    for (0..20) |_| {
+        try fake.serve();
+        r.runUntil(r.bridge.now + 1);
+    }
+    try testing.expectEqual(hoverguard.State.mapped, guard.state);
+    try testing.expectEqual(capture.State.forwarding, m.state);
+    const s = &r.bridge.sides[0];
+    try testing.expectEqualSlices(u8, &.{ 2, 0, 4, 0, 0, 0, 0, 0 }, &s.hid_reports[s.n_hid - 1]);
+    const rel0 = fb.count(.release);
+    // The portal dropped the capture with no signal: KWin gives the next click to our overlay.
+    try fake.pointerButton(0x110, true);
+    for (0..10) |_| {
+        try fake.serve();
+        r.runUntil(r.bridge.now + 1);
+    }
+    try testing.expectEqual(capture.State.armed, m.state);
+    try testing.expectEqual(capture.Reason.capture_lost, m.last_return);
+    try testing.expectEqual(@as(u64, 1), guard.counters.uncaptured_input);
+    try testing.expect(!guard.engaged());
+    // The portal Release went out (after the guard's sync) and the peer got the key release.
+    r.runUntil(r.bridge.now + 200);
+    try testing.expectEqual(rel0 + 1, fb.count(.release));
+    try testing.expectEqual(@as(u32, 1), fb.last().release.id);
+    try testing.expectEqualSlices(u8, &.{ 2, 0, 0, 0, 0, 0, 0, 0 }, &s.hid_reports[s.n_hid - 1]);
+    try testing.expect(d.sess.stream == null);
+    var buf: [8192]u8 = undefined;
+    const st = try r.request(0, "{\"id\":1,\"cmd\":\"mouse\"}", 100, &buf);
+    try testing.expect(has(st, "\"uncaptured_input\":1"));
+    try testing.expect(has(st, "capture_lost"));
+}
+
 test "files paste without DIR (user decision G3-F4): a new 0700 folder per paste under the XDG download dir, rename forced, reserve applied" {
     const r = try TestRig.create();
     defer r.destroy();
@@ -4408,6 +4479,78 @@ test "files paste without DIR (user decision G3-F4): a new 0700 folder per paste
     a = try r.request(0, "{\"id\":6,\"cmd\":\"files\",\"args\":{\"action\":\"paste\"}}", 100, &buf);
     try testing.expect(has(a, "\"pasting\":true"));
     tmp_target = tmp_target;
+}
+
+test "files paste (G6-M1 P-cancelpaste, I2): a 0x42 still waiting for its grant after 10 s is cancelled and never goes out, also when the grant comes later; so is one the user cancels" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    fileRig(r);
+    var dst = testing.tmpDir(.{});
+    defer dst.cleanup();
+    var dp: [std.fs.max_path_bytes]u8 = undefined;
+    const dpath = try dst.dir.realpath(".", &dp);
+    r.runUntil(3_000);
+    try testing.expectEqual(session.LinkStatus.connected, r.d[0].sess.status());
+    const n42 = std.mem.count(u8, r.bridge.sides[0].sent(), &.{0x42});
+    // The other PC's daemon hangs: no grant for our transmits. Its side still sends a 0xC3 now
+    // and then (injected): the link stays, and each one wakes our transmit, which sends SendCmd
+    // again with a new 4 s limit (@0x187c7): the 0x42 stays queued in the session.
+    r.running[1] = false;
+    r.runUntil(r.bridge.now + 300);
+    var buf: [4096]u8 = undefined;
+    var req: [1024]u8 = undefined;
+    const a = try r.request(0, try std.fmt.bufPrint(&req, "{{\"id\":1,\"cmd\":\"files\",\"args\":{{\"action\":\"paste\",\"dir\":\"{s}\"}}}}", .{dpath}), 100, &buf);
+    try testing.expect(has(a, "\"pasting\":true"));
+    for (0..11) |i| {
+        r.bridge.sides[0].deliver(packet.dpAlive(700 + @as(u32, @intCast(i))));
+        r.runUntil(r.bridge.now + 1_000);
+        try testing.expect(r.d[0].sess.connected);
+    }
+    try testing.expect(r.d[0].xfer.state == .failed);
+    try testing.expect(has(r.d[0].xfer.msg_buf[0..r.d[0].xfer.msg_len], "sent no files within 10 s"));
+    try testing.expect(r.d[0].sess.tx != null and r.d[0].sess.tx.?.kind == .paste_files);
+    // The other PC is back: our SendCmd gets its grant, but nothing goes out.
+    r.running[1] = true;
+    r.runUntil(r.bridge.now + 2_000);
+    try testing.expectEqual(n42, std.mem.count(u8, r.bridge.sides[0].sent(), &.{0x42}));
+    try testing.expect(r.d[0].sess.tx == null);
+    try testing.expectEqual(session.LinkStatus.connected, r.d[0].sess.status());
+    // `files cancel` while the 0x42 waits for its grant: it does not go out either.
+    r.running[1] = false;
+    r.runUntil(r.bridge.now + 300);
+    _ = try r.request(0, try std.fmt.bufPrint(&req, "{{\"id\":2,\"cmd\":\"files\",\"args\":{{\"action\":\"paste\",\"dir\":\"{s}\"}}}}", .{dpath}), 100, &buf);
+    r.runUntil(r.bridge.now + 50);
+    try testing.expect(r.d[0].sess.tx != null and r.d[0].sess.tx.?.kind == .paste_files);
+    const c = try r.request(0, "{\"id\":3,\"cmd\":\"files\",\"args\":{\"action\":\"cancel\"}}", 100, &buf);
+    try testing.expect(has(c, "\"canceled\":true"));
+    r.running[1] = true;
+    r.runUntil(r.bridge.now + 2_000);
+    try testing.expectEqual(n42, std.mem.count(u8, r.bridge.sides[0].sent(), &.{0x42}));
+    try testing.expectEqual(session.RequestState.failed, r.d[0].sess.paste_req);
+}
+
+test "files paste without DIR (G6-M1 F-rmdir): when the session refuses the 0x42, the new folder is removed again" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    var home = testing.tmpDir(.{ .iterate = true });
+    defer home.cleanup();
+    var hp: [std.fs.max_path_bytes]u8 = undefined;
+    const h = try home.dir.realpath(".", &hp);
+    r.d[0].download_env = .{ .home = h, .user_dirs = "XDG_DOWNLOAD_DIR=\"$HOME/Dl\"\n" };
+    r.runUntil(3_000);
+    try testing.expectEqual(session.LinkStatus.connected, r.d[0].sess.status());
+    // The daemon is idle, but the session says Busy (forced here: it holds a received job).
+    r.d[0].sess.job_in = 4242;
+    defer r.d[0].sess.job_in = null;
+    var buf: [4096]u8 = undefined;
+    const a = try r.request(0, "{\"id\":1,\"cmd\":\"files\",\"args\":{\"action\":\"paste\"}}", 100, &buf);
+    try testing.expect(has(a, "\"code\":\"busy\""));
+    // PasteDir exists (made before the folder), and is empty: no folder left behind.
+    var bd = try home.dir.openDir("Dl/ugreen-link", .{ .iterate = true });
+    defer bd.close();
+    var it = bd.iterate();
+    try testing.expect((try it.next()) == null);
+    try testing.expect(r.d[0].xfer.state != .waiting);
 }
 
 test "files paste without DIR (G3-F4): the user-dirs.dirs file is read from XDG_CONFIG_HOME, else ~/.config" {
@@ -4484,5 +4627,33 @@ test "files (S2, R3): the session gets a backup buffer as large as the build buf
         const c = d.sess.clock orelse return error.TestNoClock;
         try testing.expectEqual(d.clock.ctx, c.ctx);
         try testing.expectEqual(c.now(), r.bridge.now);
+    }
+}
+
+test "replies are strict JSON (no duplicate keys) with crossing and the hover guard present (509216d: status and mouse failed in the CLI)" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    var fb = capture.FakeBackend{};
+    const m = withMouse(r, 0, &fb, .{});
+    var guard = hoverguard.HoverGuard.init(testing.allocator, .{});
+    defer guard.deinit();
+    var gb = hoverguard.GuardedBackend{ .inner = fb.backend(), .guard = &guard };
+    r.d[0].opts.hover_guard = &gb;
+    try armMouse(r, &fb, m);
+    var buf: [65536]u8 = undefined;
+    for ([_][]const u8{
+        "{\"id\":1,\"cmd\":\"status\"}",
+        "{\"id\":2,\"cmd\":\"mouse\"}",
+        "{\"id\":3,\"cmd\":\"files\"}",
+        "{\"id\":4,\"cmd\":\"clipboard\"}",
+        "{\"id\":5,\"cmd\":\"hotkey_get\"}",
+        "{\"id\":6,\"cmd\":\"version\"}",
+    }) |req| {
+        const reply = try r.request(0, req, 100, &buf);
+        const p = std.json.parseFromSlice(std.json.Value, testing.allocator, reply, .{}) catch |e| {
+            std.debug.print("{s}: {s}\n{s}\n", .{ req, @errorName(e), reply });
+            return e;
+        };
+        p.deinit();
     }
 }

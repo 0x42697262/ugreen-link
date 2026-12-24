@@ -24,8 +24,17 @@
 //!   wl_shm_pool    req: create_buffer(new_id, offset, w, h, stride, format)=0 destroy=1
 //!   wl_buffer      req: destroy=0                         ev: release=0
 //!   wl_surface     req: destroy=0 attach=1 damage=2 commit=6 damage_buffer=9 (v4)
-//!   wl_seat        req: get_pointer=0                     ev: capabilities=0 name=1
-//!   wl_pointer     ev: enter(serial, surface, x, y)=0 leave(serial, surface)=1 ...
+//!   wl_seat        req: get_pointer=0 get_keyboard=1      ev: capabilities=0 name=1
+//!   wl_pointer     ev: enter(serial, surface, x, y)=0 leave(serial, surface)=1 motion=2
+//!                      button(serial, time, button, state)=3 (state: released 0, pressed 1)
+//!   wl_keyboard    ev: keymap(format, fd, size)=0 enter=1 leave=2
+//!                      key(serial, time, key, state)=3 (state: released 0, pressed 1)
+//!
+//! Uncaptured input (gate P3 r6 G6-H1): while a capture is active KWin hands buttons and keys to
+//! EIS, never to a surface. A `wl_pointer.button` or `wl_keyboard.key` press that reaches us (our
+//! only surface is the overlay) therefore means the compositor is not capturing any more (a
+//! portal-side drop with no signal): the overlay goes at once and `takeUncaptured` tells the
+//! daemon, which ends forwarding so local input comes back.
 //! Layer shell (wlr-layer-shell-unstable-v1, same as dragprobe.zig):
 //!   zwlr_layer_shell_v1   req: get_layer_surface(new_id, surface, output?, layer, namespace)=0
 //!   zwlr_layer_surface_v1 req: set_size=0 set_anchor=1 set_exclusive_zone=2
@@ -95,12 +104,21 @@ pub const op = struct {
     };
     pub const seat = struct {
         pub const req_get_pointer = 0;
+        pub const req_get_keyboard = 1;
         pub const ev_capabilities = 0;
         pub const cap_pointer = 1;
+        pub const cap_keyboard = 2;
     };
     pub const pointer = struct {
         pub const ev_enter = 0;
         pub const ev_leave = 1;
+        pub const ev_button = 3;
+        pub const state_pressed = 1;
+    };
+    pub const keyboard = struct {
+        pub const ev_keymap = 0;
+        pub const ev_key = 3;
+        pub const state_pressed = 1;
     };
     pub const layer_shell = struct {
         pub const req_get_layer_surface = 0;
@@ -152,9 +170,11 @@ pub const Counters = struct {
     lock_refused: u64 = 0,
     /// Releases sent before the compositor confirmed the overlay and lock were gone.
     released_late: u64 = 0,
+    /// Button or key presses that reached the overlay: the compositor was not capturing (G6-H1).
+    uncaptured_input: u64 = 0,
 };
 
-const Kind = enum { registry, callback, compositor, shm, pool, buffer, surface, layer_shell, layer_surface, seat, pointer, constraints, locked_pointer };
+const Kind = enum { registry, callback, compositor, shm, pool, buffer, surface, layer_shell, layer_surface, seat, pointer, keyboard, constraints, locked_pointer };
 
 const Obj = struct {
     live: bool = false,
@@ -200,7 +220,10 @@ pub const HoverGuard = struct {
     layer_shell_version: u32 = 0,
     seat: u32 = 0,
     pointer: u32 = 0,
+    keyboard: u32 = 0,
     constraints: u32 = 0,
+    /// A press reached the overlay since the last `takeUncaptured` (G6-H1).
+    uncaptured: bool = false,
 
     // The overlay (one at a time).
     surface: u32 = 0,
@@ -371,6 +394,26 @@ pub const HoverGuard = struct {
         return self.is_locked;
     }
 
+    /// True once after a button or key press reached the overlay (the compositor is not
+    /// capturing; the overlay is already gone). The daemon then ends forwarding (G6-H1).
+    pub fn takeUncaptured(self: *HoverGuard) bool {
+        const u = self.uncaptured;
+        self.uncaptured = false;
+        return u;
+    }
+
+    /// A press on the overlay: during a real capture the compositor gives presses to EIS, so the
+    /// capture is gone. Overlay off at once (local input comes back), and the daemon is told.
+    /// Only while engaged: a press that crossed our destroy (unmapping) belongs to a capture that
+    /// is ending anyway.
+    fn onUncaptured(self: *HoverGuard, what: []const u8) void {
+        if (!self.engaged()) return;
+        self.counters.uncaptured_input += 1;
+        self.uncaptured = true;
+        self.log("a {s} press reached the overlay: the compositor is not capturing; overlay removed", .{what});
+        self.disengage();
+    }
+
     // --- internals ---
 
     fn canLock(self: *const HoverGuard) bool {
@@ -401,6 +444,7 @@ pub const HoverGuard = struct {
         fresh.counters = self.counters;
         fresh.state = self.state;
         fresh.no_lock_logged = self.no_lock_logged;
+        fresh.uncaptured = self.uncaptured;
         self.* = fresh;
     }
 
@@ -527,18 +571,40 @@ pub const HoverGuard = struct {
                     self.pointer = self.newObj(.pointer);
                     self.reqArgs(self.seat, op.seat.req_get_pointer, &.{self.pointer});
                 }
+                if (caps & op.seat.cap_keyboard != 0 and self.keyboard == 0) {
+                    self.keyboard = self.newObj(.keyboard);
+                    self.reqArgs(self.seat, op.seat.req_get_keyboard, &.{self.keyboard});
+                }
             },
-            .pointer => if (self.opts.verbose) switch (opcode) {
-                op.pointer.ev_enter => {
+            // Presses count whatever `verbose` says; only enter/leave logging is verbose.
+            .pointer => switch (opcode) {
+                op.pointer.ev_button => {
+                    _ = try r.getU32();
+                    _ = try r.getU32();
+                    _ = try r.getU32();
+                    if (try r.getU32() == op.pointer.state_pressed) self.onUncaptured("button");
+                },
+                op.pointer.ev_enter => if (self.opts.verbose) {
                     _ = try r.getU32();
                     const s = try r.getU32();
                     const x: i32 = @bitCast(try r.getU32());
                     const y: i32 = @bitCast(try r.getU32());
                     self.log("pointer enter {s} at {f},{f}", .{ self.whose(s), Fixed{ .v = x }, Fixed{ .v = y } });
                 },
-                op.pointer.ev_leave => {
+                op.pointer.ev_leave => if (self.opts.verbose) {
                     _ = try r.getU32();
                     self.log("pointer leave {s}", .{self.whose(try r.getU32())});
+                },
+                else => {},
+            },
+            .keyboard => switch (opcode) {
+                // The keymap's fd is not needed: closed at once (a kept fd would pile up).
+                op.keyboard.ev_keymap => if (self.wire.takeFd()) |f| closeFd(f),
+                op.keyboard.ev_key => {
+                    _ = try r.getU32();
+                    _ = try r.getU32();
+                    _ = try r.getU32();
+                    if (try r.getU32() == op.keyboard.state_pressed) self.onUncaptured("key");
                 },
                 else => {},
             },
@@ -852,7 +918,7 @@ pub const GuardedBackend = struct {
 /// `out_w` x `out_h`) on its first commit; a lock gets `locked` once its surface has a buffer
 /// committed (if `auto_lock`). `hold_sync`: done for wl_display.sync waits for `releaseSyncs`.
 pub const TestCompositor = struct {
-    pub const FKind = enum { registry, callback, compositor, shm, pool, buffer, surface, region, layer_shell, layer_surface, seat, pointer, constraints, locked_pointer };
+    pub const FKind = enum { registry, callback, compositor, shm, pool, buffer, surface, region, layer_shell, layer_surface, seat, pointer, keyboard, constraints, locked_pointer };
     const ReqSig = struct { kind: FKind, opcode: u16, name: []const u8, sig: []const u8 };
     const sigs = [_]ReqSig{
         .{ .kind = .registry, .opcode = 0, .name = "bind", .sig = "usuu" },
@@ -877,6 +943,7 @@ pub const TestCompositor = struct {
         .{ .kind = .layer_surface, .opcode = 6, .name = "ack_configure", .sig = "u" },
         .{ .kind = .layer_surface, .opcode = 7, .name = "destroy", .sig = "" },
         .{ .kind = .seat, .opcode = 0, .name = "get_pointer", .sig = "n" },
+        .{ .kind = .seat, .opcode = 1, .name = "get_keyboard", .sig = "n" },
         .{ .kind = .constraints, .opcode = 0, .name = "destroy", .sig = "" },
         .{ .kind = .constraints, .opcode = 1, .name = "lock_pointer", .sig = "nuuuu" },
         .{ .kind = .locked_pointer, .opcode = 0, .name = "destroy", .sig = "" },
@@ -900,6 +967,7 @@ pub const TestCompositor = struct {
     trace: std.ArrayList(u8) = .empty,
     serial: u32 = 1000,
     pointer: u32 = 0,
+    keyboard: u32 = 0,
     layer_surface: u32 = 0,
     surface: u32 = 0,
     configured: bool = false,
@@ -1088,7 +1156,19 @@ pub const TestCompositor = struct {
                 if (st.size < u[1]) return self.violate("pool larger than the fd");
             },
             .pool => try self.add(u[0], .buffer),
-            .seat => {
+            .seat => if (opcode == op.seat.req_get_keyboard) {
+                try self.add(u[0], .keyboard);
+                self.keyboard = u[0];
+                // keymap(xkb_v1, fd, size): a small memfd, as a real compositor sends one.
+                const rc = linux.memfd_create("test-keymap", linux.MFD.CLOEXEC);
+                if (sysErr(rc) != .SUCCESS) return error.Io;
+                const kfd: posix.fd_t = @intCast(rc);
+                _ = linux.ftruncate(kfd, 64);
+                var m = Msg.init(u[0], op.keyboard.ev_keymap);
+                m.putU32(1);
+                m.putU32(64);
+                try self.wire.queue(m.bytes() orelse return error.Io, kfd);
+            } else {
                 try self.add(u[0], .pointer);
                 self.pointer = u[0];
             },
@@ -1139,6 +1219,19 @@ pub const TestCompositor = struct {
     pub fn pointerLeave(self: *TestCompositor, surface: u32) !void {
         self.serial += 1;
         try self.ev(self.pointer, op.pointer.ev_leave, &.{ self.serial, surface });
+    }
+
+    /// wl_pointer.button(serial, time, button, state) to the client's pointer (the surface with
+    /// pointer focus gets it; the client's only surface is its overlay).
+    pub fn pointerButton(self: *TestCompositor, button: u32, pressed: bool) !void {
+        self.serial += 1;
+        try self.ev(self.pointer, op.pointer.ev_button, &.{ self.serial, 1234, button, @intFromBool(pressed) });
+    }
+
+    /// wl_keyboard.key(serial, time, key, state) to the client's keyboard.
+    pub fn keyboardKey(self: *TestCompositor, key: u32, pressed: bool) !void {
+        self.serial += 1;
+        try self.ev(self.keyboard, op.keyboard.ev_key, &.{ self.serial, 1234, key, @intFromBool(pressed) });
     }
 
     pub fn traceHas(self: *const TestCompositor, needle: []const u8) bool {
@@ -1521,6 +1614,90 @@ test "verbose: pointer enter/leave are logged" {
     try h.fake.pointerEnter(999);
     try h.pump();
     try h.expectLogged("pointer enter overlay at 10.00,20.00\nhover guard: pointer leave overlay\nhover guard: pointer enter another surface");
+}
+
+test "G6-H1: a button press on the overlay (also without verbose) means the compositor is not capturing: unmapped within one dispatch, counted, logged, flagged once; a release does nothing" {
+    var h: H = undefined;
+    try h.init(.{}, Plain{});
+    defer h.deinit();
+    try h.pump();
+    h.guard.engage();
+    try h.pump();
+    try testing.expectEqual(State.mapped, h.guard.state);
+    try testing.expect(h.guard.locked());
+    // A release alone (a button held from before the overlay) proves nothing.
+    try h.fake.pointerButton(0x110, false);
+    try h.fake.wire.flush();
+    h.guard.dispatch();
+    try testing.expectEqual(State.mapped, h.guard.state);
+    try testing.expectEqual(@as(u64, 0), h.guard.counters.uncaptured_input);
+    try testing.expect(!h.guard.takeUncaptured());
+    // The press: one dispatch takes the lock and the overlay down.
+    try h.fake.pointerButton(0x110, true);
+    try h.fake.wire.flush();
+    h.guard.dispatch();
+    try testing.expect(!h.guard.engaged());
+    try testing.expect(!h.guard.locked());
+    try testing.expectEqual(State.unmapping, h.guard.state);
+    try testing.expectEqual(@as(u64, 1), h.guard.counters.uncaptured_input);
+    try h.expectLogged("hover guard: a button press reached the overlay: the compositor is not capturing; overlay removed");
+    try testing.expect(h.guard.takeUncaptured());
+    try testing.expect(!h.guard.takeUncaptured());
+    try h.pump();
+    try h.expectTrace("locked_pointer.destroy\nlayer_surface.destroy\n");
+    try testing.expectEqual(State.ready, h.guard.state);
+    // Not engaged: a press is not ours to judge (no overlay, nothing counted).
+    try h.fake.pointerButton(0x111, true);
+    try h.pump();
+    try testing.expectEqual(@as(u64, 1), h.guard.counters.uncaptured_input);
+    try testing.expect(!h.guard.takeUncaptured());
+}
+
+test "G6-H1: the seat's keyboard is bound and its keymap fd closed; a key press on the overlay unmaps it like a button; a key release does not" {
+    var h: H = undefined;
+    try h.init(.{}, Plain{});
+    defer h.deinit();
+    try h.pump();
+    try h.expectTrace("seat.get_keyboard ");
+    try testing.expect(h.guard.keyboard != 0);
+    // The keymap's fd was taken and closed (none left queued on the wire).
+    try testing.expectEqual(@as(usize, 0), h.guard.wire.in_fd_count);
+    h.guard.engage();
+    try h.pump();
+    try testing.expectEqual(State.mapped, h.guard.state);
+    try h.fake.keyboardKey(30, false);
+    try h.pump();
+    try testing.expectEqual(State.mapped, h.guard.state);
+    try h.fake.keyboardKey(30, true);
+    try h.fake.wire.flush();
+    h.guard.dispatch();
+    try testing.expect(!h.guard.engaged());
+    try testing.expectEqual(@as(u64, 1), h.guard.counters.uncaptured_input);
+    try h.expectLogged("a key press reached the overlay");
+    try testing.expect(h.guard.takeUncaptured());
+}
+
+test "configure (G6-M1 H-cfgsize): a 20000 x 20000 overlay is removed and logged, no buffer made (16384 x 16384 x 4 is the largest that fits a u32)" {
+    var h: H = undefined;
+    try h.init(.{}, Plain{});
+    defer h.deinit();
+    try h.pump();
+    h.fake.out_w = 20000;
+    h.fake.out_h = 20000;
+    h.guard.engage();
+    try h.pump();
+    try h.expectLogged("hover guard: overlay configured with size 20000x20000; removed");
+    try testing.expectEqual(State.ready, h.guard.state);
+    try testing.expect(!h.fake.traceHas("shm.create_pool"));
+    try testing.expectEqual(@as(i64, -1), h.fake.memfd_size);
+    try h.expectTrace("layer_surface.ack_configure 1001\n");
+    // The largest allowed size still works.
+    h.fake.out_w = 16384;
+    h.fake.out_h = 16384;
+    h.guard.engage();
+    try h.pump();
+    try testing.expectEqual(State.mapped, h.guard.state);
+    try testing.expectEqual(@as(i64, 16384 * 16384 * 4), h.fake.memfd_size);
 }
 
 /// A CaptureBackend that records calls; `on_release` runs inside release (ordering checks).

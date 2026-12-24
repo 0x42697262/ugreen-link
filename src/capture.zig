@@ -82,6 +82,9 @@ pub const Reason = enum {
     /// The compositor activated the capture over and over (a release / activate loop): the
     /// session was closed and is opened again after a pause.
     activation_loop,
+    /// The hover guard's overlay got a button or key press: the compositor was not capturing any
+    /// more although no signal said so (gate P3 r6 G6-H1).
+    capture_lost,
 
     pub fn name(self: Reason) []const u8 {
         return @tagName(self);
@@ -964,6 +967,20 @@ pub const Capture = struct {
             }
         } else if (d > 0) self.back_push = 0;
         self.virt = @min(nv, size);
+    }
+
+    /// The hover guard saw a press on its overlay: the compositor no longer captures (a portal-side
+    /// drop that sent no signal, G6-H1). Forwarding (or a pending crossing) ends as for any other
+    /// return: the session sends the releases, we send the portal Release.
+    pub fn captureLost(self: *Capture, now: u64) void {
+        self.now = now;
+        switch (self.state) {
+            .pending, .crossing, .forwarding => {
+                self.log("input reached this PC's desktop while the capture was active: the compositor is not capturing", .{});
+                self.returnHome(.capture_lost);
+            },
+            else => {},
+        }
     }
 
     /// The user comes back (hotkey, overflow, watchdog, idle): releases, then local input.
