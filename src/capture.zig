@@ -2664,8 +2664,15 @@ test "capture (rearm): after the escape crossing comes back after RearmAfterEsca
     // RearmAfterEscapeS=0: off until `mouse enable`, as before.
     var z = Rig{};
     try escapeRig(&z, .{ .rearm_after_ms = 0 }, 1000);
+    try testing.expect(z.cap.rearm == null);
     _ = z.cap.tick(10_000_000);
     try testing.expectEqual(State.off, z.cap.state);
+    // Set to 0 while a re-arm waits (a config reload): it is dropped.
+    var c = Rig{};
+    try escapeRig(&c, .{}, 1000);
+    c.cap.cfg.rearm_after_ms = 0;
+    _ = c.cap.tick(10_000_000);
+    try testing.expectEqual(State.off, c.cap.state);
     // A permission that was not remembered: no re-arm (a new session could show the dialog).
     var p = Rig{};
     try p.arm(.{});
@@ -2729,6 +2736,49 @@ test "capture (rearm): no barrier re-arms only at a relink, with a longer cooldo
     r.cap.onEvent(10_005_013, .{ .barriers_set = .{ .failed = 1 } });
     try testing.expectEqual(Reason.no_barrier, r.cap.reason);
     try testing.expectEqual(@as(u64, 120_000), r.cap.rearmDelay());
+    // The next re-arm arms: back to the plain cooldown.
+    r.cap.setLink(10_005_100, true, false);
+    r.cap.setLink(10_005_101, true, true);
+    _ = r.cap.tick(10_010_013);
+    try testing.expectEqual(State.starting, r.cap.state);
+    r.cap.onEvent(10_010_014, .{ .ready = .{ .restored = false, .remembered = true } });
+    r.cap.onEvent(10_010_014, .{ .zones = &screen });
+    r.cap.onEvent(10_010_015, .{ .barriers_set = .{ .failed = 0 } });
+    try testing.expectEqual(State.armed, r.cap.state);
+    try testing.expectEqual(@as(u64, 60_000), r.cap.rearmDelay());
+    try testing.expect(!r.cap.rearmed);
+}
+
+test "capture (rearm): three activation loops: off with no timer; a relink re-arms" {
+    var r = Rig{};
+    try r.arm(.{});
+    r.cap.permission_remembered = true;
+    r.fb.hypr = true;
+    r.cap.setLink(999, true, false);
+    var t: u64 = 1000;
+    var loops: usize = 0;
+    while (loops < 3 and t < 60_000) : (t += 1) {
+        if (r.cap.state == .off and r.cap.reason == .activation_loop) {
+            loops += 1;
+            if (loops == 3) break;
+            t += 5001;
+            _ = r.cap.tick(t);
+            r.cap.onEvent(t, .{ .ready = .{ .restored = false, .remembered = true } });
+            r.cap.onEvent(t, .{ .zones = &screen });
+            r.cap.onEvent(t, .{ .barriers_set = .{ .failed = 0 } });
+            r.fb.hypr_active = null;
+            continue;
+        }
+        r.fb.hyprMove(2, .{ .x = 1921, .y = 500 });
+        pumpFake(&r, t);
+    }
+    try testing.expectEqual(@as(usize, 3), loops);
+    try testing.expect(!r.cap.wanted);
+    _ = r.cap.tick(t + 10_000_000);
+    try testing.expectEqual(State.off, r.cap.state);
+    r.cap.setLink(t + 10_000_001, true, true);
+    _ = r.cap.tick(t + 10_005_001);
+    try testing.expectEqual(State.starting, r.cap.state);
 }
 
 const LogSink = struct {
