@@ -64,6 +64,31 @@ pub fn monoMs(_: ?*anyopaque) u64 {
     return @as(u64, @intCast(ts.sec)) * 1000 + @as(u64, @intCast(ts.nsec)) / 1_000_000;
 }
 
+/// The control socket's commands (docs/cli-spec.md, the socket protocol).
+pub const Command = enum { status, version, hotkey_get, @"switch", hotkey_set, hid, mouse, clipboard, files, config_reload, watch, stop };
+
+/// What must be on before a command runs, besides the client being this user (`acceptClients`).
+pub const Gate = enum {
+    none,
+    /// `AllowSocketHid=1`: the command types on the other PC.
+    allow_socket_hid,
+};
+
+pub const Policy = struct {
+    gate: Gate,
+    /// Changes the link, the peer, the config or files (else it only reads state).
+    mutates: bool,
+};
+
+/// Every command's access policy (guidelines 4.6 "deny by default"; docs/cli-spec.md lists it).
+pub fn commandPolicy(c: Command) Policy {
+    return switch (c) {
+        .status, .version, .hotkey_get, .watch => .{ .gate = .none, .mutates = false },
+        .@"switch", .hotkey_set, .mouse, .clipboard, .files, .config_reload, .stop => .{ .gate = .none, .mutates = true },
+        .hid => .{ .gate = .allow_socket_hid, .mutates = true },
+    };
+}
+
 /// A KDE Plasma session (KWin): `XDG_CURRENT_DESKTOP` lists KDE, or `KDE_FULL_SESSION=true`.
 pub fn isKdeSession(current_desktop: ?[]const u8, kde_full_session: ?[]const u8) bool {
     if (current_desktop) |d| {
@@ -864,23 +889,31 @@ pub fn Daemon(comptime Provider: type) type {
             const args: ?std.json.ObjectMap = if (obj.get("args")) |v| (if (v == .object) v.object else null) else null;
             const cmd = cmd_v.string;
 
-            if (std.mem.eql(u8, cmd, "status")) return self.replyJson(cl, id, writeStatus);
-            if (std.mem.eql(u8, cmd, "version")) return self.replyJson(cl, id, writeVersion);
-            if (std.mem.eql(u8, cmd, "hotkey_get")) return self.replyJson(cl, id, writeHotkey);
-            if (std.mem.eql(u8, cmd, "switch")) return self.cmdSwitch(cl, id, args);
-            if (std.mem.eql(u8, cmd, "hotkey_set")) return self.cmdHotkeySet(cl, id, args);
-            if (std.mem.eql(u8, cmd, "hid")) return self.cmdHid(cl, id, args);
-            if (std.mem.eql(u8, cmd, "mouse")) return self.cmdMouse(cl, id, args);
-            if (std.mem.eql(u8, cmd, "clipboard")) return self.cmdClipboard(cl, id, args);
-            if (std.mem.eql(u8, cmd, "files")) return self.cmdFiles(cl, id, args);
-            if (std.mem.eql(u8, cmd, "config_reload")) return self.cmdReload(cl, id);
-            if (std.mem.eql(u8, cmd, "watch")) return self.cmdWatch(cl, id, args);
-            if (std.mem.eql(u8, cmd, "stop")) {
-                self.replyOk(cl, id, "{\"stopping\":true}");
-                self.beginStop("stop request");
-                return;
+            const c = std.meta.stringToEnum(Command, cmd) orelse return self.replyErr(cl, id, .usage, "unknown command");
+            // Deny by default: every command declares its gate (`commandPolicy`); a closed gate
+            // refuses it before it runs.
+            switch (commandPolicy(c).gate) {
+                .none => {},
+                .allow_socket_hid => if (!self.cfg.allow_socket_hid)
+                    return self.replyErr(cl, id, .refused, "the hid socket command is off: it types on the other PC. Set [ugreen-link] AllowSocketHid=1 in the config (then `ugreen-link config set AllowSocketHid 1`), or stop the daemon and use `debug hid` directly"),
             }
-            self.replyErr(cl, id, .usage, "unknown command");
+            switch (c) {
+                .status => self.replyJson(cl, id, writeStatus),
+                .version => self.replyJson(cl, id, writeVersion),
+                .hotkey_get => self.replyJson(cl, id, writeHotkey),
+                .@"switch" => self.cmdSwitch(cl, id, args),
+                .hotkey_set => self.cmdHotkeySet(cl, id, args),
+                .hid => self.cmdHid(cl, id, args),
+                .mouse => self.cmdMouse(cl, id, args),
+                .clipboard => self.cmdClipboard(cl, id, args),
+                .files => self.cmdFiles(cl, id, args),
+                .config_reload => self.cmdReload(cl, id),
+                .watch => self.cmdWatch(cl, id, args),
+                .stop => {
+                    self.replyOk(cl, id, "{\"stopping\":true}");
+                    self.beginStop("stop request");
+                },
+            }
         }
 
         fn argBool(args: ?std.json.ObjectMap, name: []const u8) bool {
@@ -949,8 +982,6 @@ pub fn Daemon(comptime Provider: type) type {
         /// `debug hid` routed through the daemon: {"kind":"mouse","dx","dy","buttons","wheel"}
         /// or {"kind":"key","usage","mod"}.
         fn cmdHid(self: *Self, cl: *Client, id: i64, args: ?std.json.ObjectMap) void {
-            if (!self.cfg.allow_socket_hid)
-                return self.replyErr(cl, id, .refused, "the hid socket command is off: it types on the other PC. Set [ugreen-link] AllowSocketHid=1 in the config (then `ugreen-link config set AllowSocketHid 1`), or stop the daemon and use `debug hid` directly");
             const req = hidRequestFromArgs(args) orelse return self.replyErr(cl, id, .usage, "hid: kind mouse (dx, dy, buttons 0|1|2|4, wheel -127..127) or key (usage 0..255, mod 0..255)");
             var buf: [32]protocol.HidReport = undefined;
             const reports = req.reports(&buf) catch |e| return switch (e) {
@@ -2613,6 +2644,33 @@ pub const TestRig = struct {
 
 fn has(hay: []const u8, needle: []const u8) bool {
     return std.mem.indexOf(u8, hay, needle) != null;
+}
+
+test "control socket: every command has a declared policy (this list is the review point); a closed gate refuses before the command runs" {
+    // A new command fails here until it is listed with its gate and whether it changes state.
+    const want = [_]struct { []const u8, Gate, bool }{
+        .{ "status", .none, false },        .{ "version", .none, false },   .{ "hotkey_get", .none, false },
+        .{ "watch", .none, false },         .{ "switch", .none, true },     .{ "hotkey_set", .none, true },
+        .{ "mouse", .none, true },          .{ "clipboard", .none, true },  .{ "files", .none, true },
+        .{ "config_reload", .none, true }, .{ "stop", .none, true },       .{ "hid", .allow_socket_hid, true },
+    };
+    try testing.expectEqual(want.len, @typeInfo(Command).@"enum".fields.len);
+    for (want) |w| {
+        const c = std.meta.stringToEnum(Command, w[0]) orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(w[1], commandPolicy(c).gate);
+        try testing.expectEqual(w[2], commandPolicy(c).mutates);
+    }
+    const r = try TestRig.create();
+    defer r.destroy();
+    r.runUntil(600);
+    var buf: [8192]u8 = undefined;
+    try testing.expect(!r.d[0].cfg.allow_socket_hid);
+    // Refused by the gate even with arguments the command itself would reject.
+    const e = try r.request(0, "{\"id\":1,\"cmd\":\"hid\",\"args\":{\"kind\":\"nonsense\"}}", 200, &buf);
+    try testing.expect(has(e, "\"code\":\"refused\""));
+    try testing.expect(has(e, "AllowSocketHid=1"));
+    const u = try r.request(0, "{\"id\":2,\"cmd\":\"nonsense\"}", 200, &buf);
+    try testing.expect(has(u, "unknown command"));
 }
 
 /// The daemon closed the connection without a reply.

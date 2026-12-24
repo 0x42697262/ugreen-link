@@ -35,6 +35,13 @@ delivers it:
   under umask 077; an existing non-socket at the path is never removed.
   Clients check the peer with `SO_PEERCRED` and refuse a socket served by another user (with
   `XDG_RUNTIME_DIR` unset the path is in /tmp, where someone else could listen first).
+  The daemon checks every client the same way on accept and closes a connection from another user
+  (or of unknown uid) without a reply, logging the first one.
+- Access policy (`daemon.commandPolicy`; deny by default, guidelines 4.6): every command needs a
+  client running as the daemon's user. Gated: `hid` needs `AllowSocketHid=1` (refused before it
+  runs). Read-only: `status`, `version`, `hotkey_get`, `watch`. Changing state: `switch`,
+  `hotkey_set`, `mouse`, `clipboard`, `files`, `config_reload`, `stop`, `hid`. A new command is
+  added to that table and to its test, or it does not build.
 - Wire format: one JSON object per line (UTF-8, `\n`-terminated), request then reply:
   `{"id":1,"cmd":"switch","args":{}}` → `{"id":1,"ok":true,"result":{…}}` or
   `{"id":1,"ok":false,"error":{"code":"not_linked","message":"…"}}`.
