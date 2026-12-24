@@ -199,7 +199,8 @@ can. Four things keep a transfer in the background. Defaults first; each can be 
    `SYNC_FILE_RANGE_WRITE` only, never the WAIT flags, so the loop never waits for the disk) and
    drops the pages written back two steps (8 MiB) behind from the page cache
    (`posix_fadvise(POSIX_FADV_DONTNEED)` through the raw `fadvise64` syscall); after the final fsync
-   the rest of a file of 4 MiB or more is dropped too. Dirty data stays at a few MiB instead of
+   a file of 4 MiB or more is dropped again from offset 0 (a drop behind skips pages still under
+   writeback when the disk is slower than the link). Dirty data stays at a few MiB instead of
    piling up until the kernel flushes hundreds of MB at once, and a large transfer does not push the
    desktop's working set out of the page cache. The sender reads with `POSIX_FADV_SEQUENTIAL`
    (more read-ahead) and drops what it has read, 4 MiB at a time behind the read position and the

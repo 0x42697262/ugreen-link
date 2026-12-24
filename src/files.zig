@@ -1166,9 +1166,11 @@ pub const Receiver = struct {
             .NOSPC, .DQUOT => return error.no_space,
             else => return error.write_error,
         };
-        // All clean now: a large file's rest leaves the page cache too (len 0 = to the end).
+        // All clean now: a large file leaves the page cache, from offset 0 (len 0 = to the end).
+        // Not from `dropped`: a drop behind skips pages still under writeback (a disk slower than
+        // the link), and those would otherwise stay cached.
         if (f.size >= range_sync_step) {
-            fadvise(f.fd, f.dropped, 0, linux.POSIX_FADV.DONTNEED);
+            fadvise(f.fd, 0, 0, linux.POSIX_FADV.DONTNEED);
             self.range_drops +|= 1;
         }
         closeFd(f.fd);
@@ -3318,7 +3320,7 @@ const FsLog = struct {
     }
 };
 
-test "Receiver: writeback every 4 MiB (sync_file_range WRITE only, never WAIT), pages dropped two steps behind with DONTNEED, the rest after the final fsync" {
+test "Receiver: writeback every 4 MiB (sync_file_range WRITE only, never WAIT), pages dropped two steps behind with DONTNEED, the whole file again after the final fsync" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const target = try tmpPath(&tmp, "");
@@ -3358,7 +3360,7 @@ test "Receiver: writeback every 4 MiB (sync_file_range WRITE only, never WAIT), 
             .{ .op = .fadvise, .off = 0, .len = S, .flag = dn },
             .{ .op = .sync_range, .off = 3 * S, .len = S, .flag = 2 },
             .{ .op = .fadvise, .off = S, .len = S, .flag = dn },
-            .{ .op = .fadvise, .off = 2 * S, .len = 0, .flag = dn },
+            .{ .op = .fadvise, .off = 0, .len = 0, .flag = dn },
         };
         try testing.expectEqual(want.len, FsLog.n);
         for (want, FsLog.calls[0..want.len]) |w, c| {
