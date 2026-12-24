@@ -84,9 +84,8 @@ ugreen-link files policy rename                       # = config set FileMode (i
      resends like code 0 instead, as the app does (@0x18d87).
    - **Code 2** cancels the job.
    - A packet the gate refuses ends the job at once.
-   - The receiver here never pauses the sender: it sends no type 5 + 0x85 code 0 (the app's pacing,
-     jobpace-findings R5). **Pending user decision R5:** pause periodically like the app (every
-     ~0.4 s) or only on a backlog, or not at all.
+   - The receiver here pauses the sender like the app (item 7); the sender side handles a pause
+     from either receiver the same way.
 6. **Receiving a stream (filetest-1 wedge).** The receiver follows the job's stream packet after
    packet, each read the length the previous packet announced ([0x04]), until the last packet, a
    packet announcing nothing, or a failed read, like `ReceiveData` @0x18fd0..0x1921a:
@@ -96,14 +95,42 @@ ugreen-link files policy rename                       # = config set FileMode (i
    - While a stream comes in, this PC transmits nothing of its own: no 0xC3, no 0x50, no acks, no
      clipboard, no 0x42, no job packets (a SendCmd while the other PC's next packet is pending made
      the bridge fail that packet; that started the wedge). Mouse and keyboard reports still go out.
-     The end of the stream counts as traffic at the moment it ends.
+     The only exception is the type 5 of a pause or a cancel, which is what ends the stream. The end
+     of the stream counts as traffic at the moment it ends.
    - A failed read ends the stream: the next read is 0x800 again, never the length announced
      before (a long read against the sender's next 0x84 was the second failure of the wedge).
    - Packets with a TxSeq behind the expected one are the sender's backup resent: dropped, the
      stream followed on (@0x1922f). A gap (TxSeq ahead) cancels the job: data would be missing.
    - Cancelling or refusing a job while its stream comes in sends the type 5 first (it ends the
      stream), then the 0x85 code 2. A stop does the same before its 0xC2.
-7. **Cancel.**
+7. **Pacing (receiver, as the app; user decision R5 (a)).** On by default
+   (`[ugreen-link] ReceiverPacing=1`; set 0 to turn it off if it misbehaves). Before each read of
+   the job's next 0x88, if more than 400 ms passed since `CommandStartTime`, the receiver pauses the
+   sender (`GlReceiveAndWriteFile` x536b..0x54b3):
+   1. It sends type 5 (`GlAbortTransfer`). That ends the stream: the sender's next packet is not
+      taken, and the sender waits for an 0x85 (item 5).
+   2. The app then waits until its writer ring has 15 free chunks and at most 10 ms more. The
+      writes here are synchronous, so nothing is left to wait for.
+   3. It sends 0x85 code 0 to the job's StreamId, with a normal SendCmd and grant
+      (`ReceiveFileData` x4cbe). Packets of ours queued while the stream came in go first
+      (item 8).
+   4. The sender resends the backup (dropped by TxSeq when it was already taken, taken when the
+      type 5 dropped it in the bridge), then the packet that was not taken, and streams on.
+
+   `CommandStartTime` is set by every command packet received (the 0x44 starts it) and, while
+   unset, by the first 0x86..0x88 taken; each pause unsets it. So a long file pauses about every
+   0.4 s of streaming, the 0x87, 0x86 and 0x07 packets never wait for a pause, and a small job
+   never pauses. In the simulator a 300-packet job of 3.3 s pauses 7 times, each pause takes about
+   10 ms plus one grant on each side, and every byte arrives once. A failed type 5 ends the job
+   with an error and sends no 0x85 (x5539); the stream is followed to its end and dropped.
+   Cancelling during a pause sends only the 0x85 code 2 (the stream is already stopped, no second
+   type 5, no code 0).
+8. **Sending while receiving.** The pauses are when this PC's own packets go out during a job: a
+   0x50 (moving the cursor to the other PC), a clipboard change, acks or a 0x53 asked for while the
+   job's stream came in go out in the next pause, before the 0x85 code 0, so within about 0.4 s
+   (tested in the simulator: `bridge_sim.zig`, "R5: a 0x50 and a clipboard text ... go out in a
+   pause"). A job with pacing off still holds them until it has arrived.
+9. **Cancel.**
    - The sender marks its next packet as the last one (flags 0x03) and sends no 0x07.
    - The receiver sends type 5 (abort) and then 0x85 code 2, as the app's Cancel button does. The
      partial file is removed.
@@ -142,17 +169,18 @@ ugreen-link files policy rename                       # = config set FileMode (i
 - **Unrequested jobs.** A 0x44 we did not ask for is refused. The app accepts any.
 - **Unsafe names.** Names that would leave the target folder cancel the job (see above).
 - **Ignore policy.** With `ignore`, the receiver discards an existing file's data instead of
-  sending 0x85 code 1 (our gate allows only codes 2 and 4).
+  sending 0x85 code 1 (our gate allows only codes 0, 2 and 4).
 - **Alive packets.** During a job, the PC sending it treats its own job packets as traffic, so it
   sends no 0xC3 between them.
 - **TxSeq gaps.** A received job packet whose TxSeq skips one cancels the job; the app accepts the
   gap silently and the file would be missing data.
-- **No pacing yet.** The receiver never pauses the sender with type 5 + 0x85 code 0 (pending user
-  decision R5). Its disk writes are synchronous, so the sender is held up by the bridge instead.
-- **Nothing sent while receiving.** While a job's stream comes in, this PC sends no packets of its
-  own (the app's receiver sends them in its pauses, which ours does not make yet): moving the
-  cursor to the other PC (0x50), clipboard changes and acks wait until the job has arrived. Mouse
-  and keyboard reports to the other PC still go out.
+- **Pacing.** As the app's (type 5 + 0x85 code 0 about every 0.4 s), but only the timer: the app
+  also pauses when its writer ring is full or its writer failed, which cannot happen with the
+  synchronous writes here. A slow disk therefore holds the sender up in the bridge between pauses.
+- **Sending while receiving.** This PC's own packets (0x50, clipboard, acks) wait for the next
+  pause, so at most about 0.4 s plus the pause; the app's receiver sends them from other threads
+  while its paste thread is paused, which comes to the same. With `ReceiverPacing=0` they wait
+  until the job has arrived. Mouse and keyboard reports to the other PC always go out.
 - **File manager integration.** There is none yet. The app's receiver detects a paste in Finder of
   a placeholder file (`~/genelink/sharelink.txt`, FSEvents on `/`). Here the paste is the
   `files paste` command or `AutoPasteDir`.
@@ -183,5 +211,7 @@ ugreen-link files policy rename                       # = config set FileMode (i
   explicit DIR nothing changes: that folder, the configured policy (the peer chooses the names, so
   don't pass `$HOME`).
 - Temporary files are 0644 while they arrive.
+- A type 5 the bridge fails during a pause ends the job here with an error and no 0x85 goes out
+  (as the app); the rest of the stream is read and dropped, so the sender may show "done".
 - If the bridge is unplugged or re-enumerates during a transfer, the job ends at once on both sides;
   nothing of it goes out on the next link.
