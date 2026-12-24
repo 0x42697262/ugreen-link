@@ -1,5 +1,7 @@
 # File drag-and-drop across the screen edge — macOS Host_bridge_Framework (fw.asm)
 
+Design history: phase 3e (drag-and-drop) is **not planned**; see `docs/file-drag.md`.
+
 Source: `~/ugreen-re/artifacts/fw.asm` (x86_64). Data values were read (read-only, perl/xxd) from the shipped Mach-O
 `UGREEN Data Link App.app/.../Host_bridge_Framework` (x86_64 slice at file offset 0x4000, VA→file = VA+0x4000).
 Tags: **O** OBSERVED, **I** INFERRED (reason given), **U** UNKNOWN. `app.asm` has no drag/drop references (grep): everything lives in

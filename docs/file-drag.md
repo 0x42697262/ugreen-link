@@ -1,6 +1,9 @@
 # File drag-and-drop across the screen edge (phase 3e): design
 
-Status: **design only, not implemented**. The decisions are in reports/p3e-drag-design.md. The
+Status: **not planned** (user decision after p3-throttle): no drag-and-drop across the edge and no
+file-manager "send" (right-click) integration. The CLI (`files send`, `files paste`, `files auto`)
+is the file UI. This document and the RE notes stay as design history. The decisions were in
+reports/p3e-drag-design.md. The
 evidence is in `docs/drag-re.md` (the app, fw.asm) and `docs/drag-wayland.md` (KWin 6.8.2 and
 Hyprland 0.57.2 sources).
 

@@ -312,7 +312,8 @@ ugreen-link files limit [MBps|off]                   # = config set FileRateLimi
 
 Phase 3c implements this; details and differences from the app: docs/files.md. `send` offers
 the paths (the policy is the receiving side's, so `send` has no `--policy`); there is no file
-manager integration yet (the app's placeholder-file paste): `paste` or `AutoPasteDir` instead.
+manager integration (the app's placeholder-file paste, drag-and-drop or a right-click "send": not
+planned, docs/file-drag.md): `paste` or `AutoPasteDir` instead.
 
 Maps to the app's file copy between PCs: copy files in Finder on one PC and paste them on the other
 (clipboard file list + a dummy file the receiver watches with FSEvents, `fileCreateCallback`
@@ -440,7 +441,7 @@ AllowSocketHid=0
 ClipboardBackend=auto
 # directory for incoming files when the peer pushes without an explicit paste
 AutoPasteDir=
-# base folder for `files paste` without DIR and the drag-and-drop fallback (absolute; empty =
+# base folder for `files paste` without DIR (absolute; empty =
 # $XDG_DOWNLOAD_DIR/ugreen-link, fallback ~/Downloads/ugreen-link)
 PasteDir=
 # 0 | 1: allow a PasteDir under /tmp, /run or /dev/shm (RAM: lost at reboot)
@@ -503,7 +504,8 @@ any line is missing or out of order; ugreen-link only fills in missing keys.
 | About ("About(Version: 1.0.005)") | `version` | 2 |
 | Quit | `stop` | 2 |
 | Copy Files window (progress, Cancel) | `files status`, progress output, `files cancel` | 3 |
-| Copy / paste files between PCs, drag-and-drop | `files send`, `files paste` | 3 |
+| Copy / paste files between PCs | `files send`, `files paste`, `files auto` | 3 |
+| Drag-and-drop across the edge | none: not planned (docs/file-drag.md) | – |
 | Clipboard sync | daemon + `clipboard send/recv` | 3 |
 | Ctrl-Alt-Del forwarding | `cad` | 3 |
 | Mouse crossing at the screen edge, boundary window | daemon + `mouse …` | 3b |
