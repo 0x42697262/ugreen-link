@@ -40,6 +40,8 @@ pub const Options = struct {
     /// Log JSON events instead of human lines.
     json_log: bool = false,
     trace_path: ?[]const u8 = null,
+    /// `--trace-payloads`: the trace keeps user data (see `Tracer.payloads`).
+    trace_payloads: bool = false,
     quiet: bool = false,
     /// Input capture for mouse crossing (the portal backend); null = no crossing in this run.
     mouse_backend: ?capture_backend.CaptureBackend = null,
@@ -178,6 +180,11 @@ pub const Tracer = struct {
     fw: std.fs.File.Writer = undefined,
     clock: Clock,
     side_note: ?*const fn (ctx: ?*anyopaque, msg: []const u8) void = null,
+    /// `--trace-payloads`: write user data in full (clipboard, file names and contents, typed
+    /// keys). Off: they are replaced by their size and a hash (docs/safety.md "Trace").
+    payloads: bool = false,
+    /// The command type of the last CBW (its data phase is read with it).
+    last_ty: u8 = 0,
 
     pub fn init(self: *Tracer) void {
         self.fw = self.file.writer(&self.buf);
@@ -209,12 +216,43 @@ pub const Tracer = struct {
         if (end < data.len) self.w().print(" (+{d} zero)", .{data.len - end}) catch {};
     }
 
+    /// Packet types that carry user data: clipboard contents, file and folder names, file data,
+    /// the offered file list.
+    fn userData(ty: packet.Type) bool {
+        return switch (ty) {
+            .clipboard, .send_files, .file_info, .folder_info, .data => true,
+            else => false,
+        };
+    }
+
+    /// A data phase, with user data redacted unless `payloads`: a link packet keeps its first
+    /// `packet.data_offset` bytes (header, offsets, sizes); a keyboard report keeps its report id
+    /// and modifiers and shows how many keys are held.
+    fn phase(self: *Tracer, d: []const u8) void {
+        if (!self.payloads) {
+            if (self.last_ty == @intFromEnum(protocol.CommandType.hid_cmd) and d.len == protocol.hid_report_len and d[0] == protocol.hid_report_id_keyboard) {
+                var held: usize = 0;
+                for (d[2..]) |b| held += @intFromBool(b != 0);
+                self.w().print("{x:0>2}{x:0>2} (keys redacted: {d} held)", .{ d[0], d[1], held }) catch {};
+                return;
+            }
+            if (packet.parseHeader(d)) |h| if (d.len > packet.data_offset and userData(h.ty)) {
+                self.hex(d[0..packet.data_offset]);
+                const rest = d[packet.data_offset..];
+                self.w().print(" (+{d} bytes redacted, wyhash {x:0>8})", .{ rest.len, @as(u32, @truncate(std.hash.Wyhash.hash(0, rest))) }) catch {};
+                return;
+            };
+        }
+        self.hex(d);
+    }
+
     fn onEvent(ctx: *anyopaque, ev: transport.Trace.Event) void {
         const self: *Tracer = @ptrCast(@alignCast(ctx));
         self.stamp();
         switch (ev) {
             .cbw => |c| {
                 const cb_len = c[14];
+                self.last_ty = if (cb_len > 2) c[15 + 2] else 0;
                 self.w().print("CBW tag={x:0>8} len={d} dir={s} cdb=", .{
                     std.mem.readInt(u32, c[4..8], .little),
                     std.mem.readInt(u32, c[8..12], .little),
@@ -224,11 +262,11 @@ pub const Tracer = struct {
             },
             .data_out => |d| {
                 self.w().print("OUT {d}: ", .{d.len}) catch {};
-                self.hex(d);
+                self.phase(d);
             },
             .data_in => |d| {
                 self.w().print("IN  {d}: ", .{d.len}) catch {};
-                self.hex(d);
+                self.phase(d);
             },
             .csw => |c| self.w().print("CSW status={d} residue={d}", .{ c.status, c.residue }) catch {},
             .failed => |e| self.w().print("ERR {s}", .{@errorName(e)}) catch {},
@@ -2864,6 +2902,49 @@ test "trace lines: CBW, data and CSW with trailing zeros elided" {
     try testing.expect(has(text, "CSW status=0 residue=0"));
     try testing.expect(has(text, "OUT 2048: 00080000 00000000 03000000 c3000100 (+2032 zero)"));
     try testing.expect(has(text, "# hello"));
+}
+
+test "trace (4.6): clipboard and file payloads and typed keys are redacted unless --trace-payloads" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var clip = [_]u8{0} ** 0x40;
+    clip[0] = 0x40;
+    clip[0x0C] = @intFromEnum(packet.Type.clipboard);
+    @memcpy(clip[0x20..][0..11], "secret-clip");
+    var hello = [_]u8{0} ** 0x40;
+    hello[0] = 0x40;
+    hello[0x0C] = @intFromEnum(packet.Type.dp_alive);
+    hello[0x20] = 0x5a;
+    for ([_]bool{ false, true }) |payloads| {
+        const f = try tmp.dir.createFile("t.log", .{ .read = true });
+        var bridge = bridge_sim.Bridge{};
+        var tr = Tracer{ .file = f, .clock = .{ .ctx = &bridge, .func = TestRig.clockFn }, .payloads = payloads };
+        tr.init();
+        var t = transport.Transport(bridge_sim.SimBus){ .bus = try bridge.open(0), .ep_in = 0x81, .ep_out = 0x02, .trace = tr.hook() };
+        try t.sendHidReport(protocol.keyReport(0x02, 0x04));
+        try t.sendHidReport(protocol.mouseReport(1, 0, 5, -3));
+        const h = tr.hook();
+        h.func(h.ctx, .{ .data_in = &clip });
+        h.func(h.ctx, .{ .data_in = &hello });
+        tr.flush();
+        f.close();
+        var rb: [8192]u8 = undefined;
+        const text = try tmp.dir.readFile("t.log", &rb);
+        // "secret-clip" in the trace's hex grouping, and the typed 'a' (usage 0x04).
+        const clip_hex = "73656372";
+        if (payloads) {
+            try testing.expect(has(text, clip_hex));
+            try testing.expect(has(text, "OUT 8: 020204 (+5 zero)"));
+            try testing.expect(!has(text, "redacted"));
+        } else {
+            try testing.expect(!has(text, clip_hex));
+            try testing.expect(has(text, "OUT 8: 0202 (keys redacted: 1 held)"));
+            try testing.expect(has(text, "(+40 bytes redacted, wyhash "));
+        }
+        // Mouse reports and other packets stay in full.
+        try testing.expect(has(text, "OUT 8: 01010005 fd"));
+        try testing.expect(has(text, "5a"));
+    }
 }
 
 test "ISO timestamps" {

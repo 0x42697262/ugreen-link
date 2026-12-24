@@ -142,8 +142,12 @@ The trace hook in `Transport.run` is called only after the gate passed (CBW, dat
 bytes the device returned (data-in, CSW). It observes; it cannot change or add a transfer. The
 file holds every CDB and packet in hex (trailing zero bytes of a packet are elided as
 `(+N zero)`), with a monotonic millisecond timestamp, plus the session's log lines as `# ...`.
-It contains no user data in phase 2 (link packets only; peer packets of other types are
-logged as dropped with their type and size).
+User data is redacted by default (guidelines 4.6): the payload of clipboard (0x41), offered file
+list (0x44), file and folder info (0x86, 0x87) and file data (0x88) packets is replaced by its size
+and a 32-bit Wyhash after the first 0x18 bytes (header, offsets, sizes), and a keyboard report
+keeps only its report id and modifiers (`(keys redacted: N held)`). Mouse reports and link
+packets stay in full. `daemon --trace FILE --trace-payloads` writes everything (for a protocol
+bug that needs the bytes; the file is still created 0600). Share a trace only after checking it.
 
 ## KM hotkeys: 6 by default, 27 only on opt-in
 

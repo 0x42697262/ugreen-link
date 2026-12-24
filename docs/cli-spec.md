@@ -525,7 +525,8 @@ What the phase-2 code does where this spec left room or differs:
 - `daemon --device` accepts only `auto` (one bridge per PC, found by 05e3:0627; a fixed
   BUS:DEV would be wrong after the first switch anyway). `--foreground` is the only mode.
 - `daemon --trace FILE`: every CDB, data phase and CSW in hex with a monotonic timestamp, plus the
-  session log (safety.md "Trace").
+  session log (safety.md "Trace"). Clipboard and file payloads and typed keys are redacted;
+  `--trace-payloads` keeps them.
 - `status --json` has three more objects for diagnostics: `session` (`phase`, `last_state` =
   the last GetState byte, `poll_interval_ms`, `tx` = the transmit request waiting for a grant,
   `alive_age_ms`, effective `arrangement` / `clipboard`), `counters` (`get_state`, `send_cmds`,

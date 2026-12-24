@@ -17,7 +17,7 @@ const top_usage =
     \\usage: ugreen-link [--json] [--socket PATH] [--config PATH] [-q] <command> [ARGS]
     \\
     \\Commands:
-    \\  daemon [--wait] [--trace FILE] [--no-reattach] [--device auto]
+    \\  daemon [--wait] [--trace FILE [--trace-payloads]] [--no-reattach] [--device auto]
     \\                           own the bridge and run the Data Link session (foreground)
     \\  status                   device, role, link state, last GetState, counters
     \\  switch [--require-link] [--wait SECONDS]
@@ -190,8 +190,8 @@ fn cmdDaemon(g: cli.Global, args: []const []const u8, err: *std.Io.Writer) error
     return runDaemon(daemon_mod.UsbProvider, &provider, g, args, err);
 }
 
-/// The daemon command on any device provider (tests run it on the bridge simulator).
-fn runDaemon(comptime P: type, provider: *P, g: cli.Global, args: []const []const u8, err: *std.Io.Writer) error{WriteFailed}!u8 {
+/// The daemon's command-line options (cli-spec.md 3.1); null after a usage error was written.
+fn daemonOptions(g: cli.Global, args: []const []const u8, err: *std.Io.Writer) error{WriteFailed}!?daemon_mod.Options {
     var opts = daemon_mod.Options{ .socket_path = "", .config_path = g.config_path, .json_log = g.json, .quiet = g.quiet };
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -204,20 +204,28 @@ fn runDaemon(comptime P: type, provider: *P, g: cli.Global, args: []const []cons
             opts.reattach = false;
         } else if (std.mem.eql(u8, a, "--json")) {
             opts.json_log = true;
+        } else if (std.mem.eql(u8, a, "--trace-payloads")) {
+            opts.trace_payloads = true;
         } else if (std.mem.eql(u8, a, "--trace") and i + 1 < args.len) {
             opts.trace_path = args[i + 1];
             i += 1;
         } else if (std.mem.eql(u8, a, "--device") and i + 1 < args.len) {
             if (!std.mem.eql(u8, args[i + 1], "auto")) {
                 try err.writeAll("daemon: --device takes only 'auto' in this version (one bridge per PC, found by 05e3:0627)\n");
-                return @intFromEnum(ExitCode.usage);
+                return null;
             }
             i += 1;
         } else {
             try err.print("daemon: unexpected argument '{s}'\n", .{a});
-            return @intFromEnum(ExitCode.usage);
+            return null;
         }
     }
+    return opts;
+}
+
+/// The daemon command on any device provider (tests run it on the bridge simulator).
+fn runDaemon(comptime P: type, provider: *P, g: cli.Global, args: []const []const u8, err: *std.Io.Writer) error{WriteFailed}!u8 {
+    var opts = (try daemonOptions(g, args, err)) orelse return @intFromEnum(ExitCode.usage);
     var sbuf: [std.fs.max_path_bytes]u8 = undefined;
     opts.socket_path = ipc.socketPath(&sbuf, g.socket) catch {
         try err.writeAll("daemon: socket path too long\n");
@@ -278,7 +286,7 @@ fn runDaemon(comptime P: type, provider: *P, g: cli.Global, args: []const []cons
             d.shutdown();
             return @intFromEnum(ExitCode.failed);
         };
-        tracer = .{ .file = f, .clock = d.clock };
+        tracer = .{ .file = f, .clock = d.clock, .payloads = opts.trace_payloads };
         tracer.init();
         d.tracer = &tracer;
     }
@@ -652,6 +660,18 @@ test "debug find hint: NixOS extraRules case (group-owned, not a member, no ACL)
     var r = NodeAccess{ .writable = false, .mode = 0o20664, .gid = 0 };
     r.group_name = "root";
     try std.testing.expect(std.mem.indexOf(u8, accessHint(r).?, "has not been applied") != null);
+}
+
+test "daemon options: --trace FILE --trace-payloads, the other flags, usage errors" {
+    var eb: [512]u8 = undefined;
+    var ew = std.Io.Writer.fixed(&eb);
+    const o = (try daemonOptions(.{}, &.{ "--trace", "/x/t.log", "--trace-payloads", "--wait", "--no-reattach" }, &ew)).?;
+    try std.testing.expectEqualStrings("/x/t.log", o.trace_path.?);
+    try std.testing.expect(o.trace_payloads and o.wait and !o.reattach);
+    const d = (try daemonOptions(.{}, &.{"--trace"}, &ew));
+    try std.testing.expect(d == null); // --trace without FILE
+    try std.testing.expect(!(try daemonOptions(.{}, &.{}, &ew)).?.trace_payloads);
+    try std.testing.expect((try daemonOptions(.{}, &.{ "--device", "1:2" }, &ew)) == null);
 }
 
 test "groupName parses /etc/group" {
