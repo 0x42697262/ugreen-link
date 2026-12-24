@@ -833,6 +833,7 @@ test "Value: the display name survives the copy for every key (no slice into a d
 
 test "RearmAfterEscapeS: 60 s by default, 0 = never, 0..86400; a bad value keeps the default" {
     try testing.expectEqual(@as(u32, 60), parse("").config.rearm_after_escape_s);
+    try testing.expectEqualStrings("60", Key.RearmAfterEscapeS.default());
     try testing.expectEqual(@as(u32, 0), parse("[ugreen-link]\nRearmAfterEscapeS=0\n").config.rearm_after_escape_s);
     try testing.expectEqual(@as(u32, 300), parse("[ugreen-link]\nRearmAfterEscapeS=300\n").config.rearm_after_escape_s);
     const bad = parse("[ugreen-link]\nRearmAfterEscapeS=86401\n");

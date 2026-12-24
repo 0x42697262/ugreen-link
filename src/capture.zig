@@ -2585,8 +2585,8 @@ test "capture (Hyprland): a Disabled while nothing is captured is set up again; 
     try r.crossRight(2000, 5);
     r.cap.onEvent(2001, .{ .deactivated = .{ .activation_id = 5 } });
     try testing.expectEqual(State.armed, r.cap.state);
-    r.cap.onEvent(2001, .{ .disabled = {} });
-    _ = r.cap.tick(3002);
+    r.cap.onEvent(2004, .{ .disabled = {} }); // a few ms later over D-Bus
+    _ = r.cap.tick(3005);
     try testing.expectEqual(State.off, r.cap.state);
     try testing.expectEqual(Reason.escaped, r.cap.reason);
     // More than three set-ups within a minute: the escape after all (no endless loop).
