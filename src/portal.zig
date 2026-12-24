@@ -94,6 +94,8 @@ pub const PortalBackend = struct {
     sent_token: bool = false,
     /// Start returned a restore token (saved for the next start).
     remembered: bool = false,
+    /// The new restore token could not be saved (the error only; never the token).
+    token_error: ?anyerror = null,
     token_buf: [512]u8 = undefined,
     token_len: usize = 0,
 
@@ -253,6 +255,7 @@ pub const PortalBackend = struct {
         self.emulating = 0;
         self.n_zones = 0;
         self.restored = false;
+        self.token_error = null;
         self.ev_len = 0;
         self.ev_head = 0;
     }
@@ -597,7 +600,7 @@ pub const PortalBackend = struct {
                 self.receiver = eis.Receiver.init(fd, "ugreen-link");
                 try self.receiver.?.start();
                 self.phase = .running;
-                self.push(.{ .ready = .{ .restored = self.restored, .remembered = self.remembered } });
+                self.push(.{ .ready = .{ .restored = self.restored, .remembered = self.remembered, .token_error = self.token_error } });
                 try self.getZones();
             },
             .enable, .disable, .release, .close => {},
@@ -710,8 +713,12 @@ pub const PortalBackend = struct {
                     // again" hint.
                     self.remembered = true;
                 } else if (try vd.get("restore_token", []const u8)) |t| {
-                    self.saveToken(t);
-                    self.remembered = true;
+                    if (self.saveToken(t)) |_| {
+                        self.remembered = true;
+                    } else |e| {
+                        // Never the token itself in the log, only why it was not kept.
+                        self.token_error = e;
+                    }
                 } else {
                     // No token: the user did not allow "without asking next time" (KDE), or the
                     // portal does not persist (xdph). The stored one was single-use: forget it.
@@ -844,24 +851,27 @@ pub const PortalBackend = struct {
     }
 
     /// Save the new single-use token (0600, in a directory we create 0700; a symlink is not
-    /// followed).
-    fn saveToken(self: *PortalBackend, t: []const u8) void {
-        if (t.len == 0 or t.len >= self.token_buf.len) return;
+    /// followed). Any failed step is an error (the permission is then not remembered); a token
+    /// that may not be private is removed.
+    fn saveToken(self: *PortalBackend, t: []const u8) !void {
+        if (t.len == 0 or t.len >= self.token_buf.len) return error.TokenTooLong;
         @memcpy(self.token_buf[0..t.len], t);
         self.token_len = t.len;
         const p = self.opts.token_path orelse return;
         if (std.fs.path.dirname(p)) |d| {
-            std.fs.cwd().makePath(d) catch return;
+            try std.fs.cwd().makePath(d);
             // The directory itself: 0700, but never through a symlink (gate N4).
-            const dfd = posix.open(d, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0) catch return;
+            const dfd = try posix.open(d, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0);
             defer posix.close(dfd);
-            posix.fchmod(dfd, 0o700) catch {};
+            try posix.fchmod(dfd, 0o700);
         }
-        const fd = posix.open(p, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .NOFOLLOW = true, .CLOEXEC = true }, 0o600) catch return;
+        const fd = try posix.open(p, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .NOFOLLOW = true, .CLOEXEC = true }, 0o600);
+        errdefer std.fs.cwd().deleteFile(p) catch {};
         defer posix.close(fd);
         // An existing file keeps its mode on open: make it 0600.
-        posix.fchmod(fd, 0o600) catch {};
-        _ = posix.write(fd, t) catch {};
+        try posix.fchmod(fd, 0o600);
+        const f = std.fs.File{ .handle = fd };
+        try f.writeAll(t);
     }
 };
 
@@ -1581,6 +1591,34 @@ test "portal: a Start answer without a restore token removes the used one and re
     defer k.deinit();
     try k.pb.start();
     try k.pump();
+    try testing.expect(k.lastOf(.ready).?.ready.remembered);
+}
+
+test "portal (4.6): a restore token that cannot be saved is an error on the ready event (not remembered), never silent" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmp.dir.realpath(".", &pbuf);
+    // The token's directory is a regular file: the save fails.
+    try tmp.dir.writeFile(.{ .sub_path = "state", .data = "" });
+    var tb: [std.fs.max_path_bytes]u8 = undefined;
+    const tpath = try std.fmt.bufPrint(&tb, "{s}/state/inputcapture.token", .{root});
+    var r = Rig{};
+    try r.init(.{ .token_path = tpath });
+    defer r.deinit();
+    try r.pb.start();
+    try r.pump();
+    const ready = r.lastOf(.ready).?.ready;
+    try testing.expect(ready.token_error != null);
+    try testing.expect(!ready.remembered);
+    // A token that is saved: no error.
+    var k = Rig{};
+    var ob: [std.fs.max_path_bytes]u8 = undefined;
+    try k.init(.{ .token_path = try std.fmt.bufPrint(&ob, "{s}/ok/inputcapture.token", .{root}) });
+    defer k.deinit();
+    try k.pb.start();
+    try k.pump();
+    try testing.expect(k.lastOf(.ready).?.ready.token_error == null);
     try testing.expect(k.lastOf(.ready).?.ready.remembered);
 }
 

@@ -59,7 +59,8 @@ pub const Event = union(enum) {
     /// The capture session exists and is permitted. `restored`: no dialog was shown.
     /// `restored`: a stored permission was presented (no dialog expected). `remembered`: the
     /// permission will be remembered for the next start (the user allowed it to be).
-    ready: struct { restored: bool, remembered: bool = false },
+    /// `token_error`: the new restore token could not be saved (so it is not remembered).
+    ready: struct { restored: bool, remembered: bool = false, token_error: ?anyerror = null },
     /// The current zones (after `ready` and after every change). The slice is valid until the
     /// next `dispatch`.
     zones: []const Zone,
