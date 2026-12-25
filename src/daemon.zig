@@ -5151,6 +5151,47 @@ test "files (G9-W2, FW17, FW24): writer thread: while the received job closes, `
     try testing.expect(!r.d[0].receiving());
 }
 
+test "files (G9-W3, PROBE-C): writer thread: `files cancel` while 4 small files are still queued publishes none of those behind the packet the writer is at" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    try threadRig(r);
+    Metered.reset();
+    defer Metered.allow(1000);
+    r.d[0].writer.before_packet = Metered.hook;
+    var dst = testing.tmpDir(.{ .iterate = true });
+    defer dst.cleanup();
+    var dp: [std.fs.max_path_bytes]u8 = undefined;
+    expectJob(r, try dst.dir.realpath(".", &dp));
+    var rr = RealRig{ .r = r };
+    const s = &r.bridge.sides[0];
+    s.deliver(chainEnd(packet.sendFiles(4700, 4 * 16, 4)));
+    try rr.until(3_000, d0Receiving);
+    var seq: u8 = 2;
+    for ([_]u16{ 'a', 'b', 'c', 'd' }) |c| {
+        const name = [_]u16{ '\\', c };
+        s.deliver(chainEnd(packet.fileInfo(4700, seq, 16, w2_times, &name, 0x800, false)));
+        s.deliver(chainEnd(data16(4700, seq + 1)));
+        seq += 2;
+    }
+    // All with the writer, which waits at a's data.
+    const Queued = struct {
+        fn f(x: *TestRig) bool {
+            return x.d[0].writer.queued() == 7;
+        }
+    };
+    try rr.until(3_000, Queued.f);
+    var buf: [4096]u8 = undefined;
+    try testing.expect(has(try r.request(0, "{\"id\":1,\"cmd\":\"files\",\"args\":{\"action\":\"cancel\"}}", 100, &buf), "\"canceled\":true"));
+    Metered.allow(1000);
+    try rr.until(3_000, rxOver);
+    try testing.expect(r.d[0].xfer.state == .canceled);
+    // The packet the writer was at (a's data) is finished; nothing queued behind it.
+    try testing.expectEqual(@as(u32, 1), r.d[0].xfer.files_done);
+    for ([_][]const u8{ "b", "c", "d" }) |n| try testing.expectError(error.FileNotFound, dst.dir.access(n, .{}));
+    var it = dst.dir.iterate();
+    while (try it.next()) |e| try testing.expectEqualStrings("a", e.name);
+}
+
 test "FileRateLimit: reaches the session (default 50 MB/s; 0 = unlimited) and a config reload changes it" {
     const D = Daemon(SimProvider);
     try testing.expectEqual(@as(u32, 50), D.settingsFrom(.{}).file_rate_mbps);

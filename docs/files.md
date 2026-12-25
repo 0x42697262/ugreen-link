@@ -144,7 +144,9 @@ ugreen-link files limit 20                            # = config set FileRateLim
      waits for its grant, drops the backup and the packet not taken: the cancelled packet goes
      instead, with the TxSeq the dropped one had.
    - The receiver sends type 5 (abort) and then 0x85 code 2, as the app's Cancel button does. The
-     partial file is removed.
+     partial file is removed, and the packets still queued for the writer are dropped, so no file
+     is published after the cancel (gate P3 r9 G9-W3) beyond the one whose packet the writer is
+     writing at that moment; files published before stay. The same holds when the job fails or the link goes down.
 
 ## Throttling
 

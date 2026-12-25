@@ -231,8 +231,8 @@ pub const FileWriter = struct {
         return self.big.draining() or self.small.draining();
     }
 
-    /// The job ended on the wire (`abort`: cancelled or failed). The result follows once the
-    /// writer has written what is queued (`takeResult`).
+    /// The job ended on the wire. The result follows once the writer has written what is queued
+    /// (`takeResult`); with `abort` (canceled or failed) what is still queued is dropped instead.
     pub fn close(self: *FileWriter, abort: bool) void {
         std.debug.assert(self.state == .running);
         self.state = .closing;
@@ -394,12 +394,13 @@ pub const FileWriter = struct {
                 continue;
             }
             // Stopped mid-job (or before its end was written): what is queued is dropped, the job
-            // aborted.
+            // aborted. An aborted job drops its queue too: a canceled job publishes no file that
+            // was still queued (gate P3 r9 G9-W3).
             if (self.quit and self.job) {
                 self.dropQueued();
                 self.close_pending = true;
                 self.close_abort = true;
-            }
+            } else if (self.close_pending and self.close_abort) self.dropQueued();
             if (self.order_count > 0) {
                 const d = self.order[self.order_head];
                 const pool = if (d.big) &self.big else &self.small;
