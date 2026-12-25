@@ -4064,6 +4064,62 @@ test "G7-T2: a key held on the other PC whose release meets an owed reset goes u
     try testing.expectEqual(@as(u64, 1), h.sess(0).counters.early_resets);
 }
 
+/// Records the command type of each CBW and whether a bus reset came just before it.
+const CbwAfterReset = struct {
+    side: *const Side,
+    seen_resets: usize = 0,
+    /// Command types of the first CBW after each reset.
+    after: [64]u8 = undefined,
+    n: usize = 0,
+    fn f(ctx: *anyopaque, ev: transport.Trace.Event) void {
+        const self: *CbwAfterReset = @ptrCast(@alignCast(ctx));
+        switch (ev) {
+            .cbw => |c| if (self.side.resets != self.seen_resets) {
+                self.seen_resets = self.side.resets;
+                if (self.n < self.after.len) self.after[self.n] = c[15 + 2];
+                self.n += 1;
+            },
+            else => {},
+        }
+    }
+};
+
+test "G8-T1: a wedged bridge with a key held gets at most one reset per 10 s (no early-reset storm); the early reset goes with the release" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    h.hosts[1].running = false;
+    h.runUntil(1_000);
+    const s = h.side(0);
+    var buf: [8]protocol.HidReport = undefined;
+    try h.sess(0).requestHid(try protocol.mouseMove(10, 0, 0, 0, &buf));
+    s.fail_hid = 1;
+    h.runUntil(h.bridge.now + 100);
+    h.runUntil(h.bridge.now + 1_000);
+    var ts = TestStream{};
+    try h.sess(0).attachStream(ts.src());
+    ts.out.keyEvent(30, true);
+    h.runUntil(h.bridge.now + 30);
+    try testing.expect(h.sess(0).hid_held.key);
+    var rec = CbwAfterReset{ .side = s, .seen_resets = s.resets };
+    h.sess(0).t.?.trace = .{ .ctx = &rec, .func = CbwAfterReset.f };
+    ts.out.keyEvent(48, true);
+    // Wedged: every HID command and every other transfer fails from now on.
+    s.fail_hid = 1_000_000;
+    const t0 = h.bridge.now;
+    const r0 = s.resets;
+    var early_at: ?usize = null;
+    while (h.bridge.now < t0 + 60_000) {
+        s.fail_next = error.Timeout;
+        h.runUntil(h.bridge.now + 1);
+        if (early_at == null and h.sess(0).counters.early_resets > 0) early_at = rec.n;
+    }
+    try testing.expect(s.resets - r0 <= 7);
+    try testing.expect(h.sess(0).counters.early_resets >= 1);
+    // The first CBW after the early reset was the type-2 release.
+    try testing.expect(early_at != null and early_at.? >= 1);
+    try testing.expectEqual(@as(u8, 2), rec.after[early_at.? - 1]);
+}
+
 test "owed reset wait (gate P3 r7 G7-M1 S-pendlog): one log line, no error counted, during the whole wait" {
     const h = try Harness.create(testing.allocator, .{ .{}, .{} });
     defer h.destroy();

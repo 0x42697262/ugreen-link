@@ -769,13 +769,16 @@ pub fn Session(comptime Bus: type) type {
             const saved = t.policy;
             if (self.hid_req_multi) t.policy.key_rollover = protocol.key_slots;
             defer t.policy = saved;
-            t.sendHidReport(r) catch |e| {
+            // A release may run an owed reset early (G7-T2); nothing else may (G8-T1).
+            const sent = if (self.hid_aborting) t.sendHidRelease(r) else t.sendHidReport(r);
+            sent catch |e| {
                 // The transport owes a Reset Recovery (G6-T1): nothing was sent; keep the report
                 // (a release above all) and try again once the reset has run.
                 if (e == error.RecoveryPending) {
                     self.noteRecoveryPending("IssueHidCmd");
                     // A release with something held on the other PC: let the owed reset run early
-                    // (once per episode), or the other PC auto-repeats the key for up to 10 s (G7-T2).
+                    // (at most once per 10 s, for this release only), or the other PC auto-repeats
+                    // the key for up to 10 s (G7-T2, G8-T1).
                     if (@hasField(T, "release_waiting") and self.hid_aborting and self.hid_held.any()) t.release_waiting = true;
                     self.hid_next_at = now + recovery_retry_ms;
                     return;

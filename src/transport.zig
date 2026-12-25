@@ -120,10 +120,15 @@ pub fn Transport(comptime Bus: type) type {
         /// the tail of a half-sent data stage (G6-T1).
         owed_reset: bool = false,
         /// A key or button is held on the other PC and its release waits for the owed reset: the
-        /// reset may run after `release_reset_gap_ms` instead of `reset_min_gap_ms`, once per owed
-        /// episode (gate P3 r7 G7-T2: the other PC auto-repeats a held key).
+        /// reset may run after `release_reset_gap_ms` instead of `reset_min_gap_ms` (gate P3 r7
+        /// G7-T2: the other PC auto-repeats a held key). Only for the release itself
+        /// (`sendHidRelease`), and at most once per `reset_min_gap_ms` (gate P3 r8 G8-T1: a wedged
+        /// bridge must not get a reset storm).
         release_waiting: bool = false,
-        early_reset_used: bool = false,
+        /// The command running now is that release (`sendHidRelease`).
+        release_call: bool = false,
+        /// When the last early reset ran.
+        last_early_at: ?u64 = null,
         /// Owed resets run early for a release (within `reset_min_gap_ms` of the last one).
         early_resets: u64 = 0,
         /// Owed resets that ran at the top of a command (I4: logged by the session).
@@ -154,15 +159,14 @@ pub fn Transport(comptime Bus: type) type {
             // The pipes may be out of phase: run the owed Reset Recovery first, or send nothing.
             if (self.owed_reset) {
                 const now = self.nowMs();
-                const early = self.release_waiting and !self.early_reset_used;
+                const early_ok = if (self.last_early_at) |e| now -| e >= reset_min_gap_ms else true;
+                const early = self.release_waiting and self.release_call and early_ok;
                 const gap = if (early) release_reset_gap_ms else reset_min_gap_ms;
                 if (self.last_reset_at) |l| if (now -| l < gap) return error.RecoveryPending;
-                if (early) {
-                    self.early_reset_used = true;
-                    if (self.last_reset_at) |l| if (now -| l < reset_min_gap_ms) {
-                        self.early_resets += 1;
-                    };
-                }
+                if (early) if (self.last_reset_at) |l| if (now -| l < reset_min_gap_ms) {
+                    self.early_resets += 1;
+                    self.last_early_at = now;
+                };
                 self.last_reset_at = now;
                 self.owed_resets_run += 1;
                 self.resetRecovery() catch |e| {
@@ -170,7 +174,6 @@ pub fn Transport(comptime Bus: type) type {
                     return error.RecoveryPending;
                 };
                 self.owed_reset = false;
-                self.early_reset_used = false;
                 self.release_waiting = false;
             }
             const out: ?[]const u8 = if (req.direction == .out)
@@ -381,6 +384,14 @@ pub fn Transport(comptime Bus: type) type {
         /// Type 2: one mouse or keyboard report (the gate checks its shape).
         pub fn sendHidReport(self: *Self, r: protocol.HidReport) Error!void {
             _ = try self.execute(.{ .hid_report = r }, .{});
+        }
+
+        /// `sendHidReport` for a release of what the other PC holds: the one command that may
+        /// run an owed reset early (`release_waiting`).
+        pub fn sendHidRelease(self: *Self, r: protocol.HidReport) Error!void {
+            self.release_call = true;
+            defer self.release_call = false;
+            return self.sendHidReport(r);
         }
 
         /// SendCmd(0x10): request to transmit (type 3).
@@ -1317,12 +1328,16 @@ test "G7-T2: the early reset for a waiting key release runs once per owed episod
     // A release waits: the owed reset may run early (500 ms after the last), and it fails.
     t.release_waiting = true;
     t.bus.clear_halt_err = error.Timeout;
+    // A poll cannot use the early path (G8-T1): only the release itself.
     try testing.expectError(error.RecoveryPending, t.getState());
+    try testing.expectEqual(@as(usize, 1), t.bus.resets);
+    try testing.expectError(error.RecoveryPending, t.sendHidRelease(protocol.keyReport(0, 0)));
     try testing.expectEqual(@as(usize, 2), t.bus.resets);
     try testing.expectEqual(@as(u64, 1), t.early_resets);
-    // Not early again in this episode: 1 s later still nothing, not even a reset.
+    // Not early again within 10 s, even for a new release: 1 s later nothing, not even a reset.
     clk.ms += 1_000;
-    try testing.expectError(error.RecoveryPending, t.getState());
+    t.release_waiting = true;
+    try testing.expectError(error.RecoveryPending, t.sendHidRelease(protocol.keyReport(0, 0)));
     try testing.expectEqual(@as(usize, 2), t.bus.resets);
     // 10 s after the failed one: the owed reset runs, then the command.
     clk.ms += reset_min_gap_ms;
