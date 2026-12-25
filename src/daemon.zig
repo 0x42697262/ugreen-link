@@ -1655,8 +1655,14 @@ pub fn Daemon(comptime Provider: type) type {
         fn sinkPacket(ctx: *anyopaque, _: u32, pkt: []const u8) void {
             const self = xferSelf(ctx);
             self.xfer.last_packet = self.clock.now();
-            if (self.writer.state != .running) return;
-            self.writer.push(pkt);
+            if (self.writer.state != .running or self.xfer.writer_fail != null) return;
+            self.writer.push(pkt) catch {
+                // Never wait for the disk on this thread (gate P3 r9 G9-W1): the job ends.
+                self.xfer.writer_fail = if (self.sess.settings.receiver_pacing) .overflow else .overflow_unpaced;
+                self.log("files: the writer's queue is full; canceling the job", .{});
+                self.sess.cancelIncoming();
+                return;
+            };
             self.pollWriter();
         }
 
@@ -1697,12 +1703,20 @@ pub fn Daemon(comptime Provider: type) type {
             self.xfer.files_done = res.files_done;
             self.xfer.bytes_done = res.bytes_done;
             const status = res.sender_status;
+            if (self.xfer.writer_fail) |f| return self.xferEnd(.failed, "{s}", .{writerFailText(f)});
             if (self.xfer.cancel_reason) |why| return self.xferEnd(.failed, "{s}", .{reasonText(why)});
             if (self.xfer.stalled) return self.xferEnd(.failed, "the other PC stopped sending (nothing for {d} s)", .{job_idle_ms / 1000});
             if (self.rx_end_err) |e| return self.xferEnd(if (e == error.Canceled or e == error.PeerCanceled) .canceled else .failed, "receiving ended: {s}", .{@errorName(e)});
             if (status == 1) return self.xferEnd(.failed, "File(s) not found (the other PC offers nothing)", .{});
             if (status != 0) return self.xferEnd(.failed, "Error reading file (on the other PC); {d} file(s) received", .{self.xfer.files_done});
             self.xferEnd(.done, "received {d} file(s), {d} bytes", .{ self.xfer.files_done, self.xfer.bytes_done });
+        }
+
+        fn writerFailText(f: WriterFail) []const u8 {
+            return switch (f) {
+                .overflow => "the disk did not keep up: the writer's queue was full",
+                .overflow_unpaced => "the disk did not keep up: the writer's queue was full (set ReceiverPacing=1: the other PC is then paused instead)",
+            };
         }
 
         fn reasonText(r: files.Reason) []const u8 {
@@ -2424,6 +2438,8 @@ const Xfer = struct {
     started: u64 = 0,
     ended: u64 = 0,
     cancel_reason: ?files.Reason = null,
+    /// The writer could not take the job's data (the job was canceled for it).
+    writer_fail: ?WriterFail = null,
     /// The last packet of the job we receive (for the idle limit), and whether it stalled.
     last_packet: u64 = 0,
     stalled: bool = false,
@@ -2434,6 +2450,8 @@ const Xfer = struct {
     msg_buf: [200]u8 = undefined,
     msg_len: usize = 0,
 };
+
+const WriterFail = enum { overflow, overflow_unpaced };
 
 /// Descriptors the clipboard client may poll (its socket and up to 4 pipes).
 pub const max_clip_fds = 6;
@@ -4593,11 +4611,11 @@ test "files (G8-P4): the session's pause asks the daemon's writer ring: full bel
     const name = [_]u16{ '\\', 'f' };
     const times = packet.FileTimes{ .birth = packet.filetime(1), .access = packet.filetime(2), .change = packet.filetime(3) };
     const info = packet.fileInfo(9, 2, 6 * 16, times, &name, 0x800, false);
-    d.writer.push(&info);
+    try d.writer.push(&info);
     var chunk: [16]u8 = undefined;
     @memset(&chunk, 0x5a);
     var buf: [0x800]u8 = undefined;
-    for (0..5) |k| d.writer.push(packet.fileData(&buf, 9, @intCast(3 + k), &chunk, 0x800, false));
+    for (0..5) |k| try d.writer.push(packet.fileData(&buf, 9, @intCast(3 + k), &chunk, 0x800, false));
     // The 0x86 is written; the first 0x88 waits: 5 of 8 slots used (3 free: no pause yet, but not
     // half free).
     const until = std.time.milliTimestamp() + 5_000;
@@ -4608,7 +4626,7 @@ test "files (G8-P4): the session's pause asks the daemon's writer ring: full bel
     try testing.expect(!backlog(sink.ctx, .full));
     try testing.expect(backlog(sink.ctx, .draining));
     // 6 used, 2 free: pause.
-    d.writer.push(packet.fileData(&buf, 9, 8, &chunk, 0x800, false));
+    try d.writer.push(packet.fileData(&buf, 9, 8, &chunk, 0x800, false));
     try testing.expect(backlog(sink.ctx, .full));
     try testing.expect(backlog(sink.ctx, .draining));
     Hold.open.store(true, .release);
@@ -4618,7 +4636,7 @@ test "files (G8-P4): the session's pause asks the daemon's writer ring: full bel
     }
     try testing.expect(!backlog(sink.ctx, .full) and !backlog(sink.ctx, .draining));
     const end = packet.fileEnd(9, 9, .ok);
-    d.writer.push(&end);
+    try d.writer.push(&end);
     d.writer.close(false);
     while (d.receiving()) {
         if (std.time.milliTimestamp() >= until) return error.TestTimeout;
@@ -4631,6 +4649,166 @@ test "files (G8-P4): the session's pause asks the daemon's writer ring: full bel
 fn dirIsEmpty(dir: std.fs.Dir) !bool {
     var it = dir.iterate();
     return (try it.next()) == null;
+}
+
+// ---- the writer thread in the daemon (gate P3 r9): real time, bounded --------------------------
+
+/// The rig with daemon 0's writer on its thread: each pass runs both daemons once (the real time
+/// of each step is measured), then 1 ms of virtual and about 1 ms of real time, so the virtual clock
+/// keeps close to the writer thread's.
+const RealRig = struct {
+    r: *TestRig,
+    /// The longest single daemon step, in ns.
+    max_step_ns: u64 = 0,
+
+    fn step(self: *RealRig) void {
+        for (self.r.d, 0..) |d, i| if (self.r.running[i] and !d.done) {
+            const t0 = std.time.nanoTimestamp();
+            _ = d.iterate(self.r.bridge.now);
+            const dt: u64 = @intCast(std.time.nanoTimestamp() - t0);
+            self.max_step_ns = @max(self.max_step_ns, dt);
+        };
+        self.r.bridge.setTime(self.r.bridge.now + 1);
+        std.Thread.sleep(std.time.ns_per_ms);
+    }
+
+    /// Steps until `pred` holds; error.TestTimeout after `limit_ms` of real time.
+    fn until(self: *RealRig, limit_ms: i64, comptime pred: fn (*TestRig) bool) !void {
+        const end = std.time.milliTimestamp() + limit_ms;
+        while (!pred(self.r)) {
+            if (std.time.milliTimestamp() >= end) return error.TestTimeout;
+            self.step();
+        }
+    }
+
+    fn maxStepMs(self: *const RealRig) u64 {
+        return self.max_step_ns / std.time.ns_per_ms;
+    }
+};
+
+fn rxOver(r: *TestRig) bool {
+    return !r.d[0].receiving() and r.d[0].xfer.state != .waiting and r.d[0].xfer.state != .running;
+}
+
+fn xferMsg(d: anytype) []const u8 {
+    return d.xfer.msg_buf[0..d.xfer.msg_len];
+}
+
+/// `files send PATHS` on daemon 1 (no job starts before daemon 0's paste).
+fn offerPaths(r: *TestRig, dir: std.fs.Dir, names: []const []const u8) !void {
+    var req: [4096]u8 = undefined;
+    var w = std.Io.Writer.fixed(&req);
+    try w.writeAll("{\"id\":1,\"cmd\":\"files\",\"args\":{\"action\":\"send\",\"paths\":[");
+    for (names, 0..) |n, i| {
+        var pb: [std.fs.max_path_bytes]u8 = undefined;
+        if (i > 0) try w.writeAll(",");
+        try w.print("\"{s}\"", .{try dir.realpath(n, &pb)});
+    }
+    try w.writeAll("]}}");
+    var buf: [4096]u8 = undefined;
+    try testing.expect(has(try r.request(1, w.buffered(), 100, &buf), "\"announced\":true"));
+}
+
+/// The file chunk of the rig's jobs.
+fn rigChunk(r: *TestRig) usize {
+    return r.d[1].jobChunk();
+}
+
+test "files (G9-W1, PROBE-B): a 6-chunk file, then 3 empty files, with the writer thread held 1.5 s at its first 0x88: no daemon step takes 50 ms; the job ends on the wire while the writer is held; every file arrives" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    fileRig(r);
+    const Hold = struct {
+        var holding: std.atomic.Value(bool) = .init(false);
+        var held: std.atomic.Value(bool) = .init(false);
+        fn hook(pkt: []const u8) void {
+            if (pkt[0x0C] != @intFromEnum(packet.Type.data) or held.load(.acquire)) return;
+            held.store(true, .release);
+            holding.store(true, .release);
+            std.Thread.sleep(1500 * std.time.ns_per_ms);
+            holding.store(false, .release);
+        }
+    };
+    Hold.held.store(false, .release);
+    r.d[0].writer.mode = .thread;
+    r.d[0].writer.before_packet = Hold.hook;
+    var src = testing.tmpDir(.{});
+    defer src.cleanup();
+    var dst = testing.tmpDir(.{});
+    defer dst.cleanup();
+    r.runUntil(r.bridge.now + 3_000);
+    try testing.expect(bothLinked(r));
+    const data = try testing.allocator.alloc(u8, 6 * rigChunk(r));
+    defer testing.allocator.free(data);
+    for (data, 0..) |*b, i| b.* = @truncate(i *% 31);
+    try src.dir.writeFile(.{ .sub_path = "a.bin", .data = data });
+    for ([_][]const u8{ "e1", "e2", "e3" }) |n| try src.dir.writeFile(.{ .sub_path = n, .data = "" });
+    try offerPaths(r, src.dir, &.{ "a.bin", "e1", "e2", "e3" });
+    var dp: [std.fs.max_path_bytes]u8 = undefined;
+    try r.d[0].startPaste(try dst.dir.realpath(".", &dp), .rename);
+    var rr = RealRig{ .r = r };
+    // Until the job is over on the wire: the writer is still held then.
+    const OnWire = struct {
+        fn f(x: *TestRig) bool {
+            return x.d[0].writer.state == .closing or rxOver(x);
+        }
+    };
+    try rr.until(5_000, OnWire.f);
+    try testing.expect(rr.maxStepMs() < 50);
+    try testing.expect(Hold.holding.load(.acquire));
+    try rr.until(5_000, rxOver);
+    try testing.expect(r.d[0].xfer.state == .done);
+    try testing.expectEqual(@as(u32, 4), r.d[0].xfer.files_done);
+    try testing.expect(rr.maxStepMs() < 50);
+    var rb: [6 * 0x2000]u8 = undefined;
+    try testing.expectEqualSlices(u8, data, try dst.dir.readFile("a.bin", &rb));
+    for ([_][]const u8{ "e1", "e2", "e3" }) |n| try testing.expectEqualStrings("", try dst.dir.readFile(n, &rb));
+    try testing.expect(bothLinked(r));
+}
+
+test "files (G9-W1): with ReceiverPacing=0 a full data queue cancels the job (it never waits for the disk); the reason says to turn ReceiverPacing on" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    fileRig(r);
+    const Hold = struct {
+        var open: std.atomic.Value(bool) = .init(false);
+        fn hook(pkt: []const u8) void {
+            if (pkt[0x0C] != @intFromEnum(packet.Type.data)) return;
+            while (!open.load(.acquire)) std.Thread.sleep(std.time.ns_per_ms);
+        }
+    };
+    Hold.open.store(false, .release);
+    defer Hold.open.store(true, .release);
+    r.d[0].writer.mode = .thread;
+    r.d[0].writer.before_packet = Hold.hook;
+    r.d[0].sess.settings.receiver_pacing = false;
+    var src = testing.tmpDir(.{});
+    defer src.cleanup();
+    var dst = testing.tmpDir(.{ .iterate = true });
+    defer dst.cleanup();
+    r.runUntil(r.bridge.now + 3_000);
+    const data = try testing.allocator.alloc(u8, 16 * rigChunk(r));
+    defer testing.allocator.free(data);
+    @memset(data, 0x44);
+    try src.dir.writeFile(.{ .sub_path = "big.bin", .data = data });
+    try offerPaths(r, src.dir, &.{"big.bin"});
+    var dp: [std.fs.max_path_bytes]u8 = undefined;
+    try r.d[0].startPaste(try dst.dir.realpath(".", &dp), .rename);
+    var rr = RealRig{ .r = r };
+    const Full = struct {
+        fn f(x: *TestRig) bool {
+            return x.d[0].xfer.writer_fail != null;
+        }
+    };
+    try rr.until(5_000, Full.f);
+    try testing.expectEqual(WriterFail.overflow_unpaced, r.d[0].xfer.writer_fail.?);
+    try testing.expectEqual(@as(u64, 0), r.d[0].sess.counters.pauses);
+    Hold.open.store(true, .release);
+    try rr.until(5_000, rxOver);
+    try testing.expect(r.d[0].xfer.state == .failed);
+    try testing.expect(has(xferMsg(r.d[0]), "set ReceiverPacing=1"));
+    try testing.expect(rr.maxStepMs() < 50);
+    try testing.expect(try dirIsEmpty(dst.dir));
 }
 
 test "FileRateLimit: reaches the session (default 50 MB/s; 0 = unlimited) and a config reload changes it" {

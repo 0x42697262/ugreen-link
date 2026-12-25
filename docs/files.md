@@ -161,7 +161,9 @@ can. Four things keep a transfer in the background. Defaults first; each can be 
 
 1. **Disk I/O priority (`FileIoPriority`), receiving side only.** Received files are written on a
    writer thread of their own (`src/file_writer.zig`); the daemon thread hands each job packet
-   over, copied into a ring of 8 packets (4 MiB). While a job is received, the **writer thread**
+   over, copied: a 0x88 into one of 8 data slots of 0x80000 bytes (4 MiB), a 0x87, 0x86 or 0x07
+   into one of 4096 small slots of 0x800 bytes (8 MiB); one queue of descriptors keeps them in
+   order. While a job is received, the **writer thread**
    lowers its own I/O priority with the raw `ioprio_set` syscall (`IOPRIO_WHO_PROCESS`, who 0 = the
    calling thread): `idle` = `IOPRIO_CLASS_IDLE` (the disk serves the writes only when nobody else
    needs it), `low` = best effort level 7 (the lowest normal level; use it if `idle` stalls a
@@ -185,12 +187,18 @@ can. Four things keep a transfer in the background. Defaults first; each can be 
      priority; the kernel's own writeback threads write much of the received data, which is why the
      limit and the writeback cadence below matter more for writes. The daemon's own CPU during a
      transfer is small (item 4).
-   - With `ReceiverPacing=1` a ring with fewer than 3 free slots pauses the sender before its next
-     0x88 (type 5; the 0x85 code 0 once the ring is half free again; counted in `backlog_pauses`),
-     as the app's receiver pauses on a full writer ring (`GlReceiveAndWriteFile` @0x53e8). Only
-     0x88 can be paused (as in the app): a run of 0x87/0x86/0x07 into a full ring, or any packet
-     with `ReceiverPacing=0`, makes the daemon thread wait for a free slot (bounded by the disk, as
-     the synchronous writes were before).
+   - With `ReceiverPacing=1`, fewer than 3 free data slots (or fewer than 256 free small slots)
+     pause the sender before its next 0x88 (type 5; the 0x85 code 0 once both queues are half free
+     again; counted in `backlog_pauses`), as the app's receiver pauses on a full writer ring
+     (`GlReceiveAndWriteFile` @0x53e8). Only 0x88 can be paused (as in the app); the 0x87, 0x86
+     and 0x07 that come meanwhile (a run of folders or empty files while the writer syncs the file
+     before) go to the small slots.
+   - **The daemon thread never waits for the writer** (gate P3 r9 G9-W1). If a queue is full all
+     the same, the packet is not taken and the job is canceled (type 5 + 0x85 code 2), with the
+     reason "the disk did not keep up: the writer's queue was full". With pacing on that needs
+     more than 4096 folder or empty-file entries queued behind a disk that takes none of them.
+     **With `ReceiverPacing=0` nothing pauses the sender,** so a disk slower than the link fills
+     the 8 data slots and the job is canceled; the reason then says to set `ReceiverPacing=1`.
 2. **Bandwidth cap (`FileRateLimit`).** A token bucket: the limit in bytes per second, holding at
    most 100 ms worth (at least one packet; 5 MB at the default), full at the start of each job. Only
    file data (the 0x88 payload) counts.
@@ -274,7 +282,7 @@ can. Four things keep a transfer in the background. Defaults first; each can be 
 - **TxSeq gaps.** A received job packet whose TxSeq skips one cancels the job; the app accepts the
   gap silently and the file would be missing data.
 - **Pacing.** As the app's (type 5 + 0x85 code 0 about every 0.4 s, and when the writer's ring
-  is full: fewer than 3 of 8 packets free here, no free chunk in the app). A writer error cancels
+  is full: fewer than 3 of 8 data slots free here, no free chunk in the app). A writer error cancels
   the job here instead of pausing it. `FileRateLimit` adds a pause of the same shape when the
   received data runs ahead of the limit.
 - **Throttling.** The app has none: no bandwidth cap, no I/O priority, no writeback cadence (see
@@ -294,6 +302,9 @@ can. Four things keep a transfer in the background. Defaults first; each can be 
 - Each file is synced before it is published, on the writer thread. Writeback starts every 4 MiB
   while it arrives, so little is left at the end. A received job is reported done once the writer
   has finished it; no new paste starts before.
+- The daemon thread never waits for the writer: a job whose packets would not fit the writer's
+  queues is canceled instead ("Throttling", item 1). With `ReceiverPacing=0` a disk slower than the
+  link cancels the job that way; keep pacing on.
 - `FileIoPriority` takes effect at the next job when changed during one (`FileRateLimit` applies
   at once). With `idle` on a disk that something else keeps busy all the time, a job can crawl; use
   `low` then.

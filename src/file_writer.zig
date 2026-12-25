@@ -2,11 +2,14 @@
 //! are written on a thread of their own, so a disk that is slow (or an I/O priority that the disk
 //! serves last) never holds up the daemon thread, which forwards the mouse and keyboard.
 //!
-//! The daemon thread hands each job packet over (copied into a ring of `slot_count` slots of
-//! `packet.max_len` bytes); the writer thread runs the `files.Receiver` it owns for the job and
-//! lowers its own I/O priority (`FileIoPriority`) while the job runs. When the ring runs low the
-//! session pauses the sender (`backlogFull`, `backlogDraining`), as the app's receiver does when its
-//! writer ring is full (`GlReceiveAndWriteFile` @0x53e8).
+//! The daemon thread hands each job packet over, copied: a 0x88 into one of `slot_count` slots of
+//! `packet.max_len` bytes, the small packets (0x87, 0x86, 0x07) into one of `small_count` slots of
+//! `small_len` bytes; one queue of descriptors keeps the packets in order. The writer thread runs
+//! the `files.Receiver` it owns for the job and lowers its own I/O priority (`FileIoPriority`)
+//! while the job runs. When the slots run low the session pauses the sender before its next 0x88
+//! (`backlogFull`, `backlogDraining`), as the app's receiver does when its writer ring is full
+//! (`GlReceiveAndWriteFile` @0x53e8). `push` never waits for the writer: a full queue is
+//! `error.Overflow` (the daemon cancels the job).
 //!
 //! The `inline` mode does the same work in the caller, without a thread (the simulator tests run
 //! on a virtual clock that a real thread would race).
@@ -18,11 +21,16 @@ const files = @import("files.zig");
 const packet = @import("packet.zig");
 const throttle = @import("throttle.zig");
 
-/// Slots in the ring, each one packet (4 MiB in all).
+/// Slots for 0x88 data, each one packet (4 MiB in all).
 pub const slot_count: usize = 8;
-/// Fewer free slots than this pause the sender before its next 0x88: that 0x88, the file's 0x07
-/// and the next file's 0x86 may still come before the next check.
+/// Fewer free data slots than this pause the sender before its next 0x88.
 pub const pause_below_free: usize = 3;
+/// Slots for the packets that cannot be paused (0x87, 0x86, 0x07), each one 0x800 packet (8 MiB in
+/// all).
+pub const small_count: usize = 4096;
+pub const small_len: usize = packet.min_len;
+/// Fewer free small slots than this pause the sender before its next 0x88 too.
+pub const small_pause_below_free: usize = 256;
 
 pub const Mode = enum { thread, @"inline" };
 
@@ -39,6 +47,35 @@ pub const Result = struct { files_done: u32, bytes_done: u64, sender_status: u8 
 /// An I/O priority call that failed (the first failure only; it is logged by the daemon).
 pub const PrioNote = struct { what: []const u8, err: linux.E };
 
+/// A queue of packets of one size class (`slot_len` bytes each).
+const Pool = struct {
+    slot_len: usize,
+    cap: usize,
+    buf: []u8 = &.{},
+    head: usize = 0,
+    count: usize = 0,
+
+    fn free(p: *const Pool) usize {
+        return p.cap - p.count;
+    }
+
+    fn tail(p: *const Pool) usize {
+        return (p.head + p.count) % p.cap;
+    }
+
+    fn slot(p: *const Pool, i: usize) []u8 {
+        return p.buf[i * p.slot_len ..][0..p.slot_len];
+    }
+
+    /// Not half free.
+    fn draining(p: *const Pool) bool {
+        return p.free() * 2 < p.cap;
+    }
+};
+
+/// One queued packet: which pool holds it, and its length.
+const Desc = struct { big: bool, len: u32 };
+
 pub const FileWriter = struct {
     alloc: std.mem.Allocator,
     mode: Mode = .thread,
@@ -47,13 +84,14 @@ pub const FileWriter = struct {
 
     // Shared with the writer thread, under `mu`.
     mu: std.Thread.Mutex = .{},
-    /// The writer waits for work; the daemon thread for a free slot.
+    /// The writer waits for work (the daemon thread never waits).
     work_cv: std.Thread.Condition = .{},
-    space_cv: std.Thread.Condition = .{},
-    ring: []u8 = &.{},
-    lens: [slot_count]u32 = undefined,
-    head: usize = 0,
-    count: usize = 0,
+    big: Pool = .{ .slot_len = packet.max_len, .cap = slot_count },
+    small: Pool = .{ .slot_len = small_len, .cap = small_count },
+    /// The packets in order: `order_count` descriptors from `order_head`.
+    order: []Desc = &.{},
+    order_head: usize = 0,
+    order_count: usize = 0,
     /// A job was handed over: lower the priority, then take its packets.
     start_pending: bool = false,
     job: bool = false,
@@ -69,7 +107,7 @@ pub const FileWriter = struct {
     files_done: std.atomic.Value(u32) = .init(0),
     bytes_done: std.atomic.Value(u64) = .init(0),
 
-    /// Readable when the writer freed half the ring, refused a packet or finished the job.
+    /// Readable when the queue is half free again, the writer refused a packet or finished the job.
     efd: ?posix.fd_t = null,
     thread: ?std.Thread = null,
 
@@ -99,15 +137,22 @@ pub const FileWriter = struct {
         }
         if (self.efd) |f| posix.close(f);
         self.efd = null;
-        if (self.ring.len > 0) self.alloc.free(self.ring);
-        self.ring = &.{};
+        for ([_]*Pool{ &self.big, &self.small }) |p| {
+            if (p.buf.len > 0) self.alloc.free(p.buf);
+            p.buf = &.{};
+        }
+        if (self.order.len > 0) self.alloc.free(self.order);
+        self.order = &.{};
         self.state = .idle;
     }
 
-    /// The ring, the eventfd and the thread, made at the first job.
+    /// The queues, the eventfd and the thread, made at the first job.
     fn ensureThread(self: *FileWriter) !void {
         if (self.thread != null) return;
-        if (self.ring.len == 0) self.ring = try self.alloc.alloc(u8, slot_count * packet.max_len);
+        for ([_]*Pool{ &self.big, &self.small }) |p| {
+            if (p.buf.len == 0) p.buf = try self.alloc.alloc(u8, p.cap * p.slot_len);
+        }
+        if (self.order.len == 0) self.order = try self.alloc.alloc(Desc, slot_count + small_count);
         if (self.efd == null) {
             const rc = linux.eventfd(0, linux.EFD.NONBLOCK | linux.EFD.CLOEXEC);
             if (linux.E.init(rc) != .SUCCESS) return error.EventFd;
@@ -127,8 +172,7 @@ pub const FileWriter = struct {
         self.level = level;
         self.job = true;
         self.start_pending = self.mode == .thread;
-        self.head = 0;
-        self.count = 0;
+        self.dropQueued();
         self.close_pending = false;
         self.close_abort = false;
         self.cancel = null;
@@ -140,23 +184,49 @@ pub const FileWriter = struct {
         if (self.mode == .@"inline") self.lower();
     }
 
-    /// A packet of the job (0x87, 0x86, 0x88, 0x07; copied). Waits for a free slot when the ring
-    /// is full (the session's pause keeps it from filling while pacing is on).
-    pub fn push(self: *FileWriter, pkt: []const u8) void {
+    /// A packet of the job (0x87, 0x86, 0x88, 0x07; copied). Never waits: when its queue is full
+    /// (the session's pause keeps the data slots from filling while pacing is on) the packet is
+    /// not taken (`error.Overflow`) and the job is to be canceled.
+    pub fn push(self: *FileWriter, pkt: []const u8) error{Overflow}!void {
         std.debug.assert(self.state == .running);
         if (self.mode == .@"inline") return self.handle(pkt);
         std.debug.assert(pkt.len <= packet.max_len);
+        const big = pkt.len > small_len or isData(pkt);
+        const pool = if (big) &self.big else &self.small;
         self.mu.lock();
-        while (self.count == slot_count) self.space_cv.wait(&self.mu);
-        const i = (self.head + self.count) % slot_count;
+        if (pool.count == pool.cap) {
+            self.mu.unlock();
+            return error.Overflow;
+        }
+        const i = pool.tail();
         self.mu.unlock();
         // A free slot is the daemon thread's until `count` covers it.
-        @memcpy(self.ring[i * packet.max_len ..][0..pkt.len], pkt);
+        @memcpy(pool.slot(i)[0..pkt.len], pkt);
         self.mu.lock();
-        self.lens[i] = @intCast(pkt.len);
-        self.count += 1;
+        self.order[(self.order_head + self.order_count) % self.order.len] = .{ .big = big, .len = @intCast(pkt.len) };
+        self.order_count += 1;
+        pool.count += 1;
         self.work_cv.signal();
         self.mu.unlock();
+    }
+
+    fn isData(pkt: []const u8) bool {
+        return pkt.len > packet.header_len and pkt[0x0C] == @intFromEnum(packet.Type.data);
+    }
+
+    /// Under `mu`.
+    fn dropQueued(self: *FileWriter) void {
+        self.order_head = 0;
+        self.order_count = 0;
+        for ([_]*Pool{ &self.big, &self.small }) |p| {
+            p.head = 0;
+            p.count = 0;
+        }
+    }
+
+    /// Under `mu`: a queue is not half free.
+    fn drainingLocked(self: *const FileWriter) bool {
+        return self.big.draining() or self.small.draining();
     }
 
     /// The job ended on the wire (`abort`: cancelled or failed). The result follows once the
@@ -178,27 +248,28 @@ pub const FileWriter = struct {
         self.mu.unlock();
     }
 
-    /// Packets waiting for the writer.
+    /// Packets waiting for the writer (the one it writes included).
     pub fn queued(self: *FileWriter) usize {
         self.mu.lock();
         defer self.mu.unlock();
-        return self.count;
+        return self.order_count;
     }
 
-    fn freeSlots(self: *FileWriter) usize {
+    /// Pause the sender before its next 0x88: fewer than `pause_below_free` data slots or
+    /// `small_pause_below_free` small slots are free.
+    pub fn backlogFull(self: *FileWriter) bool {
+        if (self.mode != .thread or self.state != .running) return false;
         self.mu.lock();
         defer self.mu.unlock();
-        return slot_count - self.count;
+        return self.big.free() < pause_below_free or self.small.free() < small_pause_below_free;
     }
 
-    /// Pause the sender before its next 0x88.
-    pub fn backlogFull(self: *FileWriter) bool {
-        return self.mode == .thread and self.state == .running and self.freeSlots() < pause_below_free;
-    }
-
-    /// The paused sender waits: the ring is not half free yet.
+    /// The paused sender waits: a queue is not half free yet.
     pub fn backlogDraining(self: *FileWriter) bool {
-        return self.mode == .thread and self.state == .running and self.freeSlots() * 2 < slot_count;
+        if (self.mode != .thread or self.state != .running) return false;
+        self.mu.lock();
+        defer self.mu.unlock();
+        return self.drainingLocked();
     }
 
     pub fn progress(self: *const FileWriter) struct { files: u32, bytes: u64 } {
@@ -318,23 +389,25 @@ pub const FileWriter = struct {
             // Stopped mid-job (or before its end was written): what is queued is dropped, the job
             // aborted.
             if (self.quit and self.job) {
-                self.count = 0;
+                self.dropQueued();
                 self.close_pending = true;
                 self.close_abort = true;
             }
-            if (self.count > 0) {
-                const i = self.head;
-                const pkt = self.ring[i * packet.max_len ..][0..self.lens[i]];
+            if (self.order_count > 0) {
+                const d = self.order[self.order_head];
+                const pool = if (d.big) &self.big else &self.small;
+                const pkt = pool.slot(pool.head)[0..d.len];
                 self.mu.unlock();
                 if (self.before_packet) |f| f(pkt);
                 self.handle(pkt);
                 self.mu.lock();
-                self.head = (self.head + 1) % slot_count;
-                self.count -= 1;
-                self.space_cv.signal();
+                const was_draining = self.drainingLocked();
+                self.order_head = (self.order_head + 1) % self.order.len;
+                self.order_count -= 1;
+                pool.head = (pool.head + 1) % pool.cap;
+                pool.count -= 1;
                 // Half free again: the paused sender may come back.
-                const free = slot_count - self.count;
-                if (free * 2 >= slot_count and (free - 1) * 2 < slot_count) self.wake();
+                if (was_draining and !self.drainingLocked()) self.wake();
                 continue;
             }
             if (self.job and self.close_pending) {
@@ -412,6 +485,20 @@ fn waitResult(w: *FileWriter) !Result {
         if (w.takeResult()) |r| return r;
     }
     return error.TestTimeout;
+}
+
+/// A sender the writer keeps up with (the session's pause, in the daemon): waits while the queue is
+/// full (5 s at most).
+fn pushWait(w: *FileWriter, p: []const u8) !void {
+    const until = std.time.milliTimestamp() + wait_limit_ms;
+    while (true) {
+        w.push(p) catch {
+            if (std.time.milliTimestamp() >= until) return error.TestTimeout;
+            std.Thread.sleep(std.time.ns_per_ms);
+            continue;
+        };
+        return;
+    }
 }
 
 fn efdReadable(w: *FileWriter, ms: i32) !bool {
@@ -494,7 +581,7 @@ test "FileWriter (thread): a job written on the thread gives the same files as i
         w.mode = mode;
         try w.start(r, .normal);
         var seq: u8 = 2;
-        while (s.next(&buf, 5, seq)) |p| : (seq +%= 1) w.push(p);
+        while (s.next(&buf, 5, seq)) |p| : (seq +%= 1) try pushWait(&w, p);
         w.close(false);
         const res = if (mode == .thread) try waitResult(&w) else w.takeResult().?;
         try testing.expectEqual(@as(u32, 3), res.files_done);
@@ -532,7 +619,7 @@ test "FileWriter (thread): the writer thread lowers and restores its own I/O pri
     w.ioprio.sys = TidSys.sys;
     w.before_packet = Gate.hook;
     try w.start(try oneFile(into, 3, &pkts), .idle);
-    for (pkts.items) |p| w.push(p);
+    for (pkts.items) |p| try w.push(p);
     // While the job runs (the writer waits at the first 0x88): lowered, by the writer.
     const Lowered = struct {
         fn f(_: *FileWriter) bool {
@@ -575,7 +662,7 @@ test "FileWriter (thread): a full ring reports a backlog until it is half free a
     try w.start(try oneFile(into, 6, &pkts), .normal);
     try testing.expect(!w.backlogFull() and !w.backlogDraining());
     // The writer takes the 0x86 and waits at the first 0x88: 5 slots used, 3 free.
-    for (pkts.items[0..6]) |p| w.push(p);
+    for (pkts.items[0..6]) |p| try w.push(p);
     const AtData = struct {
         fn f(x: *FileWriter) bool {
             return x.queued() == 5;
@@ -587,7 +674,7 @@ test "FileWriter (thread): a full ring reports a backlog until it is half free a
     _ = try efdReadable(&w, 0);
     w.clearWake();
     // One more: 2 free, below the pause mark.
-    w.push(pkts.items[6]);
+    try w.push(pkts.items[6]);
     try testing.expect(w.backlogFull());
     try testing.expect(w.backlogDraining());
     try testing.expect(!try efdReadable(&w, 0));
@@ -601,7 +688,7 @@ test "FileWriter (thread): a full ring reports a backlog until it is half free a
     };
     try waitFor(&w, Drained.f);
     try testing.expect(!w.backlogFull() and !w.backlogDraining());
-    w.push(pkts.items[7]);
+    try w.push(pkts.items[7]);
     w.close(false);
     const res = try waitResult(&w);
     try testing.expectEqual(@as(u32, 1), res.files_done);
@@ -623,7 +710,7 @@ test "FileWriter (thread): close with abort removes the temporary file; a refuse
     defer w.deinit();
     try w.start(try oneFile(into, 4, &pkts), .normal);
     // The 0x86 and two 0x88: a partial file on disk.
-    for (pkts.items[0..3]) |p| w.push(p);
+    for (pkts.items[0..3]) |p| try w.push(p);
     const Wrote = struct {
         fn f(x: *FileWriter) bool {
             return x.progress().bytes == 2 * chunk_len;
@@ -639,9 +726,9 @@ test "FileWriter (thread): close with abort removes the temporary file; a refuse
     var pk2: std.ArrayList([]u8) = .empty;
     defer freePackets(&pk2);
     try w.start(try oneFile(into, 4, &pk2), .normal);
-    w.push(pk2.items[0]);
-    w.push(pk2.items[1]);
-    w.push(pk2.items[5]);
+    try w.push(pk2.items[0]);
+    try w.push(pk2.items[1]);
+    try w.push(pk2.items[5]);
     w.close(false);
     const Over = struct {
         fn f(x: *FileWriter) bool {
@@ -670,7 +757,7 @@ test "FileWriter (thread): deinit in the middle of a job stops the thread, abort
     var w = FileWriter.init(testing.allocator);
     w.ioprio.sys = TidSys.sys;
     try w.start(try oneFile(into, 4, &pkts), .low);
-    for (pkts.items[0..3]) |p| w.push(p);
+    for (pkts.items[0..3]) |p| try w.push(p);
     const Wrote = struct {
         fn f(x: *FileWriter) bool {
             return x.progress().bytes == 2 * chunk_len;
@@ -684,4 +771,38 @@ test "FileWriter (thread): deinit in the middle of a job stops the thread, abort
     try testing.expect(TidSys.calls[2].tid != linux.gettid());
     try testing.expectEqual(TidSys.calls[0].tid, TidSys.calls[2].tid);
     try testing.expectEqual(@as(usize, throttle.prioValue(throttle.class_be, 4)), TidSys.current);
+}
+
+test "FileWriter (thread, G9-W1): push never waits: a full data queue or a full small queue is error.Overflow while the writer is held" {
+    var dst = testing.tmpDir(.{ .iterate = true });
+    defer dst.cleanup();
+    var db: [std.fs.max_path_bytes]u8 = undefined;
+    const into = try tmpRoot(&dst, &db);
+    Gate.open.store(false, .release);
+    var pkts: std.ArrayList([]u8) = .empty;
+    defer freePackets(&pkts);
+    var w = FileWriter.init(testing.allocator);
+    defer w.deinit();
+    defer Gate.open.store(true, .release);
+    w.before_packet = Gate.hook;
+    // 0x86, 10 x 0x88, 0x07: the writer holds the first 0x88; 8 data slots, the 9th 0x88 does not fit.
+    try w.start(try oneFile(into, 10, &pkts), .normal);
+    for (pkts.items[0..9]) |p| try w.push(p);
+    const Held = struct {
+        fn f(x: *FileWriter) bool {
+            return x.queued() == slot_count;
+        }
+    };
+    try waitFor(&w, Held.f);
+    const t0 = std.time.milliTimestamp();
+    try testing.expectError(error.Overflow, w.push(pkts.items[9]));
+    // The small packets still have their own slots, all of them.
+    for (0..small_count) |_| try w.push(pkts.items[11]);
+    try testing.expectError(error.Overflow, w.push(pkts.items[11]));
+    try testing.expect(std.time.milliTimestamp() - t0 < 1_000);
+    try testing.expectEqual(slot_count + small_count, w.queued());
+    Gate.open.store(true, .release);
+    w.close(true);
+    _ = try waitResult(&w);
+    try testing.expect(try dirEmpty(dst.dir));
 }
