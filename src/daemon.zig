@@ -485,7 +485,7 @@ pub fn Daemon(comptime Provider: type) type {
                 .extended_km_keys = cfg.allow_extended_km_keys,
                 .key_rollover = cfg.key_rollover,
                 .hid_all_up_on_open = cfg.mouse_crossing,
-                .stream_gap_ms = cfg.mouse_report_ms, // 4..20: validated by config.parse
+                .stream_gap_ms = cfg.mouse_report_ms,
                 .allow_peer_cad = cfg.allow_peer_cad,
                 .receiver_pacing = cfg.receiver_pacing,
                 .file_rate_mbps = cfg.file_rate_limit,
@@ -1059,6 +1059,8 @@ pub fn Daemon(comptime Provider: type) type {
                 self.log("{s}", .{mw.buffered()});
                 return self.replyErr(cl, id, .config, mw.buffered());
             }
+            for (p.warningList()) |w| self.log("config warning: {f}", .{w});
+            if (p.more_warnings > 0) self.log("config warning: ... and {d} more", .{p.more_warnings});
             const old = self.cfg;
             self.cfg = p.config;
             self.applyMouseConfig(old);
@@ -3360,6 +3362,27 @@ test "config_reload (4.4): a file from a newer ugreen-link is refused with code 
     try testing.expect(has(e, "\"code\":\"config\""));
     try testing.expect(has(e, "newer ugreen-link"));
     try testing.expect(!r.d[0].cfg.allow_socket_hid);
+}
+
+test "config_reload (G9-C1): a FileRateLimit below 10 is applied as 10 and logged as a warning" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    r.runUntil(600);
+    var logbuf: [16 * 1024]u8 = undefined;
+    var lw = std.Io.Writer.fixed(&logbuf);
+    r.d[0].opts.quiet = false;
+    r.d[0].log_out = &lw;
+    defer r.d[0].log_out = null;
+    var buf: [4096]u8 = undefined;
+    try r.tmp.dir.writeFile(.{ .sub_path = "config.ini", .data = "[ugreen-link]\nFileRateLimit=3\n" });
+    var cb: [std.fs.max_path_bytes]u8 = undefined;
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try r.tmp.dir.realpath(".", &pb);
+    r.d[0].opts.config_path = try std.fmt.bufPrint(&cb, "{s}/config.ini", .{root});
+    const ok = try r.request(0, "{\"id\":1,\"cmd\":\"config_reload\"}", 100, &buf);
+    try testing.expect(has(ok, "\"reloaded\":true"));
+    try testing.expectEqual(@as(u32, 10), r.d[0].sess.settings.file_rate_mbps);
+    try testing.expect(has(lw.buffered(), "config warning: line 2: FileRateLimit=3: below the minimum of 10 MB/s"));
 }
 
 test "config_reload (4.3): invalid values are refused with every problem listed; the running settings stay" {
