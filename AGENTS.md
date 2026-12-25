@@ -1,0 +1,133 @@
+# AGENTS.md: ugreen-link
+
+Repository rules for humans and agents. They override `~/Projects/engineering-guidelines.md` where
+they differ; everything not covered here follows that file.
+
+## What this is
+
+A Linux CLI and daemon for the UGREEN CM691 USB-C sharing switch (Genesys 05e3:0627 host bridge). It
+reimplements the UGREEN "Data Link" app.
+
+- Zig 0.15.2, no libc, no libusb, a static musl binary.
+- License GPL-3.0. Name: ugreen-link.
+- Distribution: the owner's two machines only (NixOS and CachyOS).
+
+## Build and test
+
+- Run `nix develop` in a git checkout only. Then use `zig build` and `zig build test --summary all`.
+- `nix build` runs the full test suite (doCheck) and installs the udev rules.
+- Before "done", `zig build test` and `nix build` must be green.
+- Some tables in `capture.zig`, `cli.zig`, `transport.zig`, `main.zig` and `protocol.zig` are aligned
+  by hand. Do not run `zig fmt` over whole files.
+- Scratch copies and mutation runs:
+  - Never run nix in a directory that is not a git checkout. Get `$ZIG` from the worktree once.
+  - Wrap every test run in `timeout -k 10 600`, and kill leftover zig and test processes afterward.
+  - Use `/var/tmp` for scratch, not `/tmp`.
+
+## Hardware safety
+
+- Only `transport.zig` drives the bus (enforced by a lint test). Every CDB passes `gate.zig`.
+- No new wire shapes: every outbound shape goes through `packet.checkOutbound`,
+  `protocol.checkAllowed` and `isAllowedHidReport`, and is documented in `docs/safety.md`.
+- Device tests run only when the owner asks, on the named machine. Restore usb-storage afterward.
+- Read `docs/safety.md` before touching transport, usbfs, gate or HID output.
+
+## Layering
+
+From the entry down:
+
+1. Entry: `main.zig`, `cli.zig`, the daemon's socket handlers.
+2. Services: `daemon`, `session`, `capture`, `files` jobs.
+3. Pure rules: `protocol`, `packet`, `gate`, `keymap`, `config` parsing, `throttle`.
+4. Adapters: `usbfs`, `transport`, `dbus`, `portal`, `eis`, `wayland_clip`, `hoverguard`, file I/O.
+
+Pure modules take `now`, the settings and the environment as arguments. They never read the clock
+or the environment themselves.
+
+- The environment is read once, in `main`, into `env.Env`. Only `env.zig` calls getenv (enforced by
+  a test).
+- The config is loaded once per start or reload into `config.Config`. It is validated fail-fast:
+  any problem stops the start or the reload (`docs/cli-spec.md` section 4).
+
+## Code rules (from the guidelines, as applied here)
+
+**In force now (v0.1):**
+
+- **4.3 Config:** validated at start, fail fast. Every problem names the line, the key, the value
+  and what is allowed (exit 12). Derived settings are resolved once.
+- **4.4 Versions:** everything persisted or spoken to another process carries a version and is
+  migrated on read (`src/constants.zig`):
+  - `ConfigVersion` in `[ugreen-link]`;
+  - the `ugreen-link-token N` header of the restore token file;
+  - the `# ugreen-link trace N` header of the trace file;
+  - `"socket_protocol"` in every socket reply.
+
+  A newer version is refused, with the fix.
+- **4.5 Flags:** risky or unfinished behavior sits behind a config flag, off by default unless the
+  owner decided otherwise. Every config key is listed in `docs/flags.md` (enforced by a test). Each
+  flag there has an owner and a review date.
+- **4.6 Security:**
+  - The control socket is owner-only, and both ends check `SO_PEERCRED`.
+  - Every socket command has an access policy (`daemon.commandPolicy`, enforced by a test).
+  - Peer file names are validated and written beneath the paste root only.
+  - Clipboard contents, file contents, typed keys and the portal token are never logged. The trace
+    redacts them unless `--trace-payloads` is given.
+  - Only synthetic data in the repo (no real user names, hosts or paths).
+- **Style:** no nested conditional expressions; American English ("canceled").
+
+**Scheduled for v0.2 (not yet applied; do not mass-convert in unrelated changes):**
+
+- **4.1, no explanatory comments in code:** *why*, vendor addresses, gate and review IDs move to
+  `docs/`. Plan: `~/ugreen-re/reports/guidelines-audit.md` section C.1.
+- **4.2 phases 2–3, no magic values:** `limits.zig`, `timing.zig`, `keys.zig`, `text.zig`,
+  `events.zig`, one exit-code table, and enums parsed at the boundary. Plan: same audit, section
+  C.2. Phase 1 (`env.zig`, `paths.zig`) is done.
+- Until then, new code follows the target rules where it costs nothing: name new limits and
+  durations, and don't add new explanatory comments.
+
+## Repo-specific exceptions to the guidelines
+
+- **E1 Time:** user-facing timestamps, such as paste folder names, use LOCAL time (the owner's
+  decision; `localtime.zig`). Log timestamps stay UTC.
+- **E2 Wire-format tables:** named tables may stay as named tables in their modules, for:
+  - the vendor protocol (CDB layouts, packet types, HID usages; in `protocol`, `packet`, `bot`,
+    `gate`, `hidout`, `keymap`, `device`, `usbfs`);
+  - standard external formats in their codec modules (user decision D-1): D-Bus (`dbus`), libei
+    (`eis`), Wayland (`wayland_clip`, `hoverguard`), PNG/BMP (`image`), TZif (`localtime`) and
+    Linux evdev codes.
+
+  Golden test vectors (`tests/fixtures`, golden tests) may be literal. Inline literals in logic are
+  still not allowed.
+- **E3 Distribution:** the owner's two machines only. No CI or gradual rollout is required. License
+  GPL-3.0, name ugreen-link.
+- **macOS compatibility:**
+  - The four top-level config keys keep the app's names and numeric values.
+  - Unknown top-level keys are tolerated and kept.
+  - Unknown keys inside `[ugreen-link]` are refused.
+
+## Working rules
+
+- One logical change per commit, with a plain imperative message and no trailers or attribution
+  lines.
+- Never rebase, amend, reset or force-push.
+- Every new test is shown to fail without its code (a mutation or a temporary break).
+- Bug fixes start with a failing test (bridge_sim or fakes). For a bug seen only on hardware, state
+  the scenarios tried.
+- Reverse-engineering artifacts (UGREEN binaries, disassembly, captures) stay outside the repo in
+  `~/ugreen-re` (`docs/reverse-engineering.md`).
+- Mark unverified claims UNVERIFIED. Facts in the docs are tagged OBSERVED or INFERRED, with a
+  source.
+
+## Verification checklist
+
+- **Behavior change on the device path:** the step in `docs/hardware-test-phase2.md` or
+  `docs/hardware-test-mouse.md` that covers it, with the expected `status` and `watch` output.
+- **Config key added:**
+  - code: `config.Key`, `normalize`, `allowed`, `Key.default`;
+  - docs: a row in `docs/flags.md` (enforced by a test) and `docs/cli-spec.md` section 4;
+  - a `config.migrate` step if a default changes.
+- **Socket command added:**
+  - code: the `daemon.Command` enum and its `commandPolicy` entry, plus the policy test list;
+  - docs: `docs/cli-spec.md`.
+- **Persisted format changed:** bump its number in `src/constants.zig`, read the old version, and
+  refuse a newer one with the fix.
