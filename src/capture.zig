@@ -2803,6 +2803,28 @@ test "capture (G8-R1): `mouse disable` right after a Disabled is never turned in
     }
 }
 
+test "capture (G9-T1, PROBE-R1b): a session Closed within 1 s of a Disabled is never turned into an escape or a re-arm" {
+    for ([_]Compositor{ .other, .hyprland }) |comp| {
+        for ([_]bool{ true, false }) |captured| {
+            var r = Rig{};
+            try r.arm(.{ .compositor = comp });
+            r.cap.permission_remembered = true;
+            if (captured) try r.crossRight(1, 3);
+            r.cap.onEvent(10, .{ .disabled = {} });
+            r.cap.onEvent(300, .{ .closed = .io_error });
+            // Past the 1 s of the Disabled, before the session retry (5 s after the close).
+            var t: u64 = 301;
+            while (t < 4_000) : (t += 100) _ = r.cap.tick(t);
+            errdefer std.debug.print("compositor {s}, captured {}: state {s}, reason {s}\n", .{ @tagName(comp), captured, @tagName(r.cap.state), @tagName(r.cap.reason) });
+            try testing.expectEqual(State.off, r.cap.state);
+            try testing.expectEqual(Reason.io_error, r.cap.reason);
+            try testing.expect(r.cap.rearm == null);
+            // Not an escape: the broken session is still reopened.
+            try testing.expect(r.cap.wanted);
+        }
+    }
+}
+
 test "capture (G8-R3, G8-R6): unchanged setLink calls do not re-arm early; the early re-arm counts from the reopen; `mouse enable` drops a pending re-arm" {
     // The daemon calls setLink on every pass with the same values: only the 60 s count.
     var r = Rig{};
