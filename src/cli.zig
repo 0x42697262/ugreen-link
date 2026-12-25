@@ -79,11 +79,19 @@ pub fn parseReply(alloc: std.mem.Allocator, line: []const u8) !Reply {
     const ok_v = v.object.get("ok") orelse return error.BadReply;
     const ok = ok_v == .bool and ok_v.bool;
     const body = v.object.get(if (ok) "result" else "error") orelse .null;
-    const proto: ?i64 = if (v.object.get("socket_protocol")) |p| (if (p == .integer) p.integer else -1) else null;
+    const proto = protocolOf(v.object.get("socket_protocol"));
     // Re-serialize the body for --json output.
     var w: std.Io.Writer.Allocating = .init(arena.allocator());
     std.json.Stringify.value(body, .{}, &w.writer) catch return error.BadReply;
     return .{ .arena = arena, .ok = ok, .protocol = proto, .body = body, .raw_body = w.written() };
+}
+
+/// `socket_protocol` of a reply: null when missing (a daemon from before versioning), -1 when not
+/// a whole number.
+fn protocolOf(field: ?std.json.Value) ?i64 {
+    const p = field orelse return null;
+    if (p != .integer) return -1;
+    return p.integer;
 }
 
 /// A daemon that speaks another control protocol (an upgrade with the old daemon still running):
@@ -184,6 +192,27 @@ fn kmName(idx: i64) []const u8 {
     return @tagName(k);
 }
 
+/// The note after the role in `status`.
+fn roleNote(role: []const u8) []const u8 {
+    if (std.mem.eql(u8, role, "Master")) return " (H)            # this PC has the keyboard and mouse";
+    if (std.mem.eql(u8, role, "Slave")) return " (S)             # the other PC has the keyboard and mouse";
+    return "";
+}
+
+/// The mouse button part of the `HID held` line.
+fn heldButtonText(key: bool, button: bool) []const u8 {
+    if (!button) return "";
+    if (key) return " and a mouse button";
+    return "a mouse button";
+}
+
+/// What `files` prints for a request the daemon accepted.
+fn filesAck(sub: []const u8) []const u8 {
+    if (std.mem.eql(u8, sub, "cancel")) return "canceled\n";
+    if (std.mem.eql(u8, sub, "auto")) return "ok\n";
+    return "pasting\n";
+}
+
 /// Human `status` output (cli-spec.md 3.2) plus the phase-2 diagnostics.
 pub fn printStatus(out: *std.Io.Writer, s: std.json.Value) !void {
     if (boolean(s, &.{ "device", "present" })) {
@@ -192,7 +221,7 @@ pub fn printStatus(out: *std.Io.Writer, s: std.json.Value) !void {
         });
     } else try out.writeAll("device      : not present (unplugged, or between re-enumerations)\n");
     const role = str(s, &.{"role"});
-    try out.print("role        : {s}{s}\n", .{ role, if (std.mem.eql(u8, role, "Master")) " (H)            # this PC has the keyboard and mouse" else if (std.mem.eql(u8, role, "Slave")) " (S)             # the other PC has the keyboard and mouse" else "" });
+    try out.print("role        : {s}{s}\n", .{ role, roleNote(role) });
     try out.print("link        : {s} (code {d}", .{ str(s, &.{ "link", "status" }), int(s, &.{ "link", "code" }) orelse 0 });
     if (int(s, &.{ "link", "connect_error" })) |ce| if (ce != 0) try out.print(", connect_error {d}", .{ce});
     try out.writeAll(")\n");
@@ -210,13 +239,14 @@ pub fn printStatus(out: *std.Io.Writer, s: std.json.Value) !void {
     try out.writeAll("transfer    : idle\n");
     // A daemon that leaves a field out: the config default (config.Config).
     const def = config.Config{};
+    const def_km: i64 = if (def.km_key) |k| k.index() else 8;
     const bm = int(s, &.{ "config", "BoundaryMode" }) orelse def.boundary_mode;
     const fm = int(s, &.{ "config", "FileMode" }) orelse def.file_mode;
     try out.print("config      : arrangement={s} clipboard={s} files={s} hotkey={s}\n", .{
         if (bm >= 0 and bm < 4) boundary_names[@intCast(bm)] else "?",
         if ((int(s, &.{ "config", "ClipboardMode" }) orelse @intFromBool(def.clipboard_mode)) != 0) "on" else "off",
         if (fm >= 0 and fm < 3) file_names[@intCast(fm)] else "?",
-        kmName(int(s, &.{ "config", "KmKey" }) orelse (if (def.km_key) |k| k.index() else 8)),
+        kmName(int(s, &.{ "config", "KmKey" }) orelse def_km),
     });
     try out.print("session     : phase {s}, last GetState {s}, poll {d} ms", .{
         str(s, &.{ "session", "phase" }), str(s, &.{ "session", "last_state" }), int(s, &.{ "session", "poll_interval_ms" }) orelse 0,
@@ -230,7 +260,7 @@ pub fn printStatus(out: *std.Io.Writer, s: std.json.Value) !void {
     if (boolean(s, &.{ "session", "hid_held", "key" }) or boolean(s, &.{ "session", "hid_held", "button" })) {
         try out.print("HID held    : {s}{s} may still be held down on the other PC; release with:{s}{s}\n", .{
             if (boolean(s, &.{ "session", "hid_held", "key" })) "a key" else "",
-            if (boolean(s, &.{ "session", "hid_held", "button" })) (if (boolean(s, &.{ "session", "hid_held", "key" })) " and a mouse button" else "a mouse button") else "",
+            heldButtonText(boolean(s, &.{ "session", "hid_held", "key" }), boolean(s, &.{ "session", "hid_held", "button" })),
             if (boolean(s, &.{ "session", "hid_held", "key" })) " ugreen-link debug hid key 0" else "",
             if (boolean(s, &.{ "session", "hid_held", "button" })) " ugreen-link debug hid mouse 0 0" else "",
         });
@@ -604,7 +634,7 @@ fn cmdFiles(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out: 
         return Exit.ok;
     }
     if (!wait) {
-        if (!g.quiet) try out.writeAll(if (std.mem.eql(u8, sub, "cancel")) "cancelled\n" else if (std.mem.eql(u8, sub, "auto")) "ok\n" else "pasting\n");
+        if (!g.quiet) try out.writeAll(filesAck(sub));
         return Exit.ok;
     }
     return waitFiles(alloc, g, out, err);
@@ -1544,6 +1574,20 @@ test "status and mouse end to end through the CLI with a large reply (crossing +
             if (json) try testing.expect(std.mem.indexOf(u8, c.out[0..c.out_len], "\"hover_guard\"") != null);
         }
     }
+}
+
+test "HR-13, HR-14: the status and files helpers (no nested conditional expressions; American English)" {
+    try testing.expectEqualStrings("canceled\n", filesAck("cancel"));
+    try testing.expectEqualStrings("ok\n", filesAck("auto"));
+    try testing.expectEqualStrings("pasting\n", filesAck("paste"));
+    try testing.expectEqualStrings("", roleNote("Unknown"));
+    try testing.expect(std.mem.startsWith(u8, roleNote("Slave"), " (S)"));
+    try testing.expectEqualStrings("", heldButtonText(true, false));
+    try testing.expectEqualStrings(" and a mouse button", heldButtonText(true, true));
+    try testing.expectEqualStrings("a mouse button", heldButtonText(false, true));
+    try testing.expectEqual(@as(?i64, null), protocolOf(null));
+    try testing.expectEqual(@as(?i64, -1), protocolOf(.{ .string = "1" }));
+    try testing.expectEqual(@as(?i64, 1), protocolOf(.{ .integer = 1 }));
 }
 
 test "parseReply tolerates duplicate keys, last wins (gate P3 r7 G7-M1 CLI-dup)" {
