@@ -527,8 +527,9 @@ FileRateLimit=50
 PeerScreen=
 # unlinked edge return: the other PC's pixels per forwarded pixel (1.0 with a flat profile)
 PeerPointerGain=1.0
-# error | warn | info | debug
-LogLevel=info
+# error | warn | info | debug: NOT BUILT (the daemon logs every message); a line with it is a
+# warning, and `config set LogLevel` is refused (docs/flags.md "Not built")
+# LogLevel=info
 ```
 
 The macOS app falls back to the defaults (0, 1, 1, and KmKey unchanged = 1) and rewrites the file when

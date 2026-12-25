@@ -44,13 +44,17 @@ not config keys are written with their command (`daemon --trace-payloads`, `debu
 
 `BoundaryMode`, `ClipboardMode`, `FileMode`, `KmKey` (the app's four keys, top level),
 `ClipboardBackend`, `AutoPasteDir`, `PasteDir`, `ReturnHotkey`, `EdgeResistance`, `PointerScale`,
-`ScrollStep`, `IdleReleaseS`, `MouseReportMs`, `PeerScreen`, `PeerPointerGain`, `LogLevel`.
+`ScrollStep`, `IdleReleaseS`, `MouseReportMs`, `PeerScreen`, `PeerPointerGain`.
 Their values and ranges: `docs/cli-spec.md` section 4 and `ugreen-link config get`.
 
 ## Not built
 
 `ClipboardBackend=x11` is refused with a hint (no X11 backend is built) instead of quietly
-meaning `none`. File drag-and-drop (3e) and a file-manager "send" are not planned
+meaning `none`. `LogLevel` (error, warn, info, debug) is parsed but has no effect: the daemon has no
+log levels and logs every message. A `LogLevel` line in the file is a warning, not a problem, so an
+existing file keeps working (HR-11; refusing it would stop the daemon for a line that never did
+anything); `config set LogLevel` is refused (exit 2). Owner: the user; review 2027-03-31: build the
+levels or remove the key. File drag-and-drop (3e) and a file-manager "send" are not planned
 (`docs/file-drag.md`); the CLI is the file UI.
 
 A new key or switch is added here in the same commit that adds it.

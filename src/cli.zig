@@ -433,6 +433,10 @@ fn cmdConfig(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out:
             try err.print("config: unknown key '{s}'\n", .{args[1]});
             return Exit.usage;
         };
+        if (config.notBuilt(k)) |m| {
+            try err.print("config: {s}: {s}; not written\n", .{ @tagName(k), m });
+            return Exit.usage;
+        }
         const v = config.normalize(k, args[2]) orelse {
             try err.print("config: invalid value '{s}' for {s}\n", .{ args[2], @tagName(k) });
             return Exit.usage;
@@ -1237,6 +1241,27 @@ test "G9-C1: config get shows FileRateLimit 1..9 from the file as 10 with the wa
     e.end = 0;
     try testing.expectEqual(Exit.ok, try run(testing.allocator, g, "config", &.{ "set", "FileRateLimit", "10" }, &o, &e));
     try testing.expectEqualStrings("", e.buffered());
+}
+
+test "HR-11: config set LogLevel is refused (exit 2, nothing written); a LogLevel line in the file is a warning" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmp.dir.realpath(".", &pb);
+    var sb: [std.fs.max_path_bytes]u8 = undefined;
+    var cb: [std.fs.max_path_bytes]u8 = undefined;
+    const g = Global{ .socket = try std.fmt.bufPrint(&sb, "{s}/none.sock", .{root}), .config_path = try std.fmt.bufPrint(&cb, "{s}/config.ini", .{root}) };
+    var ob: [1024]u8 = undefined;
+    var o = std.Io.Writer.fixed(&ob);
+    var eb: [1024]u8 = undefined;
+    var e = std.Io.Writer.fixed(&eb);
+    try testing.expectEqual(Exit.usage, try run(testing.allocator, g, "config", &.{ "set", "LogLevel", "debug" }, &o, &e));
+    try testing.expect(std.mem.indexOf(u8, e.buffered(), "config: LogLevel: not implemented yet") != null);
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile("config.ini"));
+    try tmp.dir.writeFile(.{ .sub_path = "config.ini", .data = "[ugreen-link]\nLogLevel=warn\n" });
+    e.end = 0;
+    try testing.expectEqual(Exit.ok, try run(testing.allocator, g, "config", &.{ "get", "LogLevel" }, &o, &e));
+    try testing.expect(std.mem.indexOf(u8, e.buffered(), "warning: config line 2: LogLevel=warn: not implemented yet") != null);
 }
 
 test "config set and mouse hotkey print the value cleanly (no garbage after it)" {

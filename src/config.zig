@@ -258,6 +258,16 @@ pub fn migrateValue(key: Key, raw: []const u8) ?Migration {
     }
 }
 
+/// A key that is parsed but has no effect in this build (guidelines 4.5: it must not pretend to
+/// work): a line with it is a warning, not a problem (an existing file keeps working), and
+/// `config set` refuses it. LogLevel: the daemon has no log levels (docs/flags.md "Not built").
+pub fn notBuilt(key: Key) ?[]const u8 {
+    return switch (key) {
+        .LogLevel => "not implemented yet: the daemon logs every message, so this line has no effect (remove it)",
+        else => null,
+    };
+}
+
 pub const Section = enum { top, ugreen_link };
 
 /// Every key `config get/set` knows, with its section.
@@ -634,6 +644,7 @@ pub fn parse(text: []const u8) Parsed {
             out.add(.{ .line = e.line, .key = e.key, .value = e.value, .message = allowed(key) });
             continue;
         };
+        if (notBuilt(key)) |m| out.warn(.{ .line = e.line, .key = e.key, .value = e.value, .message = m });
         const f = v.file();
         switch (key) {
             .BoundaryMode => out.config.boundary_mode = f[0] - '0',
@@ -1395,6 +1406,21 @@ test "G9-C1: FileRateLimit 1..9 in a file is read as 10 with a warning naming th
     try testing.expect(!parse("[ugreen-link]\nFileRateLimit=10001\n").ok());
     try testing.expect(migrateValue(.FileRateLimit, "fast") == null);
     try testing.expect(migrateValue(.EdgeResistance, "5") == null);
+}
+
+test "HR-11: LogLevel is not built: a line with it is a warning (the file still works), a bad value still a problem" {
+    const p = parse("[ugreen-link]\nLogLevel=debug\nEdgeResistance=9\n");
+    try testing.expect(p.ok());
+    try testing.expectEqual(@as(u32, 9), p.config.edge_resistance);
+    try testing.expectEqual(@as(usize, 1), p.n_warnings);
+    var b: [512]u8 = undefined;
+    var w = std.Io.Writer.fixed(&b);
+    try p.reportWarnings(&w, "> ");
+    try testing.expectEqualStrings("> line 2: LogLevel=debug: not implemented yet: the daemon logs every message, so this line has no effect (remove it)\n", w.buffered());
+    try testing.expectEqual(@as(usize, 0), parse("").n_warnings);
+    try testing.expect(!parse("[ugreen-link]\nLogLevel=loud\n").ok());
+    try testing.expect(notBuilt(.LogLevel) != null);
+    try testing.expect(notBuilt(.EdgeResistance) == null);
 }
 
 test "ReceiverPacing: on by default (user decision R5 (a)); 0 turns it off" {
