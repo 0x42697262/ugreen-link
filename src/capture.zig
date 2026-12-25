@@ -488,10 +488,16 @@ pub const Capture = struct {
         self.enabled = false;
         self.backend.start() catch |e| {
             self.log("capture backend {s} failed to start: {s}", .{ self.backend.name(), @errorName(e) });
+            self.logStartNote();
             self.goOff(.unavailable);
             return;
         };
-        // A note from the start itself (the portal: a restore token file it deleted).
+        self.logStartNote();
+    }
+
+    /// A note from the start itself (the portal: a restore token file it deleted), whether or not
+    /// the start then succeeded.
+    fn logStartNote(self: *Capture) void {
         const note = self.backend.detail();
         if (note.len > 0) self.log("{s}: {s}", .{ self.backend.name(), note });
     }
@@ -2932,6 +2938,30 @@ test "HR-8: a note from the backend's start (a deleted restore token file) is lo
     r.fb.detail_text = "the restore token file was written by a newer ugreen-link; deleted it";
     r.cap.enable(20);
     try testing.expect(std.mem.indexOf(u8, LogSink.text(), "mouse: fake: the restore token file was written by a newer ugreen-link; deleted it") != null);
+}
+
+test "L-3: a token file deleted by a portal start that then fails (no session bus) is still logged as the note" {
+    const portal = @import("portal.zig");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "inputcapture.token", .data = "ugreen-link-token 99\nfuture\n" });
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmp.dir.realpath(".", &pb);
+    var tb: [std.fs.max_path_bytes]u8 = undefined;
+    const tpath = try std.fmt.bufPrint(&tb, "{s}/inputcapture.token", .{root});
+    var pbk = portal.PortalBackend.init(testing.allocator, .{ .token_path = tpath, .env = .{} });
+    defer pbk.deinit();
+    var fs = FakeSink{};
+    var cap = Capture.init(pbk.backend(), fs.sink(), .{});
+    fs.cap = &cap;
+    LogSink.len = 0;
+    cap.log_fn = LogSink.f;
+    cap.setLink(0, true, true);
+    cap.enable(0);
+    try testing.expectEqual(State.off, cap.state);
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile("inputcapture.token"));
+    try testing.expect(std.mem.indexOf(u8, LogSink.text(), "mouse: capture backend portal failed to start: NoSessionBus") != null);
+    try testing.expect(std.mem.indexOf(u8, LogSink.text(), "mouse: portal: the restore token file was written by a newer ugreen-link; deleted it") != null);
 }
 
 test "capture: 'off (unavailable)' is logged with the backend's exact reason" {

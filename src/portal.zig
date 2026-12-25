@@ -845,7 +845,7 @@ pub const PortalBackend = struct {
     /// save). A file from a newer version (`TokenFileFromNewerVersion`) or with a broken header
     /// (`TokenFileBroken`) is deleted: that is the fix, the desktop asks for the permission once
     /// more and a new token is saved. Reported in `token_error` and at once in `detail` (logged by
-    /// the capture when the session starts, also when it never becomes ready).
+    /// the capture at the start, also when the start fails or the session never becomes ready).
     fn loadToken(self: *PortalBackend) void {
         self.token_len = 0;
         const p = self.opts.token_path orelse return;
