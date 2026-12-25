@@ -9,31 +9,36 @@ All flags are runtime config (`ugreen-link config set KEY VALUE`, applied by a r
 once through `config_reload`), so none needs a rebuild. Owner of every flag: the user (the
 project's single maintainer). Review dates are the planned v0.2 review unless noted.
 
+Checked by a test (`config.zig`, "flags (4.5)"): every row of the two flag tables has an owner and a
+review date (YYYY-MM-DD) at the start of its Review cell; every config key is listed in this file;
+and every backticked word here that looks like a config key (a CamelCase word) is one. Switches that are
+not config keys are written with their command (`daemon --trace-payloads`, `debug ...`).
+
 ## Risk flags (default off)
 
-| Key / switch | Default | What it allows | Decision | Review |
-|---|---|---|---|---|
-| `AllowSocketHid` | 0 | the daemon's `hid` socket command (types on the other PC) | G2, safety.md "hid socket command" | 2027-03-31 |
-| `AllowPeerCtrlAltDel` | 0 | the peer's Ctrl-Alt-Del packet (0x52) is replayed here | W-1, W-3 (safety.md) | 2027-03-31 |
-| `AllowExtendedKmKeys` | 0 | all 27 firmware KM hotkeys, not only the app's 6 | safety.md "KM hotkeys" | 2027-03-31 |
-| `AllowVolatilePasteDir` | 0 | a PasteDir in RAM (/tmp, /run, /dev/shm): lost at reboot | p3-pastedir, files.md "PasteDir" | 2027-03-31 |
-| `MouseCrossingUnlinked` | 0 | crossing into a PC without ugreen-link (loop hazard) | D4 (mouse-crossing.md 14) | 2027-03-31 |
-| `AppReturnHotkey` | 0 | the app's LSHIFT+LALT as a return chord (Left Shift is the switch's KM hotkey) | mouse-crossing.md 14 | 2027-03-31 |
-| `daemon --trace-payloads` | off | user data (clipboard, file contents, typed keys) in the trace file | 4.6, safety.md "Trace" | 2027-03-31 |
-| `debug hid key … --multi-key` | off | up to 6 keys in one report from `debug hid` (a hardware probe) | 6KRO hardware test | 2027-03-31: remove if `KeyRollover=6` stays proven |
-| `debug dragprobe` | — | drag-and-drop probe (3e is not planned) | user decision (release brief) | removed from main in release prep (own branch `dragprobe`) |
+| Key / switch | Default | What it allows | Decision | Owner | Review |
+|---|---|---|---|---|---|
+| `AllowSocketHid` | 0 | the daemon's `hid` socket command (types on the other PC) | G2, safety.md "hid socket command" | user | 2027-03-31 |
+| `AllowPeerCtrlAltDel` | 0 | the peer's Ctrl-Alt-Del packet (0x52) is replayed here | W-1, W-3 (safety.md) | user | 2027-03-31 |
+| `AllowExtendedKmKeys` | 0 | all 27 firmware KM hotkeys, not only the app's 6 | safety.md "KM hotkeys" | user | 2027-03-31 |
+| `AllowVolatilePasteDir` | 0 | a PasteDir in RAM (/tmp, /run, /dev/shm): lost at reboot | p3-pastedir, files.md "PasteDir" | user | 2027-03-31 |
+| `MouseCrossingUnlinked` | 0 | crossing into a PC without ugreen-link (loop hazard) | D4 (mouse-crossing.md 14) | user | 2027-03-31 |
+| `AppReturnHotkey` | 0 | the app's LSHIFT+LALT as a return chord (Left Shift is the switch's KM hotkey) | mouse-crossing.md 14 | user | 2027-03-31 |
+| `daemon --trace-payloads` | off | user data (clipboard, file contents, typed keys) in the trace file | 4.6, safety.md "Trace" | user | 2027-03-31 |
+| `debug hid key … --multi-key` | off | up to 6 keys in one report from `debug hid` (a hardware probe) | 6KRO hardware test | user | 2027-03-31: remove if `KeyRollover=6` stays proven |
+| `debug dragprobe` | — | drag-and-drop probe (3e is not planned) | user decision (release brief) | user | 2027-03-31: removed from main in release prep (own branch `dragprobe`) |
 
 ## Opt-in features and decided defaults (flags with a review)
 
-| Key | Default | Decision | Review |
-|---|---|---|---|
-| `MouseCrossing` | 0 | D3: the user runs `mouse enable` once (it shows KDE's dialog) | 2027-03-31: keep opt-in or turn into a setting |
-| `HoverGuard` | 1 (KDE only) | user decision; OBSERVED working on KWin 6.8.2 (mouse-crossing.md 15.2b) | 2027-03-31 |
-| `KeyRollover` | 6 | user decision; not app-evidenced (the app holds 1); hardware-proven | 2027-03-31 |
-| `ReceiverPacing` | 1 | R5 (a): app-exact pacing of a received job | 2027-03-31 |
-| `FileIoPriority` | idle | p3-throttle (user decision); applies to the receive writer thread only (G8-P4); idle vs low to be measured on hardware | after the throttle hardware test |
-| `FileRateLimit` | 50 (MB/s) | p3-throttle (user decision) | after the throttle hardware test |
-| `RearmAfterEscapeS` | 60 | p3-rearm; 0 = the old "off until `mouse enable`" | after the rearm hardware test |
+| Key | Default | Decision | Owner | Review |
+|---|---|---|---|---|
+| `MouseCrossing` | 0 | D3: the user runs `mouse enable` once (it shows KDE's dialog) | user | 2027-03-31: keep opt-in or turn into a setting |
+| `HoverGuard` | 1 (KDE only) | user decision; OBSERVED working on KWin 6.8.2 (mouse-crossing.md 15.2b) | user | 2027-03-31 |
+| `KeyRollover` | 6 | user decision; not app-evidenced (the app holds 1); hardware-proven | user | 2027-03-31 |
+| `ReceiverPacing` | 1 | R5 (a): app-exact pacing of a received job | user | 2027-03-31 |
+| `FileIoPriority` | idle | p3-throttle (user decision); applies to the receive writer thread only (G8-P4); idle vs low to be measured on hardware | user | 2027-03-31, or earlier after the throttle hardware test |
+| `FileRateLimit` | 50 (MB/s) | p3-throttle (user decision); values 1..9 in an older file are read as 10 (G9-C1) | user | 2027-03-31, or earlier after the throttle hardware test |
+| `RearmAfterEscapeS` | 60 | p3-rearm; 0 = the old "off until `mouse enable`" | user | 2027-03-31, or earlier after the rearm hardware test |
 
 ## Permanent settings (no review date)
 

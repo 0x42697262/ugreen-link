@@ -1221,6 +1221,98 @@ test "flags (4.5): every config key is listed in docs/flags.md (as a flag with a
             return error.TestUnexpectedResult;
         }
     }
+    try checkFlagsDoc(doc);
+}
+
+/// "2027-03-31" at the start of `cell`: four digits, a month 01..12 and a day 01..31.
+fn startsWithDate(cell: []const u8) bool {
+    if (cell.len < 10 or cell[4] != '-' or cell[7] != '-') return false;
+    for ([_]usize{ 0, 1, 2, 3, 5, 6, 8, 9 }) |i| if (!std.ascii.isDigit(cell[i])) return false;
+    const month = std.fmt.parseInt(u8, cell[5..7], 10) catch return false;
+    const day = std.fmt.parseInt(u8, cell[8..10], 10) catch return false;
+    return month >= 1 and month <= 12 and day >= 1 and day <= 31;
+}
+
+/// A backticked word that looks like a config key: a capital letter, then letters and digits.
+fn looksLikeKey(word: []const u8) bool {
+    if (word.len < 2 or !std.ascii.isUpper(word[0])) return false;
+    for (word) |c| if (!std.ascii.isAlphanumeric(c)) return false;
+    return true;
+}
+
+/// docs/flags.md (guidelines 4.5): in the flag tables (the sections up to "Permanent settings"),
+/// every row has an Owner and a Review cell that starts with a date; every backticked word in the
+/// file that looks like a config key is one.
+fn checkFlagsDoc(doc: []const u8) !void {
+    var lines = std.mem.splitScalar(u8, doc, '\n');
+    var in_flags = false;
+    var owner_col: ?usize = null;
+    var review_col: ?usize = null;
+    var rows: usize = 0;
+    var n: usize = 0;
+    while (lines.next()) |line| {
+        n += 1;
+        if (std.mem.startsWith(u8, line, "## ")) {
+            in_flags = std.mem.indexOf(u8, line, "flags") != null;
+            owner_col = null;
+            review_col = null;
+            continue;
+        }
+        if (!in_flags or !std.mem.startsWith(u8, line, "|")) continue;
+        var cells: [12][]const u8 = undefined;
+        var nc: usize = 0;
+        var it = std.mem.splitScalar(u8, std.mem.trim(u8, line, "| "), '|');
+        while (it.next()) |c| {
+            if (nc == cells.len) return error.TestUnexpectedResult;
+            cells[nc] = std.mem.trim(u8, c, " ");
+            nc += 1;
+        }
+        if (std.mem.startsWith(u8, cells[0], "---")) continue;
+        if (!std.mem.startsWith(u8, cells[0], "`")) {
+            for (cells[0..nc], 0..) |c, i| {
+                if (std.mem.eql(u8, c, "Owner")) owner_col = i;
+                if (std.mem.eql(u8, c, "Review")) review_col = i;
+            }
+            continue;
+        }
+        const oc = owner_col orelse {
+            std.debug.print("docs/flags.md line {d}: the table has no Owner column\n", .{n});
+            return error.TestUnexpectedResult;
+        };
+        const rc = review_col orelse {
+            std.debug.print("docs/flags.md line {d}: the table has no Review column\n", .{n});
+            return error.TestUnexpectedResult;
+        };
+        if (oc >= nc or rc >= nc or cells[oc].len == 0 or !startsWithDate(cells[rc])) {
+            std.debug.print("docs/flags.md line {d}: a flag needs an owner and a review date (YYYY-MM-DD): {s}\n", .{ n, line });
+            return error.TestUnexpectedResult;
+        }
+        rows += 1;
+    }
+    if (rows == 0) return error.TestUnexpectedResult;
+    var ticks = std.mem.splitScalar(u8, doc, '`');
+    var inside = false;
+    while (ticks.next()) |span| : (inside = !inside) {
+        if (!inside or !looksLikeKey(span)) continue;
+        if (Key.parse(span) == null) {
+            std.debug.print("docs/flags.md: `{s}` looks like a config key but config.Key has none\n", .{span});
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "flags (4.5): the docs check refuses a flag without an owner or a date, and a listed key that does not exist" {
+    try checkFlagsDoc("## Risk flags\n\n| Key | Owner | Review |\n|---|---|---|\n| `AllowSocketHid` | user | 2027-03-31: note |\n");
+    const bad = [_][]const u8{
+        "## Risk flags\n\n| Key | Owner | Review |\n|---|---|---|\n| `AllowSocketHid` | user | after the hardware test |\n",
+        "## Risk flags\n\n| Key | Owner | Review |\n|---|---|---|\n| `AllowSocketHid` |  | 2027-03-31 |\n",
+        "## Risk flags\n\n| Key | Review |\n|---|---|\n| `AllowSocketHid` | 2027-03-31 |\n",
+        "## Risk flags\n\n| Key | Owner | Review |\n|---|---|---|\n| `AllowSocketHid` | user | 2027-13-31 |\n",
+        "## Risk flags\n\n| Key | Owner | Review |\n|---|---|---|\n| `AllowSocketHid` | user | 2027-03-31 |\n\n## Permanent settings\n\n`LogLevel`, `NoSuchKey`.\n",
+    };
+    for (bad) |d| try testing.expectError(error.TestUnexpectedResult, checkFlagsDoc(d));
+    // Switches written with their command are not keys; settings need no date.
+    try checkFlagsDoc("## Risk flags\n\n| Key | Owner | Review |\n|---|---|---|\n| `daemon --trace-payloads` | user | 2027-03-31 |\n\n## Permanent settings (no review date)\n\n`LogLevel`\n");
 }
 
 test "ClipboardBackend is stored" {
