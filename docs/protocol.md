@@ -790,6 +790,13 @@ The app receiver's pacing, app-exact
   stream has ended. Other packets of ours waiting (0x50, acks, clipboard, 0x53) go first in the
   pause. A failed type 5 is a job error with no 0x85 (@0x5539). A cancel during a pause sends only
   the 0x85 code 2 (`GlAbortTransfer` returns without sending while TransferStop is set, @0x196d9).
+  A cancel or refusal of **another** stream during a pause holds its code 2 until the pause's code
+  0 has gone out. If that stream is mid-way, its type 5 goes out at once and ends it: this differs
+  from the app (INFERRED: its `GlAbortTransfer` returns early at TransferStop and its receive
+  thread reads the stream on), but we transmit nothing while a peer stream is mid-way, so following
+  it would hold the code 0 for as long as it streams, and leaving it unread would leave a long
+  packet in the bridge for an 0x800 read (the filetest-1 wedge). Gate P3 r9 G9-P1. When the paused
+  job is then canceled too, both code 2 go out, the older first (G9-P2).
 - **The gate** allows the 0x85 code 0 only in that shape and only right after our own type 5 that
   passed, one per type 5 (docs/safety.md "Receiver pacing: 0x85 code 0").
 - **The sender** (ours or the app's) resends its backup (dropped by TxSeq if it was taken, taken if

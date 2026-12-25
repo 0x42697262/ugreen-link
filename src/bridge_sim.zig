@@ -2644,11 +2644,12 @@ test "file job (gate P3 r3 G3-F1): the bridge re-enumerates mid-job: both sides 
     try testing.expectEqual(@as(usize, 1), countEvents(h.sess(0), .job_end));
     try testing.expect(h.sess(0).job_in == null);
     // A queued cancel (type 5 + 0x85) does not survive the device either.
-    h.sess(0).cancel_in = 9;
-    h.sess(0).job_refused = 9;
+    h.sess(0).cancels[0] = .{ .stream = 9 };
+    h.sess(0).n_cancels = 1;
+    h.sess(0).job_refused = .{ 9, null };
     h.sess(0).detach();
-    try testing.expect(h.sess(0).cancel_in == null);
-    try testing.expect(h.sess(0).job_refused == null);
+    try testing.expect(h.sess(0).heldCancel() == null);
+    try testing.expect(h.sess(0).job_refused[0] == null);
     h.bridge.reenumerate();
     h.runUntil(h.bridge.now + 50);
     try testing.expect(h.sess(1).job_out == null);
@@ -4533,10 +4534,10 @@ test "FileRateLimit + S3: a short wait for the bucket inside the active stream s
     try testing.expect(h.bridge.now - t0 < left * 2);
 }
 
-test "FileRateLimit (G8-P1, G8-P2): the code 0 goes out when the bucket is ready, not at the next cap; a cancel during that wait does not leave the loop spinning; another stream's cancel waits for the code 0" {
+test "FileRateLimit (G8-P1, G8-P2, G9-P2, I-P1c): the code 0 goes out when the bucket is ready, not at the next cap; a cancel during that wait does not leave the loop spinning; another stream's cancel waits for the code 0 (which keeps its time); both held cancels go out, the older first" {
     const jb = try testing.allocator.alloc(u8, 4 * long_max);
     defer testing.allocator.free(jb);
-    for ([_]u8{ 0, 1, 2 }) |variant| {
+    for ([_]u8{ 0, 1, 2, 3 }) |variant| {
         const cancel = variant == 1;
         const h = try rateHarness(.{ .file_rate_mbps = 1 }, .{}, jb);
         defer h.destroy();
@@ -4560,15 +4561,53 @@ test "FileRateLimit (G8-P1, G8-P2): the code 0 goes out when the bucket is ready
         try testing.expectEqual(@as(u64, 1), S0.counters.rate_pauses);
         const at = S0.pace_resume_at orelse return error.TestNoRateWait;
         try testing.expect(at > h.bridge.now + 50);
-        if (variant == 2) {
+        if (variant == 3) {
+            // G9-P2: another stream's 0x44 is refused during the wait (its code 2 held), then the
+            // paused job itself is canceled: both code 2 go out, the older (800) first; the paused
+            // job's without a type 5 and no code 0.
+            s.deliver(packet.sendFiles(800, 32, 1));
+            while (S0.heldCancel() == null and h.bridge.now < at) h.runUntil(h.bridge.now + 1);
+            try testing.expectEqual(@as(?u32, 800), S0.heldCancel());
+            const aborts = s.aborts;
+            S0.cancelIncoming();
+            var targets: [4]u32 = undefined;
+            var n2: usize = 0;
+            var seen: usize = 0;
+            const until = h.bridge.now + 1_000;
+            while (h.bridge.now < until) {
+                h.runUntil(h.bridge.now + 1);
+                var c2: usize = 0;
+                for (s.commands()[n0..]) |c| if (c.op == 0 and !c.failed and c.detail == 0x85 and c.code == 2) {
+                    c2 += 1;
+                };
+                if (c2 > seen and n2 < targets.len) {
+                    targets[n2] = std.mem.readInt(u32, s.last_sent[0x10..0x14], .little);
+                    n2 += 1;
+                }
+                seen = c2;
+            }
+            try testing.expectEqual(@as(usize, 2), n2);
+            try testing.expectEqual(@as(u32, 800), targets[0]);
+            try testing.expectEqual(@as(u32, 700), targets[1]);
+            try testing.expectEqual(aborts, s.aborts);
+            try testing.expectEqual(@as(u64, 0), S0.counters.code0_sent);
+            try testing.expectEqual(@as(?u32, null), S0.heldCancel());
+            try testing.expect(S0.connected);
+        } else if (variant == 2) {
             // G8-P2: another stream's 0x44 arrives during the wait (refused): its cancel waits
             // for the paused job's code 0 instead of using it up; the link and the job stay.
             s.deliver(packet.sendFiles(800, 32, 1));
+            while (S0.heldCancel() == null and h.bridge.now < at) h.runUntil(h.bridge.now + 1);
+            try testing.expectEqual(@as(?u32, 800), S0.heldCancel());
+            // I-P1c: the paused job's code 0 keeps its time (no wait for the next 100 ms cap).
+            try testing.expectEqual(@as(?u64, at), S0.pace_resume_at);
+            h.runUntil(at + 5);
+            try testing.expectEqual(@as(u64, 1), S0.counters.code0_sent);
             h.runUntil(at + 300);
             try testing.expect(S0.connected);
             try testing.expectEqual(@as(?u32, 700), S0.job_in);
             try testing.expect(S0.pace_resume == null);
-            try testing.expectEqual(@as(?u32, null), S0.cancel_in);
+            try testing.expectEqual(@as(?u32, null), S0.heldCancel());
         } else if (cancel) {
             S0.cancelIncoming();
             // Nothing owed at `at` any more: the loop sleeps (no wake at `now` over and over).

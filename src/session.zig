@@ -364,6 +364,10 @@ pub const JobSink = struct {
 /// What `JobSink.backlog` is asked: too full for the next 0x88, or not yet half free again.
 pub const Backlog = enum { full, draining };
 
+/// A cancel of a received job waiting to go out (`Session.cancels`); `aborted`: its type 5 went out
+/// already (it ended the stream we were reading, or the stream was paused).
+pub const HeldCancel = struct { stream: u32, aborted: bool = false };
+
 /// Our file job on the wire.
 pub const JobOut = struct {
     src: JobSource,
@@ -528,15 +532,17 @@ pub fn Session(comptime Bus: type) type {
         job_out: ?JobOut = null,
         job_next_at: u64 = 0,
         job_sink: ?JobSink = null,
-        /// The job stream we receive, and one we refused or cancelled (its packets are dropped).
+        /// The job stream we receive, and the last two we refused or canceled (their packets are
+        /// dropped).
         job_in: ?u32 = null,
-        job_refused: ?u32 = null,
+        job_refused: [2]?u32 = .{ null, null },
         /// The TxSeq expected next on `job_in` (R4; `GetRxSeqNumByStreamId` @0x5838: from 1).
         job_rx_seq: u8 = 1,
-        /// Cancel a received job: type 5 abort, then 0x85 code 2 to this stream.
-        cancel_in: ?u32 = null,
-        /// The type 5 for `cancel_in` went out already (it ended the stream we were reading).
-        cancel_aborted: bool = false,
+        /// Cancels of received jobs (type 5 abort, then 0x85 code 2 to the stream), the older first.
+        /// Two can wait: a refused stream's, held while a paused job's code 0 is owed, and then the
+        /// paused job's own (gate P3 r9 G9-P2).
+        cancels: [2]HeldCancel = undefined,
+        n_cancels: usize = 0,
         /// Receiver pacing (R5). `s_tvCommandStart` (@0x11108): set on every command packet
         /// received (@0x1940b) and, while null, on the first 0x86..0x88 delivered (@0x19582); null
         /// after a pause (`ClearCmmandStartTime` @0x54ae).
@@ -616,7 +622,7 @@ pub fn Session(comptime Bus: type) type {
             // on the next link.
             self.clearCancel();
             self.clearPace();
-            self.job_refused = null;
+            self.job_refused = .{ null, null };
             if (self.job_in != null) {
                 self.job_in = null;
                 self.push(.{ .job_end = .{ .incoming = true, .err = error.DeviceLost } });
@@ -645,7 +651,7 @@ pub fn Session(comptime Bus: type) type {
             self.chain_got = false;
             self.clearCancel();
             self.clearPace();
-            self.job_refused = null;
+            self.job_refused = .{ null, null };
             if (self.job_in != null) {
                 self.job_in = null;
                 self.push(.{ .job_end = .{ .incoming = true, .err = error.NotLinked } });
@@ -1081,22 +1087,76 @@ pub fn Session(comptime Bus: type) type {
         fn refuseJob(self: *Self, s: u32) void {
             std.debug.assert(s != 0);
             if (self.job_in == s) self.job_in = null;
-            self.job_refused = s;
-            self.cancel_in = s;
-            self.cancel_aborted = false;
+            self.addRefused(s);
+            const c = self.holdCancel(s);
+            c.aborted = false;
             // Paused already: the stream is stopped, so `GlAbortTransfer` returns without sending
             // (TransferStop set, @0x196d9); only the 0x85 code 2 goes out, no code 0.
             if (self.pace_resume == s) {
                 self.pace_resume = null;
-                self.cancel_aborted = true;
+                c.aborted = true;
             }
-            // Its code 0 is not owed any more: no wake for it (gate P3 r8 G8-P1).
+            // Its code 0 is not owed any more: no wake for it (gate P3 r8 G8-P1). Another stream's
+            // code 0 still owed keeps its wake (gate P3 r9 I-P1c).
             if (self.pace_resume == null) self.pace_resume_at = null;
         }
 
+        fn addRefused(self: *Self, s: u32) void {
+            if (self.isRefused(s)) return;
+            self.job_refused[1] = self.job_refused[0];
+            self.job_refused[0] = s;
+        }
+
+        fn isRefused(self: *const Self, s: u32) bool {
+            for (self.job_refused) |r| if (r == s) return true;
+            return false;
+        }
+
+        fn unrefuse(self: *Self, s: u32) void {
+            for (&self.job_refused) |*r| if (r.* == s) {
+                r.* = null;
+            };
+        }
+
+        /// The held cancel of stream `s`.
+        fn cancelFor(self: *Self, s: u32) ?*HeldCancel {
+            for (self.cancels[0..self.n_cancels]) |*c| if (c.stream == s) return c;
+            return null;
+        }
+
+        /// The cancel of `s`, queued behind the older one (a third drops the oldest; it cannot
+        /// happen: only a paused job holds a cancel back).
+        fn holdCancel(self: *Self, s: u32) *HeldCancel {
+            if (self.cancelFor(s)) |c| return c;
+            if (self.n_cancels == self.cancels.len) {
+                self.log("file job: the cancel of stream {d} dropped (two others wait)", .{self.cancels[0].stream});
+                self.dropCancel(self.cancels[0].stream);
+            }
+            self.cancels[self.n_cancels] = .{ .stream = s };
+            self.n_cancels += 1;
+            return &self.cancels[self.n_cancels - 1];
+        }
+
+        /// The cancel of `s` is done (its code 2 went out, or its type 5 failed: then the app sends
+        /// no 0x85, @0x5034..0x503e).
+        fn dropCancel(self: *Self, s: u32) void {
+            var k: usize = 0;
+            for (self.cancels[0..self.n_cancels]) |c| if (c.stream != s) {
+                self.cancels[k] = c;
+                k += 1;
+            };
+            self.n_cancels = k;
+            self.disarmResume();
+        }
+
+        /// The stream of the cancel that goes out next.
+        pub fn heldCancel(self: *const Self) ?u32 {
+            if (self.n_cancels == 0) return null;
+            return self.cancels[0].stream;
+        }
+
         fn clearCancel(self: *Self) void {
-            self.cancel_in = null;
-            self.cancel_aborted = false;
+            self.n_cancels = 0;
             self.disarmResume();
         }
 
@@ -1188,7 +1248,7 @@ pub fn Session(comptime Bus: type) type {
                 if (self.lost) return true;
                 self.log("file job: the pause of stream {d} failed; job ended", .{s});
                 self.job_in = null;
-                self.job_refused = s;
+                self.addRefused(s);
                 self.clearPace();
                 self.push(.{ .job_end = .{ .incoming = true, .err = e } });
                 return false;
@@ -1578,8 +1638,8 @@ pub fn Session(comptime Bus: type) type {
 
         /// The next packets of a peer stream left after `rx_rounds` (or a cancel ends it first).
         fn continueChain(self: *Self, now: u64) void {
-            if (self.cancel_in) |c| if (c == self.rx_chain_stream and !self.cancel_aborted) {
-                self.abortIncoming(now);
+            if (self.cancelFor(self.rx_chain_stream)) |c| if (!c.aborted) {
+                self.abortIncoming(now, c);
             };
             // Receiver pacing (R5): the check runs before every read of the job's next 0x88.
             if (self.rx_chain) |len| if (self.paceDue(self.rx_chain_stream, now)) |why| {
@@ -1600,17 +1660,17 @@ pub fn Session(comptime Bus: type) type {
         /// Type 5 for the job we cancel or refuse while its stream comes in: the peer's packet on
         /// its way fails, and we leave the stream (`GlAbortTransfer` @0x19689 sets TransferAbort,
         /// `ReceiveData` leaves @0x18fea). The 0x85 code 2 follows once nothing is mid-way.
-        fn abortIncoming(self: *Self, now: u64) void {
-            const s = self.cancel_in.?;
+        fn abortIncoming(self: *Self, now: u64, c: *HeldCancel) void {
+            const s = c.stream;
             self.rx_chain = null;
             self.chainEnded(now);
             self.t.?.abortTransfer() catch |e| {
                 self.cmdError("AbortTransfer", e);
                 // The app sends no 0x85 when its abort fails (@0x5034..0x503e; gate P3 r2 W2-7).
-                self.clearCancel();
+                self.dropCancel(s);
                 return;
             };
-            self.cancel_aborted = true;
+            c.aborted = true;
             self.log("file job: cancelling the received stream {d}", .{s});
         }
 
@@ -1815,10 +1875,14 @@ pub fn Session(comptime Bus: type) type {
                     self.pace_resume_at = now + w;
                 }
             }
-            // While a paused job waits for its code 0, a cancel of another stream waits too: its
-            // type 5 and code 2 would use up the pause's code 0 (gate P3 r8 G8-P2); the app sends
-            // no second type 5 while paused (`GlAbortTransfer` returns at TransferStop, @0x196d9).
-            if (self.cancel_in) |s| if (self.pace_resume == null) {
+            // While a paused job waits for its code 0, the code 2 of another stream's cancel waits
+            // too: it would use up the pause's code 0 (gate P3 r8 G8-P2). If that stream is still
+            // coming in, its type 5 has ended it already (`abortIncoming`): unlike the app, whose
+            // `GlAbortTransfer` returns at TransferStop (@0x196d9) and whose receive thread reads
+            // the stream on, nothing of ours goes out while a stream is mid-way, so following it
+            // would hold the code 0 for as long as it streams (gate P3 r9 G9-P1).
+            if (self.n_cancels > 0 and self.pace_resume == null) {
+                const c = &self.cancels[0];
                 if (!self.connected) {
                     self.clearCancel();
                 } else {
@@ -1826,18 +1890,19 @@ pub fn Session(comptime Bus: type) type {
                     // packet on its way, then 0x85 code 2.
                     // The app sends no 0x85 when its abort fails (@0x5034..0x503e; gate P3 r2 W2-7).
                     // Done already when it ended the stream we were reading (`abortIncoming`).
-                    if (!self.cancel_aborted) {
+                    if (!c.aborted) {
                         self.t.?.abortTransfer() catch |e| {
                             self.cmdError("AbortTransfer", e);
-                            self.clearCancel();
+                            self.dropCancel(c.stream);
                             return;
                         };
-                        self.log("file job: cancelling the received stream {d}", .{s});
+                        c.aborted = true;
+                        self.log("file job: cancelling the received stream {d}", .{c.stream});
                     }
                     self.startTx(.job_cancel, now);
                     return;
                 }
-            };
+            }
             if (self.announce_req == .pending) {
                 if (!self.connected) {
                     self.announce_req = .failed;
@@ -2011,7 +2076,7 @@ pub fn Session(comptime Bus: type) type {
                 .clipboard => packet.clipHeaderFormat(id, self.clip_data.len, @intCast(@min(self.clipChunk(), self.clip_data.len)), self.clip_format),
                 .clip_files => packet.clipFiles(id),
                 .paste_files => packet.pasteFiles(id),
-                .job_cancel => packet.response(id, packet.resp_cancel, self.cancel_in orelse 0),
+                .job_cancel => packet.response(id, packet.resp_cancel, self.heldCancel() orelse 0),
                 .job_resume => packet.response(id, packet.resp_resume, self.pace_resume.?),
                 .job => unreachable,
             };
@@ -2056,7 +2121,7 @@ pub fn Session(comptime Bus: type) type {
                     self.paste_req = .sent;
                     self.counters.paste_out += 1;
                 },
-                .job_cancel => self.clearCancel(),
+                .job_cancel => if (self.heldCancel()) |c| self.dropCancel(c),
                 .job_resume => {
                     self.counters.code0_sent += 1;
                     self.pace_resume = null;
@@ -2174,8 +2239,8 @@ pub fn Session(comptime Bus: type) type {
                 }
                 // A job we cancel or refuse: type 5 ends its stream here (`ReceiveData` checks
                 // TransferAbort before each read, @0x18fea).
-                if (self.cancel_in) |c| if (c == h.stream_id and !self.cancel_aborted) {
-                    self.abortIncoming(now);
+                if (self.cancelFor(h.stream_id)) |c| if (!c.aborted) {
+                    self.abortIncoming(now, c);
                     return data_received;
                 };
                 // Receiver pacing (R5, `GlReceiveAndWriteFile` @0x536b..0x54ae): the job's next
@@ -2330,7 +2395,7 @@ pub fn Session(comptime Bus: type) type {
                         return true;
                     };
                     // A refused or cancelled job's 0x44 resent: still refused.
-                    if (self.job_refused) |s| if (s == h.stream_id) return true;
+                    if (self.isRefused(h.stream_id)) return true;
                     const ok = self.job_in == null and self.job_sink != null and
                         self.job_sink.?.begin(self.job_sink.?.ctx, h.stream_id, buf);
                     if (ok) {
@@ -2401,8 +2466,8 @@ pub fn Session(comptime Bus: type) type {
                 }
                 return true;
             }
-            if (self.job_refused == h.stream_id) {
-                if (h.last()) self.job_refused = null;
+            if (self.isRefused(h.stream_id)) {
+                if (h.last()) self.unrefuse(h.stream_id);
                 return true;
             }
             return false;
@@ -2601,4 +2666,29 @@ test "dataBytes (gate P3 r8 G8-M1 S21): only a 0x88's payload counts against the
     const fi = packet.fileInfo(9, 2, 16, .{ .birth = 0, .access = 0, .change = 0 }, &names, 0x800, false);
     try std.testing.expectEqual(@as(?u64, null), dataBytes(&fi));
     try std.testing.expectEqual(@as(?u64, null), dataBytes(d[0..0x10]));
+}
+
+test "held cancels (gate P3 r9 G9-P2, I-P1c): a refusal while another stream's code 0 is owed keeps that code 0's wake; canceling the paused job then queues its code 2 behind the held one, without a type 5" {
+    const NoBus = struct {};
+    var rx: [packet.min_len]u8 = undefined;
+    var s = Session(NoBus).init(.{}, &rx);
+    s.job_in = 7;
+    s.pace_resume = 7;
+    s.pace_resume_at = 1234;
+    s.refuseJob(9);
+    try std.testing.expectEqual(@as(?u64, 1234), s.pace_resume_at);
+    try std.testing.expectEqual(@as(?u32, 7), s.pace_resume);
+    try std.testing.expectEqual(@as(?u32, 9), s.heldCancel());
+    try std.testing.expect(s.isRefused(9));
+    s.refuseJob(7);
+    try std.testing.expectEqual(@as(?u64, null), s.pace_resume_at);
+    try std.testing.expectEqual(@as(?u32, null), s.pace_resume);
+    try std.testing.expectEqual(@as(usize, 2), s.n_cancels);
+    try std.testing.expectEqual(@as(u32, 9), s.cancels[0].stream);
+    try std.testing.expect(!s.cancels[0].aborted);
+    try std.testing.expectEqual(@as(u32, 7), s.cancels[1].stream);
+    try std.testing.expect(s.cancels[1].aborted);
+    try std.testing.expect(s.isRefused(9) and s.isRefused(7));
+    s.dropCancel(9);
+    try std.testing.expectEqual(@as(?u32, 7), s.heldCancel());
 }

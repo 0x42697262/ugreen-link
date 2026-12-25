@@ -131,7 +131,9 @@ ugreen-link files limit 20                            # = config set FileRateLim
    10 ms plus one grant on each side, and every byte arrives once. A failed type 5 ends the job
    with an error and sends no 0x85 (x5539); the stream is followed to its end and dropped.
    Cancelling during a pause sends only the 0x85 code 2 (the stream is already stopped, no second
-   type 5, no code 0). `FileRateLimit` adds a second reason for the same pause, ours: the received
+   type 5, no code 0). A second stream refused during a pause gets its type 5 at once if it is
+   mid-way (unlike the app; docs/protocol.md 12c), and its code 2 after the pause's
+   code 0; if the paused job is canceled meanwhile, both code 2 go out, the older first. `FileRateLimit` adds a second reason for the same pause, ours: the received
    data ran ahead of the limit; its code 0 then waits until the limit allows more ("Throttling").
 8. **Sending while receiving.** The pauses are when this PC's own packets go out during a job: a
    0x50 (moving the cursor to the other PC), a clipboard change, acks or a 0x53 asked for while the
