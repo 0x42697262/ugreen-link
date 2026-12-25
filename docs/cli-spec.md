@@ -451,13 +451,15 @@ invalid value with its line, key, value and what is allowed; an unknown or mispl
 for example a misspelled `[ugreen_link]`, whose keys are then not read (the macOS app writes no
 sections); an unterminated section header; a file that cannot be read, such as a directory or one
 without read permission; a file larger than 65535 bytes, which is never cut off), and then:
-- `daemon` does not start: it prints every problem (`daemon: config line 4: EdgeResistance=5000:
-  allowed 0..2000 (pixels)`) and exits 12; so does every `debug` command;
+- `daemon` does not start: it prints every problem (`daemon: config problem: line 4:
+  EdgeResistance=5000: allowed 0..2000 (pixels)`) and exits 12; so does every `debug` command
+  (`config problem: ...`);
 - `config_reload` keeps the running settings and answers code `config` with the list;
 - `config get` and the offline `hotkey` read the file as the daemon does, show the values and the
-  problems, and exit 12;
-- `config set` validates its own value (exit 2) and writes it; the file's other problems follow as
-  warnings, so a file can be fixed one key at a time. It refuses a file it cannot read whole (too
+  problems (`config problem: ...`), and exit 12;
+- `config set` validates its own value (exit 2) and writes it; the file's other problems follow
+  (`config problem: ...`, then a line saying that the daemon will not start or reload until they are
+  fixed; it still exits 0), so a file can be fixed one key at a time. It refuses a file it cannot read whole (too
   large, or unreadable with its errno such as `IsDir` or `AccessDenied`: exit 12, nothing written).
 
 Lines outside any section (the top level) belong to the macOS app: unknown keys and other lines
@@ -465,7 +467,8 @@ there are kept and not reported.
 
 Warnings (not problems; the file is used): a value migrated on read (below) and a key that is
 parsed but not built (`LogLevel`; docs/flags.md "Not built"). The daemon prints them at start
-(`daemon: config warning: ...`), `config get` and `config set` print them as `warning: config ...`.
+(`daemon: config warning: ...`), `config get`, `config set`, the offline `hotkey` and the `debug`
+commands print them as `config warning: ...`. Only `config problem` lines stop the daemon.
 
 Versioned (guidelines 4.4; `src/constants.zig`): `ConfigVersion=1` in `[ugreen-link]`, added by the
 first `config set` (it is not a `config set` key). A file without it is version 0 and means the same

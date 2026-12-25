@@ -139,6 +139,11 @@ pub const Problem = struct {
     }
 };
 
+/// The line prefix of a problem: the daemon refuses the file (start and reload) until it is fixed.
+pub const problem_prefix = "config problem: ";
+/// The line prefix of a warning: shown, but the file is still used.
+pub const warning_prefix = "config warning: ";
+
 /// The most problems kept; more are counted in `Parsed.more`.
 pub const max_problems = 16;
 /// The most warnings kept; more are counted in `Parsed.more_warnings`.

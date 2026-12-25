@@ -245,11 +245,11 @@ fn runDaemon(comptime P: type, provider: *P, g: cli.Global, args: []const []cons
     const parsed = config.loadFrom(g.config_path, &cbuf);
     // Fail fast (guidelines 4.3, user decision D-2): every problem, then no start.
     if (!parsed.ok()) {
-        try parsed.report(err, "daemon: config ");
+        try parsed.report(err, "daemon: " ++ config.problem_prefix);
         try err.writeAll("daemon: not started; fix the config file (`ugreen-link config path`), or set the values with `ugreen-link config set`\n");
         return @intFromEnum(ExitCode.config);
     }
-    try parsed.reportWarnings(err, "daemon: config warning: ");
+    try parsed.reportWarnings(err, "daemon: " ++ config.warning_prefix);
 
     // Interface 0 stays detached for the daemon's whole life: every blockable signal stays
     // blocked (safety.md); TERM/INT/HUP/QUIT arrive through a signalfd for a clean stop.
@@ -864,9 +864,9 @@ pub const Env = struct {
         if (self.config) |c| return c;
         var buf: [64 * 1024]u8 = undefined;
         const p = config.loadFrom(self.config_path, &buf);
-        p.reportWarnings(err, "warning: config ") catch {};
+        p.reportWarnings(err, config.warning_prefix) catch {};
         if (!p.ok()) {
-            p.report(err, "config ") catch {};
+            p.report(err, config.problem_prefix) catch {};
             return null;
         }
         return p.config;
@@ -1753,7 +1753,7 @@ test "daemon command: a config file from a newer ugreen-link stops the start (ex
     var e = std.Io.Writer.fixed(&eb);
     const g = cli.Global{ .socket = try std.fmt.bufPrint(&sb, "{s}/run/control.sock", .{root}), .config_path = try std.fmt.bufPrint(&cb, "{s}/config.ini", .{root}), .quiet = true };
     try std.testing.expectEqual(@as(u8, 12), try daemonBounded(g, &.{"--wait"}, &e));
-    try std.testing.expect(std.mem.indexOf(u8, e.buffered(), "daemon: config line 3: ConfigVersion=9: the file was written by a newer ugreen-link") != null);
+    try std.testing.expect(std.mem.indexOf(u8, e.buffered(), "daemon: config problem: line 3: ConfigVersion=9: the file was written by a newer ugreen-link") != null);
 }
 
 test "fail fast (4.3, D-2): the daemon does not start with an invalid value; every problem is listed (exit 12); debug commands too" {
@@ -1769,8 +1769,8 @@ test "fail fast (4.3, D-2): the daemon does not start with an invalid value; eve
     const cfg = try std.fmt.bufPrint(&cb, "{s}/config.ini", .{root});
     const g = cli.Global{ .socket = try std.fmt.bufPrint(&sb, "{s}/run/control.sock", .{root}), .config_path = cfg, .quiet = true };
     try std.testing.expectEqual(@as(u8, 12), try daemonBounded(g, &.{"--wait"}, &e));
-    try std.testing.expect(std.mem.indexOf(u8, e.buffered(), "daemon: config line 3: ScrollStep=0: allowed 1..1000") != null);
-    try std.testing.expect(std.mem.indexOf(u8, e.buffered(), "daemon: config line 4: FileRateLimit=fast: allowed off (0) or 10..10000") != null);
+    try std.testing.expect(std.mem.indexOf(u8, e.buffered(), "daemon: config problem: line 3: ScrollStep=0: allowed 1..1000") != null);
+    try std.testing.expect(std.mem.indexOf(u8, e.buffered(), "daemon: config problem: line 4: FileRateLimit=fast: allowed off (0) or 10..10000") != null);
     try std.testing.expect(std.mem.indexOf(u8, e.buffered(), "daemon: not started") != null);
     // The socket was never created.
     try std.testing.expectError(error.FileNotFound, std.fs.cwd().statFile(g.socket.?));
@@ -1778,7 +1778,7 @@ test "fail fast (4.3, D-2): the daemon does not start with an invalid value; eve
     var o = std.Io.Writer.fixed(&ob);
     e.end = 0;
     try std.testing.expectEqual(@as(u8, 12), try runAll(&.{ "--config", cfg, "debug", "keys" }, &o, &e, .{}));
-    try std.testing.expect(std.mem.indexOf(u8, e.buffered(), "config line 3: ScrollStep=0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, e.buffered(), "config problem: line 3: ScrollStep=0") != null);
 }
 
 test "HR-1: a config file over the size limit stops the daemon start (exit 12), it is not cut off" {
@@ -1797,7 +1797,7 @@ test "HR-1: a config file over the size limit stops the daemon start (exit 12), 
     var e = std.Io.Writer.fixed(&eb);
     const g = cli.Global{ .socket = try std.fmt.bufPrint(&sb, "{s}/run/control.sock", .{root}), .config_path = try std.fmt.bufPrint(&cb, "{s}/config.ini", .{root}), .quiet = true };
     try std.testing.expectEqual(@as(u8, 12), try daemonBounded(g, &.{"--wait"}, &e));
-    try std.testing.expect(std.mem.indexOf(u8, e.buffered(), "daemon: config the config file is too large") != null);
+    try std.testing.expect(std.mem.indexOf(u8, e.buffered(), "daemon: config problem: the config file is too large") != null);
 }
 
 test "G9-C1: FileRateLimit 1..9 in the file starts the daemon with a warning (read as 10), not exit 12" {
