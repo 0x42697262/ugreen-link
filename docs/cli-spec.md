@@ -460,7 +460,9 @@ without read permission; a file larger than 65535 bytes, which is never cut off)
 - `config set` validates its own value (exit 2) and writes it; the file's other problems follow
   (`config problem: ...`, then a line saying that the daemon will not start or reload until they are
   fixed; it still exits 0), so a file can be fixed one key at a time. It refuses a file it cannot read whole (too
-  large, or unreadable with its errno such as `IsDir` or `AccessDenied`: exit 12, nothing written).
+  large, or unreadable with its errno such as `IsDir` or `AccessDenied`: exit 12, nothing written),
+  and a change that would make the file larger than 65535 bytes ("the file would be too large with
+  this change": exit 12, nothing written).
 
 Lines outside any section (the top level) belong to the macOS app: unknown keys and other lines
 there are kept and not reported.

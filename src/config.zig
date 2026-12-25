@@ -791,6 +791,7 @@ fn withName(out: *std.Io.Writer, text: []const u8, key_name: []const u8, want: S
 pub const max_file_bytes = 64 * 1024 - 1;
 
 pub const too_large_message = std.fmt.comptimePrint("the config file is too large ({d} bytes at most)", .{max_file_bytes});
+pub const result_too_large_message = std.fmt.comptimePrint("the file would be too large with this change ({d} bytes at most)", .{max_file_bytes});
 
 pub const cannot_read_message = "the config file cannot be read";
 
@@ -838,11 +839,12 @@ pub fn loadFrom(p_opt: ?[]const u8, file_buf: []u8) Parsed {
     return load(p_opt, file_buf).parsed;
 }
 
-pub const SaveError = error{ NoPath, WriteFailed, TooLarge, NewerVersion } || ReadFailure;
+pub const SaveError = error{ NoPath, WriteFailed, TooLarge, ResultTooLarge, NewerVersion } || ReadFailure;
 
 /// Set one key in the file at `p` (null: no config path could be found, `NoPath`), creating the
 /// file and its directory when needed. Written through a temporary file and rename. A file that
-/// cannot be read returns its errno (a `ReadFailure`) and is left as it is.
+/// cannot be read returns its errno (a `ReadFailure`) and is left as it is. `TooLarge`: the file is
+/// over `max_file_bytes` already; `ResultTooLarge`: it would be after this change.
 pub fn save(p_opt: ?[]const u8, key: Key, value: []const u8) SaveError!void {
     const p = p_opt orelse return error.NoPath;
     var in_buf: [max_file_bytes + 1]u8 = undefined;
@@ -854,13 +856,13 @@ pub fn save(p_opt: ?[]const u8, key: Key, value: []const u8) SaveError!void {
     var ver_buf: [72 * 1024]u8 = undefined;
     var vw = std.Io.Writer.fixed(&ver_buf);
     const base = if (parsed.version == 0) blk: {
-        withName(&vw, text, version_key, .ugreen_link, std.fmt.comptimePrint("{d}", .{constants.config_version})) catch return error.TooLarge;
+        withName(&vw, text, version_key, .ugreen_link, std.fmt.comptimePrint("{d}", .{constants.config_version})) catch return error.ResultTooLarge;
         break :blk vw.buffered();
     } else text;
     var out_buf: [80 * 1024]u8 = undefined;
     var w = std.Io.Writer.fixed(&out_buf);
-    withKey(&w, base, key, value) catch return error.TooLarge;
-    if (w.buffered().len > max_file_bytes) return error.TooLarge;
+    withKey(&w, base, key, value) catch return error.ResultTooLarge;
+    if (w.buffered().len > max_file_bytes) return error.ResultTooLarge;
     if (std.fs.path.dirname(p)) |d| std.fs.cwd().makePath(d) catch return error.WriteFailed;
     var tbuf: [std.fs.max_path_bytes + 8]u8 = undefined;
     const tmp = std.fmt.bufPrint(&tbuf, "{s}.tmp", .{p}) catch return error.NoPath;
@@ -941,7 +943,7 @@ test "HR-1: a config file over the limit is a problem, never cut off; save refus
     try testing.expect(at.ok());
     try testing.expectEqual(@as(u32, 7), at.config.edge_resistance);
     // A save that would grow it past the limit is refused too.
-    try testing.expectError(error.TooLarge, save(p, .PasteDir, "/srv/in"));
+    try testing.expectError(error.ResultTooLarge, save(p, .PasteDir, "/srv/in"));
 }
 
 test "HR-3: a line without = inside [ugreen-link] and any section other than [ugreen-link] are problems; top-level lines are the app's" {
