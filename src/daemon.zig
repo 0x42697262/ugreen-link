@@ -2790,8 +2790,31 @@ test "control socket: every command has a declared policy (this list is the revi
     const e = try r.request(0, "{\"id\":1,\"cmd\":\"hid\",\"args\":{\"kind\":\"nonsense\"}}", 200, &buf);
     try testing.expect(has(e, "\"code\":\"refused\""));
     try testing.expect(has(e, "AllowSocketHid=1"));
+    // Error replies carry the protocol version too (guidelines 4.4).
+    try testing.expect(std.mem.endsWith(u8, e, "\"socket_protocol\":1}"));
     const u = try r.request(0, "{\"id\":2,\"cmd\":\"nonsense\"}", 200, &buf);
     try testing.expect(has(u, "unknown command"));
+    try testing.expect(std.mem.endsWith(u8, u, "\"socket_protocol\":1}"));
+}
+
+test "control socket (HR-4): a client past the limit gets the busy reply, with the protocol version" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    r.runUntil(600);
+    var fds: [max_clients]posix.fd_t = undefined;
+    var n: usize = 0;
+    defer for (fds[0..n]) |f| posix.close(f);
+    // One at a time: the listen backlog is short, and the daemon accepts each.
+    while (n < max_clients) : (n += 1) {
+        fds[n] = try ipc.connect(r.path(0));
+        r.runUntil(r.bridge.now + 1);
+    }
+    var buf: [512]u8 = undefined;
+    const fd = try ipc.connect(r.path(0));
+    defer posix.close(fd);
+    const line = try r.readLine(fd, 100, &buf);
+    try testing.expect(has(line, "\"code\":\"busy\",\"message\":\"too many clients\""));
+    try testing.expect(std.mem.endsWith(u8, line, "\"socket_protocol\":1}"));
 }
 
 /// The daemon closed the connection without a reply.
@@ -2892,6 +2915,10 @@ test "watch streams the current state, then link and switch events" {
         r.runUntil(r.bridge.now + 5);
     }
     const all = acc[0..n];
+    // The first line is the reply, with the protocol version (guidelines 4.4).
+    const first = all[0 .. std.mem.indexOfScalar(u8, all, '\n') orelse return error.TestNoLine];
+    try testing.expect(has(first, "\"watching\":true"));
+    try testing.expect(std.mem.endsWith(u8, first, "\"socket_protocol\":1}"));
     try testing.expect(has(all, "\"watching\":true"));
     try testing.expect(has(all, "\"event\":\"device\",\"state\":\"opened\",\"role\":\"Master\""));
     try testing.expect(has(all, "\"event\":\"link\",\"status\":\"Connected\",\"code\":3"));
@@ -2999,6 +3026,11 @@ test "trace (4.6): clipboard and file payloads and typed keys are redacted unles
     hello[0] = 0x40;
     hello[0x0C] = @intFromEnum(packet.Type.dp_alive);
     hello[0x20] = 0x5a;
+    // A file name (UTF-16) and file data (HR-6).
+    const fname = [_]u16{ '\\', 's', 'e', 'c', 'r', 'e', 't' };
+    const fi = packet.fileInfo(9, 2, 8, .{ .birth = packet.filetime(1), .access = packet.filetime(2), .change = packet.filetime(3) }, &fname, 0x800, false);
+    var db: [0x800]u8 = undefined;
+    const data = packet.fileData(&db, 9, 3, "DATAdata", 0x800, false);
     for ([_]bool{ false, true }) |payloads| {
         const f = try tmp.dir.createFile("t.log", .{ .read = true });
         var bridge = bridge_sim.Bridge{};
@@ -3010,20 +3042,32 @@ test "trace (4.6): clipboard and file payloads and typed keys are redacted unles
         const h = tr.hook();
         h.func(h.ctx, .{ .data_in = &clip });
         h.func(h.ctx, .{ .data_in = &hello });
+        h.func(h.ctx, .{ .data_in = &fi });
+        h.func(h.ctx, .{ .data_in = data });
         tr.flush();
         f.close();
         var rb: [8192]u8 = undefined;
         const text = try tmp.dir.readFile("t.log", &rb);
-        // "secret-clip" in the trace's hex grouping, and the typed 'a' (usage 0x04).
+        // "secret-clip" in the trace's hex grouping, the typed 'a' (usage 0x04), "ec" of the
+        // UTF-16 name and "DATA" of the file data.
         const clip_hex = "73656372";
+        const name_hex = "65006300";
+        const data_hex = "44415441";
         if (payloads) {
             try testing.expect(has(text, clip_hex));
+            try testing.expect(has(text, name_hex));
+            try testing.expect(has(text, data_hex));
             try testing.expect(has(text, "OUT 8: 020204 (+5 zero)"));
             try testing.expect(!has(text, "redacted"));
         } else {
             try testing.expect(!has(text, clip_hex));
+            try testing.expect(!has(text, name_hex));
+            try testing.expect(!has(text, data_hex));
             try testing.expect(has(text, "OUT 8: 0202 (keys redacted: 1 held)"));
             try testing.expect(has(text, "(+40 bytes redacted, wyhash "));
+            // The 0x86 and the 0x88 keep their first 0x18 bytes (header, size) and their length.
+            try testing.expect(has(text, "IN  2048: 00080000 00080000 09000000 86000202 08 (+7 zero) (+2024 bytes redacted, wyhash "));
+            try testing.expect(has(text, "IN  2048: 00080000 00080000 09000000 88000203 08 (+7 zero) (+2024 bytes redacted, wyhash "));
         }
         // Mouse reports and other packets stay in full.
         try testing.expect(has(text, "OUT 8: 01010005 fd"));
