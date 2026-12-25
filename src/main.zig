@@ -1636,6 +1636,54 @@ test "top-level dispatch: usage, --version, unknown command, daemon argument err
     try std.testing.expectEqual(@as(u8, 0), try runAll(&.{ "--json", "debug", "keys" }, &o, &e, .{ .config = .{} }));
 }
 
+/// `runDaemon` on a simulated bridge in a forked child, for the tests that expect it to refuse to
+/// start: a regression (a daemon that starts) fails the test after `bounded_daemon_ms` instead of
+/// hanging it. The child's error output is copied to `err_out`.
+const bounded_daemon_ms: i64 = 5000;
+
+fn daemonBounded(g: cli.Global, args: []const []const u8, err_out: *std.Io.Writer) !u8 {
+    const fds = try std.posix.pipe2(.{ .CLOEXEC = true });
+    const pid = linux.fork();
+    if (pid == 0) {
+        std.posix.close(fds[0]);
+        _ = linux.prctl(@intFromEnum(linux.PR.SET_DUMPABLE), 0, 0, 0, 0);
+        const bridge = std.heap.page_allocator.create(ugreen.bridge_sim.Bridge) catch linux.exit_group(20);
+        bridge.* = .{};
+        var prov = daemon_mod.SimProvider{ .bridge = bridge, .side = 0 };
+        var wb: [256]u8 = undefined;
+        var fw = (std.fs.File{ .handle = fds[1] }).writer(&wb);
+        const code = runDaemon(daemon_mod.SimProvider, &prov, g, args, &fw.interface) catch 30;
+        fw.interface.flush() catch {};
+        linux.exit_group(code);
+    }
+    std.posix.close(fds[1]);
+    defer std.posix.close(fds[0]);
+    const t0 = std.time.milliTimestamp();
+    var buf: [1024]u8 = undefined;
+    while (true) {
+        const left = bounded_daemon_ms - (std.time.milliTimestamp() - t0);
+        if (left <= 0) break;
+        var pfd = [1]std.posix.pollfd{.{ .fd = fds[0], .events = linux.POLL.IN, .revents = 0 }};
+        if (try std.posix.poll(&pfd, @intCast(left)) == 0) break;
+        const n = std.posix.read(fds[0], &buf) catch break;
+        if (n == 0) break;
+        err_out.writeAll(buf[0..n]) catch {};
+    }
+    var status: u32 = 0;
+    while (true) {
+        if (linux.waitpid(@intCast(pid), &status, linux.W.NOHANG) == pid) break;
+        if (std.time.milliTimestamp() - t0 >= bounded_daemon_ms) {
+            _ = linux.kill(@intCast(pid), linux.SIG.KILL);
+            _ = linux.waitpid(@intCast(pid), &status, 0);
+            std.debug.print("the daemon was still running after {d} ms (it should have refused to start)\n", .{bounded_daemon_ms});
+            return error.TestUnexpectedResult;
+        }
+        std.Thread.sleep(10 * std.time.ns_per_ms);
+    }
+    if (!linux.W.IFEXITED(status)) return error.TestUnexpectedResult;
+    return @intCast(linux.W.EXITSTATUS(status));
+}
+
 test "daemon command: a config file from a newer ugreen-link stops the start (exit 12) with the line and the fix" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1644,14 +1692,10 @@ test "daemon command: a config file from a newer ugreen-link stops the start (ex
     try tmp.dir.writeFile(.{ .sub_path = "config.ini", .data = "KmKey=1\n[ugreen-link]\nConfigVersion=9\n" });
     var sb: [std.fs.max_path_bytes]u8 = undefined;
     var cb: [std.fs.max_path_bytes]u8 = undefined;
-    const bridge = try std.testing.allocator.create(ugreen.bridge_sim.Bridge);
-    defer std.testing.allocator.destroy(bridge);
-    bridge.* = .{};
-    var prov = daemon_mod.SimProvider{ .bridge = bridge, .side = 0 };
     var eb: [1024]u8 = undefined;
     var e = std.Io.Writer.fixed(&eb);
     const g = cli.Global{ .socket = try std.fmt.bufPrint(&sb, "{s}/run/control.sock", .{root}), .config_path = try std.fmt.bufPrint(&cb, "{s}/config.ini", .{root}), .quiet = true };
-    try std.testing.expectEqual(@as(u8, 12), try runDaemon(daemon_mod.SimProvider, &prov, g, &.{"--wait"}, &e));
+    try std.testing.expectEqual(@as(u8, 12), try daemonBounded(g, &.{"--wait"}, &e));
     try std.testing.expect(std.mem.indexOf(u8, e.buffered(), "daemon: config line 3: ConfigVersion=9: the file was written by a newer ugreen-link") != null);
 }
 
@@ -1663,15 +1707,11 @@ test "fail fast (4.3, D-2): the daemon does not start with an invalid value; eve
     try tmp.dir.writeFile(.{ .sub_path = "config.ini", .data = "KmKey=1\n[ugreen-link]\nScrollStep=0\nFileRateLimit=fast\n" });
     var sb: [std.fs.max_path_bytes]u8 = undefined;
     var cb: [std.fs.max_path_bytes]u8 = undefined;
-    const bridge = try std.testing.allocator.create(ugreen.bridge_sim.Bridge);
-    defer std.testing.allocator.destroy(bridge);
-    bridge.* = .{};
-    var prov = daemon_mod.SimProvider{ .bridge = bridge, .side = 0 };
     var eb: [2048]u8 = undefined;
     var e = std.Io.Writer.fixed(&eb);
     const cfg = try std.fmt.bufPrint(&cb, "{s}/config.ini", .{root});
     const g = cli.Global{ .socket = try std.fmt.bufPrint(&sb, "{s}/run/control.sock", .{root}), .config_path = cfg, .quiet = true };
-    try std.testing.expectEqual(@as(u8, 12), try runDaemon(daemon_mod.SimProvider, &prov, g, &.{"--wait"}, &e));
+    try std.testing.expectEqual(@as(u8, 12), try daemonBounded(g, &.{"--wait"}, &e));
     try std.testing.expect(std.mem.indexOf(u8, e.buffered(), "daemon: config line 3: ScrollStep=0: allowed 1..1000") != null);
     try std.testing.expect(std.mem.indexOf(u8, e.buffered(), "daemon: config line 4: FileRateLimit=fast: allowed off (0) or 10..10000") != null);
     try std.testing.expect(std.mem.indexOf(u8, e.buffered(), "daemon: not started") != null);
@@ -1696,19 +1736,15 @@ test "HR-1: a config file over the size limit stops the daemon start (exit 12), 
     try tmp.dir.writeFile(.{ .sub_path = "config.ini", .data = big });
     var sb: [std.fs.max_path_bytes]u8 = undefined;
     var cb: [std.fs.max_path_bytes]u8 = undefined;
-    const bridge = try std.testing.allocator.create(ugreen.bridge_sim.Bridge);
-    defer std.testing.allocator.destroy(bridge);
-    bridge.* = .{};
-    var prov = daemon_mod.SimProvider{ .bridge = bridge, .side = 0 };
     var eb: [1024]u8 = undefined;
     var e = std.Io.Writer.fixed(&eb);
     const g = cli.Global{ .socket = try std.fmt.bufPrint(&sb, "{s}/run/control.sock", .{root}), .config_path = try std.fmt.bufPrint(&cb, "{s}/config.ini", .{root}), .quiet = true };
-    try std.testing.expectEqual(@as(u8, 12), try runDaemon(daemon_mod.SimProvider, &prov, g, &.{"--wait"}, &e));
+    try std.testing.expectEqual(@as(u8, 12), try daemonBounded(g, &.{"--wait"}, &e));
     try std.testing.expect(std.mem.indexOf(u8, e.buffered(), "daemon: config the config file is too large") != null);
 }
 
 /// Child: `ugreen-link daemon --wait` on a simulated bridge with no device present.
-fn daemonChild(sock: []const u8, cfg: []const u8) noreturn {
+fn daemonChild(sock: []const u8, cfg: []const u8, args: []const []const u8) noreturn {
     _ = linux.prctl(@intFromEnum(linux.PR.SET_DUMPABLE), 0, 0, 0, 0);
     _ = linux.syscall1(.alarm, 10); // a hung child dies instead of hanging the test (if SIGALRM is not blocked)
     const bridge = std.heap.page_allocator.create(ugreen.bridge_sim.Bridge) catch linux.exit_group(20);
