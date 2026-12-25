@@ -689,6 +689,12 @@ pub fn Session(comptime Bus: type) type {
             return 0;
         }
 
+        /// We paused the job we receive (its 0x85 code 0 is still owed): the sender waits for us.
+        pub fn pausedIncoming(self: *const Self) bool {
+            const s = self.pace_resume orelse return false;
+            return self.job_in == s;
+        }
+
         pub fn status(self: *const Self) LinkStatus {
             return switch (self.statusCode()) {
                 1, 3 => .connected,

@@ -251,7 +251,11 @@ can. Four things keep a transfer in the background. Defaults first; each can be 
   mode 0644 and its hard links to other names are not written through.
 - **The job must keep its word.** More files, or more bytes, than its 0x44 announced cancel it, as
   does running out of space (checked again before each file, with 1 MiB to spare). A job that sends
-  nothing for 15 s is cancelled. An early 0x07 with files missing is reported as a failure.
+  nothing for 15 s is cancelled. Time while this PC holds the sender (a pause of ours) or the
+  writer still has packets to take does not count (gate P3 r9 G9-F1); instead, a writer that takes
+  none of its queued packets for 15 s cancels the job with "the disk did not take the data for
+  15 s". (A write that never returns, a dead USB stick for example, keeps the job closing until it
+  does; the daemon thread goes on.) An early 0x07 with files missing is reported as a failure.
 - **Received names.** The app's receiver joins the received names as they come (files-re 4.2). Ours
   never writes outside the folder you paste into:
   - `..`, `.`, `/`, NUL or control characters in a name cancel the job.

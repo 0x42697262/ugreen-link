@@ -1524,7 +1524,7 @@ pub fn Daemon(comptime Provider: type) type {
             const now = self.clock.now();
             // The idle limit counts from the start (gate P3 r2 F2-1: a reset to 0 made every job
             // look stalled on a real, boot-based clock).
-            self.xfer = .{ .dir = dir, .state = .running, .files_total = n, .bytes_total = bytes, .started = now, .last_packet = now, .auto = self.xfer.auto and dir == .in, .fresh = self.xfer.fresh and dir == .in };
+            self.xfer = .{ .dir = dir, .state = .running, .files_total = n, .bytes_total = bytes, .started = now, .last_packet = now, .writer_at = now, .auto = self.xfer.auto and dir == .in, .fresh = self.xfer.fresh and dir == .in };
         }
 
         fn xferEnd(self: *Self, state: @TypeOf(@as(Xfer, .{}).state), comptime fmt: []const u8, args: anytype) void {
@@ -1649,6 +1649,7 @@ pub fn Daemon(comptime Provider: type) type {
             };
             self.rx_end_err = null;
             self.xferBegin(.in, info.files, info.total);
+            self.xfer.writer_taken = self.writer.takenCount();
             return true;
         }
 
@@ -1716,6 +1717,7 @@ pub fn Daemon(comptime Provider: type) type {
             return switch (f) {
                 .overflow => "the disk did not keep up: the writer's queue was full",
                 .overflow_unpaced => "the disk did not keep up: the writer's queue was full (set ReceiverPacing=1: the other PC is then paused instead)",
+                .stuck => std.fmt.comptimePrint("the disk did not take the data for {d} s", .{job_idle_ms / 1000}),
             };
         }
 
@@ -1762,17 +1764,38 @@ pub fn Daemon(comptime Provider: type) type {
                 self.xfer.files_done = s.files_done;
                 self.xfer.bytes_done = s.bytes_done;
             }
-            // A job that stopped coming (gate P3 F-6; the app gives up after 3 s, a paused Mac
-            // sender resumes within about a second).
-            if (self.writer.state == .running and now -| self.xfer.last_packet >= job_idle_ms) {
-                self.log("files: the other PC sent nothing for {d} s; cancelling the job", .{job_idle_ms / 1000});
-                self.xfer.stalled = true;
-                self.sess.cancelIncoming();
-            }
+            if (self.writer.state == .running and self.xfer.writer_fail == null) self.checkStall(now);
             // Our 0x42 got no job within 10 s.
             if (self.xfer.state == .waiting and now -| self.xfer.started >= paste_timeout_ms) {
                 self.sess.cancelPaste();
                 self.xferEnd(.failed, "the other PC sent no files within {d} s", .{paste_timeout_ms / 1000});
+            }
+        }
+
+        /// A job that stopped coming (gate P3 F-6; the app gives up after 3 s, a paused Mac sender
+        /// resumes within about a second). While we hold the sender (our pause) or the writer still
+        /// has packets to take, the other PC is not the one that is slow (gate P3 r9 G9-F1): its
+        /// time starts again after that, and the writer has `job_idle_ms` to take its next packet.
+        fn checkStall(self: *Self, now: u64) void {
+            const queued = self.writer.queued();
+            const taken = self.writer.takenCount();
+            if (queued == 0 or taken != self.xfer.writer_taken) {
+                self.xfer.writer_taken = taken;
+                self.xfer.writer_at = now;
+            } else if (now -| self.xfer.writer_at >= job_idle_ms) {
+                self.log("files: the writer took nothing for {d} s; canceling the job", .{job_idle_ms / 1000});
+                self.xfer.writer_fail = .stuck;
+                self.sess.cancelIncoming();
+                return;
+            }
+            if (queued > 0 or self.sess.pausedIncoming()) {
+                self.xfer.last_packet = now;
+                return;
+            }
+            if (now -| self.xfer.last_packet >= job_idle_ms) {
+                self.log("files: the other PC sent nothing for {d} s; canceling the job", .{job_idle_ms / 1000});
+                self.xfer.stalled = true;
+                self.sess.cancelIncoming();
             }
         }
 
@@ -2440,6 +2463,9 @@ const Xfer = struct {
     cancel_reason: ?files.Reason = null,
     /// The writer could not take the job's data (the job was canceled for it).
     writer_fail: ?WriterFail = null,
+    /// The writer's `takenCount` and when it last changed (or the writer had nothing to take).
+    writer_taken: u64 = 0,
+    writer_at: u64 = 0,
     /// The last packet of the job we receive (for the idle limit), and whether it stalled.
     last_packet: u64 = 0,
     stalled: bool = false,
@@ -2451,7 +2477,7 @@ const Xfer = struct {
     msg_len: usize = 0,
 };
 
-const WriterFail = enum { overflow, overflow_unpaced };
+const WriterFail = enum { overflow, overflow_unpaced, stuck };
 
 /// Descriptors the clipboard client may poll (its socket and up to 4 pipes).
 pub const max_clip_fds = 6;
@@ -4801,7 +4827,7 @@ test "files (G9-W1): with ReceiverPacing=0 a full data queue cancels the job (it
         }
     };
     try rr.until(5_000, Full.f);
-    try testing.expectEqual(WriterFail.overflow_unpaced, r.d[0].xfer.writer_fail.?);
+    try testing.expectEqual(@as(?WriterFail, .overflow_unpaced), r.d[0].xfer.writer_fail);
     try testing.expectEqual(@as(u64, 0), r.d[0].sess.counters.pauses);
     Hold.open.store(true, .release);
     try rr.until(5_000, rxOver);
@@ -4809,6 +4835,114 @@ test "files (G9-W1): with ReceiverPacing=0 a full data queue cancels the job (it
     try testing.expect(has(xferMsg(r.d[0]), "set ReceiverPacing=1"));
     try testing.expect(rr.maxStepMs() < 50);
     try testing.expect(try dirIsEmpty(dst.dir));
+}
+
+/// The writer takes a 0x88 only when the test lets it (`allow`): a disk that answers when told.
+const Metered = struct {
+    var allowed: std.atomic.Value(u32) = .init(0);
+    var passed: std.atomic.Value(u32) = .init(0);
+    fn reset() void {
+        allowed.store(0, .release);
+        passed.store(0, .release);
+    }
+    fn allow(n: u32) void {
+        _ = allowed.fetchAdd(n, .acq_rel);
+    }
+    fn hook(pkt: []const u8) void {
+        if (pkt[0x0C] != @intFromEnum(packet.Type.data)) return;
+        while (passed.load(.acquire) >= allowed.load(.acquire)) std.Thread.sleep(std.time.ns_per_ms);
+        _ = passed.fetchAdd(1, .acq_rel);
+    }
+};
+
+/// Daemon 0 receives `chunks` chunks of one file from daemon 1, its writer on its thread and
+/// metered; returns once the receiver paused the sender for its full queue.
+fn pausedJob(r: *TestRig, rr: *RealRig, src: std.fs.Dir, into: []const u8, chunks: usize) !void {
+    fileRig(r);
+    // The real bridge holds one packet of a stream until it is read; the model buffers more, and
+    // a type 5 drops all it holds. A sender 3 ms per packet and a receiver that reads the stream
+    // in one loop keep it to one (the backup brings that one back).
+    r.d[0].sess.timing.rx_rounds = 64;
+    r.d[1].sess.timing.job_gap = 3;
+    Metered.reset();
+    r.d[0].writer.mode = .thread;
+    r.d[0].writer.before_packet = Metered.hook;
+    r.runUntil(r.bridge.now + 3_000);
+    try testing.expect(bothLinked(r));
+    const data = try testing.allocator.alloc(u8, chunks * rigChunk(r));
+    defer testing.allocator.free(data);
+    @memset(data, 0x66);
+    try src.writeFile(.{ .sub_path = "big.bin", .data = data });
+    try offerPaths(r, src, &.{"big.bin"});
+    try r.d[0].startPaste(into, .rename);
+    const Paused = struct {
+        fn f(x: *TestRig) bool {
+            return x.d[0].sess.pausedIncoming() and x.d[0].sess.counters.backlog_pauses == 1;
+        }
+    };
+    try rr.until(5_000, Paused.f);
+}
+
+test "files (G9-F1, PROBE-A): a writer that takes one packet every 10 s holds the paused sender for 20 s: not \"the other PC stopped sending\"; the job completes" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    defer Metered.allow(1000);
+    var src = testing.tmpDir(.{});
+    defer src.cleanup();
+    var dst = testing.tmpDir(.{});
+    defer dst.cleanup();
+    var dp: [std.fs.max_path_bytes]u8 = undefined;
+    var rr = RealRig{ .r = r };
+    try pausedJob(r, &rr, src.dir, try dst.dir.realpath(".", &dp), 12);
+    const sent = r.bridge.sides[1].n_sent;
+    // 6 data packets queued: two more taken make the queue half free (the code 0 goes then).
+    for (0..2) |k| {
+        r.runUntil(r.bridge.now + 10_000);
+        try testing.expect(r.d[0].receiving() and r.d[0].sess.pausedIncoming());
+        try testing.expect(!r.d[0].xfer.stalled and r.d[0].xfer.writer_fail == null);
+        try testing.expect(bothLinked(r));
+        // Nothing of the job came meanwhile.
+        try testing.expectEqual(sent, r.bridge.sides[1].n_sent);
+        Metered.allow(1);
+        const want: u32 = @intCast(k + 1);
+        const Took = struct {
+            var n: u32 = 0;
+            fn f(_: *TestRig) bool {
+                return Metered.passed.load(.acquire) >= n;
+            }
+        };
+        Took.n = want;
+        try rr.until(5_000, Took.f);
+    }
+    Metered.allow(1000);
+    try rr.until(5_000, rxOver);
+    try testing.expect(r.d[0].xfer.state == .done);
+    try testing.expect(!has(xferMsg(r.d[0]), "stopped sending"));
+    try testing.expectEqual(@as(u32, 1), r.d[0].xfer.files_done);
+}
+
+test "files (G9-F1): a writer that takes nothing for 15 s while the sender is paused cancels the job with the disk as the reason" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    defer Metered.allow(1000);
+    var src = testing.tmpDir(.{});
+    defer src.cleanup();
+    var dst = testing.tmpDir(.{ .iterate = true });
+    defer dst.cleanup();
+    var dp: [std.fs.max_path_bytes]u8 = undefined;
+    var rr = RealRig{ .r = r };
+    try pausedJob(r, &rr, src.dir, try dst.dir.realpath(".", &dp), 12);
+    r.runUntil(r.bridge.now + job_idle_ms - 500);
+    try testing.expect(r.d[0].xfer.writer_fail == null);
+    r.runUntil(r.bridge.now + 1_000);
+    try testing.expectEqual(@as(?WriterFail, .stuck), r.d[0].xfer.writer_fail);
+    try testing.expect(!r.d[0].xfer.stalled);
+    Metered.allow(1000);
+    try rr.until(5_000, rxOver);
+    try testing.expect(r.d[0].xfer.state == .failed);
+    try testing.expectEqualStrings("the disk did not take the data for 15 s", xferMsg(r.d[0]));
+    try testing.expect(try dirIsEmpty(dst.dir));
+    try testing.expect(bothLinked(r));
 }
 
 test "FileRateLimit: reaches the session (default 50 MB/s; 0 = unlimited) and a config reload changes it" {

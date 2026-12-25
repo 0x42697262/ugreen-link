@@ -106,6 +106,8 @@ pub const FileWriter = struct {
     /// Progress, read by the daemon thread at any time.
     files_done: std.atomic.Value(u32) = .init(0),
     bytes_done: std.atomic.Value(u64) = .init(0),
+    /// Packets the writer has handled (all jobs): it makes progress while this grows.
+    taken: std.atomic.Value(u64) = .init(0),
 
     /// Readable when the queue is half free again, the writer refused a packet or finished the job.
     efd: ?posix.fd_t = null,
@@ -272,6 +274,11 @@ pub const FileWriter = struct {
         return self.drainingLocked();
     }
 
+    /// Packets handled so far (see `taken`).
+    pub fn takenCount(self: *const FileWriter) u64 {
+        return self.taken.load(.monotonic);
+    }
+
     pub fn progress(self: *const FileWriter) struct { files: u32, bytes: u64 } {
         return .{ .files = self.files_done.load(.monotonic), .bytes = self.bytes_done.load(.monotonic) };
     }
@@ -400,6 +407,7 @@ pub const FileWriter = struct {
                 self.mu.unlock();
                 if (self.before_packet) |f| f(pkt);
                 self.handle(pkt);
+                _ = self.taken.fetchAdd(1, .monotonic);
                 self.mu.lock();
                 const was_draining = self.drainingLocked();
                 self.order_head = (self.order_head + 1) % self.order.len;
