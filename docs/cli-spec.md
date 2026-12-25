@@ -458,7 +458,7 @@ without read permission; a file larger than 65535 bytes, which is never cut off)
   problems, and exit 12;
 - `config set` validates its own value (exit 2) and writes it; the file's other problems follow as
   warnings, so a file can be fixed one key at a time. It refuses a file it cannot read whole (too
-  large: exit 12, nothing written).
+  large, or unreadable with its errno such as `IsDir` or `AccessDenied`: exit 12, nothing written).
 
 Lines outside any section (the top level) belong to the macOS app: unknown keys and other lines
 there are kept and not reported.

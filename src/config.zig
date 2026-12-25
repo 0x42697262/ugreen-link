@@ -787,16 +787,20 @@ pub const max_file_bytes = 64 * 1024 - 1;
 
 pub const too_large_message = std.fmt.comptimePrint("the config file is too large ({d} bytes at most)", .{max_file_bytes});
 
-pub const ReadError = error{ TooLarge, ReadFailed };
+pub const cannot_read_message = "the config file cannot be read";
+
+/// Why the config file could not be read (shown by its errno name).
+pub const ReadFailure = std.fs.File.OpenError || std.fs.File.ReadError;
+
+pub const ReadError = error{TooLarge} || ReadFailure;
 
 /// The text of the file at `p` ("" when it does not exist). `buf` holds at most `buf.len - 1`
 /// bytes of text: a file that fills it is `TooLarge` (Zig 0.15's readFile returns the first
 /// `buf.len` bytes of a larger file without an error).
-pub fn readText(p: []const u8, buf: []u8, why: *anyerror) ReadError![]const u8 {
-    const text = std.fs.cwd().readFile(p, buf) catch |e| {
-        if (e == error.FileNotFound) return "";
-        why.* = e;
-        return error.ReadFailed;
+pub fn readText(p: []const u8, buf: []u8) ReadError![]const u8 {
+    const text = std.fs.cwd().readFile(p, buf) catch |e| switch (e) {
+        error.FileNotFound => return "",
+        else => |re| return re,
     };
     if (text.len >= buf.len) return error.TooLarge;
     return text;
@@ -811,12 +815,11 @@ pub const Loaded = struct {
 /// `loadFrom`, also returning the text.
 pub fn load(p_opt: ?[]const u8, file_buf: []u8) Loaded {
     const p = p_opt orelse return .{ .parsed = .{}, .text = "" };
-    var why: anyerror = error.Unexpected;
-    const text = readText(p, file_buf[0..@min(file_buf.len, max_file_bytes + 1)], &why) catch |e| {
+    const text = readText(p, file_buf[0..@min(file_buf.len, max_file_bytes + 1)]) catch |e| {
         var out = Parsed{};
         switch (e) {
             error.TooLarge => out.add(.{ .line = 0, .message = too_large_message }),
-            error.ReadFailed => out.add(.{ .line = 0, .message = "the config file cannot be read", .detail = @errorName(why) }),
+            else => |re| out.add(.{ .line = 0, .message = cannot_read_message, .detail = @errorName(re) }),
         }
         return .{ .parsed = out, .text = "" };
     };
@@ -830,15 +833,15 @@ pub fn loadFrom(p_opt: ?[]const u8, file_buf: []u8) Parsed {
     return load(p_opt, file_buf).parsed;
 }
 
-pub const SaveError = error{ NoPath, ReadFailed, WriteFailed, TooLarge, NewerVersion };
+pub const SaveError = error{ NoPath, WriteFailed, TooLarge, NewerVersion } || ReadFailure;
 
 /// Set one key in the file at `p` (null: no config path could be found, `NoPath`), creating the
-/// file and its directory when needed. Written through a temporary file and rename.
+/// file and its directory when needed. Written through a temporary file and rename. A file that
+/// cannot be read returns its errno (a `ReadFailure`) and is left as it is.
 pub fn save(p_opt: ?[]const u8, key: Key, value: []const u8) SaveError!void {
     const p = p_opt orelse return error.NoPath;
     var in_buf: [max_file_bytes + 1]u8 = undefined;
-    var why: anyerror = error.Unexpected;
-    const text = try readText(p, &in_buf, &why);
+    const text = try readText(p, &in_buf);
     // Never rewrite a file this build cannot read (a newer or broken ConfigVersion).
     const parsed = parse(text);
     if (parsed.version_error != null) return error.NewerVersion;
