@@ -241,7 +241,7 @@ fn runDaemon(comptime P: type, provider: *P, g: cli.Global, args: []const []cons
         try err.writeAll("daemon: socket path too long\n");
         return @intFromEnum(ExitCode.usage);
     };
-    var cbuf: [64 * 1024]u8 = undefined;
+    var cbuf: [config.max_file_bytes + 1]u8 = undefined;
     const parsed = config.loadFrom(g.config_path, &cbuf);
     // Fail fast (guidelines 4.3, user decision D-2): every problem, then no start.
     if (!parsed.ok()) {
@@ -862,7 +862,7 @@ pub const Env = struct {
     /// The config, or null after its problems were written (fail fast, as the daemon).
     fn loadConfig(self: Env, err: *std.Io.Writer) ?config.Config {
         if (self.config) |c| return c;
-        var buf: [64 * 1024]u8 = undefined;
+        var buf: [config.max_file_bytes + 1]u8 = undefined;
         const p = config.loadFrom(self.config_path, &buf);
         p.reportWarnings(err, config.warning_prefix) catch {};
         if (!p.ok()) {

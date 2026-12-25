@@ -360,7 +360,7 @@ fn cmdHotkey(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out:
             if (g.json) try out.print("{s}\n", .{r.raw_body}) else try out.print("hotkey: {s}\n", .{str(r.body, &.{"name"})});
             return Exit.ok;
         } else |_| {}
-        var buf: [64 * 1024]u8 = undefined;
+        var buf: [config.max_file_bytes + 1]u8 = undefined;
         const parsed = config.loadFrom(g.config_path, &buf);
         try parsed.reportWarnings(err, config.warning_prefix);
         if (!parsed.ok()) {
@@ -420,7 +420,7 @@ fn cmdConfig(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out:
         try out.print("{s}\n", .{path});
         return Exit.ok;
     }
-    var buf: [64 * 1024]u8 = undefined;
+    var buf: [config.max_file_bytes + 1]u8 = undefined;
     // As the daemon reads it: an unreadable or too large file is a problem (exit 12), not the defaults.
     const loaded = config.load(path, &buf);
     const text = loaded.text;
@@ -494,7 +494,7 @@ fn cmdConfig(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out:
             },
         };
         // The other problems of the file (the daemon will not start or reload until they are fixed).
-        var after_buf: [64 * 1024]u8 = undefined;
+        var after_buf: [config.max_file_bytes + 1]u8 = undefined;
         const after = config.loadFrom(path, &after_buf);
         try after.reportWarnings(err, config.warning_prefix);
         if (!after.ok()) {

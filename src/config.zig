@@ -786,8 +786,8 @@ fn withName(out: *std.Io.Writer, text: []const u8, key_name: []const u8, want: S
     }
 }
 
-/// The largest config file read: one byte less than the 64 KiB buffers of its readers. A larger
-/// file is a problem, never cut off (a cut-off file written back would lose keys).
+/// The largest config file read; its readers use `max_file_bytes + 1`-byte buffers. A larger file
+/// is a problem, never cut off (a cut-off file written back would lose keys).
 pub const max_file_bytes = 64 * 1024 - 1;
 
 pub const too_large_message = std.fmt.comptimePrint("the config file is too large ({d} bytes at most)", .{max_file_bytes});
