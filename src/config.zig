@@ -1326,6 +1326,19 @@ test "flags (4.5): the docs check refuses a flag without an owner or a date, and
     try checkFlagsDoc("## Risk flags\n\n| Key | Owner | Review |\n|---|---|---|\n| `daemon --trace-payloads` | user | 2027-03-31 |\n\n## Permanent settings (no review date)\n\n`LogLevel`\n");
 }
 
+test "docs: every config key is in docs/cli-spec.md section 4 (as a KEY= line of the example file)" {
+    const doc = @embedFile("cli_spec_md");
+    const start = std.mem.indexOf(u8, doc, "\n## 4. Config file") orelse return error.TestUnexpectedResult;
+    const len = std.mem.indexOf(u8, doc[start + 1 ..], "\n## ") orelse doc.len - start - 1;
+    const sec = doc[start .. start + 1 + len];
+    inline for (@typeInfo(Key).@"enum".fields) |f| {
+        if (std.mem.indexOf(u8, sec, "\n" ++ f.name ++ "=") == null and std.mem.indexOf(u8, sec, "\n# " ++ f.name ++ "=") == null) {
+            std.debug.print("docs/cli-spec.md section 4 has no {s}= line\n", .{f.name});
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
 test "ClipboardBackend is stored" {
     try testing.expectEqual(.auto, parse("").config.clipboard_backend);
     try testing.expectEqual(.none, parse("[ugreen-link]\nClipboardBackend=none\n").config.clipboard_backend);

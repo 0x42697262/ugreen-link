@@ -50,7 +50,8 @@ delivers it:
   `{"id":1,"ok":false,"error":{"code":"not_linked","message":"…"}}`.
   `watch` keeps the connection open and streams events, one JSON object per line.
 - Versioned (guidelines 4.4): every reply ends with `"socket_protocol":1`
-  (`constants.socket_protocol`). Within one number, changes are additive only (new fields, new
+  (`constants.socket_protocol`). Only replies carry it: `watch`'s first line (its reply) does, the
+  event lines that follow on that connection do not. Within one number, changes are additive only (new fields, new
   commands). The CLI checks the number on every reply; another number, or none (a daemon from
   before versioning), is an error: "run `ugreen-link stop`, then start the daemon again" (exit 1).
 - The `--json` output of every client command is the `result` object (or the `error` object) of
@@ -266,6 +267,9 @@ Events: `device` (appeared / disappeared / reopened), `link` (status change), `l
 0..2), `transfer` (start / progress / end / error, see `files`), `clipboard` (sent / received, size
 and kind only, never contents), `config` (changed by this or another client).
 
+On the socket, the first line is the reply to `watch` and carries `socket_protocol` (section 1);
+the event lines after it carry no `socket_protocol`.
+
 ### 3.7 `version` (phase 2; `--version` works in every phase)
 
 ```
@@ -443,13 +447,25 @@ owns that part). ugreen-link-only settings live in a `[ugreen-link]` section.
 
 Validated at start, fail fast (guidelines 4.3, user decision D-2): every problem is collected (an
 invalid value with its line, key, value and what is allowed; an unknown or misplaced key inside
-`[ugreen-link]`; an unterminated section header; an unreadable file), and then:
+`[ugreen-link]`; a line without `=` inside `[ugreen-link]`; any section other than `[ugreen-link]`,
+for example a misspelled `[ugreen_link]`, whose keys are then not read (the macOS app writes no
+sections); an unterminated section header; a file that cannot be read, such as a directory or one
+without read permission; a file larger than 65535 bytes, which is never cut off), and then:
 - `daemon` does not start: it prints every problem (`daemon: config line 4: EdgeResistance=5000:
   allowed 0..2000 (pixels)`) and exits 12; so does every `debug` command;
 - `config_reload` keeps the running settings and answers code `config` with the list;
-- `config get` and the offline `hotkey` show the values and the problems, and exit 12;
+- `config get` and the offline `hotkey` read the file as the daemon does, show the values and the
+  problems, and exit 12;
 - `config set` validates its own value (exit 2) and writes it; the file's other problems follow as
-  warnings, so a file can be fixed one key at a time.
+  warnings, so a file can be fixed one key at a time. It refuses a file it cannot read whole (too
+  large: exit 12, nothing written).
+
+Lines outside any section (the top level) belong to the macOS app: unknown keys and other lines
+there are kept and not reported.
+
+Warnings (not problems; the file is used): a value migrated on read (below) and a key that is
+parsed but not built (`LogLevel`; docs/flags.md "Not built"). The daemon prints them at start
+(`daemon: config warning: ...`), `config get` and `config set` print them as `warning: config ...`.
 
 Versioned (guidelines 4.4; `src/constants.zig`): `ConfigVersion=1` in `[ugreen-link]`, added by the
 first `config set` (it is not a `config set` key). A file without it is version 0 and means the same
@@ -481,6 +497,8 @@ ConfigVersion=1
 AllowExtendedKmKeys=0
 # 0 | 1: allow the daemon's `hid` socket command (keyboard/mouse input into the other PC)
 AllowSocketHid=0
+# 0 | 1: type Ctrl+Alt+Delete here when the other PC sends its 0x52 packet (the app's Windows build does)
+AllowPeerCtrlAltDel=0
 # auto | wayland | none (no X11 backend is built: x11 is refused with that hint)
 ClipboardBackend=auto
 # directory for incoming files when the peer pushes without an explicit paste
@@ -510,6 +528,9 @@ IdleReleaseS=0
 # itself this many seconds after the off, or 5 s after a device reopen or relink
 # (0..86400; 0 = never: off until `mouse enable`; mouse-crossing.md "Disabled and the re-arm")
 RearmAfterEscapeS=60
+# while crossed, one mouse/keyboard report per this many milliseconds (4..20; the app's pace is its
+# 10 ms poll); lower = a smoother remote cursor and more USB commands
+MouseReportMs=10
 # keys held per keyboard report while crossed: 6 (default; hardware-proven, not app-evidenced) or 1 (the app)
 KeyRollover=6
 # KDE only: lock the hidden pointer under a transparent overlay while on the other PC (mouse-crossing.md

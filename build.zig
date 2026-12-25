@@ -14,6 +14,8 @@ pub fn build(b: *std.Build) void {
     lib_mod.addOptions("lint_files", lintFiles(b));
     // docs/flags.md, for the test that every config key is listed there (guidelines 4.5).
     lib_mod.addAnonymousImport("flags_md", .{ .root_source_file = b.path("docs/flags.md") });
+    // docs/cli-spec.md, for the test that every config key is in its section 4.
+    lib_mod.addAnonymousImport("cli_spec_md", .{ .root_source_file = b.path("docs/cli-spec.md") });
 
     const exe = b.addExecutable(.{
         .name = "ugreen-link",
