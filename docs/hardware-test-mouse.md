@@ -65,7 +65,7 @@ again; fine-tune with `PointerScale` only if needed.
 Terminal 1 (built-in keyboard is fine):
 ```sh
 ./result/bin/ugreen-link arrangement left       # NixOS is left of CachyOS: exit edge = right
-./result/bin/ugreen-link daemon --trace ~/m3.trace 2>&1 | tee ~/m3-daemon.log| tee /tmp/m3-daemon.log
+./result/bin/ugreen-link daemon --trace ~/m3.trace --trace-payloads 2>&1 | tee ~/m3-daemon.log| tee /tmp/m3-daemon.log
 ```
 CachyOS: run its daemon as in phase 2 (`./ugreen-link daemon`), crossing off (default). Wait for
 `link: Connected` in `ugreen-link status` on NixOS.
@@ -123,8 +123,11 @@ Run this only with crossing **off** on NixOS (`ugreen-link mouse disable` there)
 
 ## 4. What to send back
 
-- `~/m3-daemon.log` (and `~/m3-cachy.log` from CachyOS), `~/m3.trace` (mode 0600; it contains your keystrokes as
-  HID reports: delete it after review if you typed anything private), the table above filled in.
+- `~/m3-daemon.log` (and `~/m3-cachy.log` from CachyOS), `~/m3.trace` (mode 0600). The daemon runs with
+  `--trace-payloads` so that the keyboard reports in the trace show which keys were sent (needed to
+  diagnose doubled, missing or stuck keys in T2 and T8; without the flag only the modifiers and the number
+  of held keys are kept). The trace therefore contains your keystrokes as HID reports: delete it after
+  review if you typed anything private. The table above filled in.
 - `ugreen-link status --json` from NixOS after the tests.
 
 ## 5. M4: both ways (linked)

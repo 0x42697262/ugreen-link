@@ -25,7 +25,7 @@ so it runs on any x86_64 Linux:
 
 ```sh
 zig build -Doptimize=ReleaseSafe -Dtarget=x86_64-linux-musl -Dcpu=baseline
-scp zig-out/bin/ugreen-link packaging/udev/70-ugreen-link.rules cachyos-laptop:
+scp zig-out/bin/ugreen-link packaging/udev/70-ugreen-link.rules host-b:
 ```
 
 or copy `result/bin/ugreen-link` from `nix build`. On CachyOS, install the binary to
