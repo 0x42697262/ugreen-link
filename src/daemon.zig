@@ -1047,7 +1047,7 @@ pub fn Daemon(comptime Provider: type) type {
         }
 
         fn cmdReload(self: *Self, cl: *Client, id: i64) void {
-            var buf: [64 * 1024]u8 = undefined;
+            var buf: [config.max_file_bytes + 1]u8 = undefined;
             const p = config.loadFrom(self.opts.config_path, &buf);
             if (!p.ok()) {
                 // Fail fast: the running settings stay; the reply lists every problem.
