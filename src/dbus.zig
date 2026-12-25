@@ -5,7 +5,7 @@
 //! Reference: the D-Bus specification, "Message Protocol" and "Authentication Protocol".
 //!
 //! Poll loop usage:
-//!   var conn = try Conn.connect(gpa, &try sessionAddressFromEnv(), .{});
+//!   var conn = try Conn.connect(gpa, &try sessionAddress(e.dbus_session_bus_address, e.xdg_runtime_dir), .{});
 //!   poll(conn.fd, POLLIN | (if (conn.wantWrite()) POLLOUT else 0))
 //!   on POLLIN: try conn.onReadable(); while (try conn.nextMessage()) |m| { ...; m.deinit(); }
 //!   on POLLOUT, and after queueing calls or draining messages: try conn.flush();
@@ -177,10 +177,6 @@ pub fn sessionAddress(bus_address: ?[]const u8, runtime_dir: ?[]const u8) Addres
     const p = std.fmt.bufPrint(a.path[0 .. a.path.len - 1], "{s}/bus", .{dir}) catch return error.NameTooLong;
     a.len = p.len;
     return a;
-}
-
-pub fn sessionAddressFromEnv() AddressError!Address {
-    return sessionAddress(posix.getenv("DBUS_SESSION_BUS_ADDRESS"), posix.getenv("XDG_RUNTIME_DIR"));
 }
 
 // ---------------------------------------------------------------------------------------------

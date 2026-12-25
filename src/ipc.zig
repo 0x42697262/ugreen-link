@@ -3,6 +3,8 @@
 //! `{"id":1,"ok":true,"result":{…}}` or `{"id":1,"ok":false,"error":{"code":"…","message":"…"}}`.
 
 const std = @import("std");
+const Env = @import("env.zig").Env;
+const paths = @import("paths.zig");
 const posix = std.posix;
 const linux = std.os.linux;
 
@@ -37,12 +39,10 @@ pub const ErrorCode = enum(u8) {
 };
 
 /// Socket path: `--socket` > $UGREEN_LINK_SOCKET > $XDG_RUNTIME_DIR/ugreen-link/control.sock >
-/// /tmp/ugreen-link-$UID/control.sock.
-pub fn socketPath(buf: []u8, override: ?[]const u8) ![]const u8 {
+/// /tmp/ugreen-link-$UID/control.sock (`paths.controlSocket`).
+pub fn socketPath(buf: []u8, override: ?[]const u8, e: Env) ![]const u8 {
     if (override) |o| return std.fmt.bufPrint(buf, "{s}", .{o});
-    if (posix.getenv("UGREEN_LINK_SOCKET")) |e| if (e.len > 0) return std.fmt.bufPrint(buf, "{s}", .{e});
-    if (posix.getenv("XDG_RUNTIME_DIR")) |x| if (x.len > 0) return std.fmt.bufPrint(buf, "{s}/ugreen-link/control.sock", .{x});
-    return std.fmt.bufPrint(buf, "/tmp/ugreen-link-{d}/control.sock", .{linux.getuid()});
+    return paths.controlSocket(e, buf, linux.getuid());
 }
 
 fn sockaddr(path: []const u8) error{NameTooLong}!posix.sockaddr.un {
@@ -216,9 +216,11 @@ const testing = std.testing;
 
 test "socket path precedence" {
     var b: [256]u8 = undefined;
-    try testing.expectEqualStrings("/x/y.sock", try socketPath(&b, "/x/y.sock"));
-    const p = try socketPath(&b, null);
-    try testing.expect(std.mem.endsWith(u8, p, "control.sock"));
+    try testing.expectEqualStrings("/x/y.sock", try socketPath(&b, "/x/y.sock", .{ .ugreen_link_socket = "/e.sock" }));
+    try testing.expectEqualStrings("/e.sock", try socketPath(&b, null, .{ .ugreen_link_socket = "/e.sock" }));
+    try testing.expectEqualStrings("/r/ugreen-link/control.sock", try socketPath(&b, null, .{ .xdg_runtime_dir = "/r" }));
+    const p = try socketPath(&b, null, .{});
+    try testing.expect(std.mem.startsWith(u8, p, "/tmp/ugreen-link-"));
 }
 
 test "listen refuses a second daemon, replaces a stale socket, and connect reports no daemon" {

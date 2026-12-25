@@ -24,6 +24,9 @@ delivers it:
   names and numeric values where the app has them, so the values mean the same as in
   `~/Library/Application Support/USB-C Sharing Switch.ini` on macOS.
 - Mouse crossing is in scope but built last (phase 3b).
+- Environment: read once at start into a typed `Env` (`src/env.zig`) and passed down; the paths
+  derived from it (config file, socket, restore token, caches) are computed in `src/paths.zig`.
+  The variables and their meaning are the ones listed in this spec.
 
 ### Socket
 

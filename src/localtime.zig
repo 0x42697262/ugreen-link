@@ -320,11 +320,11 @@ fn nowSecs() i64 {
     return @intCast(ts.sec);
 }
 
-/// Local `YYYYmmdd-HHMMSS` now (the paste folder name).
-pub fn nowStamp(buf: *[15]u8) []const u8 {
+/// Local `YYYYmmdd-HHMMSS` now (the paste folder name); `tz` = the value of $TZ (`env.Env.tz`).
+pub fn nowStamp(buf: *[15]u8, tz: ?[]const u8) []const u8 {
     const src: ZoneSource = if (builtin.is_test) test_source orelse .{} else .{};
     var zb: [max_tzif]u8 = undefined;
-    const zone = readZone(&zb, std.posix.getenv("TZ"), src);
+    const zone = readZone(&zb, tz, src);
     return stampAt(buf, nowSecs(), zone);
 }
 
@@ -606,14 +606,14 @@ test "utcOffsetIn and nowStamp: the zone of $TZ from the zone folders, else the 
     try testing.expectEqual(marquesas, utcOffsetIn(0, null, src));
     try testing.expectEqual(@as(i32, 0), utcOffsetIn(0, null, .{ .dirs = &dirs, .localtime = "/nonexistent-localtime" }));
     // nowStamp (the daemon's paste folder) goes through the same lookup: pinned here with the
-    // fixture as /etc/localtime (whatever $TZ is, it is not a zone in the fixture folder).
+    // fixture as /etc/localtime (a $TZ name not in the (empty) zone folder list falls back to it).
     test_source = .{ .dirs = &.{}, .localtime = src.localtime };
     defer test_source = null;
     var b: [15]u8 = undefined;
     var w0: [15]u8 = undefined;
     var w1: [15]u8 = undefined;
     const t0 = nowSecs();
-    const got = nowStamp(&b);
+    const got = nowStamp(&b, "No/Zone");
     const t1 = nowSecs();
     const ok = std.mem.eql(u8, got, stamp(&w0, t0, marquesas)) or std.mem.eql(u8, got, stamp(&w1, t1, marquesas));
     if (!ok) std.debug.print("nowStamp {s}, want {s} or {s}\n", .{ got, &w0, &w1 });

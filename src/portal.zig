@@ -20,6 +20,7 @@ const dbus = @import("dbus.zig");
 const constants = @import("constants.zig");
 const eis = @import("eis.zig");
 const cb = @import("capture_backend.zig");
+const Env = @import("env.zig").Env;
 
 const portal_dest = "org.freedesktop.portal.Desktop";
 const portal_path = "/org/freedesktop/portal/desktop";
@@ -48,6 +49,8 @@ pub const Options = struct {
     token_path: ?[]const u8 = null,
     /// For tests: connect to this already connected socket instead of the session bus.
     test_fd: ?posix.fd_t = null,
+    /// The session bus address: $DBUS_SESSION_BUS_ADDRESS, else $XDG_RUNTIME_DIR/bus.
+    env: Env = .{},
 };
 
 const Op = enum { start_service, name_owner, register, create_session, create_session_v1, start, connect_eis, get_zones, set_barriers, enable, disable, release, close };
@@ -184,7 +187,7 @@ pub const PortalBackend = struct {
         self.detail_len = 0;
         self.loadToken();
         var c = if (self.opts.test_fd) |fd| try dbus.Conn.fromFd(self.gpa, fd, .{}) else blk: {
-            const addr = dbus.sessionAddressFromEnv() catch return error.NoSessionBus;
+            const addr = dbus.sessionAddress(self.opts.env.dbus_session_bus_address, self.opts.env.xdg_runtime_dir) catch return error.NoSessionBus;
             break :blk try dbus.Conn.connect(self.gpa, &addr, .{});
         };
         errdefer c.deinit();

@@ -679,19 +679,10 @@ fn withName(out: *std.Io.Writer, text: []const u8, key_name: []const u8, want: S
     }
 }
 
-/// Path of the config file into `buf`, or null when neither XDG_CONFIG_HOME nor HOME is set.
-pub fn path(buf: []u8) ?[]const u8 {
-    if (std.posix.getenv("XDG_CONFIG_HOME")) |x| if (x.len > 0)
-        return std.fmt.bufPrint(buf, "{s}/ugreen-link/config.ini", .{x}) catch null;
-    const home = std.posix.getenv("HOME") orelse return null;
-    return std.fmt.bufPrint(buf, "{s}/.config/ugreen-link/config.ini", .{home}) catch null;
-}
-
-/// Read and parse the config file at `p` (or the default path). A missing file gives the
-/// defaults.
+/// Read and parse the config file at `p` (`--config`, else `paths.configFile`, resolved once by
+/// main). A missing file, or no path at all (neither XDG_CONFIG_HOME nor HOME), gives the defaults.
 pub fn loadFrom(p_opt: ?[]const u8, file_buf: []u8) Parsed {
-    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
-    const p = p_opt orelse (path(&pbuf) orelse return .{});
+    const p = p_opt orelse return .{};
     const text = std.fs.cwd().readFile(p, file_buf) catch |e| {
         if (e == error.FileNotFound) return .{};
         var out = Parsed{};
@@ -701,17 +692,12 @@ pub fn loadFrom(p_opt: ?[]const u8, file_buf: []u8) Parsed {
     return parse(text);
 }
 
-pub fn load(file_buf: []u8) Parsed {
-    return loadFrom(null, file_buf);
-}
-
 pub const SaveError = error{ NoPath, ReadFailed, WriteFailed, TooLarge, NewerVersion };
 
-/// Set one key in the file at `p` (default path when null), creating the file and its
-/// directory when needed. Written through a temporary file and rename.
+/// Set one key in the file at `p` (null: no config path could be found, `NoPath`), creating the
+/// file and its directory when needed. Written through a temporary file and rename.
 pub fn save(p_opt: ?[]const u8, key: Key, value: []const u8) SaveError!void {
-    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
-    const p = p_opt orelse (path(&pbuf) orelse return error.NoPath);
+    const p = p_opt orelse return error.NoPath;
     var in_buf: [64 * 1024]u8 = undefined;
     const text = std.fs.cwd().readFile(p, &in_buf) catch |e| switch (e) {
         error.FileNotFound => "",

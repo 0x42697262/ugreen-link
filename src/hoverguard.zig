@@ -56,6 +56,7 @@ const posix = std.posix;
 const Allocator = std.mem.Allocator;
 const wl = @import("wayland_clip.zig");
 const capture_backend = @import("capture_backend.zig");
+const Env = @import("env.zig").Env;
 
 const Wire = wl.Wire;
 const Msg = wl.Msg;
@@ -248,11 +249,12 @@ pub const HoverGuard = struct {
         self.reset();
     }
 
-    /// Connects to $WAYLAND_DISPLAY in $XDG_RUNTIME_DIR (non-blocking) and starts the protocol.
-    pub fn connect(self: *HoverGuard) !void {
+    /// Connects to $WAYLAND_DISPLAY in $XDG_RUNTIME_DIR (from `env`; non-blocking) and starts the
+    /// protocol.
+    pub fn connect(self: *HoverGuard, env: Env) !void {
         if (self.state != .off) return error.AlreadyConnected;
         var path_buf: [108]u8 = undefined;
-        _ = wl.socketPath(&path_buf, posix.getenv("WAYLAND_DISPLAY"), posix.getenv("XDG_RUNTIME_DIR")) catch {
+        _ = wl.socketPath(&path_buf, env.wayland_display, env.xdg_runtime_dir) catch {
             self.fail("no Wayland display (WAYLAND_DISPLAY / XDG_RUNTIME_DIR)", .{});
             return error.NoCompositor;
         };

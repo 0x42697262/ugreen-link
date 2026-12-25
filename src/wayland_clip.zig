@@ -69,6 +69,7 @@
 
 const std = @import("std");
 const image = @import("image.zig");
+const Env = @import("env.zig").Env;
 const linux = std.os.linux;
 const posix = std.posix;
 const Allocator = std.mem.Allocator;
@@ -591,15 +592,15 @@ pub const Client = struct {
 
     /// Connects to the compositor named by WAYLAND_SOCKET, or $XDG_RUNTIME_DIR/$WAYLAND_DISPLAY
     /// (absolute WAYLAND_DISPLAY used as is, default wayland-0). On failure `.closed =
-    /// .no_compositor` is queued as well.
-    pub fn connect(self: *Client) !void {
+    /// .no_compositor` is queued as well. The variables come from `e`.
+    pub fn connect(self: *Client, e: Env) !void {
         if (self.started or self.dead) return error.AlreadyConnected;
-        if (posix.getenv("WAYLAND_SOCKET")) |s| {
+        if (e.wayland_socket) |s| {
             const fd = std.fmt.parseInt(i32, s, 10) catch return self.connectFailed();
             return self.connectFd(fd);
         }
         var path_buf: [108]u8 = undefined;
-        _ = socketPath(&path_buf, posix.getenv("WAYLAND_DISPLAY"), posix.getenv("XDG_RUNTIME_DIR")) catch return self.connectFailed();
+        _ = socketPath(&path_buf, e.wayland_display, e.xdg_runtime_dir) catch return self.connectFailed();
         const rc = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0);
         if (sysErr(rc) != .SUCCESS) return self.connectFailed();
         const fd: posix.fd_t = @intCast(rc);

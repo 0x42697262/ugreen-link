@@ -28,6 +28,8 @@ pub const localtime = @import("localtime.zig");
 pub const files = @import("files.zig");
 pub const throttle = @import("throttle.zig");
 pub const image = @import("image.zig");
+pub const env = @import("env.zig");
+pub const paths = @import("paths.zig");
 
 test {
     @import("std").testing.refAllDeclsRecursive(@This());

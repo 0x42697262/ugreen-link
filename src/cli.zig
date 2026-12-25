@@ -16,7 +16,10 @@ pub const Global = struct {
     quiet: bool = false,
     verbose: u8 = 0,
     socket: ?[]const u8 = null,
+    /// `--config PATH`, else the default (`paths.configFile`, resolved once by main); null = none.
     config_path: ?[]const u8 = null,
+    /// The environment, read once by main (the control socket without `--socket`).
+    env: ugreen.env.Env = .{},
 };
 
 /// Exit codes (docs/cli-spec.md).
@@ -64,7 +67,7 @@ const Reply = struct {
 };
 
 fn sockPath(buf: []u8, g: Global) []const u8 {
-    return ipc.socketPath(buf, g.socket) catch "/nonexistent";
+    return ipc.socketPath(buf, g.socket, g.env) catch "/nonexistent";
 }
 
 fn parseReply(alloc: std.mem.Allocator, line: []const u8) !Reply {
@@ -376,11 +379,10 @@ fn notifyReload(alloc: std.mem.Allocator, g: Global) void {
 }
 
 fn cmdConfig(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
-    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
-    const path = g.config_path orelse (config.path(&pbuf) orelse {
+    const path = g.config_path orelse {
         try err.writeAll("config: neither XDG_CONFIG_HOME nor HOME is set; pass --config PATH\n");
         return Exit.failed;
-    });
+    };
     if (args.len >= 1 and std.mem.eql(u8, args[0], "path")) {
         try out.print("{s}\n", .{path});
         return Exit.ok;

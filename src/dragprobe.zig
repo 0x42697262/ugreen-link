@@ -63,6 +63,8 @@ const Allocator = std.mem.Allocator;
 const wl = @import("wayland_clip.zig");
 const ipc = @import("ipc.zig");
 const hoverguard = @import("hoverguard.zig");
+const Env = @import("env.zig").Env;
+const paths = @import("paths.zig");
 
 const Wire = wl.Wire;
 const Msg = wl.Msg;
@@ -229,6 +231,8 @@ pub const Options = struct {
     lock: bool = false,
     /// drop: staging root instead of $XDG_CACHE_HOME or ~/.cache (tests).
     cache_dir: ?[]const u8 = null,
+    /// The environment (main reads it once): the control socket, the cache folder, Wayland.
+    env: Env = .{},
 };
 
 pub const usage =
@@ -1252,11 +1256,9 @@ pub const Probe = struct {
     fn setupStaging(self: *Probe) !void {
         var rb: [std.fs.max_path_bytes]u8 = undefined;
         const root_copy = if (self.opts.cache_dir) |c| c else blk: {
-            if (posix.getenv("XDG_CACHE_HOME")) |x| if (x.len > 0 and x[0] == '/') break :blk x;
-            const home = posix.getenv("HOME") orelse return error.NoHome;
-            const p = try std.fmt.bufPrint(&rb, "{s}/.cache", .{home});
-            try mkdirOk(p);
-            break :blk p;
+            const c = try paths.cacheHome(self.opts.env, &rb);
+            if (c.under_home) try mkdirOk(c.path);
+            break :blk c.path;
         };
         // Every level is opened without following a symlink; the probe folder must be new and the
         // placeholder is created exclusively (gate P3 r4 G4-D3).
@@ -1644,11 +1646,11 @@ fn mkdirOk(path: []const u8) !void {
     };
 }
 
-/// Connects to the compositor ($WAYLAND_DISPLAY in $XDG_RUNTIME_DIR, or WAYLAND_SOCKET).
-fn connectWayland() !posix.fd_t {
-    if (posix.getenv("WAYLAND_SOCKET")) |s| return std.fmt.parseInt(i32, s, 10) catch error.BadWaylandSocket;
+/// Connects to the compositor ($WAYLAND_DISPLAY in $XDG_RUNTIME_DIR, or WAYLAND_SOCKET; from `e`).
+fn connectWayland(e: Env) !posix.fd_t {
+    if (e.wayland_socket) |s| return std.fmt.parseInt(i32, s, 10) catch error.BadWaylandSocket;
     var path_buf: [108]u8 = undefined;
-    _ = try wl.socketPath(&path_buf, posix.getenv("WAYLAND_DISPLAY"), posix.getenv("XDG_RUNTIME_DIR"));
+    _ = try wl.socketPath(&path_buf, e.wayland_display, e.xdg_runtime_dir);
     const rc = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
     if (sysErr(rc) != .SUCCESS) return error.Socket;
     const fd: posix.fd_t = @intCast(rc);
@@ -1663,16 +1665,18 @@ fn connectWayland() !posix.fd_t {
     };
 }
 
-/// `ugreen-link debug dragprobe ...`: 0 on a clean end, 1 on errors, 2 on usage errors.
-pub fn run(gpa: Allocator, args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer) error{WriteFailed}!u8 {
+/// `ugreen-link debug dragprobe ...`: 0 on a clean end, 1 on errors, 2 on usage errors. `env`:
+/// the process environment (read once by main).
+pub fn run(gpa: Allocator, args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer, env: Env) error{WriteFailed}!u8 {
     const opts_in = parseArgs(args, err) catch |e| return switch (e) {
         error.Usage => 2,
         error.WriteFailed => error.WriteFailed,
     };
     var opts = opts_in;
+    opts.env = env;
     if (opts.mode == .strip and !opts.edge_given) {
         var eb: [std.fs.max_path_bytes]u8 = undefined;
-        if (ipc.socketPath(&eb, opts.socket)) |path| {
+        if (ipc.socketPath(&eb, opts.socket, opts.env)) |path| {
             var q = DaemonState{ .path = path };
             if (q.edge()) |e| {
                 opts.edge = e;
@@ -1680,7 +1684,7 @@ pub fn run(gpa: Allocator, args: []const []const u8, out: *std.Io.Writer, err: *
             } else try out.writeAll("dragprobe: no daemon answer; using the right edge (pass --edge)\n");
         } else |_| {}
     }
-    const fd = connectWayland() catch |e| {
+    const fd = connectWayland(opts.env) catch |e| {
         try err.print("dragprobe: cannot connect to the Wayland compositor ({s}; check WAYLAND_DISPLAY and XDG_RUNTIME_DIR)\n", .{@errorName(e)});
         return 1;
     };
@@ -1708,7 +1712,7 @@ pub fn run(gpa: Allocator, args: []const []const u8, out: *std.Io.Writer, err: *
     var sock_buf: [std.fs.max_path_bytes]u8 = undefined;
     var ds: DaemonState = undefined;
     if (opts.on_capture) {
-        ds = .{ .path = ipc.socketPath(&sock_buf, opts.socket) catch {
+        ds = .{ .path = ipc.socketPath(&sock_buf, opts.socket, opts.env) catch {
             try err.writeAll("dragprobe: socket path too long\n");
             return 2;
         } };
@@ -1747,7 +1751,7 @@ fn runGuard(gpa: Allocator, opts: Options, fd: posix.fd_t, sfd: posix.fd_t, out:
     p.* = GuardProbe.init(gpa, out, opts);
     defer p.deinit();
     var sock_buf: [std.fs.max_path_bytes]u8 = undefined;
-    var ds = DaemonState{ .path = ipc.socketPath(&sock_buf, opts.socket) catch {
+    var ds = DaemonState{ .path = ipc.socketPath(&sock_buf, opts.socket, opts.env) catch {
         closeFd(fd);
         try err.writeAll("dragprobe: socket path too long\n");
         return 2;
@@ -2741,7 +2745,7 @@ test "run: usage errors exit 2 before connecting" {
     var ow = std.Io.Writer.fixed(&ob);
     var eb: [4096]u8 = undefined;
     var ew = std.Io.Writer.fixed(&eb);
-    try testing.expectEqual(@as(u8, 2), try run(testing.allocator, &.{"bogus"}, &ow, &ew));
+    try testing.expectEqual(@as(u8, 2), try run(testing.allocator, &.{"bogus"}, &ow, &ew, .{}));
     try testing.expect(std.mem.indexOf(u8, ew.buffered(), "unknown mode 'bogus'") != null);
     try testing.expectEqual(@as(usize, 0), ow.end);
 }

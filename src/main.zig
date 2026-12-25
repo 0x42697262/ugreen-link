@@ -117,14 +117,15 @@ pub fn main() !u8 {
     defer out.flush() catch {};
     defer err.flush() catch {};
 
-    return runAll(args[1..], out, err, .{}) catch |e| switch (e) {
+    // The environment, read once here and passed down (guidelines 4.3; env.zig).
+    return runAll(args[1..], out, err, .{ .vars = ugreen.env.Env.fromProcess() }) catch |e| switch (e) {
         error.WriteFailed => return @intFromEnum(ExitCode.failed),
     };
 }
 
 /// Global options, then the command (cli-spec.md section 2).
 fn runAll(args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer, env: Env) error{WriteFailed}!u8 {
-    var g = cli.Global{};
+    var g = cli.Global{ .env = env.vars };
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a = args[i];
@@ -145,6 +146,10 @@ fn runAll(args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer, en
             return 0;
         } else break;
     }
+    // Without --config: the default path, resolved once (null when neither XDG_CONFIG_HOME nor
+    // HOME is set: the defaults, and `config` asks for --config).
+    var cfg_buf: [std.fs.max_path_bytes]u8 = undefined;
+    if (g.config_path == null) g.config_path = ugreen.paths.configFile(env.vars, &cfg_buf);
     const rest = args[i..];
     if (rest.len == 0 or isHelp(rest[0])) {
         try (if (rest.len == 0) err else out).writeAll(top_usage);
@@ -193,7 +198,7 @@ fn cmdDaemon(g: cli.Global, args: []const []const u8, err: *std.Io.Writer) error
 
 /// The daemon's command-line options (cli-spec.md 3.1); null after a usage error was written.
 fn daemonOptions(g: cli.Global, args: []const []const u8, err: *std.Io.Writer) error{WriteFailed}!?daemon_mod.Options {
-    var opts = daemon_mod.Options{ .socket_path = "", .config_path = g.config_path, .json_log = g.json, .quiet = g.quiet };
+    var opts = daemon_mod.Options{ .socket_path = "", .config_path = g.config_path, .json_log = g.json, .quiet = g.quiet, .env = g.env };
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a = args[i];
@@ -228,7 +233,7 @@ fn daemonOptions(g: cli.Global, args: []const []const u8, err: *std.Io.Writer) e
 fn runDaemon(comptime P: type, provider: *P, g: cli.Global, args: []const []const u8, err: *std.Io.Writer) error{WriteFailed}!u8 {
     var opts = (try daemonOptions(g, args, err)) orelse return @intFromEnum(ExitCode.usage);
     var sbuf: [std.fs.max_path_bytes]u8 = undefined;
-    opts.socket_path = ipc.socketPath(&sbuf, g.socket) catch {
+    opts.socket_path = ipc.socketPath(&sbuf, g.socket, g.env) catch {
         try err.writeAll("daemon: socket path too long\n");
         return @intFromEnum(ExitCode.usage);
     };
@@ -256,7 +261,7 @@ fn runDaemon(comptime P: type, provider: *P, g: cli.Global, args: []const []cons
     // Mouse crossing: the InputCapture portal backend. It connects only when crossing is
     // enabled (MouseCrossing=1 or `ugreen-link mouse enable`).
     var tok_buf: [std.fs.max_path_bytes]u8 = undefined;
-    var pbk = portal.PortalBackend.init(std.heap.page_allocator, .{ .token_path = tokenPath(&tok_buf) });
+    var pbk = portal.PortalBackend.init(std.heap.page_allocator, .{ .token_path = ugreen.paths.restoreToken(g.env, &tok_buf), .env = g.env });
     defer pbk.deinit();
     // KDE hover guard (`HoverGuard=1`): between the capture and the portal, it maps a locked
     // overlay while the cursor is on the other PC and drops it before every Release.
@@ -328,7 +333,7 @@ fn run(args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer, env: 
             try out.writeAll(ugreen.dragprobe.usage);
             return .ok;
         }
-        return switch (try ugreen.dragprobe.run(std.heap.page_allocator, rest, out, err)) {
+        return switch (try ugreen.dragprobe.run(std.heap.page_allocator, rest, out, err, env.vars)) {
             0 => .ok,
             2 => .usage,
             else => .failed,
@@ -497,7 +502,7 @@ const Usages = struct {
 
 fn hidViaDaemon(req: protocol.HidRequest, out: *std.Io.Writer, err: *std.Io.Writer, env: Env) error{WriteFailed}!?ExitCode {
     var pb: [std.fs.max_path_bytes]u8 = undefined;
-    const path = ipc.socketPath(&pb, env.socket) catch return null;
+    const path = ipc.socketPath(&pb, env.socket, env.vars) catch return null;
     const fd = ipc.connect(path) catch |e| switch (e) {
         error.NoDaemon => return null,
         else => {
@@ -799,8 +804,10 @@ fn panicHandler(msg: []const u8, first_trace_addr: ?usize) noreturn {
     std.debug.defaultPanic(msg, first_trace_addr);
 }
 
-/// How `debug` commands get a device (tests inject a scripted one).
+/// How `debug` commands get a device (tests inject a scripted one), and the process environment.
 pub const Env = struct {
+    /// The environment variables, read once in `main` (tests: a literal; unset = all unset).
+    vars: ugreen.env.Env = .{},
     ctx: ?*anyopaque = null,
     open: *const fn (ctx: ?*anyopaque) transport.OpenError!transport.Device = openReal,
     /// Config override (tests); null = read ~/.config/ugreen-link/config.ini.
@@ -1592,6 +1599,28 @@ test {
     _ = cli;
 }
 
+test "runAll: the environment from main reaches the config path and the control socket" {
+    var ob: [4096]u8 = undefined;
+    var eb: [4096]u8 = undefined;
+    var o = std.Io.Writer.fixed(&ob);
+    var e = std.Io.Writer.fixed(&eb);
+    try std.testing.expectEqual(@as(u8, 0), try runAll(&.{ "config", "path" }, &o, &e, .{ .vars = .{ .xdg_config_home = "/x", .home = "/h" } }));
+    try std.testing.expectEqualStrings("/x/ugreen-link/config.ini\n", o.buffered());
+    o.end = 0;
+    try std.testing.expectEqual(@as(u8, 0), try runAll(&.{ "config", "path" }, &o, &e, .{ .vars = .{ .home = "/h" } }));
+    try std.testing.expectEqualStrings("/h/.config/ugreen-link/config.ini\n", o.buffered());
+    o.end = 0;
+    try std.testing.expectEqual(@as(u8, 0), try runAll(&.{ "--config", "/c.ini", "config", "path" }, &o, &e, .{ .vars = .{ .home = "/h" } }));
+    try std.testing.expectEqualStrings("/c.ini\n", o.buffered());
+    o.end = 0;
+    // Neither variable: no default path.
+    try std.testing.expectEqual(@as(u8, 1), try runAll(&.{ "config", "path" }, &o, &e, .{}));
+    try std.testing.expect(std.mem.indexOf(u8, e.buffered(), "neither XDG_CONFIG_HOME nor HOME") != null);
+    // UGREEN_LINK_SOCKET reaches the client: a path too long for a unix socket fails (1), where
+    // the default path would only find no daemon (3).
+    try std.testing.expectEqual(@as(u8, 1), try runAll(&.{ "status", "-q" }, &o, &e, .{ .vars = .{ .ugreen_link_socket = "/nonexistent/" ++ "s" ** 200 } }));
+}
+
 test "top-level dispatch: usage, --version, unknown command, daemon argument errors" {
     var ob: [4096]u8 = undefined;
     var eb: [4096]u8 = undefined;
@@ -1919,16 +1948,6 @@ test "G3: direct debug hid sends nothing but the INQUIRY to a bridge that fails 
         try std.testing.expect(std.mem.indexOf(u8, e.buffered(), "failed the INQUIRY check") != null);
         try expectReattached(&fe.f);
     }
-}
-
-/// $XDG_STATE_HOME/ugreen-link/inputcapture.token, or ~/.local/state/ugreen-link/... (the
-/// portal's single-use restore token; KDE then skips the permission dialog).
-fn tokenPath(buf: []u8) ?[]const u8 {
-    if (std.posix.getenv("XDG_STATE_HOME")) |s| if (s.len > 0 and s[0] == '/')
-        return std.fmt.bufPrint(buf, "{s}/ugreen-link/inputcapture.token", .{s}) catch null;
-    const home = std.posix.getenv("HOME") orelse return null;
-    if (home.len == 0) return null;
-    return std.fmt.bufPrint(buf, "{s}/.local/state/ugreen-link/inputcapture.token", .{home}) catch null;
 }
 
 test "debug hid key --multi-key via the daemon: one report with all keys held, then all up (6KRO probe)" {

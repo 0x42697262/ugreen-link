@@ -22,6 +22,8 @@ const capture = @import("capture.zig");
 const capture_backend = @import("capture_backend.zig");
 const hoverguard = @import("hoverguard.zig");
 const localtime = @import("localtime.zig");
+const Env = @import("env.zig").Env;
+const env_paths = @import("paths.zig");
 const clipboard = @import("clipboard.zig");
 const files = @import("files.zig");
 const throttle = @import("throttle.zig");
@@ -50,6 +52,8 @@ pub const Options = struct {
     hover_guard: ?*hoverguard.GuardedBackend = null,
     /// Connect to the Wayland compositor for clipboard sharing (ClipboardBackend auto / wayland).
     clipboard_wayland: bool = false,
+    /// The environment, read once by main (tests: a literal; unset = every variable unset).
+    env: Env = .{},
 };
 
 pub const Clock = struct {
@@ -397,8 +401,6 @@ pub fn Daemon(comptime Provider: type) type {
         peer_offers: bool = false,
         /// `files auto on`: AutoPasteDir may take offers until the link goes down.
         auto_armed: bool = false,
-        /// Tests: the desktop name instead of $XDG_CURRENT_DESKTOP (hover guard: KDE only).
-        desktop: ?[]const u8 = null,
         guard_skip_logged: bool = false,
         /// Tests: the environment for the default PasteDir (else $XDG_DOWNLOAD_DIR, $HOME, user-dirs.dirs).
         download_env: ?config.DownloadEnv = null,
@@ -603,7 +605,7 @@ pub fn Daemon(comptime Provider: type) type {
             if (self.mouse) |*m| {
                 if (!self.mouse_started) {
                     self.mouse_started = true;
-                    const hypr = isHyprlandSession(self.desktop orelse posix.getenv("XDG_CURRENT_DESKTOP"), if (self.desktop != null) null else posix.getenv("HYPRLAND_INSTANCE_SIGNATURE"));
+                    const hypr = isHyprlandSession(self.opts.env.xdg_current_desktop, self.opts.env.hyprland_instance_signature);
                     m.cfg.compositor = if (hypr) .hyprland else .other;
                     if (self.cfg.mouse_crossing and !self.stopping) m.enable(now);
                 }
@@ -743,15 +745,15 @@ pub fn Daemon(comptime Provider: type) type {
             const gb = self.opts.hover_guard orelse return;
             // Only KWin needs it (the hidden pointer hovers windows there); Hyprland freezes the
             // pointer during a capture itself, and an overlay there would only take the focus.
-            const kde = isKdeSession(self.desktop orelse posix.getenv("XDG_CURRENT_DESKTOP"), if (self.desktop != null) null else posix.getenv("KDE_FULL_SESSION"));
+            const kde = isKdeSession(self.opts.env.xdg_current_desktop, self.opts.env.kde_full_session);
             const on = self.cfg.hover_guard and kde;
             gb.setEnabled(on);
             if (self.cfg.hover_guard and !kde and !self.guard_skip_logged) {
                 self.guard_skip_logged = true;
-                self.log("hover guard: not a KDE session (XDG_CURRENT_DESKTOP={s}); not used", .{self.desktop orelse posix.getenv("XDG_CURRENT_DESKTOP") orelse "unset"});
+                self.log("hover guard: not a KDE session (XDG_CURRENT_DESKTOP={s}); not used", .{self.opts.env.xdg_current_desktop orelse "unset"});
             }
             if (!on) return;
-            if (gb.guard.state == .off) gb.guard.connect() catch |e| self.log("hover guard: cannot connect to the compositor ({s}); crossing works without it", .{@errorName(e)});
+            if (gb.guard.state == .off) gb.guard.connect(self.opts.env) catch |e| self.log("hover guard: cannot connect to the compositor ({s}); crossing works without it", .{@errorName(e)});
         }
 
         /// The guard's deferred Release, and its belt and braces: the overlay is never up unless
@@ -1562,7 +1564,7 @@ pub fn Daemon(comptime Provider: type) type {
                 return;
             }
             var pb: [4096]u8 = undefined;
-            const dir = freshFolder(base, &pb) catch |e| {
+            const dir = freshFolder(base, &pb, self.opts.env.tz) catch |e| {
                 self.log("files: AutoPasteDir: cannot make a new folder in {s}: {s}", .{ base, @errorName(e) });
                 return;
             };
@@ -1577,10 +1579,10 @@ pub fn Daemon(comptime Provider: type) type {
         }
 
         /// A new folder `base/YYYYMMDD-HHMMSS[-n]` (mkdir fails if it exists: never an old one).
-        fn freshFolder(base: []const u8, buf: []u8) ![]const u8 {
+        fn freshFolder(base: []const u8, buf: []u8, tz: ?[]const u8) ![]const u8 {
             // Local time, as the user reads it (the re-test: a 09:30 paste was named 0030, UTC).
             var stamp_buf: [15]u8 = undefined;
-            const stamp = localtime.nowStamp(&stamp_buf);
+            const stamp = localtime.nowStamp(&stamp_buf, tz);
             var n: u32 = 1;
             while (n < 1000) : (n += 1) {
                 const p = if (n == 1) try std.fmt.bufPrint(buf, "{s}/{s}", .{ base, stamp }) else try std.fmt.bufPrint(buf, "{s}/{s}-{d}", .{ base, stamp, n });
@@ -1813,12 +1815,11 @@ pub fn Daemon(comptime Provider: type) type {
         }
 
         /// The environment for the default PasteDir: $XDG_DOWNLOAD_DIR, $HOME and the user-dirs.dirs
-        /// file ($XDG_CONFIG_HOME, else ~/.config).
-        fn readDownloadEnv(home: ?[]const u8, xdg_config_home: ?[]const u8, xdg_download: ?[]const u8, ub: []u8) config.DownloadEnv {
-            var env = config.DownloadEnv{ .xdg_download_dir = xdg_download, .home = home };
-            const h = home orelse return env;
+        /// file (`paths.userDirsFile`: $XDG_CONFIG_HOME, else ~/.config).
+        fn readDownloadEnv(e: Env, ub: []u8) config.DownloadEnv {
+            var env = config.DownloadEnv{ .xdg_download_dir = e.xdg_download_dir, .home = e.home };
             var fb: [std.fs.max_path_bytes]u8 = undefined;
-            const f = if (xdg_config_home) |x| std.fmt.bufPrint(&fb, "{s}/user-dirs.dirs", .{x}) catch return env else std.fmt.bufPrint(&fb, "{s}/.config/user-dirs.dirs", .{h}) catch return env;
+            const f = env_paths.userDirsFile(e, &fb) orelse return env;
             env.user_dirs = std.fs.cwd().readFile(f, ub) catch null;
             return env;
         }
@@ -1836,7 +1837,7 @@ pub fn Daemon(comptime Provider: type) type {
                 else => self.replyErr(cl, id, .@"error", "cannot create PasteDir"),
             };
             var pb: [std.fs.max_path_bytes]u8 = undefined;
-            const dir = freshFolder(base, &pb) catch |e| {
+            const dir = freshFolder(base, &pb, self.opts.env.tz) catch |e| {
                 self.log("files: cannot make a new folder in {s}: {s}", .{ base, @errorName(e) });
                 return self.replyErr(cl, id, errorCodeFor(e), "cannot make a new folder in PasteDir");
             };
@@ -1859,7 +1860,7 @@ pub fn Daemon(comptime Provider: type) type {
         fn pasteBase(self: *Self, buf: []u8) error{ NoHome, Volatile, Create }![]const u8 {
             const base = if (self.cfg.pasteDir()) |p| (std.fmt.bufPrint(buf, "{s}", .{std.mem.trimRight(u8, p, "/")}) catch return error.NoHome) else blk: {
                 var ub: [4096]u8 = undefined;
-                const env = self.download_env orelse readDownloadEnv(posix.getenv("HOME"), posix.getenv("XDG_CONFIG_HOME"), posix.getenv("XDG_DOWNLOAD_DIR"), &ub);
+                const env = self.download_env orelse readDownloadEnv(self.opts.env, &ub);
                 break :blk config.defaultPasteBase(buf, env) orelse return error.NoHome;
             };
             if (base.len == 0 or base[0] != '/') return error.NoHome;
@@ -2123,7 +2124,7 @@ pub fn Daemon(comptime Provider: type) type {
                 (self.cfg.clipboard_backend == .auto or self.cfg.clipboard_backend == .wayland))
             {
                 var c = wayland_clip.Client.init(self.alloc);
-                if (c.connect()) {
+                if (c.connect(self.opts.env)) {
                     self.wl = c;
                 } else |e| {
                     c.deinit();
@@ -3356,7 +3357,7 @@ test "mouse: the compositor comes from the session (Hyprland: a Disabled while n
         defer r.destroy();
         var fb = capture.FakeBackend{};
         const m = withMouse(r, 0, &fb, .{});
-        r.d[0].desktop = c[0];
+        r.d[0].opts.env = .{ .xdg_current_desktop = c[0] };
         try armMouse(r, &fb, m);
         try testing.expectEqual(c[1], m.cfg.compositor);
         fb.push(.{ .disabled = {} });
@@ -4258,8 +4259,8 @@ test "files (gate P3 r2 F2-3, F2-4, F2-8, F2-13): auto paste arming, busy, caps,
     // Two folders in the same second: the second gets "-2"; both are 0700.
     var pb1: [4096]u8 = undefined;
     var pb2: [4096]u8 = undefined;
-    const f1 = try D.freshFolder(into, &pb1);
-    const f2 = try D.freshFolder(into, &pb2);
+    const f1 = try D.freshFolder(into, &pb1, null);
+    const f2 = try D.freshFolder(into, &pb2, null);
     try testing.expect(!std.mem.eql(u8, f1, f2));
     for ([_][]const u8{ f1, f2 }) |f| {
         const st = try std.fs.cwd().statFile(f);
@@ -4843,7 +4844,7 @@ test "mouse + HoverGuard=1: the overlay maps and locks on crossing; on return th
     d.mouse_started = false;
     d.opts.hover_guard = &gb;
     d.cfg.hover_guard = true;
-    d.desktop = "KDE";
+    d.opts.env = .{ .xdg_current_desktop = "KDE" };
     guard.log_ctx = d;
     guard.log_fn = D.sessLog;
     d.applyHoverGuard();
@@ -4927,7 +4928,7 @@ test "mouse + HoverGuard=1 (G6-H1): a button press on the overlay while forwardi
     d.mouse_started = false;
     d.opts.hover_guard = &gb;
     d.cfg.hover_guard = true;
-    d.desktop = "KDE";
+    d.opts.env = .{ .xdg_current_desktop = "KDE" };
     guard.log_ctx = d;
     guard.log_fn = D.sessLog;
     d.applyHoverGuard();
@@ -4998,7 +4999,7 @@ test "files paste without DIR (user decision G3-F4): a new 0700 folder per paste
     _ = try r.request(1, try std.fmt.bufPrint(&req, "{{\"id\":2,\"cmd\":\"files\",\"args\":{{\"action\":\"send\",\"paths\":[\"{s}\"]}}}}", .{p}), 100, &buf);
     // Local now before the paste (the folder is named between this and the check below).
     var lb0: [15]u8 = undefined;
-    const local_before = localtime.nowStamp(&lb0);
+    const local_before = localtime.nowStamp(&lb0, r.d[0].opts.env.tz);
     a = try r.request(0, "{\"id\":3,\"cmd\":\"files\",\"args\":{\"action\":\"paste\"}}", 100, &buf);
     try testing.expect(has(a, "\"pasting\":true"));
     var want: [std.fs.max_path_bytes]u8 = undefined;
@@ -5022,7 +5023,7 @@ test "files paste without DIR (user decision G3-F4): a new 0700 folder per paste
     // the paste (either: the test may cross midnight, gate 7 I5). The offset itself is pinned
     // with fixture zones in localtime.zig (G7-M1 L-utc).
     var lb: [15]u8 = undefined;
-    const local_after = localtime.nowStamp(&lb);
+    const local_after = localtime.nowStamp(&lb, r.d[0].opts.env.tz);
     if (!std.mem.eql(u8, local_before[0..9], sub[0..9])) try testing.expectEqualStrings(local_after[0..9], sub[0..9]);
     const st = try bd.statFile(sub);
     try testing.expectEqual(@as(u32, 0o700), @as(u32, @intCast(st.mode & 0o777)));
@@ -5127,6 +5128,25 @@ test "files paste without DIR (G6-M1 F-rmdir): when the session refuses the 0x42
     try testing.expect(r.d[0].xfer.state != .waiting);
 }
 
+test "files paste without DIR: the default PasteDir comes from opts.env (HOME, XDG_DOWNLOAD_DIR)" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var hp: [std.fs.max_path_bytes]u8 = undefined;
+    const h = try tmp.dir.realpath(".", &hp);
+    var dp: [std.fs.max_path_bytes]u8 = undefined;
+    const dl = try std.fmt.bufPrint(&dp, "{s}/X", .{h});
+    var b: [std.fs.max_path_bytes]u8 = undefined;
+    var want: [std.fs.max_path_bytes]u8 = undefined;
+    r.d[0].opts.env = .{ .home = h, .xdg_download_dir = dl };
+    try testing.expectEqualStrings(try std.fmt.bufPrint(&want, "{s}/X/ugreen-link", .{h}), try r.d[0].pasteBase(&b));
+    r.d[0].opts.env = .{ .home = h, .xdg_config_home = "/nonexistent" };
+    try testing.expectEqualStrings(try std.fmt.bufPrint(&want, "{s}/Downloads/ugreen-link", .{h}), try r.d[0].pasteBase(&b));
+    r.d[0].opts.env = .{};
+    try testing.expectError(error.NoHome, r.d[0].pasteBase(&b));
+}
+
 test "files paste without DIR (G3-F4): the user-dirs.dirs file is read from XDG_CONFIG_HOME, else ~/.config" {
     const D = Daemon(SimProvider);
     var tmp = testing.tmpDir(.{});
@@ -5142,10 +5162,10 @@ test "files paste without DIR (G3-F4): the user-dirs.dirs file is read from XDG_
     var ub: [4096]u8 = undefined;
     var b: [512]u8 = undefined;
     var want: [512]u8 = undefined;
-    try testing.expectEqualStrings(try std.fmt.bufPrint(&want, "{s}/A/ugreen-link", .{h}), config.defaultPasteBase(&b, D.readDownloadEnv(h, null, null, &ub)).?);
-    try testing.expectEqualStrings(try std.fmt.bufPrint(&want, "{s}/B/ugreen-link", .{h}), config.defaultPasteBase(&b, D.readDownloadEnv(h, cfgdir, null, &ub)).?);
-    try testing.expectEqualStrings("/x/ugreen-link", config.defaultPasteBase(&b, D.readDownloadEnv(h, cfgdir, "/x", &ub)).?);
-    try testing.expect(D.readDownloadEnv(null, null, null, &ub).home == null);
+    try testing.expectEqualStrings(try std.fmt.bufPrint(&want, "{s}/A/ugreen-link", .{h}), config.defaultPasteBase(&b, D.readDownloadEnv(.{ .home = h }, &ub)).?);
+    try testing.expectEqualStrings(try std.fmt.bufPrint(&want, "{s}/B/ugreen-link", .{h}), config.defaultPasteBase(&b, D.readDownloadEnv(.{ .home = h, .xdg_config_home = cfgdir }, &ub)).?);
+    try testing.expectEqualStrings("/x/ugreen-link", config.defaultPasteBase(&b, D.readDownloadEnv(.{ .home = h, .xdg_config_home = cfgdir, .xdg_download_dir = "/x" }, &ub)).?);
+    try testing.expect(D.readDownloadEnv(.{}, &ub).home == null);
 }
 
 test "KeyRollover (gate P3 r5 G5-K4): a reload 6 -> 1 while crossed with a key held keeps the gate at 6 until the return" {
@@ -5248,7 +5268,7 @@ test "HoverGuard default on, KDE only: on Hyprland (or any non-KDE desktop) the 
     const d = r.d[0];
     try testing.expect(d.cfg.hover_guard); // the default
     d.opts.hover_guard = &gb;
-    d.desktop = "Hyprland";
+    d.opts.env = .{ .xdg_current_desktop = "Hyprland" };
     d.applyHoverGuard();
     try testing.expect(!gb.enabled);
     try testing.expectEqual(hoverguard.State.off, guard.state); // no Wayland connection made
@@ -5257,7 +5277,7 @@ test "HoverGuard default on, KDE only: on Hyprland (or any non-KDE desktop) the 
     var fake = hoverguard.TestCompositor.init(testing.allocator, sp[1]);
     defer fake.deinit();
     guard.connectFd(sp[0]);
-    d.desktop = "KDE";
+    d.opts.env = .{ .xdg_current_desktop = "KDE" };
     d.applyHoverGuard();
     try testing.expect(gb.enabled);
     // HoverGuard=0: off on KDE too.
