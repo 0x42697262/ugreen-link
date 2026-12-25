@@ -4932,12 +4932,44 @@ test "files (G9-W1): with ReceiverPacing=0 a full data queue cancels the job (it
     try rr.until(5_000, Full.f);
     try testing.expectEqual(@as(?WriterFail, .overflow_unpaced), r.d[0].xfer.writer_fail);
     try testing.expectEqual(@as(u64, 0), r.d[0].sess.counters.pauses);
+    // The 0x86, the data slots, then the 0x88 that did not fit: nothing is pushed after it.
+    const pushes_at_overflow = 1 + file_writer.slot_count + 1;
+    try testing.expectEqual(@as(u64, pushes_at_overflow), r.d[0].writer.pushes);
     Hold.open.store(true, .release);
     try rr.until(5_000, rxOver);
     try testing.expect(r.d[0].xfer.state == .failed);
     try testing.expect(has(xferMsg(r.d[0]), "set ReceiverPacing=1"));
     try testing.expect(rr.maxStepMs() < 50);
     try testing.expect(try dirIsEmpty(dst.dir));
+    try testing.expectEqual(@as(u64, pushes_at_overflow), r.d[0].writer.pushes);
+    // The peer was told: one 0x85 code 2 to the job's stream.
+    const Told = struct {
+        fn f(x: *TestRig) bool {
+            return cancelsTo(x, jobStream(x) orelse return false) > 0;
+        }
+    };
+    try rr.until(5_000, Told.f);
+    r.runUntil(r.bridge.now + 2_000);
+    try testing.expect(r.bridge.sides[0].n_log < r.bridge.sides[0].log.len);
+    try testing.expectEqual(@as(usize, 1), cancelsTo(r, jobStream(r).?));
+    try testing.expect(bothLinked(r));
+}
+
+/// The stream of daemon 1's 0x44 (its job), from the command log.
+fn jobStream(r: *TestRig) ?u32 {
+    for (r.bridge.sides[1].commands()) |c| {
+        if (c.op == 0 and !c.failed and c.detail == @intFromEnum(packet.Type.send_files)) return c.stream;
+    }
+    return null;
+}
+
+/// 0x85 code 2 that daemon 0 sent to `stream`.
+fn cancelsTo(r: *TestRig, stream: u32) usize {
+    var n: usize = 0;
+    for (r.bridge.sides[0].commands()) |c| {
+        if (c.op == 0 and !c.failed and c.detail == @intFromEnum(packet.Type.response) and c.code == packet.resp_cancel and c.stream == stream) n += 1;
+    }
+    return n;
 }
 
 /// Longest real time a test waits for the writer thread to reach its hook.

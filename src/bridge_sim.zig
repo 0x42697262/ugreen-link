@@ -61,6 +61,8 @@ pub const Cmd = struct {
     /// Type 0: the packet's TxSeq ([0x0F]) and, for a 0x85, its code ([0x0D]).
     seq: u8 = 0,
     code: u8 = 0,
+    /// Type 0: the packet's stream ([0x08]).
+    stream: u32 = 0,
     /// The command answered a failed CSW.
     failed: bool = false,
 };
@@ -349,6 +351,7 @@ pub const Bridge = struct {
                 c.detail = out[0x0C];
                 c.seq = out[0x0F];
                 c.code = out[0x0D];
+                c.stream = std.mem.readInt(u32, out[0x08..0x0C], .little);
                 if (s.mid_chain) s.mid_chain_type0 += 1;
                 const fail_it = (s.granted or s.stream_open) and s.failThis(out[0x0C]) and !s.passOne();
                 const peer = &self.sides[side ^ 1];

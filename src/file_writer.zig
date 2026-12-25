@@ -108,6 +108,8 @@ pub const FileWriter = struct {
     bytes_done: std.atomic.Value(u64) = .init(0),
     /// Packets the writer has handled (all jobs): it makes progress while this grows.
     taken: std.atomic.Value(u64) = .init(0),
+    /// Calls of `push`, taken or not (all jobs; the daemon thread's).
+    pushes: u64 = 0,
 
     /// Readable when the queue is half free again, the writer refused a packet or finished the job.
     efd: ?posix.fd_t = null,
@@ -191,6 +193,7 @@ pub const FileWriter = struct {
     /// not taken (`error.Overflow`) and the job is to be canceled.
     pub fn push(self: *FileWriter, pkt: []const u8) error{Overflow}!void {
         std.debug.assert(self.state == .running);
+        self.pushes += 1;
         if (self.mode == .@"inline") return self.handle(pkt);
         std.debug.assert(pkt.len <= packet.max_len);
         const big = pkt.len > small_len or isData(pkt);
