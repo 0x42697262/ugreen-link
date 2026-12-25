@@ -123,12 +123,15 @@ pub const Problem = struct {
     key: []const u8 = "",
     value: []const u8 = "",
     message: []const u8,
+    /// Static text after the message, in parentheses (an error name); empty = none.
+    detail: []const u8 = "",
 
     /// "line 12: EdgeResistance=5000: allowed 0..2000 (pixels)".
     pub fn format(self: Problem, w: *std.Io.Writer) std.Io.Writer.Error!void {
         if (self.line > 0) try w.print("line {d}: ", .{self.line});
         if (self.key.len > 0) try w.print("{s}={s}: ", .{ self.key, self.value });
         try w.writeAll(self.message);
+        if (self.detail.len > 0) try w.print(" ({s})", .{self.detail});
     }
 };
 
@@ -682,17 +685,53 @@ fn withName(out: *std.Io.Writer, text: []const u8, key_name: []const u8, want: S
     }
 }
 
+/// The largest config file read: one byte less than the 64 KiB buffers of its readers. A larger
+/// file is a problem, never cut off (a cut-off file written back would lose keys).
+pub const max_file_bytes = 64 * 1024 - 1;
+
+pub const too_large_message = std.fmt.comptimePrint("the config file is too large ({d} bytes at most)", .{max_file_bytes});
+
+pub const ReadError = error{ TooLarge, ReadFailed };
+
+/// The text of the file at `p` ("" when it does not exist). `buf` holds at most `buf.len - 1`
+/// bytes of text: a file that fills it is `TooLarge` (Zig 0.15's readFile returns the first
+/// `buf.len` bytes of a larger file without an error).
+pub fn readText(p: []const u8, buf: []u8, why: *anyerror) ReadError![]const u8 {
+    const text = std.fs.cwd().readFile(p, buf) catch |e| {
+        if (e == error.FileNotFound) return "";
+        why.* = e;
+        return error.ReadFailed;
+    };
+    if (text.len >= buf.len) return error.TooLarge;
+    return text;
+}
+
+/// A parsed file and its text (a slice of the caller's buffer; "" for a missing or unreadable file).
+pub const Loaded = struct {
+    parsed: Parsed,
+    text: []const u8,
+};
+
+/// `loadFrom`, also returning the text.
+pub fn load(p_opt: ?[]const u8, file_buf: []u8) Loaded {
+    const p = p_opt orelse return .{ .parsed = .{}, .text = "" };
+    var why: anyerror = error.Unexpected;
+    const text = readText(p, file_buf[0..@min(file_buf.len, max_file_bytes + 1)], &why) catch |e| {
+        var out = Parsed{};
+        switch (e) {
+            error.TooLarge => out.add(.{ .line = 0, .message = too_large_message }),
+            error.ReadFailed => out.add(.{ .line = 0, .message = "the config file cannot be read", .detail = @errorName(why) }),
+        }
+        return .{ .parsed = out, .text = "" };
+    };
+    return .{ .parsed = parse(text), .text = text };
+}
+
 /// Read and parse the config file at `p` (`--config`, else `paths.configFile`, resolved once by
 /// main). A missing file, or no path at all (neither XDG_CONFIG_HOME nor HOME), gives the defaults.
+/// A file that cannot be read or is larger than `max_file_bytes` is a problem.
 pub fn loadFrom(p_opt: ?[]const u8, file_buf: []u8) Parsed {
-    const p = p_opt orelse return .{};
-    const text = std.fs.cwd().readFile(p, file_buf) catch |e| {
-        if (e == error.FileNotFound) return .{};
-        var out = Parsed{};
-        out.add(.{ .line = 0, .message = if (e == error.FileTooBig) "the config file is too large (64 KiB at most)" else "the config file cannot be read" });
-        return out;
-    };
-    return parse(text);
+    return load(p_opt, file_buf).parsed;
 }
 
 pub const SaveError = error{ NoPath, ReadFailed, WriteFailed, TooLarge, NewerVersion };
@@ -701,12 +740,9 @@ pub const SaveError = error{ NoPath, ReadFailed, WriteFailed, TooLarge, NewerVer
 /// file and its directory when needed. Written through a temporary file and rename.
 pub fn save(p_opt: ?[]const u8, key: Key, value: []const u8) SaveError!void {
     const p = p_opt orelse return error.NoPath;
-    var in_buf: [64 * 1024]u8 = undefined;
-    const text = std.fs.cwd().readFile(p, &in_buf) catch |e| switch (e) {
-        error.FileNotFound => "",
-        error.FileTooBig => return error.TooLarge,
-        else => return error.ReadFailed,
-    };
+    var in_buf: [max_file_bytes + 1]u8 = undefined;
+    var why: anyerror = error.Unexpected;
+    const text = try readText(p, &in_buf, &why);
     // Never rewrite a file this build cannot read (a newer or broken ConfigVersion).
     const parsed = parse(text);
     if (parsed.version_error != null) return error.NewerVersion;
@@ -720,6 +756,7 @@ pub fn save(p_opt: ?[]const u8, key: Key, value: []const u8) SaveError!void {
     var out_buf: [80 * 1024]u8 = undefined;
     var w = std.Io.Writer.fixed(&out_buf);
     withKey(&w, base, key, value) catch return error.TooLarge;
+    if (w.buffered().len > max_file_bytes) return error.TooLarge;
     if (std.fs.path.dirname(p)) |d| std.fs.cwd().makePath(d) catch return error.WriteFailed;
     var tbuf: [std.fs.max_path_bytes + 8]u8 = undefined;
     const tmp = std.fmt.bufPrint(&tbuf, "{s}.tmp", .{p}) catch return error.NoPath;
@@ -761,6 +798,46 @@ test "fail fast (4.3): every problem is collected with its line, key, value and 
     var pb: [std.fs.max_path_bytes]u8 = undefined;
     var fb: [1024]u8 = undefined;
     try testing.expect(!loadFrom(try tmp.dir.realpath(".", &pb), &fb).ok());
+}
+
+/// A config of `size` bytes: `KmKey=2`, padding comments, and `[ugreen-link]` keys at the end.
+fn bigConfig(buf: []u8, size: usize) []const u8 {
+    const head = "KmKey=2\n";
+    const tail = "[ugreen-link]\nMouseCrossing=1\nEdgeResistance=7\n";
+    @memcpy(buf[0..head.len], head);
+    var i: usize = head.len;
+    while (i < size - tail.len) : (i += 1) buf[i] = if ((i + 1) % 64 == 0) '\n' else '#';
+    buf[size - tail.len - 1] = '\n';
+    @memcpy(buf[size - tail.len .. size], tail);
+    return buf[0..size];
+}
+
+test "HR-1: a config file over the limit is a problem, never cut off; save refuses it and leaves it untouched" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmp.dir.realpath(".", &pb);
+    var cb: [std.fs.max_path_bytes]u8 = undefined;
+    const p = try std.fmt.bufPrint(&cb, "{s}/config.ini", .{root});
+    const big = try testing.allocator.alloc(u8, 70 * 1000);
+    defer testing.allocator.free(big);
+    const text = bigConfig(big, big.len);
+    try std.fs.cwd().writeFile(.{ .sub_path = p, .data = text });
+    var fb: [64 * 1024]u8 = undefined;
+    const l = loadFrom(p, &fb);
+    try testing.expect(!l.ok());
+    try testing.expectEqualStrings(too_large_message, l.problems[0].message);
+    try testing.expectError(error.TooLarge, save(p, .KmKey, "3"));
+    const back = try std.fs.cwd().readFileAlloc(testing.allocator, p, 1 << 20);
+    defer testing.allocator.free(back);
+    try testing.expectEqualSlices(u8, text, back);
+    // At the limit: read whole, the keys at the end apply.
+    try std.fs.cwd().writeFile(.{ .sub_path = p, .data = bigConfig(big, max_file_bytes) });
+    const at = loadFrom(p, &fb);
+    try testing.expect(at.ok());
+    try testing.expectEqual(@as(u32, 7), at.config.edge_resistance);
+    // A save that would grow it past the limit is refused too.
+    try testing.expectError(error.TooLarge, save(p, .PasteDir, "/srv/in"));
 }
 
 test "ConfigVersion (4.4): none = version 0, read as 1; a newer or broken one is an error that names the fix" {

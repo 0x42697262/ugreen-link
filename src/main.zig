@@ -1684,6 +1684,29 @@ test "fail fast (4.3, D-2): the daemon does not start with an invalid value; eve
     try std.testing.expect(std.mem.indexOf(u8, e.buffered(), "config line 3: ScrollStep=0") != null);
 }
 
+test "HR-1: a config file over the size limit stops the daemon start (exit 12), it is not cut off" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmp.dir.realpath(".", &pb);
+    const big = try std.testing.allocator.alloc(u8, 70 * 1000);
+    defer std.testing.allocator.free(big);
+    @memset(big, '#');
+    for (0..big.len / 64) |i| big[i * 64 + 63] = '\n';
+    try tmp.dir.writeFile(.{ .sub_path = "config.ini", .data = big });
+    var sb: [std.fs.max_path_bytes]u8 = undefined;
+    var cb: [std.fs.max_path_bytes]u8 = undefined;
+    const bridge = try std.testing.allocator.create(ugreen.bridge_sim.Bridge);
+    defer std.testing.allocator.destroy(bridge);
+    bridge.* = .{};
+    var prov = daemon_mod.SimProvider{ .bridge = bridge, .side = 0 };
+    var eb: [1024]u8 = undefined;
+    var e = std.Io.Writer.fixed(&eb);
+    const g = cli.Global{ .socket = try std.fmt.bufPrint(&sb, "{s}/run/control.sock", .{root}), .config_path = try std.fmt.bufPrint(&cb, "{s}/config.ini", .{root}), .quiet = true };
+    try std.testing.expectEqual(@as(u8, 12), try runDaemon(daemon_mod.SimProvider, &prov, g, &.{"--wait"}, &e));
+    try std.testing.expect(std.mem.indexOf(u8, e.buffered(), "daemon: config the config file is too large") != null);
+}
+
 /// Child: `ugreen-link daemon --wait` on a simulated bridge with no device present.
 fn daemonChild(sock: []const u8, cfg: []const u8) noreturn {
     _ = linux.prctl(@intFromEnum(linux.PR.SET_DUMPABLE), 0, 0, 0, 0);

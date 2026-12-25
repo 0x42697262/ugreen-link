@@ -437,6 +437,10 @@ fn cmdConfig(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out:
                 try err.print("config: {s} was written by a newer ugreen-link or has a broken ConfigVersion line; not changing it (upgrade ugreen-link, or fix or remove that line)\n", .{path});
                 return Exit.config;
             }
+            if (e == error.TooLarge) {
+                try err.print("config: {s}: {s}; not changing it\n", .{ path, config.too_large_message });
+                return Exit.config;
+            }
             try err.print("config: cannot write {s} ({s})\n", .{ path, @errorName(e) });
             return Exit.failed;
         };
@@ -1113,6 +1117,32 @@ test "config set refuses a file written by a newer ugreen-link (exit 12), leavin
     try testing.expect(std.mem.indexOf(u8, e.buffered(), "newer ugreen-link") != null);
     var rb: [256]u8 = undefined;
     try testing.expectEqualStrings("[ugreen-link]\nConfigVersion=2\n", try tmp.dir.readFile("config.ini", &rb));
+}
+
+test "HR-1: config set refuses a config file over the size limit (exit 12) and does not write it" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmp.dir.realpath(".", &pb);
+    var sb: [std.fs.max_path_bytes]u8 = undefined;
+    var cb: [std.fs.max_path_bytes]u8 = undefined;
+    const g = Global{ .socket = try std.fmt.bufPrint(&sb, "{s}/none.sock", .{root}), .config_path = try std.fmt.bufPrint(&cb, "{s}/config.ini", .{root}) };
+    const big = try testing.allocator.alloc(u8, 70 * 1000);
+    defer testing.allocator.free(big);
+    @memset(big, '#');
+    for (0..big.len / 64) |i| big[i * 64 + 63] = '\n';
+    const tail = "\n[ugreen-link]\nMouseCrossing=1\n";
+    @memcpy(big[big.len - tail.len ..], tail);
+    try tmp.dir.writeFile(.{ .sub_path = "config.ini", .data = big });
+    var ob: [512]u8 = undefined;
+    var o = std.Io.Writer.fixed(&ob);
+    var eb: [1024]u8 = undefined;
+    var e = std.Io.Writer.fixed(&eb);
+    try testing.expectEqual(Exit.config, try run(testing.allocator, g, "config", &.{ "set", "KmKey", "R_ALT" }, &o, &e));
+    try testing.expect(std.mem.indexOf(u8, e.buffered(), "too large") != null);
+    const back = try tmp.dir.readFileAlloc(testing.allocator, "config.ini", 1 << 20);
+    defer testing.allocator.free(back);
+    try testing.expectEqualSlices(u8, big, back);
 }
 
 test "fail fast (4.3): config get and the offline hotkey report the file's problems (exit 12); config set warns about the others" {
