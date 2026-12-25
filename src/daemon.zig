@@ -4940,26 +4940,34 @@ test "files (G9-W1): with ReceiverPacing=0 a full data queue cancels the job (it
     try testing.expect(try dirIsEmpty(dst.dir));
 }
 
+/// Longest real time a test waits for the writer thread to reach its hook.
+const held_wait_ms: i64 = 5_000;
+
 /// The writer takes a 0x88 only when the test lets it (`allow`): a disk that answers when told.
 const Metered = struct {
     var allowed: std.atomic.Value(u32) = .init(0);
     var passed: std.atomic.Value(u32) = .init(0);
+    /// The writer reached the hook with a 0x88 (it waits there until allowed).
+    var entered: std.atomic.Value(u32) = .init(0);
     fn reset() void {
         allowed.store(0, .release);
         passed.store(0, .release);
+        entered.store(0, .release);
     }
     fn allow(n: u32) void {
         _ = allowed.fetchAdd(n, .acq_rel);
     }
     fn hook(pkt: []const u8) void {
         if (pkt[0x0C] != @intFromEnum(packet.Type.data)) return;
+        _ = entered.fetchAdd(1, .acq_rel);
         while (passed.load(.acquire) >= allowed.load(.acquire)) std.Thread.sleep(std.time.ns_per_ms);
         _ = passed.fetchAdd(1, .acq_rel);
     }
 };
 
 /// Daemon 0 receives `chunks` chunks of one file from daemon 1, its writer on its thread and
-/// metered; returns once the receiver paused the sender for its full queue.
+/// metered; returns once the receiver paused the sender for its full queue and the writer, past
+/// the 0x86, waits in the hook at the first 0x88 (wall clock: the virtual clock must not race it).
 fn pausedJob(r: *TestRig, rr: *RealRig, src: std.fs.Dir, into: []const u8, chunks: usize) !void {
     fileRig(r);
     // The real bridge holds one packet of a stream until it is read; the model buffers more, and
@@ -4984,6 +4992,11 @@ fn pausedJob(r: *TestRig, rr: *RealRig, src: std.fs.Dir, into: []const u8, chunk
         }
     };
     try rr.until(5_000, Paused.f);
+    const until = std.time.milliTimestamp() + held_wait_ms;
+    while (r.d[0].writer.takenCount() != 1 or Metered.entered.load(.acquire) != 1) {
+        if (std.time.milliTimestamp() >= until) return error.TestTimeout;
+        std.Thread.sleep(std.time.ns_per_ms);
+    }
 }
 
 test "files (G9-F1, PROBE-A): a writer that takes one packet every 10 s holds the paused sender for 20 s: not \"the other PC stopped sending\"; the job completes" {
