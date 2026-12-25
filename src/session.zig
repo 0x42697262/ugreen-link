@@ -1076,6 +1076,8 @@ pub fn Session(comptime Bus: type) type {
                 self.pace_resume = null;
                 self.cancel_aborted = true;
             }
+            // Its code 0 is not owed any more: no wake for it (gate P3 r8 G8-P1).
+            if (self.pace_resume == null) self.pace_resume_at = null;
         }
 
         fn clearCancel(self: *Self) void {
@@ -1633,7 +1635,7 @@ pub fn Session(comptime Bus: type) type {
                 if (self.hid_req == .pending) w = @min(w, self.hid_next_at);
                 if (self.cad_pos != null) w = @min(w, self.hid_next_at);
                 if (self.clip_send != null and self.tx == null) w = @min(w, self.clip_next_at);
-                if (self.pace_resume_at) |at| if (self.tx == null) {
+                if (self.pace_resume_at) |at| if (self.tx == null and self.pace_resume != null) {
                     w = @min(w, at);
                 };
                 if (self.job_out) |j| {
@@ -1786,7 +1788,10 @@ pub fn Session(comptime Bus: type) type {
                     self.pace_resume_at = now + w;
                 }
             }
-            if (self.cancel_in) |s| {
+            // While a paused job waits for its code 0, a cancel of another stream waits too: its
+            // type 5 and code 2 would use up the pause's code 0 (gate P3 r8 G8-P2); the app sends
+            // no second type 5 while paused (`GlAbortTransfer` returns at TransferStop, @0x196d9).
+            if (self.cancel_in) |s| if (self.pace_resume == null) {
                 if (!self.connected) {
                     self.clearCancel();
                 } else {
@@ -1805,7 +1810,7 @@ pub fn Session(comptime Bus: type) type {
                     self.startTx(.job_cancel, now);
                     return;
                 }
-            }
+            };
             if (self.announce_req == .pending) {
                 if (!self.connected) {
                     self.announce_req = .failed;

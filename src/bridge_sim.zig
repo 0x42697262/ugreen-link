@@ -4452,6 +4452,69 @@ test "FileRateLimit + S3: a short wait for the bucket inside the active stream s
     try testing.expect(h.bridge.now - t0 < left * 2);
 }
 
+test "FileRateLimit (G8-P1, G8-P2): the code 0 goes out when the bucket is ready, not at the next cap; a cancel during that wait does not leave the loop spinning; another stream's cancel waits for the code 0" {
+    const jb = try testing.allocator.alloc(u8, 4 * long_max);
+    defer testing.allocator.free(jb);
+    for ([_]u8{ 0, 1, 2 }) |variant| {
+        const cancel = variant == 1;
+        const h = try rateHarness(.{ .file_rate_mbps = 1 }, .{}, jb);
+        defer h.destroy();
+        h.sess(0).timing.rx_rounds = 16;
+        try testing.expect(h.runFor(3_000, bothConnected));
+        const s = h.side(0);
+        const S0 = h.sess(0);
+        var rec = JobRecorder{};
+        try scriptedJob(h, &rec, 700);
+        s.deliver(packet.fileInfo(700, 2, 48, FakeJob.times, &FakeJob.fname, 0x800, false));
+        s.deliver(jobData16(700, 3, 0, 0x800));
+        s.deliver(jobData16(700, 4, 1, 0x800));
+        s.deliver(packet.fileEnd(700, 5, .ok));
+        // A bucket well below zero: a rate pause now, then the code 0 waits for the refill.
+        S0.rx_bucket.tokens = -237_000; // a wait that is not a multiple of the 100 ms cap
+        S0.rx_bucket.last = h.bridge.now;
+        S0.pace_start = h.bridge.now + 10_000; // no timer pause
+        S0.next_poll = h.bridge.now;
+        const n0 = s.commands().len;
+        while (S0.pace_resume_at == null and h.bridge.now < 3_000 + 5_000) h.runUntil(h.bridge.now + 1);
+        try testing.expectEqual(@as(u64, 1), S0.counters.rate_pauses);
+        const at = S0.pace_resume_at orelse return error.TestNoRateWait;
+        try testing.expect(at > h.bridge.now + 50);
+        if (variant == 2) {
+            // G8-P2: another stream's 0x44 arrives during the wait (refused): its cancel waits
+            // for the paused job's code 0 instead of using it up; the link and the job stay.
+            s.deliver(packet.sendFiles(800, 32, 1));
+            h.runUntil(at + 300);
+            try testing.expect(S0.connected);
+            try testing.expectEqual(@as(?u32, 700), S0.job_in);
+            try testing.expect(S0.pace_resume == null);
+            try testing.expectEqual(@as(?u32, null), S0.cancel_in);
+        } else if (cancel) {
+            S0.cancelIncoming();
+            // Nothing owed at `at` any more: the loop sleeps (no wake at `now` over and over).
+            var spins: usize = 0;
+            for (0..200) |_| {
+                const w = S0.step(h.bridge.now);
+                if (w <= h.bridge.now) spins += 1;
+                h.runUntil(h.bridge.now + 1);
+            }
+            try testing.expect(spins < 5);
+            try testing.expect(S0.pace_resume_at == null);
+        } else {
+            // The code 0's transmit request (SendCmd, then the type 0 on the grant) starts within
+            // 5 ms of `at`, not at the next 100 ms cap.
+            h.runUntil(at + 5);
+            var send_at: ?u64 = null;
+            var after_abort = false;
+            for (s.commands()[n0..]) |c| {
+                if (c.op == 5) after_abort = true;
+                if (after_abort and c.op == 3 and send_at == null) send_at = c.t;
+            }
+            try testing.expect(send_at != null);
+            try testing.expect(send_at.? >= at and send_at.? <= at + 5);
+        }
+    }
+}
+
 test "FileRateLimit (receive side): the pause comes when the data written has run ahead of the bucket (below zero), not before: a bucket at exactly zero still takes the next 0x88" {
     const jb = try testing.allocator.alloc(u8, 4 * long_max);
     defer testing.allocator.free(jb);
