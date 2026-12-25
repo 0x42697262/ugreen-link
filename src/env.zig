@@ -75,21 +75,44 @@ test "fromProcess reads HOME as getenv does" {
     if (want) |w| try testing.expectEqualStrings(w, e.home.?);
 }
 
+/// The ways to read the environment that the lint refuses outside env.zig: the getenv family,
+/// the `environ` block through any alias (`std.os.environ`, `os.environ`, `std.c.environ`, an
+/// `@extern` named "environ") and the procfs copy (`/proc/self/environ`, `/proc/PID/environ`).
+const env_access = [_][]const u8{ "getenv(", "getenvZ(", "getEnvVarOwned(", "getEnvMap(", "hasEnvVar", ".environ", "\"environ\"", "/environ" };
+
+/// The first forbidden way of reading the environment in `src`, or null.
+fn envAccess(src: []const u8) ?[]const u8 {
+    for (env_access) |needle| {
+        if (std.mem.indexOf(u8, src, needle) != null) return needle;
+    }
+    return null;
+}
+
+test "the env lint catches environ through an alias and the procfs copy (HR-9)" {
+    const samples = [_][]const u8{
+        "const x = std.os.environ;",
+        "const os = std.os;\nconst e = os.environ;",
+        "const c = std.c;\n_ = c.environ;",
+        "const e = @extern([*:null]?[*:0]u8, .{ .name = \"environ\" });",
+        "const f = try std.fs.openFileAbsolute(\"/proc/self/environ\", .{});",
+        "var b: [64]u8 = undefined;\n_ = try std.fmt.bufPrint(&b, \"/proc/{d}/environ\", .{pid});",
+        "_ = std.posix.getenv(\"HOME\");",
+    };
+    for (samples) |s| try testing.expect(envAccess(s) != null);
+    try testing.expect(envAccess("/// The environment, read once by main.\nconst Env = @import(\"env.zig\").Env;") == null);
+}
+
 test "only env.zig reads the environment" {
     // Every src/*.zig file (listed by build.zig), as transport.zig's bus lint does. Tests build
     // an Env literal; they do not read the environment either.
     const files = @import("lint_files").src_files;
     comptime var checked = 0;
-    const forbidden = [_][]const u8{ "getenv(", "getenvZ(", "getEnvVarOwned(", "getEnvMap(", "hasEnvVar", "std.os.environ" };
     inline for (files) |name| {
         if (comptime std.mem.eql(u8, name, "env.zig")) continue;
         checked += 1;
-        const src = @embedFile(name);
-        for (forbidden) |needle| {
-            if (std.mem.indexOf(u8, src, needle) != null) {
-                std.debug.print("{s} contains '{s}': only env.zig reads the environment (pass an env.Env)\n", .{ name, needle });
-                return error.TestUnexpectedResult;
-            }
+        if (envAccess(@embedFile(name))) |needle| {
+            std.debug.print("{s} contains '{s}': only env.zig reads the environment (pass an env.Env)\n", .{ name, needle });
+            return error.TestUnexpectedResult;
         }
     }
     inline for (.{ "main.zig", "daemon.zig", "ipc.zig", "paths.zig" }) |want| {
