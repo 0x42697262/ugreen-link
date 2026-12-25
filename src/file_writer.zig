@@ -819,6 +819,70 @@ test "FileWriter (thread, G9-W1): push never waits: a full data queue or a full 
     try testing.expect(try dirEmpty(dst.dir));
 }
 
+/// Lets the writer take a packet (any type) only when the test allows it.
+const Counted = struct {
+    var allowed: std.atomic.Value(usize) = .init(0);
+    var passed: std.atomic.Value(usize) = .init(0);
+    fn reset() void {
+        allowed.store(0, .release);
+        passed.store(0, .release);
+    }
+    fn allow(n: usize) void {
+        _ = allowed.fetchAdd(n, .acq_rel);
+    }
+    fn hook(_: []const u8) void {
+        while (passed.load(.acquire) >= allowed.load(.acquire)) std.Thread.sleep(std.time.ns_per_ms);
+        _ = passed.fetchAdd(1, .acq_rel);
+    }
+};
+
+fn waitQueued(w: *FileWriter, n: usize) !void {
+    const until = std.time.milliTimestamp() + wait_limit_ms;
+    while (w.queued() != n) {
+        if (std.time.milliTimestamp() >= until) return error.TestTimeout;
+        std.Thread.sleep(std.time.ns_per_ms);
+    }
+}
+
+test "FileWriter (thread, G10-W2): a nearly full small queue reports a backlog; it drains until half free, and the eventfd wakes exactly then" {
+    var dst = testing.tmpDir(.{ .iterate = true });
+    defer dst.cleanup();
+    var db: [std.fs.max_path_bytes]u8 = undefined;
+    const into = try tmpRoot(&dst, &db);
+    Counted.reset();
+    var pkts: std.ArrayList([]u8) = .empty;
+    defer freePackets(&pkts);
+    var w = FileWriter.init(testing.allocator);
+    defer w.deinit();
+    defer Counted.allow(std.math.maxInt(u32));
+    w.before_packet = Counted.hook;
+    try w.start(try oneFile(into, 1, &pkts), .normal);
+    // Small packets the receiver passes over: the small queue alone fills.
+    const small = packet.dpAlive(9);
+    const full_at = small_count - small_pause_below_free + 1;
+    for (0..full_at - 1) |_| try w.push(&small);
+    try testing.expect(!w.backlogFull());
+    try w.push(&small);
+    try testing.expect(w.backlogFull());
+    try testing.expect(w.backlogDraining());
+    w.clearWake();
+    // One packet short of half free: still draining, no wake yet.
+    const half = small_count / 2;
+    Counted.allow(full_at - (half + 1));
+    try waitQueued(&w, half + 1);
+    try testing.expect(!w.backlogFull());
+    try testing.expect(w.backlogDraining());
+    try testing.expect(!try efdReadable(&w, 0));
+    Counted.allow(1);
+    try waitQueued(&w, half);
+    try testing.expect(!w.backlogDraining());
+    try testing.expect(try efdReadable(&w, 0));
+    Counted.allow(std.math.maxInt(u32));
+    w.close(true);
+    _ = try waitResult(&w);
+    try testing.expect(try dirEmpty(dst.dir));
+}
+
 test "FileWriter (inline, G9-W2 FW18): deinit in the middle of a job finishes the receiver: the partial file is removed, nothing leaks" {
     var dst = testing.tmpDir(.{ .iterate = true });
     defer dst.cleanup();
