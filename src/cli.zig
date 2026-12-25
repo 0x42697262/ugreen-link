@@ -390,7 +390,9 @@ fn cmdConfig(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out:
         return Exit.ok;
     }
     var buf: [64 * 1024]u8 = undefined;
-    const text = std.fs.cwd().readFile(path, &buf) catch "";
+    // As the daemon reads it: an unreadable or too large file is a problem (exit 12), not the defaults.
+    const loaded = config.load(path, &buf);
+    const text = loaded.text;
     if (args.len == 0 or (args.len == 2 and std.mem.eql(u8, args[0], "get"))) {
         const keys: []const config.Key = if (args.len == 0) std.enums.values(config.Key) else blk: {
             const k = config.Key.parse(args[1]) orelse {
@@ -416,7 +418,7 @@ fn cmdConfig(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out:
         }
         if (g.json) try out.writeAll("}\n");
         // An invalid value shows its default above; the problems say what to fix (exit 12).
-        const parsed = config.parse(text);
+        const parsed = loaded.parsed;
         if (!parsed.ok()) {
             try parsed.report(err, "config ");
             return Exit.config;
@@ -1172,6 +1174,38 @@ test "fail fast (4.3): config get and the offline hotkey report the file's probl
     try testing.expectEqual(Exit.ok, try run(testing.allocator, g, "config", &.{ "set", "KmKey", "R_ALT" }, &o, &e));
     try testing.expectEqualStrings("", e.buffered());
     try testing.expectEqual(Exit.ok, try run(testing.allocator, g, "config", &.{}, &o, &e));
+}
+
+test "HR-2: config get reads the file as the daemon does: unreadable or too large is a problem (exit 12), not the defaults" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmp.dir.realpath(".", &pb);
+    var sb: [std.fs.max_path_bytes]u8 = undefined;
+    var cb: [std.fs.max_path_bytes]u8 = undefined;
+    const g = Global{ .socket = try std.fmt.bufPrint(&sb, "{s}/none.sock", .{root}), .config_path = try std.fmt.bufPrint(&cb, "{s}/config.ini", .{root}) };
+    var ob: [16384]u8 = undefined;
+    var o = std.Io.Writer.fixed(&ob);
+    var eb: [1024]u8 = undefined;
+    var e = std.Io.Writer.fixed(&eb);
+    // A directory where the file should be (EISDIR; EACCES takes the same path).
+    try tmp.dir.makeDir("config.ini");
+    try testing.expectEqual(Exit.config, try run(testing.allocator, g, "config", &.{ "get", "KmKey" }, &o, &e));
+    try testing.expect(std.mem.indexOf(u8, e.buffered(), "config the config file cannot be read (IsDir)") != null);
+    try tmp.dir.deleteDir("config.ini");
+    // Over the size limit.
+    const big = try testing.allocator.alloc(u8, 70 * 1000);
+    defer testing.allocator.free(big);
+    @memset(big, '#');
+    for (0..big.len / 64) |i| big[i * 64 + 63] = '\n';
+    try tmp.dir.writeFile(.{ .sub_path = "config.ini", .data = big });
+    e.end = 0;
+    try testing.expectEqual(Exit.config, try run(testing.allocator, g, "config", &.{}, &o, &e));
+    try testing.expect(std.mem.indexOf(u8, e.buffered(), "too large") != null);
+    // Missing: the defaults, no problem.
+    try tmp.dir.deleteFile("config.ini");
+    e.end = 0;
+    try testing.expectEqual(Exit.ok, try run(testing.allocator, g, "config", &.{ "get", "KmKey" }, &o, &e));
 }
 
 test "config set and mouse hotkey print the value cleanly (no garbage after it)" {
