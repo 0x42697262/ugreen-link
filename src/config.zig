@@ -122,6 +122,9 @@ pub const Problem = struct {
     line: usize,
     key: []const u8 = "",
     value: []const u8 = "",
+    /// The line's text when the problem is not about a key (an unknown section header, a line
+    /// without `=`); a slice of the file text, empty = none.
+    subject: []const u8 = "",
     message: []const u8,
     /// Static text after the message, in parentheses (an error name); empty = none.
     detail: []const u8 = "",
@@ -130,6 +133,7 @@ pub const Problem = struct {
     pub fn format(self: Problem, w: *std.Io.Writer) std.Io.Writer.Error!void {
         if (self.line > 0) try w.print("line {d}: ", .{self.line});
         if (self.key.len > 0) try w.print("{s}={s}: ", .{ self.key, self.value });
+        if (self.subject.len > 0) try w.print("{s}: ", .{self.subject});
         try w.writeAll(self.message);
         if (self.detail.len > 0) try w.print(" ({s})", .{self.detail});
     }
@@ -484,7 +488,16 @@ const LineIter = struct {
     section: ?Section = .top,
     n: usize = 0,
 
-    const Entry = struct { line: usize, section: ?Section, key: []const u8, value: []const u8, header_error: bool = false };
+    const Kind = enum {
+        key_value,
+        /// `[name` without the closing `]`.
+        header_error,
+        /// A header other than `[ugreen-link]` (`key` holds the whole `[...]`).
+        unknown_section,
+        /// A line without `=` inside `[ugreen-link]` (`key` holds the line).
+        no_equals,
+    };
+    const Entry = struct { line: usize, section: ?Section, key: []const u8, value: []const u8, kind: Kind = .key_value };
 
     fn init(text: []const u8) LineIter {
         return .{ .lines = std.mem.splitScalar(u8, text, '\n') };
@@ -498,13 +511,20 @@ const LineIter = struct {
             if (line[0] == '[') {
                 const end = std.mem.indexOfScalar(u8, line, ']') orelse {
                     self.section = null;
-                    return .{ .line = self.n, .section = null, .key = "", .value = "", .header_error = true };
+                    return .{ .line = self.n, .section = null, .key = "", .value = "", .kind = .header_error };
                 };
                 const name = std.mem.trim(u8, line[1..end], " \t");
-                self.section = if (std.ascii.eqlIgnoreCase(name, "ugreen-link")) .ugreen_link else null;
-                continue;
+                if (std.ascii.eqlIgnoreCase(name, "ugreen-link")) {
+                    self.section = .ugreen_link;
+                    continue;
+                }
+                self.section = null;
+                return .{ .line = self.n, .section = null, .key = line[0 .. end + 1], .value = "", .kind = .unknown_section };
             }
-            const eq = std.mem.indexOfScalar(u8, line, '=') orelse continue;
+            const eq = std.mem.indexOfScalar(u8, line, '=') orelse {
+                if (self.section != .ugreen_link) continue;
+                return .{ .line = self.n, .section = self.section, .key = line, .value = "", .kind = .no_equals };
+            };
             return .{
                 .line = self.n,
                 .section = self.section,
@@ -520,9 +540,20 @@ pub fn parse(text: []const u8) Parsed {
     var out = Parsed{};
     var it = LineIter.init(text);
     while (it.next()) |e| {
-        if (e.header_error) {
-            out.add(.{ .line = e.line, .message = "unterminated section header (a line starting with [ needs a closing ])" });
-            continue;
+        switch (e.kind) {
+            .key_value => {},
+            .header_error => {
+                out.add(.{ .line = e.line, .message = "unterminated section header (a line starting with [ needs a closing ])" });
+                continue;
+            },
+            .unknown_section => {
+                out.add(.{ .line = e.line, .subject = e.key, .message = "unknown section (the only section is [ugreen-link]; the keys under this one are not read)" });
+                continue;
+            },
+            .no_equals => {
+                out.add(.{ .line = e.line, .subject = e.key, .message = "not a KEY=VALUE line (inside [ugreen-link] a line is KEY=VALUE, a # or ; comment, or empty)" });
+                continue;
+            },
         }
         const sec = e.section orelse continue;
         if (sec == .ugreen_link and std.ascii.eqlIgnoreCase(e.key, version_key)) {
@@ -603,7 +634,7 @@ pub fn rawValue(text: []const u8, key: Key) ?[]const u8 {
     var it = LineIter.init(text);
     var found: ?[]const u8 = null;
     while (it.next()) |e| {
-        if (e.header_error) continue;
+        if (e.kind != .key_value) continue;
         const sec = e.section orelse continue;
         if (sec != key.section()) continue;
         if (std.ascii.eqlIgnoreCase(e.key, @tagName(key))) found = e.value;
@@ -838,6 +869,25 @@ test "HR-1: a config file over the limit is a problem, never cut off; save refus
     try testing.expectEqual(@as(u32, 7), at.config.edge_resistance);
     // A save that would grow it past the limit is refused too.
     try testing.expectError(error.TooLarge, save(p, .PasteDir, "/srv/in"));
+}
+
+test "HR-3: a line without = inside [ugreen-link] and any section other than [ugreen-link] are problems; top-level lines are the app's" {
+    const p = parse("KmKey=2\nstray macOS words\n[ugreen-link]\nMouseCrossing\nEdgeResistance=9\n[ugreen_link]\nEdgeResistance=99999\n[Other]\nx\n");
+    var b: [2048]u8 = undefined;
+    var w = std.Io.Writer.fixed(&b);
+    try p.report(&w, "> ");
+    const t = w.buffered();
+    try testing.expectEqual(@as(usize, 3), p.n_problems);
+    try testing.expect(std.mem.indexOf(u8, t, "> line 4: MouseCrossing: not a KEY=VALUE line") != null);
+    try testing.expect(std.mem.indexOf(u8, t, "> line 6: [ugreen_link]: unknown section (the only section is [ugreen-link]") != null);
+    try testing.expect(std.mem.indexOf(u8, t, "> line 8: [Other]: unknown section") != null);
+    // The keys under a misspelled section are not read (nor reported one by one); the others apply.
+    try testing.expectEqual(@as(u32, 9), p.config.edge_resistance);
+    try testing.expect(std.mem.indexOf(u8, t, "stray") == null);
+    try testing.expectEqual(protocol.KmKey.L_ALT, p.config.km_key.?);
+    try testing.expect(parse("KmKey=1\n# [comment]\n[ ugreen-link ]\n; MouseCrossing\n").ok());
+    // rawValue never takes a line without = for a key.
+    try testing.expect(rawValue("[ugreen-link]\nLogLevel\n", .LogLevel) == null);
 }
 
 test "ConfigVersion (4.4): none = version 0, read as 1; a newer or broken one is an error that names the fix" {
