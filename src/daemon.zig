@@ -4945,6 +4945,212 @@ test "files (G9-F1): a writer that takes nothing for 15 s while the sender is pa
     try testing.expect(bothLinked(r));
 }
 
+// ---- G9-W2: the writer thread's daemon wiring, end to end -----------------------------------
+
+/// A peer job packet whose read chain ends there ([0x04] 0): delivered by the test one by one.
+fn chainEnd(p: packet.Packet) packet.Packet {
+    var q = p;
+    std.mem.writeInt(u32, q[4..8], 0, .little);
+    return q;
+}
+
+/// One 0x88 of 16 bytes (an 0x800 packet).
+fn data16(stream: u32, seq: u8) packet.Packet {
+    var chunk: [16]u8 = undefined;
+    @memset(&chunk, seq);
+    var b: [0x800]u8 = undefined;
+    const d = packet.fileData(&b, stream, seq, &chunk, 0, false);
+    var p: packet.Packet = undefined;
+    @memcpy(&p, d[0..packet.min_len]);
+    return p;
+}
+
+const bad_folder = [_]u16{ '\\', '.', '.', '\\' };
+const w2_name = [_]u16{ '\\', 'f' };
+const w2_times = packet.FileTimes{ .birth = packet.filetime(1), .access = packet.filetime(2), .change = packet.filetime(3) };
+
+/// Daemon 0 waits for a job into `into` (as after its 0x42; set directly: daemon 1 would answer a
+/// real 0x42 itself).
+fn expectJob(r: *TestRig, into: []const u8) void {
+    @memcpy(r.d[0].paste_dir[0..into.len], into);
+    r.d[0].paste_dir_len = into.len;
+    r.d[0].paste_policy = .rename;
+    r.d[0].xfer = .{ .dir = .in, .state = .waiting, .started = r.bridge.now };
+}
+
+/// 0x85 code 2 that daemon 0 sent since log entry `from`.
+fn cancelsSent(r: *TestRig, from: usize) usize {
+    var n: usize = 0;
+    for (r.bridge.sides[0].commands()[from..]) |c| {
+        if (c.op == 0 and !c.failed and c.detail == @intFromEnum(packet.Type.response) and c.code == packet.resp_cancel) n += 1;
+    }
+    return n;
+}
+
+fn d0Receiving(r: *TestRig) bool {
+    return r.d[0].receiving();
+}
+
+fn threadRig(r: *TestRig) !void {
+    fileRig(r);
+    r.d[0].writer.mode = .thread;
+    r.runUntil(r.bridge.now + 3_000);
+    try testing.expect(bothLinked(r));
+}
+
+test "files (G9-W2, FW8): writer thread: two jobs with a refused name each: each sends its 0x85 code 2 and reports the reason" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    try threadRig(r);
+    var dst = testing.tmpDir(.{ .iterate = true });
+    defer dst.cleanup();
+    var dp: [std.fs.max_path_bytes]u8 = undefined;
+    const into = try dst.dir.realpath(".", &dp);
+    var rr = RealRig{ .r = r };
+    for ([_]u32{ 4301, 4302 }) |stream| {
+        expectJob(r, into);
+        const from = r.bridge.sides[0].n_log;
+        r.bridge.sides[0].deliver(chainEnd(packet.sendFiles(stream, 0, 0)));
+        try rr.until(3_000, d0Receiving);
+        r.bridge.sides[0].deliver(chainEnd(packet.folderInfo(stream, 2, &bad_folder, false)));
+        try rr.until(3_000, rxOver);
+        try testing.expect(r.d[0].xfer.state == .failed);
+        try testing.expect(has(xferMsg(r.d[0]), "outside the target folder") or has(xferMsg(r.d[0]), "not valid"));
+        const Sent = struct {
+            var from_log: usize = 0;
+            fn f(x: *TestRig) bool {
+                return cancelsSent(x, from_log) >= 1;
+            }
+        };
+        Sent.from_log = from;
+        try rr.until(3_000, Sent.f);
+        r.runUntil(r.bridge.now + 200);
+        try testing.expectEqual(@as(usize, 1), cancelsSent(r, from));
+    }
+    try testing.expect(r.bridge.sides[0].n_log < r.bridge.sides[0].log.len);
+    try testing.expect(try dirIsEmpty(dst.dir));
+    try testing.expect(bothLinked(r));
+}
+
+test "files (G9-W2, FW12): a refusal that comes with the 0x07 (files missing) sends no cancel; the reason is reported (writer thread and inline)" {
+    for ([_]file_writer.Mode{ .thread, .@"inline" }) |mode| {
+        const r = try TestRig.create();
+        defer r.destroy();
+        try threadRig(r);
+        r.d[0].writer.mode = mode;
+        var dst = testing.tmpDir(.{ .iterate = true });
+        defer dst.cleanup();
+        var dp: [std.fs.max_path_bytes]u8 = undefined;
+        expectJob(r, try dst.dir.realpath(".", &dp));
+        const from = r.bridge.sides[0].n_log;
+        var rr = RealRig{ .r = r };
+        r.bridge.sides[0].deliver(chainEnd(packet.sendFiles(4400, 32, 2)));
+        try rr.until(3_000, d0Receiving);
+        r.bridge.sides[0].deliver(chainEnd(packet.fileInfo(4400, 2, 16, w2_times, &w2_name, 0x800, false)));
+        r.bridge.sides[0].deliver(chainEnd(data16(4400, 3)));
+        // The 0x07 with the second file missing (the receiver refuses it: the sender's error).
+        r.bridge.sides[0].deliver(packet.fileEnd(4400, 4, .ok));
+        try rr.until(3_000, rxOver);
+        r.runUntil(r.bridge.now + 500);
+        try testing.expect(r.d[0].xfer.state == .failed);
+        try testing.expect(has(xferMsg(r.d[0]), "Error reading file"));
+        try testing.expectEqual(@as(usize, 0), cancelsSent(r, from));
+        try testing.expectEqual(@as(usize, 0), r.bridge.sides[0].aborts);
+        try testing.expect(bothLinked(r));
+    }
+}
+
+test "files (G9-W2, FW1, FW2): writer thread: a refused packet and the job's result each make the daemon's poll return at once (eventfd)" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    try threadRig(r);
+    Metered.reset();
+    defer Metered.allow(1000);
+    r.d[0].writer.before_packet = Metered.hook;
+    var dst = testing.tmpDir(.{ .iterate = true });
+    defer dst.cleanup();
+    var dp: [std.fs.max_path_bytes]u8 = undefined;
+    const into = try dst.dir.realpath(".", &dp);
+    var rr = RealRig{ .r = r };
+    const d = r.d[0];
+    // A refused 0x87: the writer's news wakes the poll (no work() in between).
+    expectJob(r, into);
+    r.bridge.sides[0].deliver(chainEnd(packet.sendFiles(4500, 0, 0)));
+    try rr.until(3_000, d0Receiving);
+    d.writer.clearWake();
+    r.bridge.sides[0].deliver(chainEnd(packet.folderInfo(4500, 2, &bad_folder, false)));
+    // Only daemon 0 steps until the writer has taken the packet; then its poll alone.
+    const taken0 = d.writer.takenCount();
+    const until = std.time.milliTimestamp() + 3_000;
+    while (d.writer.takenCount() == taken0) {
+        if (std.time.milliTimestamp() >= until) return error.TestTimeout;
+        _ = d.work(r.bridge.now);
+        r.bridge.setTime(r.bridge.now + 1);
+        std.Thread.sleep(std.time.ns_per_ms);
+    }
+    var t0 = std.time.milliTimestamp();
+    d.pollIo(3_000);
+    try testing.expect(std.time.milliTimestamp() - t0 < 1_500);
+    try rr.until(3_000, rxOver);
+    try testing.expect(d.xfer.state == .failed);
+    // A one-file job held at its 0x88 until it is over on the wire: the result wakes the poll.
+    expectJob(r, into);
+    r.bridge.sides[0].deliver(chainEnd(packet.sendFiles(4501, 16, 1)));
+    try rr.until(3_000, d0Receiving);
+    r.bridge.sides[0].deliver(chainEnd(packet.fileInfo(4501, 2, 16, w2_times, &w2_name, 0x800, false)));
+    r.bridge.sides[0].deliver(chainEnd(data16(4501, 3)));
+    r.bridge.sides[0].deliver(packet.fileEnd(4501, 4, .ok));
+    const Closing = struct {
+        fn f(x: *TestRig) bool {
+            return x.d[0].writer.state == .closing;
+        }
+    };
+    try rr.until(3_000, Closing.f);
+    d.writer.clearWake();
+    Metered.allow(1);
+    t0 = std.time.milliTimestamp();
+    d.pollIo(3_000);
+    try testing.expect(std.time.milliTimestamp() - t0 < 1_500);
+    try rr.until(3_000, rxOver);
+    try testing.expect(d.xfer.state == .done);
+    var rb: [32]u8 = undefined;
+    try testing.expectEqual(@as(usize, 16), (try dst.dir.readFile("f", &rb)).len);
+}
+
+test "files (G9-W2, FW17, FW24): writer thread: while the received job closes, `files cancel` is refused (busy); the job ends once the writer is done" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    try threadRig(r);
+    Metered.reset();
+    defer Metered.allow(1000);
+    r.d[0].writer.before_packet = Metered.hook;
+    var dst = testing.tmpDir(.{ .iterate = true });
+    defer dst.cleanup();
+    var dp: [std.fs.max_path_bytes]u8 = undefined;
+    expectJob(r, try dst.dir.realpath(".", &dp));
+    var rr = RealRig{ .r = r };
+    r.bridge.sides[0].deliver(chainEnd(packet.sendFiles(4600, 16, 1)));
+    try rr.until(3_000, d0Receiving);
+    r.bridge.sides[0].deliver(chainEnd(packet.fileInfo(4600, 2, 16, w2_times, &w2_name, 0x800, false)));
+    r.bridge.sides[0].deliver(chainEnd(data16(4600, 3)));
+    r.bridge.sides[0].deliver(packet.fileEnd(4600, 4, .ok));
+    const Closing = struct {
+        fn f(x: *TestRig) bool {
+            return x.d[0].writer.state == .closing;
+        }
+    };
+    try rr.until(3_000, Closing.f);
+    var buf: [4096]u8 = undefined;
+    const a = try r.request(0, "{\"id\":1,\"cmd\":\"files\",\"args\":{\"action\":\"cancel\"}}", 100, &buf);
+    try testing.expect(has(a, "\"code\":\"busy\""));
+    try testing.expect(has(a, "being written"));
+    try testing.expect(r.d[0].writer.state == .closing);
+    Metered.allow(1);
+    try rr.until(3_000, rxOver);
+    try testing.expect(r.d[0].xfer.state == .done);
+    try testing.expect(!r.d[0].receiving());
+}
+
 test "FileRateLimit: reaches the session (default 50 MB/s; 0 = unlimited) and a config reload changes it" {
     const D = Daemon(SimProvider);
     try testing.expectEqual(@as(u32, 50), D.settingsFrom(.{}).file_rate_mbps);

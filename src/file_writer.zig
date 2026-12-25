@@ -814,3 +814,25 @@ test "FileWriter (thread, G9-W1): push never waits: a full data queue or a full 
     _ = try waitResult(&w);
     try testing.expect(try dirEmpty(dst.dir));
 }
+
+test "FileWriter (inline, G9-W2 FW18): deinit in the middle of a job finishes the receiver: the partial file is removed, nothing leaks" {
+    var dst = testing.tmpDir(.{ .iterate = true });
+    defer dst.cleanup();
+    var db: [std.fs.max_path_bytes]u8 = undefined;
+    const into = try tmpRoot(&dst, &db);
+    var pkts: std.ArrayList([]u8) = .empty;
+    defer freePackets(&pkts);
+    var w = FileWriter.init(testing.allocator);
+    w.mode = .@"inline";
+    w.ioprio.sys = TidSys.sys;
+    TidSys.reset();
+    try w.start(try oneFile(into, 4, &pkts), .low);
+    for (pkts.items[0..3]) |p| try w.push(p);
+    try testing.expect(!try dirEmpty(dst.dir));
+    w.deinit();
+    try testing.expect(w.receiver == null);
+    try testing.expect(try dirEmpty(dst.dir));
+    // Lowered at the start, put back by the deinit.
+    try testing.expectEqual(@as(usize, 3), TidSys.count());
+    try testing.expectEqual(@as(usize, throttle.prioValue(throttle.class_be, 4)), TidSys.current);
+}
