@@ -3037,6 +3037,10 @@ test "trace (4.6): clipboard and file payloads and typed keys are redacted unles
     const fi = packet.fileInfo(9, 2, 8, .{ .birth = packet.filetime(1), .access = packet.filetime(2), .change = packet.filetime(3) }, &fname, 0x800, false);
     var db: [0x800]u8 = undefined;
     const data = packet.fileData(&db, 9, 3, "DATAdata", 0x800, false);
+    // A folder name (UTF-16) and the offered job's file count (L-1).
+    const folder = [_]u16{ '\\', 'q', 'z', 'x', 'w', '\\' };
+    const fo = packet.folderInfo(9, 4, &folder, false);
+    const sf = packet.sendFiles(9, 8, 0x13572468);
     for ([_]bool{ false, true }) |payloads| {
         const f = try tmp.dir.createFile("t.log", .{ .read = true });
         var bridge = bridge_sim.Bridge{};
@@ -3050,6 +3054,8 @@ test "trace (4.6): clipboard and file payloads and typed keys are redacted unles
         h.func(h.ctx, .{ .data_in = &hello });
         h.func(h.ctx, .{ .data_in = &fi });
         h.func(h.ctx, .{ .data_in = data });
+        h.func(h.ctx, .{ .data_in = &fo });
+        h.func(h.ctx, .{ .data_in = &sf });
         tr.flush();
         f.close();
         var rb: [8192]u8 = undefined;
@@ -3059,6 +3065,10 @@ test "trace (4.6): clipboard and file payloads and typed keys are redacted unles
         const clip_hex = "73656372";
         const name_hex = "65006300";
         const data_hex = "44415441";
+        const folder_hex = "7a007800";
+        const files_hex = "68245713";
+        try testing.expectEqual(payloads, has(text, folder_hex));
+        try testing.expectEqual(payloads, has(text, files_hex));
         if (payloads) {
             try testing.expect(has(text, clip_hex));
             try testing.expect(has(text, name_hex));
