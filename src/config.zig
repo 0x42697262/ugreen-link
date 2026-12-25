@@ -906,6 +906,24 @@ test "fail fast (4.3): every problem is collected with its line, key, value and 
     try testing.expect(!loadFrom(try tmp.dir.realpath(".", &pb), &fb).ok());
 }
 
+test "I-9: warnings beyond max_warnings are counted and reported as \"... and N more\"; the file is still used" {
+    var buf: [4096]u8 = undefined;
+    var bw = std.Io.Writer.fixed(&buf);
+    try bw.writeAll("[ugreen-link]\n");
+    for (0..max_warnings + 3) |_| try bw.writeAll("FileRateLimit=5\n");
+    const p = parse(bw.buffered());
+    try testing.expect(p.ok());
+    try testing.expectEqual(@as(usize, max_warnings), p.n_warnings);
+    try testing.expectEqual(@as(usize, 3), p.more_warnings);
+    var b: [4096]u8 = undefined;
+    var w = std.Io.Writer.fixed(&b);
+    try p.reportWarnings(&w, "> ");
+    const t = w.buffered();
+    try testing.expectEqual(@as(usize, max_warnings + 1), std.mem.count(u8, t, "\n"));
+    try testing.expect(std.mem.indexOf(u8, t, std.fmt.comptimePrint("> line {d}: FileRateLimit=5: below the minimum", .{max_warnings + 1})) != null);
+    try testing.expect(std.mem.endsWith(u8, t, "\n> ... and 3 more\n"));
+}
+
 /// A config of `size` bytes: `KmKey=2`, padding comments, and `[ugreen-link]` keys at the end.
 fn bigConfig(buf: []u8, size: usize) []const u8 {
     const head = "KmKey=2\n";
