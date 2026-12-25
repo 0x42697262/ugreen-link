@@ -1107,21 +1107,13 @@ test "mouse status line, also in status" {
 }
 
 /// A stand-in daemon on `path` that answers one request with `reply`.
-/// Accept on the non-blocking socket of `ipc.listen`, waiting up to 5 s for the client (a plain
-/// accept fails with WouldBlock when the server thread runs before the client connects).
-fn acceptWait(fd: posix.fd_t) !posix.fd_t {
-    var pfd = [1]posix.pollfd{.{ .fd = fd, .events = posix.POLL.IN, .revents = 0 }};
-    if (try posix.poll(&pfd, 5000) == 0) return error.Timeout;
-    return posix.accept(fd, null, null, posix.SOCK.CLOEXEC);
-}
-
 const OneShot = struct {
     fd: posix.fd_t,
     reply: []const u8,
     /// Connections without a request (a client's "is a daemon there?" probe) are skipped.
     fn serve(self: *OneShot) void {
         for (0..4) |_| {
-            const c = acceptWait(self.fd) catch return;
+            const c = ipc.test_util.acceptWait(self.fd) catch return;
             defer posix.close(c);
             var lr = ipc.LineReader{ .fd = c };
             _ = (lr.next() catch continue) orelse continue;

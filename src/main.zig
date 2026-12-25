@@ -1977,20 +1977,12 @@ test "debug hid: parsing, refusals before any device access, and the daemon rout
     try std.testing.expectEqual(@as(u8, 2), k.key.modifiers);
 }
 
-/// Accept on the non-blocking socket of `ipc.listen`, waiting up to 5 s for the client (a plain
-/// accept fails with WouldBlock when the server thread runs before the client connects).
-fn acceptWait(fd: std.posix.fd_t) !std.posix.fd_t {
-    var pfd = [1]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
-    if (try std.posix.poll(&pfd, 5000) == 0) return error.Timeout;
-    return std.posix.accept(fd, null, null, std.posix.SOCK.CLOEXEC);
-}
-
 /// Accepts one connection, reads the request line, answers `reply`.
 const HidServer = struct {
     fd: std.posix.fd_t,
     reply: []const u8,
     fn serve(self: *HidServer) void {
-        const c = acceptWait(self.fd) catch return;
+        const c = ipc.test_util.acceptWait(self.fd) catch return;
         defer std.posix.close(c);
         var lr = ipc.LineReader{ .fd = c };
         _ = (lr.next() catch return) orelse return;

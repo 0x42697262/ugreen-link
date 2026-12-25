@@ -3,6 +3,7 @@
 //! `{"id":1,"ok":true,"result":{…}}` or `{"id":1,"ok":false,"error":{"code":"…","message":"…"}}`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Env = @import("env.zig").Env;
 const paths = @import("paths.zig");
 const posix = std.posix;
@@ -211,6 +212,19 @@ pub const LineReader = struct {
         }
     }
 };
+
+/// Helpers for the tests of the socket's users (test builds only).
+pub const test_util = if (builtin.is_test) struct {
+    const accept_wait_ms = 5000;
+
+    /// Accept on the non-blocking socket of `listen`, waiting at most `accept_wait_ms` for the
+    /// client (a plain accept fails with WouldBlock when the server thread runs first).
+    pub fn acceptWait(fd: posix.fd_t) !posix.fd_t {
+        var pfd = [1]posix.pollfd{.{ .fd = fd, .events = posix.POLL.IN, .revents = 0 }};
+        if (try posix.poll(&pfd, accept_wait_ms) == 0) return error.Timeout;
+        return posix.accept(fd, null, null, posix.SOCK.CLOEXEC);
+    }
+} else struct {};
 
 const testing = std.testing;
 
