@@ -342,7 +342,7 @@ pub const FileWriter = struct {
     }
 
     /// One packet, as the daemon took them before (parse; 0x87/0x86 entry, 0x88 data, 0x07 end;
-    /// a last flag on anything but the 0x07: the sender cancelled, this was its last packet).
+    /// a last flag on anything but the 0x07: the sender canceled, this was its last packet).
     fn handle(self: *FileWriter, pkt: []const u8) void {
         const r = &self.receiver.?;
         const h = packet.parseHeader(pkt) orelse return;

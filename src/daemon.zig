@@ -1828,7 +1828,7 @@ pub fn Daemon(comptime Provider: type) type {
                 } else if (self.xfer.state == .waiting) {
                     // A 0x42 not out yet stays home (it was left queued before).
                     self.sess.cancelPaste();
-                    self.xferEnd(.canceled, "paste cancelled", .{});
+                    self.xferEnd(.canceled, "paste canceled", .{});
                 } else return self.replyErr(cl, id, .usage, "no file transfer is running");
                 return self.replyOk(cl, id, "{\"canceled\":true}");
             }
@@ -2441,7 +2441,7 @@ pub fn Daemon(comptime Provider: type) type {
     };
 }
 
-/// A job we receive is cancelled after this long without one of its packets.
+/// A job we receive is canceled after this long without one of its packets.
 pub const job_idle_ms: u64 = 15_000;
 /// Automatic pastes (AutoPasteDir): at most one per this many ms.
 pub const auto_paste_gap_ms: u64 = 2_000;
@@ -4088,7 +4088,7 @@ fn bothLinked(r: *TestRig) bool {
     return r.d[0].sess.status() == .connected and r.d[1].sess.status() == .connected;
 }
 
-test "files: the receiver refuses to follow a symlink in the target folder: the job is cancelled, nothing written outside" {
+test "files: the receiver refuses to follow a symlink in the target folder: the job is canceled, nothing written outside" {
     const r = try TestRig.create();
     defer r.destroy();
     fileRig(r);
@@ -4299,7 +4299,7 @@ test "files (gate P3 F-1): AutoPasteDir takes offers only after `files auto on`,
     try testing.expect(has(a, "\"code\":\"usage\""));
 }
 
-test "files (gate P3 F-6): a job that stops coming is cancelled after 15 s" {
+test "files (gate P3 F-6): a job that stops coming is canceled after 15 s" {
     const r = try TestRig.create();
     defer r.destroy();
     fileRig(r);
@@ -4320,7 +4320,7 @@ test "files (gate P3 F-6): a job that stops coming is cancelled after 15 s" {
     r.bridge.sides[0].deliver(packet.sendFiles(4242, 10, 1));
     r.runUntil(r.bridge.now + 200);
     try testing.expect(r.d[0].receiving());
-    // A job that keeps sending (a folder every 5 s) for 20 s is not cancelled.
+    // A job that keeps sending (a folder every 5 s) for 20 s is not canceled.
     var seq: u8 = 2;
     for (0..4) |k| {
         var nb: [4]u16 = .{ '\\', 'A' + @as(u16, @intCast(k)), '\\', 0 };
@@ -5560,7 +5560,7 @@ test "clipboard (gate P3 r4 G4-T1, G3-C4): nothing is read while the link is dow
     try testing.expectEqual(@as(u64, 0), r.d[0].clip.counters.sent);
 }
 
-test "files (gate P3 r4 G4-T1, G3-F2/F3): an automatic paste's receiver has the automatic limits; a cancelled one keeps its full charge" {
+test "files (gate P3 r4 G4-T1, G3-F2/F3): an automatic paste's receiver has the automatic limits; a canceled one keeps its full charge" {
     const r = try TestRig.create();
     defer r.destroy();
     fileRig(r);
@@ -5589,7 +5589,7 @@ test "files (gate P3 r4 G4-T1, G3-F2/F3): an automatic paste's receiver has the 
     try testing.expectEqual(auto_min_free, rcv.min_free);
     try testing.expectEqual(auto_max_entries, rcv.limit);
     try testing.expectEqual(@as(u8, 5), rcv.inode_reserve_pct);
-    // The declared total is charged at the start; cancelling keeps it.
+    // The declared total is charged at the start; canceling keeps it.
     try testing.expectEqual(@as(u64, big.len), r.d[0].auto_bytes);
     _ = try r.request(0, "{\"id\":3,\"cmd\":\"files\",\"args\":{\"action\":\"cancel\"}}", 100, &buf);
     r.runUntil(r.bridge.now + 2_000);
@@ -5845,7 +5845,7 @@ test "files paste without DIR (user decision G3-F4): a new 0700 folder per paste
     tmp_target = tmp_target;
 }
 
-test "files paste (G6-M1 P-cancelpaste, I2): a 0x42 still waiting for its grant after 10 s is cancelled and never goes out, also when the grant comes later; so is one the user cancels" {
+test "files paste (G6-M1 P-cancelpaste, I2): a 0x42 still waiting for its grant after 10 s is canceled and never goes out, also when the grant comes later; so is one the user cancels" {
     const r = try TestRig.create();
     defer r.destroy();
     fileRig(r);

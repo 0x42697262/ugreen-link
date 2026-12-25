@@ -345,7 +345,7 @@ pub const JobSource = struct {
     again: *const fn (ctx: *anyopaque, buf: []u8) ?[]u8,
     /// The peer skips the current file (0x85 code 1).
     skip: *const fn (ctx: *anyopaque) void,
-    /// We cancel: the next packet is the cancelled last one.
+    /// We cancel: the next packet is the canceled last one.
     cancel: *const fn (ctx: *anyopaque) void,
 };
 
@@ -508,7 +508,7 @@ pub fn Session(comptime Bus: type) type {
         cross_x: u16 = 0,
         cross_y: u16 = 0,
         cross_err: ?anyerror = null,
-        cross_cancelled: bool = false,
+        cross_canceled: bool = false,
         /// Clipboard text to send (format 7, UTF-16LE + NUL; owned by the caller until
         /// `clip_req` is no longer pending) and where to build data packets (`clip_buf`, 0x80000).
         clip_req: RequestState = .idle,
@@ -928,7 +928,7 @@ pub fn Session(comptime Bus: type) type {
             if (self.cross_req == .pending) return error.Busy;
             self.cross_req = .pending;
             self.cross_x = x;
-            self.cross_cancelled = false;
+            self.cross_canceled = false;
             self.cross_y = y;
             self.cross_err = null;
         }
@@ -1025,13 +1025,13 @@ pub fn Session(comptime Bus: type) type {
             self.counters.jobs_out += 1;
         }
 
-        /// Cancel our job: the next packet is the cancelled last one (flags 0x03, @0x15b42).
+        /// Cancel our job: the next packet is the canceled last one (flags 0x03, @0x15b42).
         pub fn cancelJob(self: *Self) void {
             const j = &(self.job_out orelse return);
             if (j.stream == 0) return self.finishJob(error.Canceled);
             j.src.cancel(j.src.ctx);
             if (j.paused_since != null or j.resend_backup > 0) {
-                // The failed packet is not sent again: the cancelled one replaces it.
+                // The failed packet is not sent again: the canceled one replaces it.
                 j.pending = null;
                 j.paused_since = null;
                 j.resend_backup = 0;
@@ -1301,7 +1301,7 @@ pub fn Session(comptime Bus: type) type {
             self.tx = null;
             self.last_tx_end = now;
             const j = &(self.job_out orelse {
-                // Cancelled while waiting for the grant.
+                // Canceled while waiting for the grant.
                 self.cmdFlush() catch {};
                 return;
             });
@@ -1467,7 +1467,7 @@ pub fn Session(comptime Bus: type) type {
                     }
                 },
                 else => {
-                    self.log("file job: the other PC cancelled it (code {d})", .{code});
+                    self.log("file job: the other PC canceled it (code {d})", .{code});
                     self.finishJob(if (code == packet.resp_cancel) error.PeerCanceled else error.PeerError);
                 },
             }
@@ -1478,7 +1478,7 @@ pub fn Session(comptime Bus: type) type {
         pub fn cancelMouseCross(self: *Self) void {
             if (self.cross_req != .pending) return;
             if (self.tx) |tx| if (tx.kind == .mouse_cross) {
-                self.cross_cancelled = true;
+                self.cross_canceled = true;
                 return;
             };
             self.finishCross(error.Canceled);
@@ -1530,7 +1530,7 @@ pub fn Session(comptime Bus: type) type {
             } else if (self.hid_req != .pending and self.hid_held.any() and self.stream == null) self.abortHid(error.Canceled);
             self.endStream(error.Canceled);
             // A job coming in mid-way: nothing of ours (the 0xC2) can go out before its stream
-            // ends, so it is cancelled (type 5 ends the stream, `abortIncoming`).
+            // ends, so it is canceled (type 5 ends the stream, `abortIncoming`).
             if (self.rx_chain != null) if (self.job_in) |s| if (s == self.rx_chain_stream) self.cancelIncoming();
             if (self.t == null or !self.connected) {
                 // Nothing to tell the peer; a pending DpConnect attempt is abandoned.
@@ -1671,7 +1671,7 @@ pub fn Session(comptime Bus: type) type {
                 return;
             };
             c.aborted = true;
-            self.log("file job: cancelling the received stream {d}", .{s});
+            self.log("file job: canceling the received stream {d}", .{s});
         }
 
         /// A peer stream ended (last packet, [0x04] == 0, a failed read, or our abort): traffic
@@ -1897,7 +1897,7 @@ pub fn Session(comptime Bus: type) type {
                             return;
                         };
                         c.aborted = true;
-                        self.log("file job: cancelling the received stream {d}", .{c.stream});
+                        self.log("file job: canceling the received stream {d}", .{c.stream});
                     }
                     self.startTx(.job_cancel, now);
                     return;
@@ -2036,11 +2036,11 @@ pub fn Session(comptime Bus: type) type {
             const t = self.t.?;
             var tx = self.tx.?;
             self.grant = false;
-            if (tx.kind == .mouse_cross and self.cross_cancelled) {
+            if (tx.kind == .mouse_cross and self.cross_canceled) {
                 // Granted, but no longer wanted: close the request instead of sending.
                 self.tx = null;
                 self.last_tx_end = now;
-                self.cross_cancelled = false;
+                self.cross_canceled = false;
                 self.finishCross(error.Canceled);
                 self.cmdFlush() catch {};
                 return;
@@ -2050,13 +2050,13 @@ pub fn Session(comptime Bus: type) type {
                 // waited for the grant: close the request instead of sending (gate P3 r6 I2).
                 self.tx = null;
                 self.last_tx_end = now;
-                self.log("transmit request for 0x42 closed: the paste was cancelled", .{});
+                self.log("transmit request for 0x42 closed: the paste was canceled", .{});
                 self.cmdFlush() catch {};
                 return;
             }
             if (tx.kind == .job) return self.jobGranted(now);
             if (tx.kind == .job_resume and (self.pace_resume == null or self.job_in != self.pace_resume)) {
-                // The job ended (or was cancelled) while waiting for the grant: no code 0.
+                // The job ended (or was canceled) while waiting for the grant: no code 0.
                 self.tx = null;
                 self.last_tx_end = now;
                 self.pace_resume = null;
@@ -2389,12 +2389,12 @@ pub fn Session(comptime Bus: type) type {
                     // duplicate, R4); anything else on that stream ends the job.
                     if (self.job_in) |s| if (s == h.stream_id) {
                         if (self.jobSeqOk(h)) {
-                            self.log("file job: a second 0x44 on stream {d}; cancelling the job", .{s});
+                            self.log("file job: a second 0x44 on stream {d}; canceling the job", .{s});
                             self.cancelIncomingWith(error.PeerError);
                         }
                         return true;
                     };
-                    // A refused or cancelled job's 0x44 resent: still refused.
+                    // A refused or canceled job's 0x44 resent: still refused.
                     if (self.isRefused(h.stream_id)) return true;
                     const ok = self.job_in == null and self.job_sink != null and
                         self.job_sink.?.begin(self.job_sink.?.ctx, h.stream_id, buf);
@@ -2477,7 +2477,7 @@ pub fn Session(comptime Bus: type) type {
         /// (int8)(TxSeq - expected) < 0 is a duplicate (the sender resent its backup after an 0x85
         /// code 0) and is dropped; its [0x04] is still followed. Delivered: expected = TxSeq + 1
         /// (255 -> 1). A gap means packets are missing: unlike the app (it accepts gaps), the job
-        /// is cancelled. False: the packet is not delivered.
+        /// is canceled. False: the packet is not delivered.
         /// A sequenced packet of the job we receive with a TxSeq behind the expected one (a duplicate).
         fn jobSeqBehind(self: *const Self, h: packet.Header) bool {
             if (self.job_in != h.stream_id or h.flags & packet.flag_sequenced == 0) return false;
@@ -2494,7 +2494,7 @@ pub fn Session(comptime Bus: type) type {
                 return false;
             }
             if (d > 0) {
-                self.log("file job: TxSeq {d} where {d} was expected: packets are missing; cancelling the job", .{ h.tx_seq, self.job_rx_seq });
+                self.log("file job: TxSeq {d} where {d} was expected: packets are missing; canceling the job", .{ h.tx_seq, self.job_rx_seq });
                 self.cancelIncomingWith(error.PacketsMissing);
                 return false;
             }

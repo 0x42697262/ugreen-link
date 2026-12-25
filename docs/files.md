@@ -47,7 +47,7 @@ ugreen-link files limit 20                            # = config set FileRateLim
   With `--json` it prints status objects instead. `watch --events transfer` shows `offered`,
   `paste_requested` and `done` / `canceled` / `error` events.
 - **Exit codes:** 0 done, 6 not linked, 7 busy, 8 the other PC sent nothing within 10 s,
-  10 cancelled, 1 error.
+  10 canceled, 1 error.
 - **Errors** use the app's wording: "Not enough space on disk to copy", "File(s) not found",
   "Filename is too long", "File size is larger than 4GB" (FAT targets), "Error writing file".
 
@@ -107,7 +107,7 @@ ugreen-link files limit 20                            # = config set FileRateLim
      before (a long read against the sender's next 0x84 was the second failure of the wedge).
    - Packets with a TxSeq behind the expected one are the sender's backup resent: dropped, the
      stream followed on (@0x1922f). A gap (TxSeq ahead) cancels the job: data would be missing.
-   - Cancelling or refusing a job while its stream comes in sends the type 5 first (it ends the
+   - Canceling or refusing a job while its stream comes in sends the type 5 first (it ends the
      stream), then the 0x85 code 2. A stop does the same before its 0xC2.
 7. **Pacing (receiver, as the app; user decision R5 (a)).** On by default
    (`[ugreen-link] ReceiverPacing=1`; set 0 to turn it off if it misbehaves). Before each read of
@@ -130,7 +130,7 @@ ugreen-link files limit 20                            # = config set FileRateLim
    never pauses. In the simulator a 300-packet job of 3.3 s pauses 7 times, each pause takes about
    10 ms plus one grant on each side, and every byte arrives once. A failed type 5 ends the job
    with an error and sends no 0x85 (x5539); the stream is followed to its end and dropped.
-   Cancelling during a pause sends only the 0x85 code 2 (the stream is already stopped, no second
+   Canceling during a pause sends only the 0x85 code 2 (the stream is already stopped, no second
    type 5, no code 0). A second stream refused during a pause gets its type 5 at once if it is
    mid-way (unlike the app; docs/protocol.md 12c), and its code 2 after the pause's
    code 0; if the paused job is canceled meanwhile, both code 2 go out, the older first. `FileRateLimit` adds a second reason for the same pause, ours: the received
@@ -143,7 +143,7 @@ ugreen-link files limit 20                            # = config set FileRateLim
 9. **Cancel.**
    - The sender marks its next packet as the last one (flags 0x03) and sends no 0x07. A cancel
      while a packet waits for the other PC's 0x85, or while the backup resend after a code 0
-     waits for its grant, drops the backup and the packet not taken: the cancelled packet goes
+     waits for its grant, drops the backup and the packet not taken: the canceled packet goes
      instead, with the TxSeq the dropped one had.
    - The receiver sends type 5 (abort) and then 0x85 code 2, as the app's Cancel button does. The
      partial file is removed, and the packets still queued for the writer are dropped, so no file
@@ -172,7 +172,7 @@ can. Four things keep a transfer in the background. Defaults first; each can be 
    calling thread): `idle` = `IOPRIO_CLASS_IDLE` (the disk serves the writes only when nobody else
    needs it), `low` = best effort level 7 (the lowest normal level; use it if `idle` stalls a
    transfer on a disk that is always busy), `normal` = left alone. The value from before
-   (`ioprio_get`) is put back when the job ends, fails or is cancelled, also when the daemon stops
+   (`ioprio_get`) is put back when the job ends, fails or is canceled, also when the daemon stops
    during a job (the thread aborts the job, removes the partial file and restores, then exits). If
    the kernel refuses (EPERM in a sandbox, for example) the daemon logs it once and the job runs at
    the normal priority. If putting the old value back is refused, class NONE level 0 is set instead
@@ -255,7 +255,7 @@ can. Four things keep a transfer in the background. Defaults first; each can be 
   mode 0644 and its hard links to other names are not written through.
 - **The job must keep its word.** More files, or more bytes, than its 0x44 announced cancel it, as
   does running out of space (checked again before each file, with 1 MiB to spare). A job that sends
-  nothing for 15 s is cancelled. Time while this PC holds the sender (a pause of ours) or the
+  nothing for 15 s is canceled. Time while this PC holds the sender (a pause of ours) or the
   writer still has packets to take does not count (gate P3 r9 G9-F1); instead, a writer that takes
   none of its queued packets for 15 s cancels the job with "the disk did not take the data for
   15 s". (A write that never returns, a dead USB stick for example, keeps the job closing until it
@@ -317,7 +317,7 @@ can. Four things keep a transfer in the background. Defaults first; each can be 
   at once). With `idle` on a disk that something else keeps busy all the time, a job can crawl; use
   `low` then.
 - Parent folders are never made implicitly: each folder needs its own 0x87 first (as the app sends
-  them), else the job is cancelled. At most 64 levels. More than 1024 free inodes are needed
+  them), else the job is canceled. At most 64 levels. More than 1024 free inodes are needed
   (filesystems that report no inode count pass). Automatic pastes keep 1 GiB free.
 - Folders already made stay after a cancel (they may be empty).
 - An automatic paste gets a `-2`, `-3`, .. suffix when two land in the same second; its folder is
