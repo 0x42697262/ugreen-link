@@ -418,6 +418,10 @@ pub const Capture = struct {
         self.retry_at = null;
         self.rearm = null;
         self.rearmed = false;
+        // A Disabled still being decided must not turn into an escape (and a re-arm) after the
+        // user's own disable (gate P3 r8 G8-R1).
+        self.disabled_at = null;
+        self.deactivated_at = null;
         if (self.state == .off) {
             self.reason = why;
             return;
@@ -1215,7 +1219,7 @@ pub const Capture = struct {
     pub fn tick(self: *Capture, now: u64) u64 {
         self.now = now;
         var wake: u64 = now + 1000;
-        if (self.disabled_at) |d| {
+        if (self.disabled_at) |d| if (self.state != .off) {
             if (now -| d >= 1000) {
                 self.disabled_at = null;
                 if (self.cfg.compositor == .hyprland and !self.disabled_capturing) {
@@ -1234,7 +1238,7 @@ pub const Capture = struct {
                 return now + 1000;
             }
             wake = @min(wake, d + 1000);
-        }
+        };
         // An edge change that came while busy (gate X1).
         if ((self.state == .armed or self.state == .idle) and !self.barriers_pending and self.n_zones > 0) {
             if (self.barrier_edge) |e| if (e != self.cfg.edge) self.setBarriers();
@@ -2748,6 +2752,30 @@ test "capture (rearm): no barrier re-arms only at a relink, with a longer cooldo
     try testing.expectEqual(State.armed, r.cap.state);
     try testing.expectEqual(@as(u64, 60_000), r.cap.rearmDelay());
     try testing.expect(!r.cap.rearmed);
+}
+
+test "capture (G8-R1): `mouse disable` right after a Disabled is never turned into an escape or a re-arm" {
+    for ([_]Compositor{ .other, .hyprland }) |comp| {
+        // Escaped during a capture, and the not-captured Hyprland case.
+        for ([_]bool{ true, false }) |captured| {
+            var r = Rig{};
+            try r.arm(.{ .compositor = comp });
+            r.cap.permission_remembered = true;
+            if (captured) try r.crossRight(1, 3);
+            r.cap.onEvent(10, .{ .disabled = {} });
+            r.cap.disable(210, .disabled);
+            var t: u64 = 211;
+            while (t < 120_000) : (t += 250) {
+                _ = r.cap.tick(t);
+                r.cap.setLink(t, true, t % 1000 < 500);
+            }
+            try testing.expectEqual(State.off, r.cap.state);
+            try testing.expectEqual(Reason.disabled, r.cap.reason);
+            try testing.expect(r.cap.rearm == null);
+            try testing.expect(!r.cap.wanted);
+            try testing.expectEqual(@as(usize, 0), r.fb.count(.set_barriers) - 1);
+        }
+    }
 }
 
 test "capture (rearm): three activation loops: off with no timer; a relink re-arms" {
