@@ -4031,6 +4031,15 @@ test "G7-T2: a key held on the other PC whose release meets an owed reset goes u
     defer h.destroy();
     h.hosts[1].running = false; // ForceConnected
     h.runUntil(1_000);
+    const Lines = struct {
+        early: usize = 0,
+        fn f(ctx: ?*anyopaque, msg: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (std.mem.indexOf(u8, msg, "Bulk-Only reset recovery sent to the bridge (owed early, for a key release") != null) self.early += 1;
+        }
+    };
+    var lines = Lines{};
+    h.sess(0).logger = .{ .ctx = &lines, .func = Lines.f };
     const s = h.side(0);
     // T0: one HID error -> a reset (nothing held).
     var buf: [8]protocol.HidReport = undefined;
@@ -4054,6 +4063,7 @@ test "G7-T2: a key held on the other PC whose release meets an owed reset goes u
     try testing.expectEqualSlices(u8, &protocol.keyReport(0, 0), &lastHid(s));
     try testing.expectEqual(@as(usize, 2), s.resets);
     try testing.expectEqual(@as(u64, 1), h.sess(0).counters.early_resets);
+    try testing.expectEqual(@as(usize, 1), lines.early); // logged (I4)
     // Nothing held: a new owed reset waits the full 10 s (no early reset).
     h.runUntil(h.bridge.now + 200);
     try h.sess(0).requestHid(try protocol.mouseMove(10, 0, 0, 0, &buf));

@@ -2563,3 +2563,15 @@ pub fn isRefusal(e: anyerror) bool {
     }
     return false;
 }
+
+test "dataBytes (gate P3 r8 G8-M1 S21): only a 0x88's payload counts against the rate bucket" {
+    var buf: [0x800]u8 = undefined;
+    const chunk = [_]u8{7} ** 16;
+    const d = packet.fileData(&buf, 9, 3, &chunk, 0x800, false);
+    try std.testing.expectEqual(@as(?u64, 16), dataBytes(d));
+    // A file info whose bytes at [0x10..0x14] look like a size: not data.
+    const names = [_]u16{ 'a', 'b' };
+    const fi = packet.fileInfo(9, 2, 16, .{ .birth = 0, .access = 0, .change = 0 }, &names, 0x800, false);
+    try std.testing.expectEqual(@as(?u64, null), dataBytes(&fi));
+    try std.testing.expectEqual(@as(?u64, null), dataBytes(d[0..0x10]));
+}

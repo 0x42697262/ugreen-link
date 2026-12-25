@@ -154,7 +154,7 @@ pub const TokenBucket = struct {
             return;
         };
         if (now <= last) return;
-        const add = (now - last) * self.rate / 1000;
+        const add = (now - last) *| self.rate / 1000;
         self.last = now;
         const t = @as(i128, self.tokens) + add;
         self.tokens = @intCast(@min(t, self.depth));
