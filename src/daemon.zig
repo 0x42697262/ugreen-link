@@ -194,9 +194,13 @@ pub const Tracer = struct {
     payloads: bool = false,
     /// The command type of the last CBW (its data phase is read with it).
     last_ty: u8 = 0,
+    /// Seeds the hash of redacted payloads; random per trace file and never written, so a short
+    /// secret cannot be confirmed offline by hashing guesses (gate P3 r9 HR-16).
+    salt: u64 = 0,
 
     /// Starts the file with its format line (guidelines 4.4): `# ugreen-link trace N (...)`.
     pub fn init(self: *Tracer) void {
+        self.salt = std.crypto.random.int(u64);
         self.fw = self.file.writer(&self.buf);
         self.w().print("# ugreen-link trace {d} (ugreen-link {s}{s})\n", .{ constants.trace_version, version, if (self.payloads) ", with payloads" else ", payloads redacted" }) catch {};
     }
@@ -250,7 +254,7 @@ pub const Tracer = struct {
             if (packet.parseHeader(d)) |h| if (d.len > packet.data_offset and userData(h.ty)) {
                 self.hex(d[0..packet.data_offset]);
                 const rest = d[packet.data_offset..];
-                self.w().print(" (+{d} bytes redacted, wyhash {x:0>8})", .{ rest.len, @as(u32, @truncate(std.hash.Wyhash.hash(0, rest))) }) catch {};
+                self.w().print(" (+{d} bytes redacted, wyhash {x:0>8})", .{ rest.len, @as(u32, @truncate(std.hash.Wyhash.hash(self.salt, rest))) }) catch {};
                 return;
             };
         }
@@ -3073,6 +3077,38 @@ test "trace (4.6): clipboard and file payloads and typed keys are redacted unles
         try testing.expect(has(text, "OUT 8: 01010005 fd"));
         try testing.expect(has(text, "5a"));
     }
+}
+
+test "trace (HR-16): the hash of a redacted payload is salted per trace file (the same payload hashes differently in two files)" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var clip = [_]u8{0} ** 0x40;
+    clip[0] = 0x40;
+    clip[0x0C] = @intFromEnum(packet.Type.clipboard);
+    @memcpy(clip[0x20..][0..3], "pin");
+    var hashes: [2][8]u8 = undefined;
+    for (0..2) |k| {
+        const f = try tmp.dir.createFile("t.log", .{ .read = true });
+        var bridge = bridge_sim.Bridge{};
+        var tr = Tracer{ .file = f, .clock = .{ .ctx = &bridge, .func = TestRig.clockFn } };
+        tr.init();
+        const h = tr.hook();
+        h.func(h.ctx, .{ .data_in = &clip });
+        tr.flush();
+        f.close();
+        var rb: [4096]u8 = undefined;
+        const text = try tmp.dir.readFile("t.log", &rb);
+        const at = std.mem.indexOf(u8, text, "wyhash ") orelse return error.TestNoHash;
+        @memcpy(&hashes[k], text[at + 7 ..][0..8]);
+        // Neither the salt nor the unsalted hash is in the file.
+        var plain: [8]u8 = undefined;
+        _ = try std.fmt.bufPrint(&plain, "{x:0>8}", .{@as(u32, @truncate(std.hash.Wyhash.hash(0, clip[packet.data_offset..])))});
+        try testing.expect(!has(text, &plain));
+        var salt: [16]u8 = undefined;
+        _ = try std.fmt.bufPrint(&salt, "{x:0>16}", .{tr.salt});
+        try testing.expect(!has(text, &salt));
+    }
+    try testing.expect(!std.mem.eql(u8, &hashes[0], &hashes[1]));
 }
 
 test "ISO timestamps" {

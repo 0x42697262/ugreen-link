@@ -145,7 +145,9 @@ file holds every CDB and packet in hex (trailing zero bytes of a packet are elid
 The first line names the format (guidelines 4.4): `# ugreen-link trace 1 (ugreen-link VERSION,
 payloads redacted)`. User data is redacted by default (guidelines 4.6): the payload of clipboard (0x41), offered file
 list (0x44), file and folder info (0x86, 0x87) and file data (0x88) packets is replaced by its size
-and a 32-bit Wyhash after the first 0x18 bytes (header, offsets, sizes), and a keyboard report
+and a 32-bit Wyhash after the first 0x18 bytes (header, offsets, sizes; the hash is seeded with a
+random salt per trace file that is not written, so equal payloads match within one trace but a
+short secret cannot be confirmed by hashing guesses), and a keyboard report
 keeps only its report id and modifiers (`(keys redacted: N held)`). Mouse reports and link
 packets stay in full. `daemon --trace FILE --trace-payloads` writes everything (for a protocol
 bug that needs the bytes; the file is still created 0600). Share a trace only after checking it.
