@@ -56,8 +56,8 @@ pub const Config = struct {
     /// Return after this many seconds without input while forwarding (0 = never).
     idle_release_s: u32 = 0,
     /// After the compositor's escape (or another off that is not the user's), crossing comes back
-    /// on by itself after this many seconds without captured input, or earlier at a device reopen
-    /// or relink (0 = never: off until `mouse enable`).
+    /// on by itself this many seconds after the off, or earlier at a device reopen or relink
+    /// (0 = never: off until `mouse enable`).
     rearm_after_escape_s: u32 = 60,
     /// Crossing: one mouse/keyboard report per this many ms (the app's pace is the poll interval,
     /// about 10 ms; 4..20 allowed). Lower = smoother remote cursor, more USB commands.

@@ -106,13 +106,16 @@ pub fn isKdeSession(current_desktop: ?[]const u8, kde_full_session: ?[]const u8)
     return false;
 }
 
-/// A Hyprland session: `XDG_CURRENT_DESKTOP` lists Hyprland, or `HYPRLAND_INSTANCE_SIGNATURE` is
-/// set (capture: Hyprland's Disabled is read more precisely, `capture.DisabledWhy`).
+/// A Hyprland session: `XDG_CURRENT_DESKTOP` lists Hyprland, or it is unset or empty and
+/// `HYPRLAND_INSTANCE_SIGNATURE` is set (capture: Hyprland's Disabled is read more precisely,
+/// `capture.DisabledWhy`).
 pub fn isHyprlandSession(current_desktop: ?[]const u8, instance_signature: ?[]const u8) bool {
-    if (current_desktop) |d| {
+    if (current_desktop) |d| if (d.len > 0) {
         var it = std.mem.splitScalar(u8, d, ':');
         while (it.next()) |n| if (std.ascii.eqlIgnoreCase(n, "Hyprland")) return true;
-    }
+        // A named desktop wins over a signature inherited by a shell (gate P3 r8 G8-R7).
+        return false;
+    };
     if (instance_signature) |sig| return sig.len > 0;
     return false;
 }
@@ -3346,6 +3349,8 @@ test "mouse: the compositor comes from the session (Hyprland: a Disabled while n
     try testing.expect(isHyprlandSession("Hyprland", null));
     try testing.expect(isHyprlandSession("foo:hyprland", null));
     try testing.expect(isHyprlandSession(null, "abc_123"));
+    try testing.expect(isHyprlandSession("", "abc_123"));
+    try testing.expect(!isHyprlandSession("KDE", "abc_123")); // inherited from a Hyprland shell
     try testing.expect(!isHyprlandSession("KDE", null));
     try testing.expect(!isHyprlandSession(null, ""));
     try testing.expect(!isHyprlandSession(null, null));

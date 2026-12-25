@@ -496,7 +496,7 @@ ScrollStep=15
 # return after this many seconds without input while on the other PC (0 = never)
 IdleReleaseS=0
 # after the compositor's escape (or an activation loop / no barrier), crossing comes back on by
-# itself after this many seconds without captured input, or 5 s after a device reopen or relink
+# itself this many seconds after the off, or 5 s after a device reopen or relink
 # (0..86400; 0 = never: off until `mouse enable`; mouse-crossing.md "Disabled and the re-arm")
 RearmAfterEscapeS=60
 # keys held per keyboard report while crossed: 6 (default; hardware-proven, not app-evidenced) or 1 (the app)

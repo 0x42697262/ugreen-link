@@ -77,7 +77,7 @@ In this order:
    `AppReturnHotkey=1`, because Left Shift is the switch's KM hotkey).
 2. Move the cursor back over the edge (linked; or unlinked with `PeerScreen`).
 3. The compositor's escape (section 1.4). Crossing is then off for `RearmAfterEscapeS` (60 s
-   without captured input, or 5 s after the bridge is reopened or relinked), then comes back by
+   after the escape, or 5 s after the bridge is reopened or relinked), then comes back by
    itself; `ugreen-link mouse enable` brings it back at once, `ugreen-link mouse disable` keeps it off.
 4. From the other PC's own keyboard: `ssh <this-pc> pkill -TERM -f 'ugreen-link daemon'`. Whenever
    the daemon ends, the compositor gives the input back.

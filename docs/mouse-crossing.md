@@ -893,11 +893,17 @@ capturing by themselves.
 **Re-arm** (`RearmAfterEscapeS`, default 60; 0 = never, the old behavior): after an off that is not
 the user's, crossing comes back by itself (a new capture session, logged as `re-arming crossing: it
 was off (<reason>) for N s; <trigger>`):
-- `escaped`: after 60 s without captured input (input while waiting starts the 60 s again), or
-  5 s after a device reopen or relink;
+- `escaped`: 60 s after the off, or 5 s after a device reopen or relink (counted from the reopen
+  or relink; the backend is stopped while off, so no input can arrive meanwhile);
 - `activation_loop` (the third within a minute) and `no_barrier`: only at a device reopen or relink
   (a timer would only repeat them);
 - never after `mouse disable`, `MouseCrossing=0`, `denied` or `unavailable`, and never when the last
   session's permission was not remembered (a new session could show KDE's dialog; the log says so);
-- a re-armed session that goes off the same way before it armed doubles the cooldown (at most 64x);
-  arming resets it.
+- a re-armed session that goes off again within `RearmAfterEscapeS` of arming (or before it armed)
+  doubles the cooldown and the 5 s early re-arm (at most 64x); a session that stays armed longer
+  resets it;
+- a `mouse disable` while a Disabled is still being decided (the 1 s window) wins: no escape, no
+  re-arm (gate P3 r8 G8-R1);
+- on KWin and other compositors a zones signal counts as a screen change only when the zones
+  differ; Hyprland's `HYPRLAND_INSTANCE_SIGNATURE` counts only when `XDG_CURRENT_DESKTOP` is unset
+  (gate P3 r8 G8-R7).

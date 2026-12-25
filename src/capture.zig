@@ -192,11 +192,11 @@ pub const Config = struct {
     /// nothing is captured is never the escape bind.
     compositor: Compositor = .other,
     /// `RearmAfterEscapeS`: after an off that is not the user's (the compositor's escape, an
-    /// activation loop, no barrier), crossing comes back on by itself after this long without
-    /// captured input; doubled each time a re-arm ends in such an off again before it armed
-    /// (at most 64 times). 0 = never (off until `mouse enable`).
+    /// activation loop, no barrier), crossing comes back on by itself this long after the off;
+    /// doubled each time a re-armed session ends in such an off again within this long of
+    /// arming (at most 64 times). 0 = never (off until `mouse enable`).
     rearm_after_ms: u64 = 60_000,
-    /// A device reopen or a relink re-arms early, once this long passed without captured input.
+    /// A device reopen or a relink re-arms early, this long after it (doubled with the backoff).
     rearm_min_quiet_ms: u64 = 5000,
 };
 
@@ -374,8 +374,11 @@ pub const Capture = struct {
     /// The automatic re-arm waiting for its time, and the backoff of repeated ones.
     rearm: ?Rearm = null,
     rearm_backoff: u3 = 0,
-    /// The current session was started by a re-arm and has not armed yet.
+    /// The current session was started by a re-arm.
     rearmed: bool = false,
+    /// When capturing was last enabled (armed), for the backoff: a re-armed session that goes
+    /// off again within `rearm_after_ms` of arming (or before it armed) doubles the cooldown.
+    armed_since: ?u64 = null,
     /// The last session's permission: presented from a stored token, and remembered for next time.
     permission_restored: bool = false,
     permission_remembered: bool = false,
@@ -437,6 +440,8 @@ pub const Capture = struct {
         if (self.rearm) |*q| if (q.link == null) {
             if (has_device and !self.has_device) q.link = "the device was reopened";
             if (linked and !self.linked) q.link = q.link orelse "the link came back";
+            // The early re-arm counts from the reopen or relink (gate P3 r8 G8-R6).
+            if (q.link != null) q.since = @max(q.since, now);
         };
         self.has_device = has_device;
         self.linked = linked;
@@ -521,7 +526,7 @@ pub const Capture = struct {
     fn rearmDue(self: *const Capture, q: Rearm) u64 {
         const full = if (q.timer) q.since +| self.rearmDelay() else std.math.maxInt(u64);
         if (q.link == null) return full;
-        return @min(full, q.since +| @min(self.cfg.rearm_min_quiet_ms, self.rearmDelay()));
+        return @min(full, q.since +| @min(self.cfg.rearm_min_quiet_ms << self.rearm_backoff, self.rearmDelay()));
     }
 
     /// An off that is not the user's: crossing comes back by itself (`rearm_after_ms`). The
@@ -535,12 +540,13 @@ pub const Capture = struct {
             return;
         }
         // A re-armed session that went off again before it armed: wait longer next time.
-        if (self.rearmed) self.rearm_backoff = @intCast(@min(@as(u4, self.rearm_backoff) + 1, 6)) else self.rearm_backoff = 0;
+        const short = self.rearmed and (if (self.armed_since) |a| now -| a < self.cfg.rearm_after_ms else true);
+        if (short) self.rearm_backoff = @intCast(@min(@as(u4, self.rearm_backoff) + 1, 6)) else self.rearm_backoff = 0;
         self.rearmed = false;
         const timer = why == .escaped;
         self.rearm = .{ .why = why, .off_at = now, .since = @max(now, @max(self.last_input, @max(self.last_motion, self.last_stray))), .timer = timer };
         if (timer)
-            self.log("crossing comes back on by itself after {d} s without captured input, or at a device reopen or relink (RearmAfterEscapeS)", .{self.rearmDelay() / 1000})
+            self.log("crossing comes back on by itself in {d} s, or soon after a device reopen or relink (RearmAfterEscapeS)", .{self.rearmDelay() / 1000})
         else
             self.log("crossing comes back on by itself at a device reopen or relink (RearmAfterEscapeS)", .{});
     }
@@ -577,8 +583,7 @@ pub const Capture = struct {
         self.enabled = true;
         self.own_disabled = false;
         self.state = .armed;
-        self.rearmed = false;
-        self.rearm_backoff = 0;
+        self.armed_since = self.now;
     }
 
     fn disableBackend(self: *Capture) void {
@@ -595,12 +600,6 @@ pub const Capture = struct {
 
     pub fn onEvent(self: *Capture, now: u64, ev: backend_mod.Event) void {
         self.now = now;
-        // Captured input while a re-arm waits: the user may be mid-escape; the quiet time starts
-        // again.
-        if (self.rearm) |*q| switch (ev) {
-            .motion, .button, .key, .scroll_discrete, .scroll, .scroll_stop => q.since = @max(q.since, now),
-            else => {},
-        };
         switch (ev) {
             .ready => |r| {
                 self.log("capture session ready ({s}{s})", .{ self.backend.name(), if (r.restored) ", restored" else "" });
@@ -615,7 +614,10 @@ pub const Capture = struct {
                 self.waiting_since = null;
                 const n = @min(zs.len, self.zones.len);
                 // A real screen change (not the first zones of a session).
-                const again = self.n_zones > 0;
+                // On Hyprland any zones signal after the first counts (xdph sends one at every
+                // wl_output done); elsewhere the zones must differ (gate P3 r8 G8-R7).
+                const changed = n != self.n_zones or !std.mem.eql(u8, std.mem.sliceAsBytes(self.zones[0..n]), std.mem.sliceAsBytes(zs[0..n]));
+                const again = self.n_zones > 0 and (self.cfg.compositor == .hyprland or changed);
                 @memcpy(self.zones[0..n], zs[0..n]);
                 self.n_zones = n;
                 // Any zones signal after the first counts as a screen change for a Disabled, even
@@ -1310,6 +1312,7 @@ pub const Capture = struct {
                         self.wanted = true;
                         self.startBackend();
                         self.rearmed = self.state != .off;
+                        self.armed_since = null;
                     } else wake = @min(wake, due);
                 };
             },
@@ -2642,28 +2645,45 @@ fn escapeRig(r: *Rig, cfg: Config, t: u64) !void {
     try testing.expectEqual(Reason.escaped, r.cap.reason);
 }
 
-test "capture (rearm): after the escape crossing comes back after RearmAfterEscapeS without captured input; input restarts the wait; logged with the reason" {
+/// A re-armed session comes up: ready, zones, barriers accepted (armed).
+fn armAgain(r: *Rig, t: u64) !void {
+    r.cap.onEvent(t, .{ .ready = .{ .restored = false, .remembered = true } });
+    r.cap.onEvent(t, .{ .zones = &screen });
+    r.cap.onEvent(t, .{ .barriers_set = .{ .failed = 0 } });
+    try testing.expectEqual(State.armed, r.cap.state);
+}
+
+/// A crossing, then the compositor's escape at `t`: off (escaped) at `t + 1000`.
+fn escapeAt(r: *Rig, t: u64, id: u32) !void {
+    try r.crossRight(t - 2, id);
+    r.cap.onEvent(t, .{ .disabled = {} });
+    _ = r.cap.tick(t + 1000);
+    try testing.expectEqual(State.off, r.cap.state);
+    try testing.expectEqual(Reason.escaped, r.cap.reason);
+}
+
+test "capture (rearm): after the escape crossing comes back RearmAfterEscapeS after the off; logged with the reason; a quick second escape doubles the wait" {
     var r = Rig{};
     try escapeRig(&r, .{}, 1000);
     LogSink.len = 0;
     r.cap.log_fn = LogSink.f;
-    _ = r.cap.tick(30_000);
+    try testing.expectEqual(@as(u64, 62_000), r.cap.tick(61_999));
     try testing.expectEqual(State.off, r.cap.state);
-    // Captured input while the re-arm waits (mid-escape): the 60 s start again.
-    r.cap.onEvent(30_000, .{ .motion = .{ .dx = 1, .dy = 0 } });
-    _ = r.cap.tick(62_001); // 60 s after the off, but not after the input
-    try testing.expectEqual(State.off, r.cap.state);
-    try testing.expectEqual(@as(u64, 90_000), r.cap.tick(89_999));
-    try testing.expectEqual(State.off, r.cap.state);
-    _ = r.cap.tick(90_000);
+    _ = r.cap.tick(62_000);
     try testing.expectEqual(State.starting, r.cap.state);
     try testing.expect(r.cap.wanted);
-    try testing.expect(std.mem.indexOf(u8, LogSink.text(), "re-arming crossing: it was off (escaped) for 88 s; the cooldown passed") != null);
-    // Back to armed: a later escape waits the plain 60 s again.
-    r.cap.onEvent(90_001, .{ .ready = .{ .restored = false, .remembered = true } });
-    r.cap.onEvent(90_001, .{ .zones = &screen });
-    r.cap.onEvent(90_002, .{ .barriers_set = .{ .failed = 0 } });
-    try testing.expectEqual(State.armed, r.cap.state);
+    try testing.expect(std.mem.indexOf(u8, LogSink.text(), "re-arming crossing: it was off (escaped) for 60 s; the cooldown passed") != null);
+    try armAgain(&r, 62_001);
+    // The re-armed session is escaped again within 60 s of arming: 120 s next time (G8-R5).
+    try escapeAt(&r, 70_000, 11);
+    try testing.expectEqual(@as(u64, 120_000), r.cap.rearmDelay());
+    _ = r.cap.tick(71_000 + 119_999);
+    try testing.expectEqual(State.off, r.cap.state);
+    _ = r.cap.tick(71_000 + 120_000);
+    try testing.expectEqual(State.starting, r.cap.state);
+    // This time it lives longer than 60 s armed: the next escape waits the plain 60 s again.
+    try armAgain(&r, 191_001);
+    try escapeAt(&r, 300_000, 12);
     try testing.expectEqual(@as(u64, 60_000), r.cap.rearmDelay());
 
     // RearmAfterEscapeS=0: off until `mouse enable`, as before.
@@ -2741,17 +2761,19 @@ test "capture (rearm): no barrier re-arms only at a relink, with a longer cooldo
     r.cap.onEvent(10_005_013, .{ .barriers_set = .{ .failed = 1 } });
     try testing.expectEqual(Reason.no_barrier, r.cap.reason);
     try testing.expectEqual(@as(u64, 120_000), r.cap.rearmDelay());
-    // The next re-arm arms: back to the plain cooldown.
+    // The early re-arm after the relink scales too (5 s doubled), counted from the relink.
     r.cap.setLink(10_005_100, true, false);
     r.cap.setLink(10_005_101, true, true);
-    _ = r.cap.tick(10_010_013);
+    _ = r.cap.tick(10_015_100);
+    try testing.expectEqual(State.off, r.cap.state);
+    _ = r.cap.tick(10_015_101);
     try testing.expectEqual(State.starting, r.cap.state);
-    r.cap.onEvent(10_010_014, .{ .ready = .{ .restored = false, .remembered = true } });
-    r.cap.onEvent(10_010_014, .{ .zones = &screen });
-    r.cap.onEvent(10_010_015, .{ .barriers_set = .{ .failed = 0 } });
-    try testing.expectEqual(State.armed, r.cap.state);
+    // It arms and lives longer than 60 s: the next such off waits the plain cooldown.
+    try armAgain(&r, 10_015_102);
+    r.cap.onEvent(10_100_000, .{ .zones = &two });
+    r.cap.onEvent(10_100_001, .{ .barriers_set = .{ .failed = 1 } });
+    try testing.expectEqual(Reason.no_barrier, r.cap.reason);
     try testing.expectEqual(@as(u64, 60_000), r.cap.rearmDelay());
-    try testing.expect(!r.cap.rearmed);
 }
 
 test "capture (G8-R1): `mouse disable` right after a Disabled is never turned into an escape or a re-arm" {
@@ -2776,6 +2798,47 @@ test "capture (G8-R1): `mouse disable` right after a Disabled is never turned in
             try testing.expectEqual(@as(usize, 0), r.fb.count(.set_barriers) - 1);
         }
     }
+}
+
+test "capture (G8-R3, G8-R6): unchanged setLink calls do not re-arm early; the early re-arm counts from the reopen; `mouse enable` drops a pending re-arm" {
+    // The daemon calls setLink on every pass with the same values: only the 60 s count.
+    var r = Rig{};
+    try escapeRig(&r, .{}, 1000);
+    var t: u64 = 2000;
+    while (t < 61_999) : (t += 100) {
+        r.cap.setLink(t, true, true);
+        _ = r.cap.tick(t);
+        try testing.expectEqual(State.off, r.cap.state);
+    }
+    // A reopen 19 s after the off: 5 s from the reopen, not at once.
+    var o = Rig{};
+    try escapeRig(&o, .{}, 1000);
+    o.cap.setLink(20_000, false, false);
+    o.cap.setLink(21_000, true, false);
+    _ = o.cap.tick(25_999);
+    try testing.expectEqual(State.off, o.cap.state);
+    _ = o.cap.tick(26_000);
+    try testing.expectEqual(State.starting, o.cap.state);
+    // `mouse enable` while a re-arm waits, and that session is denied: it stays off.
+    var d = Rig{};
+    try escapeRig(&d, .{}, 1000);
+    d.cap.enable(3000);
+    try testing.expect(d.cap.rearm == null);
+    d.cap.onEvent(3001, .{ .closed = .denied });
+    _ = d.cap.tick(10_000_000);
+    try testing.expectEqual(State.off, d.cap.state);
+    try testing.expectEqual(Reason.denied, d.cap.reason);
+}
+
+test "capture (G8-R7): on KWin a zones signal with the same zones after a Disabled is not a screen change" {
+    var r = Rig{};
+    try r.arm(.{});
+    try r.crossRight(1, 3);
+    r.cap.onEvent(10, .{ .disabled = {} });
+    r.cap.onEvent(30, .{ .zones = &screen });
+    _ = r.cap.tick(1011);
+    try testing.expectEqual(State.off, r.cap.state);
+    try testing.expectEqual(Reason.escaped, r.cap.reason);
 }
 
 test "capture (rearm): three activation loops: off with no timer; a relink re-arms" {
