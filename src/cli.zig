@@ -40,7 +40,7 @@ pub fn isClientCommand(name: []const u8) bool {
     return false;
 }
 
-const Reply = struct {
+pub const Reply = struct {
     arena: std.heap.ArenaAllocator,
     ok: bool,
     /// `socket_protocol` of the daemon (null: a daemon from before versioning).
@@ -49,11 +49,11 @@ const Reply = struct {
     body: std.json.Value,
     raw_body: []const u8,
 
-    fn deinit(self: *Reply) void {
+    pub fn deinit(self: *Reply) void {
         self.arena.deinit();
     }
 
-    fn errCode(self: *const Reply) ipc.ErrorCode {
+    pub fn errCode(self: *const Reply) ipc.ErrorCode {
         if (self.body != .object) return .@"error";
         const c = self.body.object.get("code") orelse return .@"error";
         return if (c == .string) ipc.ErrorCode.parse(c.string) else .@"error";
@@ -70,7 +70,7 @@ fn sockPath(buf: []u8, g: Global) []const u8 {
     return ipc.socketPath(buf, g.socket, g.env) catch "/nonexistent";
 }
 
-fn parseReply(alloc: std.mem.Allocator, line: []const u8) !Reply {
+pub fn parseReply(alloc: std.mem.Allocator, line: []const u8) !Reply {
     var arena = std.heap.ArenaAllocator.init(alloc);
     errdefer arena.deinit();
     // Lenient on duplicate keys: a newer daemon must not make every command fail (509216d).
@@ -88,7 +88,7 @@ fn parseReply(alloc: std.mem.Allocator, line: []const u8) !Reply {
 
 /// A daemon that speaks another control protocol (an upgrade with the old daemon still running):
 /// a clear error instead of misread replies (guidelines 4.4).
-fn checkProtocol(r: *Reply, err: *std.Io.Writer) !void {
+pub fn checkProtocol(r: *Reply, err: *std.Io.Writer) !void {
     if (r.protocol) |p| if (p == constants.socket_protocol) return;
     try err.print("error: the running daemon speaks control protocol {d}, this ugreen-link speaks {d} (an upgrade with the old daemon still running): run `ugreen-link stop`, then start the daemon again\n", .{ r.protocol orelse 0, constants.socket_protocol });
     r.deinit();

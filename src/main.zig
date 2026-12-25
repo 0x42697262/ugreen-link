@@ -505,6 +505,9 @@ const Usages = struct {
     }
 };
 
+/// The longest wait for the daemon's reply to `debug hid` (its reports wait for grants).
+const hid_reply_timeout_ms: u32 = 15_000;
+
 fn hidViaDaemon(req: protocol.HidRequest, out: *std.Io.Writer, err: *std.Io.Writer, env: Env) error{WriteFailed}!?ExitCode {
     var pb: [std.fs.max_path_bytes]u8 = undefined;
     const path = ipc.socketPath(&pb, env.socket, env.vars) catch return null;
@@ -529,20 +532,44 @@ fn hidViaDaemon(req: protocol.HidRequest, out: *std.Io.Writer, err: *std.Io.Writ
         try err.writeAll("error: cannot talk to the daemon\n");
         return .failed;
     };
+    const tv = std.posix.timeval{ .sec = @intCast(env.hid_reply_timeout_ms / 1000), .usec = @intCast((env.hid_reply_timeout_ms % 1000) * 1000) };
+    std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {
+        try err.writeAll("error: cannot set a timeout on the daemon socket\n");
+        return .failed;
+    };
     var lr = ipc.LineReader{ .fd = fd };
-    const reply = (lr.next() catch null) orelse {
+    const got = lr.next() catch |e| {
+        if (e == error.WouldBlock) {
+            try err.print("error: no reply from the daemon within {d} ms\n", .{env.hid_reply_timeout_ms});
+        } else try err.print("error: no reply from the daemon ({s})\n", .{@errorName(e)});
+        return .failed;
+    };
+    const reply = got orelse {
         try err.writeAll("error: no reply from the daemon\n");
         return .failed;
     };
-    if (std.mem.indexOf(u8, reply, "\"ok\":true") != null) {
+    // Every reply carries the control protocol (cli-spec section 1), checked as the CLI does.
+    var r = cli.parseReply(std.heap.page_allocator, reply) catch {
+        try err.print("error: unreadable reply from the daemon: {s}\n", .{reply});
+        return .failed;
+    };
+    cli.checkProtocol(&r, err) catch |e| return switch (e) {
+        error.WriteFailed => error.WriteFailed,
+        else => .failed,
+    };
+    defer r.deinit();
+    if (r.ok) {
         try out.print("hid via the daemon: {s}\n", .{reply});
         return .ok;
     }
     try err.print("error: {s}\n", .{reply});
-    inline for (.{ .{ "\"no_device\"", ExitCode.no_device }, .{ "\"busy\"", ExitCode.busy }, .{ "\"refused\"", ExitCode.refused }, .{ "\"usage\"", ExitCode.usage } }) |m| {
-        if (std.mem.indexOf(u8, reply, m[0]) != null) return m[1];
-    }
-    return .failed;
+    return switch (r.errCode()) {
+        .no_device => .no_device,
+        .busy => .busy,
+        .refused => .refused,
+        .usage => .usage,
+        else => .failed,
+    };
 }
 
 fn cmdKeys(out: *std.Io.Writer, cfg: config.Config, flag: bool) error{WriteFailed}!ExitCode {
@@ -829,6 +856,8 @@ pub const Env = struct {
     config_path: ?[]const u8 = null,
     /// `--socket PATH` (for `debug hid`, which goes through a running daemon).
     socket: ?[]const u8 = null,
+    /// The longest wait for the daemon's reply to `debug hid`.
+    hid_reply_timeout_ms: u32 = hid_reply_timeout_ms,
 
     /// The config, or null after its problems were written (fail fast, as the daemon).
     fn loadConfig(self: Env, err: *std.Io.Writer) ?config.Config {
@@ -1932,6 +1961,84 @@ test "debug hid: parsing, refusals before any device access, and the daemon rout
     const k = try parseHid(&.{ "key", "0x04", "--mod", "0x02" }, &w);
     try std.testing.expectEqual(@as(u8, 4), k.key.usage);
     try std.testing.expectEqual(@as(u8, 2), k.key.modifiers);
+}
+
+/// Accepts one connection, reads the request line, answers `reply`.
+const HidServer = struct {
+    fd: std.posix.fd_t,
+    reply: []const u8,
+    fn serve(self: *HidServer) void {
+        const c = std.posix.accept(self.fd, null, null, 0) catch return;
+        defer std.posix.close(c);
+        var lr = ipc.LineReader{ .fd = c };
+        _ = (lr.next() catch return) orelse return;
+        ipc.writeAll(c, self.reply) catch {};
+    }
+};
+
+test "HR-5: debug hid through the daemon checks socket_protocol like the CLI and never waits for the reply forever" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmp.dir.realpath(".", &pb);
+    var ob: [4096]u8 = undefined;
+    var eb: [4096]u8 = undefined;
+    var o = std.Io.Writer.fixed(&ob);
+    var e = std.Io.Writer.fixed(&eb);
+    const no_device = struct {
+        fn f(_: ?*anyopaque) transport.OpenError!transport.Device {
+            @panic("the device must not be opened while something answers on the socket");
+        }
+    }.f;
+    const cases = [_]struct { []const u8, ExitCode, []const u8 }{
+        .{ "{\"id\":1,\"ok\":true,\"result\":{\"reports\":[]}}\n", .failed, "speaks control protocol 0, this ugreen-link speaks 1" },
+        .{ "{\"id\":1,\"ok\":false,\"error\":{\"code\":\"busy\",\"message\":\"x\"},\"socket_protocol\":2}\n", .failed, "speaks control protocol 2" },
+        .{ "{\"id\":1,\"ok\":false,\"error\":{\"code\":\"refused\",\"message\":\"x\"},\"socket_protocol\":1}\n", .refused, "\"refused\"" },
+        .{ "{\"id\":1,\"ok\":true,\"result\":{\"reports\":[]},\"socket_protocol\":1}\n", .ok, "" },
+    };
+    for (cases, 0..) |c, k| {
+        var sb: [std.fs.max_path_bytes]u8 = undefined;
+        const sock = try std.fmt.bufPrint(&sb, "{s}/run{d}/control.sock", .{ root, k });
+        var srv = HidServer{ .fd = try ipc.listen(sock), .reply = c[0] };
+        defer std.posix.close(srv.fd);
+        const th = try std.Thread.spawn(.{}, HidServer.serve, .{&srv});
+        e.end = 0;
+        const code = try run(&.{ "debug", "hid", "key", "4" }, &o, &e, .{ .open = no_device, .config = .{}, .socket = sock });
+        th.join();
+        errdefer std.debug.print("case {d}: {s}\n", .{ k, e.buffered() });
+        try std.testing.expectEqual(c[1], code);
+        if (c[2].len > 0) try std.testing.expect(std.mem.indexOf(u8, e.buffered(), c[2]) != null);
+    }
+    // A listener that never answers (the connection waits in its backlog): bounded by the timeout.
+    // In a child, so that a missing timeout fails the test instead of hanging it.
+    var sb: [std.fs.max_path_bytes]u8 = undefined;
+    const sock = try std.fmt.bufPrint(&sb, "{s}/mute/control.sock", .{root});
+    const lfd = try ipc.listen(sock);
+    defer std.posix.close(lfd);
+    const pid = linux.fork();
+    if (pid == 0) {
+        var cw = std.Io.Writer.Discarding.init(&.{});
+        var ce = std.Io.Writer.fixed(&eb);
+        const code = run(&.{ "debug", "hid", "key", "4" }, &cw.writer, &ce, .{ .open = no_device, .config = .{}, .socket = sock, .hid_reply_timeout_ms = 200 }) catch linux.exit_group(30);
+        if (std.mem.indexOf(u8, ce.buffered(), "no reply from the daemon within 200 ms") == null) linux.exit_group(31);
+        linux.exit_group(@intFromEnum(code));
+    }
+    var status: u32 = 0;
+    var done = false;
+    for (0..500) |_| {
+        if (linux.waitpid(@intCast(pid), &status, linux.W.NOHANG) == pid) {
+            done = true;
+            break;
+        }
+        std.Thread.sleep(10 * std.time.ns_per_ms);
+    }
+    if (!done) {
+        _ = linux.kill(@intCast(pid), linux.SIG.KILL);
+        _ = linux.waitpid(@intCast(pid), &status, 0);
+    }
+    try std.testing.expect(done);
+    try std.testing.expect(linux.W.IFEXITED(status));
+    try std.testing.expectEqual(@as(u32, @intFromEnum(ExitCode.failed)), linux.W.EXITSTATUS(status));
 }
 
 /// The kernel side of the vendor INQUIRY as the real bridge answers it: CBW, 55 of 72 bytes

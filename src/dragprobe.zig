@@ -65,6 +65,7 @@ const ipc = @import("ipc.zig");
 const hoverguard = @import("hoverguard.zig");
 const Env = @import("env.zig").Env;
 const paths = @import("paths.zig");
+const constants = @import("constants.zig");
 
 const Wire = wl.Wire;
 const Msg = wl.Msg;
@@ -444,10 +445,20 @@ pub fn stateActive(name: []const u8) bool {
     return std.mem.eql(u8, name, "pending") or std.mem.eql(u8, name, "crossing") or std.mem.eql(u8, name, "forwarding");
 }
 
-/// The `"state"` string of the first object with one in a control socket reply.
+const protocol_key = std.fmt.comptimePrint("\"socket_protocol\":{d}", .{constants.socket_protocol});
+
+/// The reply carries this build's control protocol (cli-spec section 1; the CLI's checkProtocol):
+/// a daemon speaking another one, or none, is not understood.
+pub fn replyProtocolOk(reply: []const u8) bool {
+    const at = std.mem.lastIndexOf(u8, reply, protocol_key) orelse return false;
+    const after = reply[at + protocol_key.len ..];
+    return after.len == 0 or !std.ascii.isDigit(after[0]);
+}
+
 /// The `"edge"` of a `mouse` reply (the configured exit edge), or null.
 pub fn replyEdge(reply: []const u8) ?Edge {
     if (std.mem.indexOf(u8, reply, "\"ok\":true") == null) return null;
+    if (!replyProtocolOk(reply)) return null;
     const key = "\"edge\":\"";
     const at = std.mem.indexOf(u8, reply, key) orelse return null;
     const rest = reply[at + key.len ..];
@@ -455,8 +466,10 @@ pub fn replyEdge(reply: []const u8) ?Edge {
     return std.meta.stringToEnum(Edge, rest[0..end]);
 }
 
+/// The `"state"` string of the first object with one in a control socket reply.
 pub fn replyState(reply: []const u8) ?[]const u8 {
     if (std.mem.indexOf(u8, reply, "\"ok\":true") == null) return null;
+    if (!replyProtocolOk(reply)) return null;
     const key = "\"state\":\"";
     const at = std.mem.indexOf(u8, reply, key) orelse return null;
     const rest = reply[at + key.len ..];
@@ -2688,7 +2701,11 @@ test "overlay --hover-guard: no layer shell ends with exit 1" {
 }
 
 test "replyState, stateActive, actionNames" {
-    try testing.expectEqualStrings("pending", replyState("{\"id\":1,\"ok\":true,\"result\":{\"state\":\"pending\",\"reason\":\"none\"}}").?);
+    try testing.expectEqualStrings("pending", replyState("{\"id\":1,\"ok\":true,\"result\":{\"state\":\"pending\",\"reason\":\"none\"},\"socket_protocol\":1}").?);
+    // HR-5: another control protocol, or none, is not understood.
+    try testing.expectEqual(@as(?[]const u8, null), replyState("{\"id\":1,\"ok\":true,\"result\":{\"state\":\"pending\",\"reason\":\"none\"}}"));
+    try testing.expectEqual(@as(?[]const u8, null), replyState("{\"id\":1,\"ok\":true,\"result\":{\"state\":\"pending\"},\"socket_protocol\":12}"));
+    try testing.expectEqual(@as(?[]const u8, null), replyState("{\"id\":1,\"ok\":true,\"result\":{\"state\":\"pending\"},\"socket_protocol\":2}"));
     try testing.expectEqual(@as(?[]const u8, null), replyState("{\"id\":1,\"ok\":false,\"error\":{\"code\":\"refused\",\"state\":\"x\"}}"));
     try testing.expectEqual(@as(?[]const u8, null), replyState("{\"id\":1,\"ok\":true,\"result\":null}"));
     for ([_][]const u8{ "pending", "crossing", "forwarding" }) |s| try testing.expect(stateActive(s));
@@ -2823,7 +2840,7 @@ test "DaemonState: sends {\"id\":1,\"cmd\":\"mouse\"} lines on the control socke
                 @memcpy(got[i][0..n], line[0..n]);
                 lens[i] = n;
                 var ob: [128]u8 = undefined;
-                const reply = std.fmt.bufPrint(&ob, "{{\"id\":1,\"ok\":true,\"result\":{{\"state\":\"{s}\",\"reason\":\"none\"}}}}\n", .{s}) catch return;
+                const reply = std.fmt.bufPrint(&ob, "{{\"id\":1,\"ok\":true,\"result\":{{\"state\":\"{s}\",\"reason\":\"none\"}},\"socket_protocol\":1}}\n", .{s}) catch return;
                 ipc.writeAll(c, reply) catch return;
             }
         }
@@ -2848,7 +2865,8 @@ test "strip uses the daemon's exit edge unless --edge is given (fix round 3)" {
     const b = try parseArgs(&.{ "strip", "--edge", "left", "--socket", "/x" }, &ew);
     try testing.expect(b.edge_given);
     try testing.expectEqual(Edge.left, b.edge);
-    try testing.expectEqual(Edge.left, replyEdge("{\"id\":1,\"ok\":true,\"result\":{\"state\":\"armed\",\"edge\":\"left\"}}").?);
+    try testing.expectEqual(Edge.left, replyEdge("{\"id\":1,\"ok\":true,\"result\":{\"state\":\"armed\",\"edge\":\"left\"},\"socket_protocol\":1}").?);
+    try testing.expect(replyEdge("{\"id\":1,\"ok\":true,\"result\":{\"state\":\"armed\",\"edge\":\"left\"}}") == null);
     try testing.expect(replyEdge("{\"id\":1,\"ok\":false,\"edge\":\"left\"}") == null);
     try testing.expect(replyEdge("{\"id\":1,\"ok\":true,\"edge\":\"middle\"}") == null);
 }
