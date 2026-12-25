@@ -169,7 +169,10 @@ can. Four things keep a transfer in the background. Defaults first; each can be 
    (`ioprio_get`) is put back when the job ends, fails or is cancelled, also when the daemon stops
    during a job (the thread aborts the job, removes the partial file and restores, then exits). If
    the kernel refuses (EPERM in a sandbox, for example) the daemon logs it once and the job runs at
-   the normal priority.
+   the normal priority. If putting the old value back is refused, class NONE level 0 is set instead
+   (the priority follows the nice value), so the next job never saves the lowered value as the one
+   to go back to; if that is refused too, the writer is not lowered again until the daemon
+   restarts (gate P3 r8 G8-P5).
    - The **daemon thread's** priority is never lowered (gate P3 r8 G8-P4): it forwards the mouse
      and keyboard to the other PC (a report every few ms) and answers the bridge's grants (a 6 s
      CDB timeout); an `IOPRIO_CLASS_IDLE` request can wait from 200 ms to 10 s on a busy disk, and

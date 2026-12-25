@@ -66,6 +66,9 @@ pub const IoPrio = struct {
     saved: ?u16 = null,
     /// A failure was logged already (EPERM in a sandbox, for example: logged once, then quiet).
     warned: bool = false,
+    /// A restore failed and so did class NONE level 0: the thread may still be lowered, and a later
+    /// `lower` would save that as the value to go back to. Never lowered again then.
+    stuck: bool = false,
 
     pub const Outcome = union(enum) {
         /// Lowered (or restored).
@@ -90,7 +93,7 @@ pub const IoPrio = struct {
 
     /// Set `level` on the calling thread (ioprio_get first, for `restore`).
     pub fn lower(self: *IoPrio, level: IoLevel) Outcome {
-        if (self.saved != null) return .none;
+        if (self.saved != null or self.stuck) return .none;
         const want = levelValue(level) orelse return .none;
         const cur = self.sys(.get, ioprio_who_process, 0, 0);
         if (errnoOf(cur)) |e| return self.fail("ioprio_get", e);
@@ -100,19 +103,21 @@ pub const IoPrio = struct {
         return .done;
     }
 
-    /// Put the value from before `lower` back. Older kernels report a thread that never set one as
-    /// class NONE with a level, which ioprio_set refuses (EINVAL): then class NONE level 0, which
-    /// is the same thing (the priority follows the nice value).
+    /// Put the value from before `lower` back. If that is refused, class NONE level 0 (the priority
+    /// follows the nice value): never left lowered, so the next job does not save the lowered value
+    /// as the one to go back to. Older kernels report a thread that never set one as class NONE
+    /// with a level, which ioprio_set refuses (EINVAL): NONE level 0 is the same thing, no failure.
+    /// If NONE level 0 is refused too, the thread is never lowered again (`stuck`).
     pub fn restore(self: *IoPrio) Outcome {
         const old = self.saved orelse return .none;
         self.saved = null;
-        var rc = self.sys(.set, ioprio_who_process, 0, old);
-        if (errnoOf(rc)) |e| {
-            if (e != .INVAL or prioClass(old) != class_none or old == 0) return self.fail("ioprio_set (restore)", e);
-            rc = self.sys(.set, ioprio_who_process, 0, 0);
-            if (errnoOf(rc)) |e2| return self.fail("ioprio_set (restore)", e2);
+        const e = errnoOf(self.sys(.set, ioprio_who_process, 0, old)) orelse return .done;
+        if (errnoOf(self.sys(.set, ioprio_who_process, 0, 0))) |e2| {
+            self.stuck = true;
+            return self.fail("ioprio_set (restore, also class NONE)", e2);
         }
-        return .done;
+        if (e == .INVAL and prioClass(old) == class_none) return .done;
+        return self.fail("ioprio_set (restore; class NONE set instead)", e);
     }
 };
 
@@ -278,15 +283,43 @@ test "IoPrio: EPERM on set: nothing to restore, logged once only; a failed get s
     try testing.expect(p.lower(.low) == .failed);
     try testing.expectEqual(@as(usize, 1), FakeSys.n);
     try testing.expect(p.saved == null);
-    // The restore fails (EPERM): reported, not retried, not restored again later.
+    // The restore fails (EPERM): reported, class NONE level 0 set instead, not restored again later.
     FakeSys.reset();
     FakeSys.set_errs = .{ 0, @intFromEnum(linux.E.PERM), 0, 0 };
     p = .{ .sys = FakeSys.sys };
     try testing.expectEqual(IoPrio.Outcome.done, p.lower(.idle));
     const c = p.restore();
     try testing.expect(c == .failed and c.failed.log);
-    try testing.expectEqual(@as(usize, 3), FakeSys.n);
+    try testing.expectEqual(@as(usize, 4), FakeSys.n);
+    try testing.expectEqual(@as(usize, 0), FakeSys.calls[3].prio);
     try testing.expectEqual(IoPrio.Outcome.none, p.restore());
+}
+
+test "IoPrio (gate P3 r8 G8-P5): after a failed restore the next job saves class NONE, never the lowered value; if NONE is refused too, the thread is never lowered again" {
+    // The restore is refused, NONE level 0 is not: the next lower saves NONE 0 and restores it.
+    FakeSys.reset();
+    FakeSys.set_errs = .{ 0, @intFromEnum(linux.E.PERM), 0, 0 };
+    var p = IoPrio{ .sys = FakeSys.sys };
+    try testing.expectEqual(IoPrio.Outcome.done, p.lower(.idle));
+    try testing.expect(p.restore() == .failed);
+    try testing.expectEqual(@as(usize, prioValue(class_none, 0)), FakeSys.current);
+    try testing.expectEqual(IoPrio.Outcome.done, p.lower(.idle));
+    try testing.expectEqual(@as(?u16, prioValue(class_none, 0)), p.saved);
+    try testing.expectEqual(IoPrio.Outcome.done, p.restore());
+    try testing.expectEqual(@as(usize, prioValue(class_none, 0)), FakeSys.current);
+    // Both refused: still IDLE, so no later job lowers (and saves IDLE as the original).
+    FakeSys.reset();
+    FakeSys.set_errs = .{ 0, @intFromEnum(linux.E.PERM), @intFromEnum(linux.E.PERM), 0 };
+    p = .{ .sys = FakeSys.sys };
+    try testing.expectEqual(IoPrio.Outcome.done, p.lower(.idle));
+    const r = p.restore();
+    try testing.expect(r == .failed and r.failed.log);
+    try testing.expectEqual(@as(usize, 4), FakeSys.n);
+    try testing.expectEqual(@as(usize, prioValue(class_idle, 0)), FakeSys.current);
+    try testing.expectEqual(IoPrio.Outcome.none, p.lower(.idle));
+    try testing.expectEqual(IoPrio.Outcome.none, p.lower(.low));
+    try testing.expectEqual(@as(usize, 4), FakeSys.n);
+    try testing.expect(p.saved == null);
 }
 
 test "IoPrio: a saved class NONE with a level that ioprio_set refuses (EINVAL, older kernels) is restored as NONE level 0" {
@@ -299,13 +332,14 @@ test "IoPrio: a saved class NONE with a level that ioprio_set refuses (EINVAL, o
     try testing.expectEqual(@as(usize, 4), FakeSys.n);
     try testing.expectEqual(@as(usize, prioValue(class_none, 4)), FakeSys.calls[2].prio);
     try testing.expectEqual(@as(usize, 0), FakeSys.calls[3].prio);
-    // EINVAL on a value of another class is a plain failure (no second try).
+    // EINVAL on a value of another class is a failure (reported), with class NONE level 0 set.
     FakeSys.reset();
     FakeSys.set_errs = .{ 0, @intFromEnum(linux.E.INVAL), 0, 0 };
     p = .{ .sys = FakeSys.sys };
     _ = p.lower(.idle);
     try testing.expect(p.restore() == .failed);
-    try testing.expectEqual(@as(usize, 3), FakeSys.n);
+    try testing.expectEqual(@as(usize, 4), FakeSys.n);
+    try testing.expectEqual(@as(usize, 0), FakeSys.calls[3].prio);
 }
 
 test "IoPrio: the real syscall on this thread: idle while lowered, the old value back after" {
