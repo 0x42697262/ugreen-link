@@ -477,7 +477,7 @@ pub fn Daemon(comptime Provider: type) type {
                 .extended_km_keys = cfg.allow_extended_km_keys,
                 .key_rollover = cfg.key_rollover,
                 .hid_all_up_on_open = cfg.mouse_crossing,
-                .stream_gap_ms = @max(4, @min(20, cfg.mouse_report_ms)),
+                .stream_gap_ms = cfg.mouse_report_ms, // 4..20: validated by config.parse
                 .allow_peer_cad = cfg.allow_peer_cad,
                 .receiver_pacing = cfg.receiver_pacing,
                 .file_rate_mbps = cfg.file_rate_limit,

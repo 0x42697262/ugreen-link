@@ -208,13 +208,15 @@ pub fn printStatus(out: *std.Io.Writer, s: std.json.Value) !void {
         if (boolean(s, &.{ "leds", "num" })) "on" else "off", if (boolean(s, &.{ "leds", "caps" })) "on" else "off", if (boolean(s, &.{ "leds", "scroll" })) "on" else "off",
     });
     try out.writeAll("transfer    : idle\n");
-    const bm = int(s, &.{ "config", "BoundaryMode" }) orelse 0;
-    const fm = int(s, &.{ "config", "FileMode" }) orelse 1;
+    // A daemon that leaves a field out: the config default (config.Config).
+    const def = config.Config{};
+    const bm = int(s, &.{ "config", "BoundaryMode" }) orelse def.boundary_mode;
+    const fm = int(s, &.{ "config", "FileMode" }) orelse def.file_mode;
     try out.print("config      : arrangement={s} clipboard={s} files={s} hotkey={s}\n", .{
         if (bm >= 0 and bm < 4) boundary_names[@intCast(bm)] else "?",
-        if ((int(s, &.{ "config", "ClipboardMode" }) orelse 1) != 0) "on" else "off",
+        if ((int(s, &.{ "config", "ClipboardMode" }) orelse @intFromBool(def.clipboard_mode)) != 0) "on" else "off",
         if (fm >= 0 and fm < 3) file_names[@intCast(fm)] else "?",
-        kmName(int(s, &.{ "config", "KmKey" }) orelse 1),
+        kmName(int(s, &.{ "config", "KmKey" }) orelse (if (def.km_key) |k| k.index() else 8)),
     });
     try out.print("session     : phase {s}, last GetState {s}, poll {d} ms", .{
         str(s, &.{ "session", "phase" }), str(s, &.{ "session", "last_state" }), int(s, &.{ "session", "poll_interval_ms" }) orelse 0,
