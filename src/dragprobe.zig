@@ -2815,6 +2815,14 @@ test "fds: no leaks across a strip drag (pipe, memfd) and a drop (O_PATH fd, sen
     try testing.expectEqual(before, try countFds());
 }
 
+/// Accept on the non-blocking socket of `ipc.listen`, waiting up to 5 s for the client (a plain
+/// accept fails with WouldBlock when the server thread runs before the client connects).
+fn acceptWait(fd: posix.fd_t) !posix.fd_t {
+    var pfd = [1]posix.pollfd{.{ .fd = fd, .events = posix.POLL.IN, .revents = 0 }};
+    if (try posix.poll(&pfd, 5000) == 0) return error.Timeout;
+    return posix.accept(fd, null, null, posix.SOCK.CLOEXEC);
+}
+
 test "DaemonState: sends {\"id\":1,\"cmd\":\"mouse\"} lines on the control socket and returns the state; no daemon -> null" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2830,7 +2838,7 @@ test "DaemonState: sends {\"id\":1,\"cmd\":\"mouse\"} lines on the control socke
     defer posix.close(lfd);
     const Server = struct {
         fn serve(l: posix.fd_t, got: *[2][64]u8, lens: *[2]usize) void {
-            const c = posix.accept(l, null, null, 0) catch return;
+            const c = acceptWait(l) catch return;
             defer posix.close(c);
             var lr = ipc.LineReader{ .fd = c };
             const states = [_][]const u8{ "pending", "armed" };
