@@ -1029,6 +1029,16 @@ test "PeerScreen and PeerPointerGain: parsed, bounded, off by default" {
     try testing.expectEqual(@as(u32, 0), parse("[ugreen-link]\nPeerScreen=off\n").config.peer_w);
 }
 
+test "flags (4.5): every config key is listed in docs/flags.md (as a flag with an owner and review date, or as a setting)" {
+    const doc = @embedFile("flags_md");
+    inline for (@typeInfo(Key).@"enum".fields) |f| {
+        if (std.mem.indexOf(u8, doc, "`" ++ f.name ++ "`") == null) {
+            std.debug.print("docs/flags.md does not list `{s}`\n", .{f.name});
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
 test "ClipboardBackend is stored" {
     try testing.expectEqual(.auto, parse("").config.clipboard_backend);
     try testing.expectEqual(.none, parse("[ugreen-link]\nClipboardBackend=none\n").config.clipboard_backend);

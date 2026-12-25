@@ -27,6 +27,8 @@
               ./src
               ./tests
               ./packaging
+              # The test that every config key is listed there (build.zig "flags_md").
+              ./docs/flags.md
             ];
           };
           nativeBuildInputs = [ zig.hook ];

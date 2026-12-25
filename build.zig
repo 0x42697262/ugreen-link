@@ -12,6 +12,8 @@ pub fn build(b: *std.Build) void {
     });
     // Every src/*.zig file name, for the "only transport.zig drives the bus" lint test.
     lib_mod.addOptions("lint_files", lintFiles(b));
+    // docs/flags.md, for the test that every config key is listed there (guidelines 4.5).
+    lib_mod.addAnonymousImport("flags_md", .{ .root_source_file = b.path("docs/flags.md") });
 
     const exe = b.addExecutable(.{
         .name = "ugreen-link",
