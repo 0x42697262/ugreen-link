@@ -31,7 +31,7 @@ project's single maintainer). Review dates are the planned v0.2 review unless no
 | `HoverGuard` | 1 (KDE only) | user decision; OBSERVED working on KWin 6.8.2 (mouse-crossing.md 15.2b) | 2027-03-31 |
 | `KeyRollover` | 6 | user decision; not app-evidenced (the app holds 1); hardware-proven | 2027-03-31 |
 | `ReceiverPacing` | 1 | R5 (a): app-exact pacing of a received job | 2027-03-31 |
-| `FileIoPriority` | idle | p3-throttle (user decision); idle vs low to be measured on hardware | after the throttle hardware test |
+| `FileIoPriority` | idle | p3-throttle (user decision); applies to the receive writer thread only (G8-P4); idle vs low to be measured on hardware | after the throttle hardware test |
 | `FileRateLimit` | 50 (MB/s) | p3-throttle (user decision) | after the throttle hardware test |
 | `RearmAfterEscapeS` | 60 | p3-rearm; 0 = the old "off until `mouse enable`" | after the rearm hardware test |
 

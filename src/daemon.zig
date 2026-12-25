@@ -27,6 +27,7 @@ const env_paths = @import("paths.zig");
 const clipboard = @import("clipboard.zig");
 const files = @import("files.zig");
 const throttle = @import("throttle.zig");
+const file_writer = @import("file_writer.zig");
 const image = @import("image.zig");
 const wayland_clip = @import("wayland_clip.zig");
 
@@ -397,7 +398,11 @@ pub fn Daemon(comptime Provider: type) type {
         offer: ?files.Offer = null,
         empty_offer: ?files.Offer = null,
         sender: ?files.Sender = null,
-        receiver: ?files.Receiver = null,
+        /// The job we receive: written on the writer's thread, with the writer's own I/O priority
+        /// (FileIoPriority); `state != .idle` while it runs or still closes.
+        writer: file_writer.FileWriter = undefined,
+        /// The error the received job ended with (its result comes from the writer later).
+        rx_end_err: ?anyerror = null,
         paste_dir: [4096]u8 = undefined,
         paste_dir_len: usize = 0,
         paste_policy: files.Policy = .overwrite,
@@ -412,10 +417,6 @@ pub fn Daemon(comptime Provider: type) type {
         auto_count: u32 = 0,
         auto_bytes: u64 = 0,
         xfer: Xfer = .{},
-        /// FileIoPriority: this thread's disk I/O priority is lowered while a file job runs (send or
-        /// receive) and put back after it (tests inject the syscall). The CPU priority stays: the
-        /// same loop forwards the mouse (throttle.zig).
-        ioprio: throttle.IoPrio = .{},
 
         pub fn create(alloc: std.mem.Allocator, provider: *Provider, opts: Options, cfg: config.Config) !*Self {
             const self = try alloc.create(Self);
@@ -428,6 +429,7 @@ pub fn Daemon(comptime Provider: type) type {
                 .rx_buf = rx,
                 .cfg = cfg,
                 .sess = Sess.init(settingsFrom(cfg), rx),
+                .writer = file_writer.FileWriter.init(alloc),
             };
             self.sess.logger = .{ .ctx = self, .func = sessLog };
             self.clip = clipboard.Clipboard.init(alloc);
@@ -454,13 +456,12 @@ pub fn Daemon(comptime Provider: type) type {
         }
 
         pub fn destroy(self: *Self) void {
-            self.restoreIoPriority();
+            self.writer.deinit();
             if (self.wl) |*w| w.deinit();
             self.clip.deinit();
             if (self.clip_waiting) |t| self.alloc.free(t);
             self.alloc.free(self.clip_tx);
             if (self.sender) |*x| x.deinit();
-            if (self.receiver) |*x| x.deinit();
             if (self.offer) |*x| x.deinit();
             if (self.empty_offer) |*x| x.deinit();
             self.alloc.free(self.job_buf);
@@ -487,23 +488,9 @@ pub fn Daemon(comptime Provider: type) type {
             };
         }
 
-        /// FileIoPriority: lowered while a job runs (sender or receiver), put back when none does.
-        /// A failure (EPERM in a sandbox, say) is logged once; the job goes on as it is.
-        fn updateIoPriority(self: *Self) void {
-            if (self.sender != null or self.receiver != null) {
-                self.noteIoPrio(self.ioprio.lower(self.cfg.file_io_priority));
-            } else self.restoreIoPriority();
-        }
-
-        fn restoreIoPriority(self: *Self) void {
-            self.noteIoPrio(self.ioprio.restore());
-        }
-
-        fn noteIoPrio(self: *Self, o: throttle.IoPrio.Outcome) void {
-            switch (o) {
-                .failed => |f| if (f.log) self.log("files: {s} failed ({s}); transfers keep the current disk I/O priority (FileIoPriority)", .{ f.what, @tagName(f.err) }),
-                else => {},
-            }
+        /// A receive job is running or its writer still finishes it.
+        fn receiving(self: *const Self) bool {
+            return self.writer.state != .idle;
         }
 
         /// Bind the control socket. AlreadyRunning -> exit 7.
@@ -668,8 +655,8 @@ pub fn Daemon(comptime Provider: type) type {
         }
 
         fn pollIo(self: *Self, timeout: i32) void {
-            var fds: [max_clients + 3 + max_mouse_fds + max_clip_fds]posix.pollfd = undefined;
-            var who: [max_clients + 3 + max_mouse_fds + max_clip_fds]isize = undefined; // -1 listen, -2 signal, -3 uevent, -4 capture backend, else client index
+            var fds: [max_clients + 4 + max_mouse_fds + max_clip_fds]posix.pollfd = undefined;
+            var who: [max_clients + 4 + max_mouse_fds + max_clip_fds]isize = undefined; // -1 listen, -2 signal, -3 uevent, -4 capture backend, -6 file writer, else client index
             var n: usize = 0;
             if (self.listen_fd >= 0 and !self.stopping) {
                 fds[n] = .{ .fd = self.listen_fd, .events = posix.POLL.IN, .revents = 0 };
@@ -684,6 +671,11 @@ pub fn Daemon(comptime Provider: type) type {
             if (self.uevent_fd) |f| {
                 fds[n] = .{ .fd = f, .events = posix.POLL.IN, .revents = 0 };
                 who[n] = -3;
+                n += 1;
+            }
+            if (self.writer.efd) |f| {
+                fds[n] = .{ .fd = f, .events = posix.POLL.IN, .revents = 0 };
+                who[n] = -6;
                 n += 1;
             }
             for (self.clients, 0..) |c, i| if (c) |cl| {
@@ -719,6 +711,8 @@ pub fn Daemon(comptime Provider: type) type {
                     -3 => self.readUevents(),
                     -4 => mouse_ready = true,
                     -5 => clip_ready = true,
+                    // The next work() takes the writer's news (fileWork; the session's pause).
+                    -6 => self.writer.clearWake(),
                     else => {
                         const idx: usize = @intCast(w);
                         const cl = self.clients[idx] orelse continue;
@@ -1521,8 +1515,8 @@ pub fn Daemon(comptime Provider: type) type {
                 self.sender = null;
                 return;
             };
+            // The reads stay on this thread at its own I/O priority (docs/files.md "Throttling").
             self.xferBegin(.out, offer.files, offer.total);
-            self.updateIoPriority();
             self.log("files: sending {d} file(s), {d} bytes", .{ offer.files, offer.total });
         }
 
@@ -1556,7 +1550,7 @@ pub fn Daemon(comptime Provider: type) type {
                 return;
             };
             // Busy: no folder is made (gate P3 r2 F2-4).
-            if (self.receiver != null or self.sender != null or self.xfer.state == .waiting) {
+            if (self.receiving() or self.sender != null or self.xfer.state == .waiting) {
                 self.log("files: an offer while a transfer runs; not taken", .{});
                 return;
             }
@@ -1602,7 +1596,7 @@ pub fn Daemon(comptime Provider: type) type {
         /// `files paste DIR`: ask the peer for its files (0x42); the job is accepted for 10 s.
         fn startPaste(self: *Self, dir: []const u8, policy: files.Policy) !void {
             // Not while we send either (`SendDpPasteFiles` @0x179e3..0x179f3; gate P3 r2 W2-8).
-            if (self.receiver != null or self.sender != null or self.xfer.state == .waiting) return error.Busy;
+            if (self.receiving() or self.sender != null or self.xfer.state == .waiting) return error.Busy;
             if (dir.len == 0 or dir.len > self.paste_dir.len or dir[0] != '/') return error.BadPath;
             try self.sess.requestPaste();
             @memcpy(self.paste_dir[0..dir.len], dir);
@@ -1622,7 +1616,7 @@ pub fn Daemon(comptime Provider: type) type {
         fn sinkBegin(ctx: *anyopaque, _: u32, pkt: []const u8) bool {
             const self = xferSelf(ctx);
             self.xfer.last_packet = self.clock.now();
-            if (self.xfer.state != .waiting or self.receiver != null) return false;
+            if (self.xfer.state != .waiting or self.receiving()) return false;
             const info = packet.parseSendFiles(pkt) orelse return false;
             var r = files.Receiver.init(self.alloc, self.paste_dir[0..self.paste_dir_len], self.paste_policy) catch |e| {
                 self.xferEnd(.failed, "cannot open {s}: {s}", .{ self.paste_dir[0..self.paste_dir_len], @errorName(e) });
@@ -1648,33 +1642,57 @@ pub fn Daemon(comptime Provider: type) type {
                 },
                 else => {},
             }
-            self.receiver = r;
+            self.writer.start(r, self.cfg.file_io_priority) catch |e| {
+                r.deinit();
+                self.xferEnd(.failed, "cannot start the writer thread: {s}", .{@errorName(e)});
+                return false;
+            };
+            self.rx_end_err = null;
             self.xferBegin(.in, info.files, info.total);
-            self.updateIoPriority();
             return true;
         }
 
         fn sinkPacket(ctx: *anyopaque, _: u32, pkt: []const u8) void {
             const self = xferSelf(ctx);
             self.xfer.last_packet = self.clock.now();
-            const r = &(self.receiver orelse return);
-            const h = packet.parseHeader(pkt) orelse return;
-            const a: files.Action = switch (h.ty) {
-                .folder_info, .file_info => if (packet.parseEntry(pkt)) |e| r.entry(h.ty == .folder_info, e) else .{ .cancel = .bad_name },
-                .data => if (packet.dataPayload(pkt)) |d| r.data(d) else .{ .cancel = .unexpected },
-                .file_end => r.end(if (pkt.len > 0x10) pkt[0x10] else 0),
-                else => .ok,
-            };
-            // The sender cancelled: this was its last packet.
-            if (h.last() and h.ty != .file_end) r.abort();
-            switch (a) {
-                .cancel => |why| {
-                    self.xfer.cancel_reason = why;
-                    // After the 0x07 the job is over anyway: only the reason is kept.
-                    if (h.ty != .file_end) self.sess.cancelIncoming();
-                },
-                else => {},
+            if (self.writer.state != .running) return;
+            self.writer.push(pkt);
+            self.pollWriter();
+        }
+
+        /// What the writer has to say: progress, a refused packet (cancel the job unless it came
+        /// with the 0x07: the job is over then), a failed I/O priority call, and the job's end.
+        fn pollWriter(self: *Self) void {
+            if (!self.receiving()) return;
+            const p = self.writer.progress();
+            self.xfer.files_done = p.files;
+            self.xfer.bytes_done = p.bytes;
+            self.logPrioNote();
+            if (self.writer.takeCancel()) |c| {
+                self.xfer.cancel_reason = c.why;
+                if (!c.at_end and self.writer.state == .running) self.sess.cancelIncoming();
             }
+            const res = self.writer.takeResult() orelse return;
+            self.logPrioNote();
+            self.rxEnd(res);
+        }
+
+        /// A failed I/O priority call of the writer (the first only; the job goes on as it is).
+        fn logPrioNote(self: *Self) void {
+            const n = self.writer.takePrioNote() orelse return;
+            self.log("files: {s} failed ({s}); the writer keeps the current disk I/O priority (FileIoPriority)", .{ n.what, @tagName(n.err) });
+        }
+
+        fn rxEnd(self: *Self, res: file_writer.Result) void {
+            self.xfer.files_done = res.files_done;
+            self.xfer.bytes_done = res.bytes_done;
+            const status = res.sender_status;
+            if (self.xfer.cancel_reason) |why| return self.xferEnd(.failed, "{s}", .{reasonText(why)});
+            if (self.xfer.stalled) return self.xferEnd(.failed, "the other PC stopped sending (nothing for {d} s)", .{job_idle_ms / 1000});
+            if (self.rx_end_err) |e| return self.xferEnd(if (e == error.Canceled or e == error.PeerCanceled) .canceled else .failed, "receiving ended: {s}", .{@errorName(e)});
+            if (status == 1) return self.xferEnd(.failed, "File(s) not found (the other PC offers nothing)", .{});
+            if (status != 0) return self.xferEnd(.failed, "Error reading file (on the other PC); {d} file(s) received", .{self.xfer.files_done});
+            self.xferEnd(.done, "received {d} file(s), {d} bytes", .{ self.xfer.files_done, self.xfer.bytes_done });
         }
 
         fn reasonText(r: files.Reason) []const u8 {
@@ -1693,23 +1711,13 @@ pub fn Daemon(comptime Provider: type) type {
         }
 
         fn onJobEnd(self: *Self, incoming: bool, err: ?anyerror) void {
-            defer self.updateIoPriority();
             if (incoming) {
-                var r = self.receiver orelse return;
-                self.receiver = null;
-                // Read everything before deinit (it leaves the receiver undefined: the counts were
-                // printed as 0xAAAAAAAA, filetest-1 bug 2).
-                self.xfer.files_done = r.files_done;
-                self.xfer.bytes_done = r.bytes_done;
-                if (err != null) r.abort();
-                const status = r.sender_status;
-                r.deinit();
-                if (self.xfer.cancel_reason) |why| return self.xferEnd(.failed, "{s}", .{reasonText(why)});
-                if (self.xfer.stalled) return self.xferEnd(.failed, "the other PC stopped sending (nothing for {d} s)", .{job_idle_ms / 1000});
-                if (err) |e| return self.xferEnd(if (e == error.Canceled or e == error.PeerCanceled) .canceled else .failed, "receiving ended: {s}", .{@errorName(e)});
-                if (status == 1) return self.xferEnd(.failed, "File(s) not found (the other PC offers nothing)", .{});
-                if (status != 0) return self.xferEnd(.failed, "Error reading file (on the other PC); {d} file(s) received", .{self.xfer.files_done});
-                self.xferEnd(.done, "received {d} file(s), {d} bytes", .{ self.xfer.files_done, self.xfer.bytes_done });
+                // The writer finishes what is queued (aborted on an error), then reports the end
+                // (`pollWriter`); until then no new job is taken.
+                if (self.writer.state != .running) return;
+                self.rx_end_err = err;
+                self.writer.close(err != null);
+                self.pollWriter();
             } else {
                 var s = self.sender orelse return;
                 self.sender = null;
@@ -1724,18 +1732,15 @@ pub fn Daemon(comptime Provider: type) type {
         }
 
         fn fileWork(self: *Self, now: u64) void {
-            // Progress of the running job.
-            if (self.receiver) |r| {
-                self.xfer.files_done = r.files_done;
-                self.xfer.bytes_done = r.bytes_done;
-            }
+            // Progress of the running job, and the end of a received one.
+            self.pollWriter();
             if (self.sender) |s| {
                 self.xfer.files_done = s.files_done;
                 self.xfer.bytes_done = s.bytes_done;
             }
             // A job that stopped coming (gate P3 F-6; the app gives up after 3 s, a paused Mac
             // sender resumes within about a second).
-            if (self.receiver != null and now -| self.xfer.last_packet >= job_idle_ms) {
+            if (self.writer.state == .running and now -| self.xfer.last_packet >= job_idle_ms) {
                 self.log("files: the other PC sent nothing for {d} s; cancelling the job", .{job_idle_ms / 1000});
                 self.xfer.stalled = true;
                 self.sess.cancelIncoming();
@@ -1763,7 +1768,9 @@ pub fn Daemon(comptime Provider: type) type {
                 return self.replyOk(cl, id, if (on) "{\"auto\":true}" else "{\"auto\":false}");
             }
             if (std.mem.eql(u8, action, "cancel")) {
-                if (self.receiver != null) {
+                if (self.writer.state == .closing) {
+                    return self.replyErr(cl, id, .busy, "the received job is over; its last data is being written");
+                } else if (self.receiving()) {
                     self.sess.cancelIncoming();
                 } else if (self.sender != null) {
                     self.sess.cancelJob();
@@ -1832,7 +1839,7 @@ pub fn Daemon(comptime Provider: type) type {
         fn pasteFresh(self: *Self, cl: *Client, id: i64, a: std.json.ObjectMap) void {
             if (a.get("policy")) |pv| if (pv != .string or !std.mem.eql(u8, pv.string, "rename"))
                 return self.replyErr(cl, id, .usage, "files paste without a directory always uses the rename policy (a new folder per paste)");
-            if (self.receiver != null or self.sender != null or self.xfer.state == .waiting) return self.replyErr(cl, id, .busy, "a file transfer is running");
+            if (self.receiving() or self.sender != null or self.xfer.state == .waiting) return self.replyErr(cl, id, .busy, "a file transfer is running");
             var bb: [std.fs.max_path_bytes]u8 = undefined;
             const base = self.pasteBase(&bb) catch |e| return switch (e) {
                 error.NoHome => self.replyErr(cl, id, .usage, "no PasteDir: set [ugreen-link] PasteDir to an absolute folder, or pass a directory"),
@@ -2599,6 +2606,8 @@ pub const TestRig = struct {
     paths: [2][std.fs.max_path_bytes]u8 = undefined,
     path_len: [2]usize = undefined,
     running: [2]bool = .{ true, true },
+    /// Destroyed by the test already.
+    gone: [2]bool = .{ false, false },
 
     fn clockFn(ctx: ?*anyopaque) u64 {
         const b: *bridge_sim.Bridge = @ptrCast(@alignCast(ctx.?));
@@ -2622,8 +2631,10 @@ pub const TestRig = struct {
             r.prov[i] = .{ .bridge = r.bridge, .side = @intCast(i) };
             r.d[i] = try Daemon(SimProvider).create(testing.allocator, &r.prov[i], .{ .socket_path = r.path(i), .quiet = true }, .{});
             r.d[i].clock = .{ .ctx = r.bridge, .func = clockFn };
-            // The tests' threads keep their I/O priority (the ioprio tests use their own fake).
-            r.d[i].ioprio.sys = noIoprio;
+            // The writer works inline (the virtual clock); the tests' threads keep their I/O
+            // priority (the ioprio tests use their own fake).
+            r.d[i].writer.mode = .@"inline";
+            r.d[i].writer.ioprio.sys = noIoprio;
             try r.d[i].listen();
             try r.d[i].openFirst();
         }
@@ -2651,10 +2662,10 @@ pub const TestRig = struct {
     }
 
     pub fn destroy(self: *TestRig) void {
-        for (self.d) |d| {
+        for (self.d, self.gone) |d, g| if (!g) {
             d.shutdown();
             d.destroy();
-        }
+        };
         self.tmp.cleanup();
         testing.allocator.destroy(self.bridge);
         testing.allocator.destroy(self);
@@ -3882,7 +3893,7 @@ test "files: send on one PC, paste on the other: the tree arrives; status, event
     defer r.bridge.inbox_limit = bridge_sim.inbox_depth;
     r.d[1].startSend();
     r.runUntil(r.bridge.now + 3_000);
-    try testing.expect(r.d[0].receiver == null);
+    try testing.expect(!r.d[0].receiving());
     try testing.expectEqual(@as(u64, 1), r.d[0].sess.counters.jobs_refused);
     a = try r.request(1, "{\"id\":10,\"cmd\":\"files\"}", 100, &buf);
     try testing.expect(has(a, "\"direction\":\"out\",\"state\":\"canceled\""));
@@ -3924,7 +3935,7 @@ test "files: the receiver cancels a running job over an existing file (overwrite
     var b2: [1024]u8 = undefined;
     const busy = try r.request(1, try std.fmt.bufPrint(&req, "{{\"id\":7,\"cmd\":\"files\",\"args\":{{\"action\":\"send\",\"paths\":[\"{s}\"]}}}}", .{p}), 100, &b2);
     try testing.expect(has(busy, "\"code\":\"busy\""));
-    try testing.expect(r.d[0].receiver != null);
+    try testing.expect(r.d[0].receiving());
     var a = try r.request(0, "{\"id\":3,\"cmd\":\"files\",\"args\":{\"action\":\"cancel\"}}", 100, &buf);
     try testing.expect(has(a, "\"canceled\":true"));
     r.runUntil(r.bridge.now + 3_000);
@@ -4174,7 +4185,7 @@ test "files (gate P3 F-6): a job that stops coming is cancelled after 15 s" {
     _ = &req;
     r.bridge.sides[0].deliver(packet.sendFiles(4242, 10, 1));
     r.runUntil(r.bridge.now + 200);
-    try testing.expect(r.d[0].receiver != null);
+    try testing.expect(r.d[0].receiving());
     // A job that keeps sending (a folder every 5 s) for 20 s is not cancelled.
     var seq: u8 = 2;
     for (0..4) |k| {
@@ -4182,10 +4193,10 @@ test "files (gate P3 F-6): a job that stops coming is cancelled after 15 s" {
         r.bridge.sides[0].deliver(packet.folderInfo(4242, seq, nb[0..3], false));
         seq += 1;
         r.runUntil(r.bridge.now + 5_000);
-        try testing.expect(r.d[0].receiver != null);
+        try testing.expect(r.d[0].receiving());
     }
     r.runUntil(r.bridge.now + 15_500);
-    try testing.expect(r.d[0].receiver == null);
+    try testing.expect(!r.d[0].receiving());
     const a = try r.request(0, "{\"id\":2,\"cmd\":\"files\"}", 100, &buf);
     try testing.expect(has(a, "stopped sending"));
 }
@@ -4317,7 +4328,7 @@ test "ReceiverPacing (R5): reaches the session, on by default; config set + conf
 fn IoRec(comptime id: u8) type {
     return struct {
         const tag = id;
-        var calls: [64]struct { op: throttle.Sys, prio: usize } = undefined;
+        var calls: [64]struct { op: throttle.Sys, prio: usize, tid: linux.pid_t } = undefined;
         var n: usize = 0;
         var current: usize = throttle.prioValue(throttle.class_be, 4);
         var set_err: u16 = 0;
@@ -4328,7 +4339,7 @@ fn IoRec(comptime id: u8) type {
         }
         fn sys(op: throttle.Sys, which: usize, who: usize, prio: usize) usize {
             std.debug.assert(which == 1 and who == 0);
-            if (n < calls.len) calls[n] = .{ .op = op, .prio = prio };
+            if (n < calls.len) calls[n] = .{ .op = op, .prio = prio, .tid = linux.gettid() };
             n += 1;
             if (op == .get) return current;
             if (set_err != 0) return @bitCast(-@as(isize, set_err));
@@ -4347,28 +4358,28 @@ fn ioprioJob(r: *TestRig, src: []const u8, into: []const u8, cancel_after: ?u64,
     _ = try r.request(1, try std.fmt.bufPrint(&req, "{{\"id\":1,\"cmd\":\"files\",\"args\":{{\"action\":\"send\",\"paths\":[\"{s}\"]}}}}", .{src}), 100, &buf);
     _ = try r.request(0, try std.fmt.bufPrint(&req, "{{\"id\":2,\"cmd\":\"files\",\"args\":{{\"action\":\"paste\",\"dir\":\"{s}\"}}}}", .{into}), 100, &buf);
     var i: usize = 0;
-    while (r.d[0].receiver == null and r.d[0].xfer.state == .waiting and i < 5000) : (i += 1) r.runUntil(r.bridge.now + 1);
-    const ran = r.d[0].receiver != null and r.d[1].sender != null;
+    while (!r.d[0].receiving() and r.d[0].xfer.state == .waiting and i < 5000) : (i += 1) r.runUntil(r.bridge.now + 1);
+    const ran = r.d[0].receiving() and r.d[1].sender != null;
     if (ran) try during(r);
     if (cancel_after) |c| {
         while (r.d[0].xfer.bytes_done < c and i < 20_000) : (i += 1) r.runUntil(r.bridge.now + 1);
         _ = try r.request(0, "{\"id\":3,\"cmd\":\"files\",\"args\":{\"action\":\"cancel\"}}", 100, &buf);
     }
     i = 0;
-    while ((r.d[0].receiver != null or r.d[1].sender != null) and i < 20_000) : (i += 1) r.runUntil(r.bridge.now + 1);
+    while ((r.d[0].receiving() or r.d[1].sender != null) and i < 20_000) : (i += 1) r.runUntil(r.bridge.now + 1);
     r.runUntil(r.bridge.now + 500);
-    try testing.expect(r.d[0].receiver == null and r.d[1].sender == null);
+    try testing.expect(!r.d[0].receiving() and r.d[1].sender == null);
     return ran;
 }
 
-test "FileIoPriority: both daemons lower their thread's I/O priority while a job runs (idle by default, low = BE 7, normal = untouched) and put it back at the end, also after a cancel" {
+test "FileIoPriority: the receiving daemon's writer lowers its I/O priority while a job runs (idle by default, low = BE 7, normal = untouched) and puts it back at the end, also after a cancel; the sending daemon lowers nothing" {
     const r = try TestRig.create();
     defer r.destroy();
     fileRig(r);
     const R0 = IoRec(0);
     const R1 = IoRec(1);
-    r.d[0].ioprio.sys = R0.sys;
-    r.d[1].ioprio.sys = R1.sys;
+    r.d[0].writer.ioprio.sys = R0.sys;
+    r.d[1].writer.ioprio.sys = R1.sys;
     var src = testing.tmpDir(.{});
     defer src.cleanup();
     var dst = testing.tmpDir(.{});
@@ -4385,7 +4396,8 @@ test "FileIoPriority: both daemons lower their thread's I/O priority while a job
     try testing.expect(bothLinked(r));
     try testing.expectEqual(throttle.IoLevel.idle, r.d[0].cfg.file_io_priority);
     const Check = struct {
-        // While the job runs: lowered on both sides (get, then set).
+        // While the job runs: lowered on the receiving side (get, then set); the sender reads at
+        // its normal priority.
         fn lowered(x: *TestRig) anyerror!void {
             const want: usize = switch (x.d[0].cfg.file_io_priority) {
                 .idle => 3 << 13,
@@ -4396,14 +4408,13 @@ test "FileIoPriority: both daemons lower their thread's I/O priority while a job
                     return;
                 },
             };
-            inline for (.{ R0, R1 }) |R| {
-                try testing.expectEqual(@as(usize, 2), R.n);
-                try testing.expectEqual(throttle.Sys.get, R.calls[0].op);
-                try testing.expectEqual(throttle.Sys.set, R.calls[1].op);
-                try testing.expectEqual(want, R.calls[1].prio);
-                try testing.expectEqual(want, R.current);
-            }
-            try testing.expect(x.d[0].ioprio.saved != null and x.d[1].ioprio.saved != null);
+            try testing.expectEqual(@as(usize, 2), R0.n);
+            try testing.expectEqual(throttle.Sys.get, R0.calls[0].op);
+            try testing.expectEqual(throttle.Sys.set, R0.calls[1].op);
+            try testing.expectEqual(want, R0.calls[1].prio);
+            try testing.expectEqual(want, R0.current);
+            try testing.expect(x.d[0].writer.ioprio.saved != null);
+            try testing.expectEqual(@as(usize, 0), R1.n);
         }
     };
     for ([_]throttle.IoLevel{ .idle, .low, .normal }) |lvl| {
@@ -4416,15 +4427,14 @@ test "FileIoPriority: both daemons lower their thread's I/O priority while a job
             continue;
         }
         // Put back after the job: one more set, the value from before.
-        inline for (.{ R0, R1 }) |R| {
-            try testing.expectEqual(@as(usize, 3), R.n);
-            try testing.expectEqual(throttle.Sys.set, R.calls[2].op);
-            try testing.expectEqual(@as(usize, throttle.prioValue(throttle.class_be, 4)), R.calls[2].prio);
-            try testing.expectEqual(@as(usize, throttle.prioValue(throttle.class_be, 4)), R.current);
-        }
-        try testing.expect(r.d[0].ioprio.saved == null and r.d[1].ioprio.saved == null);
+        try testing.expectEqual(@as(usize, 3), R0.n);
+        try testing.expectEqual(throttle.Sys.set, R0.calls[2].op);
+        try testing.expectEqual(@as(usize, throttle.prioValue(throttle.class_be, 4)), R0.calls[2].prio);
+        try testing.expectEqual(@as(usize, throttle.prioValue(throttle.class_be, 4)), R0.current);
+        try testing.expect(r.d[0].writer.ioprio.saved == null);
+        try testing.expectEqual(@as(usize, 0), R1.n);
     }
-    // A job the receiver cancels (a failure for both sides): put back on both sides too.
+    // A job the receiver cancels (a failure for both sides): put back too.
     for (r.d) |d| d.cfg.file_io_priority = .idle;
     const big = try testing.allocator.alloc(u8, 0x200000);
     defer testing.allocator.free(big);
@@ -4438,10 +4448,9 @@ test "FileIoPriority: both daemons lower their thread's I/O priority while a job
     var buf: [4096]u8 = undefined;
     try testing.expect(has(try r.request(0, "{\"id\":4,\"cmd\":\"files\"}", 100, &buf), "\"state\":\"canceled\""));
     try testing.expect(has(try r.request(1, "{\"id\":5,\"cmd\":\"files\"}", 100, &buf), "\"state\":\"canceled\""));
-    inline for (.{ R0, R1 }) |R| {
-        try testing.expectEqual(@as(usize, 3), R.n);
-        try testing.expectEqual(@as(usize, throttle.prioValue(throttle.class_be, 4)), R.current);
-    }
+    try testing.expectEqual(@as(usize, 3), R0.n);
+    try testing.expectEqual(@as(usize, throttle.prioValue(throttle.class_be, 4)), R0.current);
+    try testing.expectEqual(@as(usize, 0), R1.n);
     // `files status` shows the limit and the priority.
     const st = try r.request(0, "{\"id\":6,\"cmd\":\"files\"}", 100, &buf);
     try testing.expect(has(st, "\"rate_limit_mbps\":50"));
@@ -4455,7 +4464,7 @@ test "FileIoPriority: ioprio_set refused (EPERM): logged once, the jobs still ru
     const R0 = IoRec(2);
     R0.reset();
     R0.set_err = @intFromEnum(linux.E.PERM);
-    r.d[0].ioprio.sys = R0.sys;
+    r.d[0].writer.ioprio.sys = R0.sys;
     var logbuf: [64 * 1024]u8 = undefined;
     var lw = std.Io.Writer.fixed(&logbuf);
     r.d[0].opts.quiet = false;
@@ -4482,10 +4491,70 @@ test "FileIoPriority: ioprio_set refused (EPERM): logged once, the jobs still ru
         try testing.expectEqualStrings("hello", try dst.dir.readFile("f.txt", &rb));
         // get + the refused set per job; no restore.
         try testing.expectEqual(2 * (k + 1), R0.n);
-        try testing.expect(r.d[0].ioprio.saved == null);
+        try testing.expect(r.d[0].writer.ioprio.saved == null);
     }
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, lw.buffered(), "ioprio_set failed (PERM)"));
     r.d[0].log_out = null;
+}
+
+test "files (D03): destroying the daemon during a receive job stops the writer thread, removes the partial file and restores the writer's I/O priority on the writer thread" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    fileRig(r);
+    const R = IoRec(3);
+    R.reset();
+    const Slow = struct {
+        // A slow disk: 1 ms per 0x88.
+        fn hook(pkt: []const u8) void {
+            if (pkt[0x0C] == @intFromEnum(packet.Type.data)) std.Thread.sleep(std.time.ns_per_ms);
+        }
+    };
+    r.d[0].writer.mode = .thread;
+    r.d[0].writer.ioprio.sys = R.sys;
+    r.d[0].writer.before_packet = Slow.hook;
+    var src = testing.tmpDir(.{});
+    defer src.cleanup();
+    var dst = testing.tmpDir(.{ .iterate = true });
+    defer dst.cleanup();
+    const data = try testing.allocator.alloc(u8, 0x80000);
+    defer testing.allocator.free(data);
+    @memset(data, 0x33);
+    try src.dir.writeFile(.{ .sub_path = "f.bin", .data = data });
+    var sp: [std.fs.max_path_bytes]u8 = undefined;
+    const p = try src.dir.realpath("f.bin", &sp);
+    var dp: [std.fs.max_path_bytes]u8 = undefined;
+    const into = try dst.dir.realpath(".", &dp);
+    r.runUntil(r.bridge.now + 3_000);
+    try testing.expect(bothLinked(r));
+    var buf: [4096]u8 = undefined;
+    var req: [1024]u8 = undefined;
+    _ = try r.request(1, try std.fmt.bufPrint(&req, "{{\"id\":1,\"cmd\":\"files\",\"args\":{{\"action\":\"send\",\"paths\":[\"{s}\"]}}}}", .{p}), 100, &buf);
+    _ = try r.request(0, try std.fmt.bufPrint(&req, "{{\"id\":2,\"cmd\":\"files\",\"args\":{{\"action\":\"paste\",\"dir\":\"{s}\"}}}}", .{into}), 100, &buf);
+    // Until the writer thread has written some of the file (5 s at most, real time).
+    const until = std.time.milliTimestamp() + 5_000;
+    while (!(r.d[0].receiving() and r.d[0].writer.progress().bytes > 0)) {
+        if (std.time.milliTimestamp() >= until) return error.TestTimeout;
+        r.runUntil(r.bridge.now + 1);
+    }
+    try testing.expect(r.d[0].writer.thread != null);
+    try testing.expect(!try dirIsEmpty(dst.dir));
+    r.d[0].shutdown();
+    r.d[0].destroy();
+    r.gone[0] = true;
+    r.running[0] = false;
+    // The partial file is gone; get, set IDLE and the restore all ran on the writer thread.
+    try testing.expect(try dirIsEmpty(dst.dir));
+    try testing.expectEqual(@as(usize, 3), R.n);
+    try testing.expect(R.calls[0].tid != linux.gettid());
+    for (R.calls[0..3]) |c| try testing.expectEqual(R.calls[0].tid, c.tid);
+    try testing.expectEqual(@as(usize, throttle.prioValue(throttle.class_idle, 0)), R.calls[1].prio);
+    try testing.expectEqual(@as(usize, throttle.prioValue(throttle.class_be, 4)), R.calls[2].prio);
+    try testing.expectEqual(@as(usize, throttle.prioValue(throttle.class_be, 4)), R.current);
+}
+
+fn dirIsEmpty(dir: std.fs.Dir) !bool {
+    var it = dir.iterate();
+    return (try it.next()) == null;
 }
 
 test "FileRateLimit: reaches the session (default 50 MB/s; 0 = unlimited) and a config reload changes it" {
@@ -4800,8 +4869,8 @@ test "files (gate P3 r4 G4-T1, G3-F2/F3): an automatic paste's receiver has the 
     var req: [1024]u8 = undefined;
     _ = try r.request(1, try std.fmt.bufPrint(&req, "{{\"id\":2,\"cmd\":\"files\",\"args\":{{\"action\":\"send\",\"paths\":[\"{s}\"]}}}}", .{p}), 100, &buf);
     var steps: usize = 0;
-    while (r.d[0].receiver == null and steps < 5_000) : (steps += 1) r.runUntil(r.bridge.now + 1);
-    const rcv = &(r.d[0].receiver orelse return error.TestNoReceiver);
+    while (!r.d[0].receiving() and steps < 5_000) : (steps += 1) r.runUntil(r.bridge.now + 1);
+    const rcv = &(r.d[0].writer.receiver orelse return error.TestNoReceiver);
     try testing.expectEqual(auto_min_free, rcv.min_free);
     try testing.expectEqual(auto_max_entries, rcv.limit);
     try testing.expectEqual(@as(u8, 5), rcv.inode_reserve_pct);
@@ -4809,7 +4878,7 @@ test "files (gate P3 r4 G4-T1, G3-F2/F3): an automatic paste's receiver has the 
     try testing.expectEqual(@as(u64, big.len), r.d[0].auto_bytes);
     _ = try r.request(0, "{\"id\":3,\"cmd\":\"files\",\"args\":{\"action\":\"cancel\"}}", 100, &buf);
     r.runUntil(r.bridge.now + 2_000);
-    try testing.expect(r.d[0].receiver == null);
+    try testing.expect(!r.d[0].receiving());
     try testing.expectEqual(@as(u64, big.len), r.d[0].auto_bytes);
 }
 
@@ -5011,8 +5080,8 @@ test "files paste without DIR (user decision G3-F4): a new 0700 folder per paste
     try testing.expect(has(a, try std.fmt.bufPrint(&want, "\"dir\":\"{s}/Dl/ugreen-link/", .{h})));
     try testing.expect(r.d[0].paste_policy == .rename);
     var steps: usize = 0;
-    while (r.d[0].receiver == null and steps < 5_000) : (steps += 1) r.runUntil(r.bridge.now + 1);
-    const rcv = &(r.d[0].receiver orelse return error.TestNoReceiver);
+    while (!r.d[0].receiving() and steps < 5_000) : (steps += 1) r.runUntil(r.bridge.now + 1);
+    const rcv = &(r.d[0].writer.receiver orelse return error.TestNoReceiver);
     try testing.expectEqual(auto_min_free, rcv.min_free);
     r.runUntil(r.bridge.now + 20_000);
     if (r.d[0].xfer.state != .done) std.debug.print("xfer {s}: {s}\n", .{ @tagName(r.d[0].xfer.state), r.d[0].xfer.msg_buf[0..r.d[0].xfer.msg_len] });

@@ -73,8 +73,8 @@ pub const Config = struct {
     /// Receiver pacing (user decision R5 (a)): pause the sender of a file job we receive about every
     /// 0.4 s with type 5 + 0x85 code 0, as the app does. Default on; 0 turns it off if it misbehaves.
     receiver_pacing: bool = true,
-    /// FileIoPriority: the daemon thread's disk I/O priority while a file job runs (idle | low |
-    /// normal; docs/files.md "Throttling"). Default idle.
+    /// FileIoPriority: the disk I/O priority of the receiving side's writer thread while a job is
+    /// received (idle | low | normal; docs/files.md "Throttling"). Default idle.
     file_io_priority: throttle.IoLevel = .idle,
     /// FileRateLimit: file jobs at most this many MB (10^6 bytes) per second, both directions
     /// (0 = unlimited; 10..10000). Default 50. The receive side needs ReceiverPacing.

@@ -158,21 +158,31 @@ can. Four things keep a transfer in the background. Defaults first; each can be 
 | `FileIoPriority` | `idle` | `idle`, `low`, `normal` |
 | `ReceiverPacing` | `1` | the receive side of the limit needs it (item 7 above) |
 
-1. **Disk I/O priority (`FileIoPriority`).** While a job runs, sending or receiving, the daemon
-   thread's I/O priority is lowered with the raw `ioprio_set` syscall (`IOPRIO_WHO_PROCESS`, who 0 =
-   this thread): `idle` = `IOPRIO_CLASS_IDLE` (the disk serves the file job only when nobody else
+1. **Disk I/O priority (`FileIoPriority`), receiving side only.** Received files are written on a
+   writer thread of their own (`src/file_writer.zig`); the daemon thread hands each job packet
+   over, copied into a ring of 8 packets (4 MiB). While a job is received, the **writer thread**
+   lowers its own I/O priority with the raw `ioprio_set` syscall (`IOPRIO_WHO_PROCESS`, who 0 = the
+   calling thread): `idle` = `IOPRIO_CLASS_IDLE` (the disk serves the writes only when nobody else
    needs it), `low` = best effort level 7 (the lowest normal level; use it if `idle` stalls a
    transfer on a disk that is always busy), `normal` = left alone. The value from before
-   (`ioprio_get`) is put back when the job ends, fails or is cancelled. If the kernel refuses (EPERM
-   in a sandbox, for example) the daemon logs it once and the job runs at the normal priority.
+   (`ioprio_get`) is put back when the job ends, fails or is cancelled, also when the daemon stops
+   during a job (the thread aborts the job, removes the partial file and restores, then exits). If
+   the kernel refuses (EPERM in a sandbox, for example) the daemon logs it once and the job runs at
+   the normal priority.
+   - The **daemon thread's** priority is never lowered (gate P3 r8 G8-P4): it forwards the mouse
+     and keyboard to the other PC (a report every few ms) and answers the bridge's grants (a 6 s
+     CDB timeout); an `IOPRIO_CLASS_IDLE` request can wait from 200 ms to 10 s on a busy disk, and
+     the cursor would freeze that long. Its CPU priority is left alone for the same reason.
+   - **Sending:** the files are read on the daemon thread at its normal priority. The rate limit
+     (item 2) and `POSIX_FADV_SEQUENTIAL` / `DONTNEED` (item 3) bound the reads. A read-ahead
+     thread with a lowered priority is a possible later step.
    - It covers disk I/O only. The USB traffic to the bridge (usbfs) is not block I/O, so the link
-     itself is not slowed down. Reads, `sync_file_range` and `fsync` run at the lower priority; the
-     kernel's own writeback threads write much of the received data, which is why the limit and
-     the writeback cadence below matter more for writes.
-   - The **CPU** priority is deliberately left alone: the same loop forwards the mouse and keyboard
-     to the other PC (a report every few ms) and answers the bridge's grants; a lower nice value
-     would let any busy process delay the cursor. The daemon's own CPU during a transfer is small
-     (item 4).
+     itself is not slowed down. The writer's `write`, `sync_file_range` and `fsync` run at the lower
+     priority; the kernel's own writeback threads write much of the received data, which is why the
+     limit and the writeback cadence below matter more for writes. The daemon's own CPU during a
+     transfer is small (item 4).
+   - When the ring is full the daemon thread waits for a free slot (bounded by the disk, as the
+     synchronous writes were before).
 2. **Bandwidth cap (`FileRateLimit`).** A token bucket: the limit in bytes per second, holding at
    most 100 ms worth (at least one packet; 5 MB at the default), full at the start of each job. Only
    file data (the 0x88 payload) counts.
@@ -196,7 +206,7 @@ can. Four things keep a transfer in the background. Defaults first; each can be 
      the receiving side pauses only with type 5 + 0x85 code 0, and a limit above the link's speed
      changes nothing on the wire.
 3. **Writeback.** The receiver starts writeback every 4 MiB of a file (`sync_file_range` with
-   `SYNC_FILE_RANGE_WRITE` only, never the WAIT flags, so the loop never waits for the disk) and
+   `SYNC_FILE_RANGE_WRITE` only, never the WAIT flags, so the writer never waits for it) and
    drops the pages written back two steps (8 MiB) behind from the page cache
    (`posix_fadvise(POSIX_FADV_DONTNEED)` through the raw `fadvise64` syscall); after the final fsync
    a file of 4 MiB or more is dropped again from offset 0 (a drop behind skips pages still under
@@ -274,8 +284,9 @@ can. Four things keep a transfer in the background. Defaults first; each can be 
 
 - A temporary `.name.ugreen-part-N` file left by a crash (power loss, `kill -9`) is not cleaned up;
   delete it by hand.
-- Each file is synced before it is published. Writeback starts every 4 MiB while it arrives, so
-  little is left at the end; a slow disk (USB stick) can still hold the daemon's loop briefly.
+- Each file is synced before it is published, on the writer thread. Writeback starts every 4 MiB
+  while it arrives, so little is left at the end. A received job is reported done once the writer
+  has finished it; no new paste starts before.
 - `FileIoPriority` takes effect at the next job when changed during one (`FileRateLimit` applies
   at once). With `idle` on a disk that something else keeps busy all the time, a job can crawl; use
   `low` then.

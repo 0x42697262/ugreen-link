@@ -27,6 +27,7 @@ pub const hoverguard = @import("hoverguard.zig");
 pub const localtime = @import("localtime.zig");
 pub const files = @import("files.zig");
 pub const throttle = @import("throttle.zig");
+pub const file_writer = @import("file_writer.zig");
 pub const image = @import("image.zig");
 pub const env = @import("env.zig");
 pub const paths = @import("paths.zig");

@@ -1,11 +1,12 @@
-//! File-transfer throttling (docs/files.md "Throttling"): the daemon thread's I/O priority while a
-//! file job runs (`IoPrio`, `FileIoPriority`), and the token bucket behind `FileRateLimit`
-//! (`TokenBucket`). Ours, not the app's: the app copies as fast as the link and the disks go.
+//! File-transfer throttling (docs/files.md "Throttling"): the I/O priority of the receiving side's
+//! writer thread while a job is received (`IoPrio`, `FileIoPriority`; file_writer.zig), and the
+//! token bucket behind `FileRateLimit` (`TokenBucket`). Ours, not the app's: the app copies as fast
+//! as the link and the disks go.
 //!
-//! The CPU priority is deliberately left alone: the same thread forwards the mouse and keyboard
-//! (HID reports every few ms) and answers the bridge's grants; a lower nice value would delay them
-//! under load. Only disk I/O is deprioritized (usbfs traffic is not block I/O, so the link itself
-//! does not slow down).
+//! Never the daemon thread's: it forwards the mouse and keyboard (HID reports every few ms) and
+//! answers the bridge's grants; a disk request it made at a low priority could wait for seconds.
+//! Its CPU priority is left alone for the same reason. Only disk I/O is deprioritized (usbfs
+//! traffic is not block I/O, so the link itself does not slow down).
 
 const std = @import("std");
 const linux = std.os.linux;
