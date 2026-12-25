@@ -1298,7 +1298,7 @@ test "files limit: = config get / set FileRateLimit (MB/s, off = 0), offline; ba
     }
     var ob: [256]u8 = undefined;
     var o = std.Io.Writer.fixed(&ob);
-    for ([_][]const []const u8{ &.{ "limit", "0.5" }, &.{ "limit", "10001" }, &.{ "limit", "-3" }, &.{ "limit", "5", "6" } }) |a| {
+    for ([_][]const []const u8{ &.{ "limit", "0.5" }, &.{ "limit", "10001" }, &.{ "limit", "-3" }, &.{ "limit", "5", "6" }, &.{ "limit", "9" } }) |a| {
         try testing.expectEqual(Exit.usage, try run(testing.allocator, g, "files", a, &o, &e));
     }
     var arena = std.heap.ArenaAllocator.init(testing.allocator);

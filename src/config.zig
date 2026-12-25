@@ -77,7 +77,7 @@ pub const Config = struct {
     /// normal; docs/files.md "Throttling"). Default idle.
     file_io_priority: throttle.IoLevel = .idle,
     /// FileRateLimit: file jobs at most this many MB (10^6 bytes) per second, both directions
-    /// (0 = unlimited; 1..10000). Default 50. The receive side needs ReceiverPacing.
+    /// (0 = unlimited; 10..10000). Default 50. The receive side needs ReceiverPacing.
     file_rate_limit: u32 = default_rate_limit,
     /// Unlinked edge return: the other PC's screen size (0 x 0 = off).
     peer_w: u32 = 0,
@@ -189,7 +189,7 @@ pub fn allowed(key: Key) []const u8 {
         .MouseReportMs => "allowed 4..20 (milliseconds)",
         .KeyRollover => "allowed 1 or 6",
         .FileIoPriority => "allowed idle, low, normal",
-        .FileRateLimit => "allowed off (0) or 1..10000 (MB/s)",
+        .FileRateLimit => "allowed off (0) or 10..10000 (MB/s)",
         .PeerScreen => "allowed off, or WIDTHxHEIGHT with each side 16..65535",
         .LogLevel => "allowed error, warn, info, debug",
     };
@@ -295,6 +295,9 @@ const io_names = [_][]const u8{ "idle", "low", "normal" };
 /// FileRateLimit default (MB/s) and its largest value.
 pub const default_rate_limit: u32 = 50;
 pub const max_rate_limit: u32 = 10000;
+/// Below this the sender's wait between two 512 KiB packets of one stream (52 ms at 10 MB/s)
+/// holds up the receiver's chained read, and with it the HID it forwards (gate P3 r8 G8-P3).
+pub const min_rate_limit: u32 = 10;
 
 fn indexOfName(names: []const []const u8, v: []const u8) ?usize {
     for (names, 0..) |n, i| if (std.ascii.eqlIgnoreCase(n, v)) return i;
@@ -378,7 +381,7 @@ pub fn normalize(key: Key, v: []const u8) ?Value {
                 return out;
             }
             const n = std.fmt.parseInt(u32, t, 10) catch return null;
-            if (n < 1 or n > max_rate_limit) return null;
+            if (n < min_rate_limit or n > max_rate_limit) return null;
             const s = std.fmt.bufPrint(&out.buf, "{d}", .{n}) catch return null;
             out.len = s.len;
             out.name_is_file = true;
@@ -1066,7 +1069,7 @@ test "MouseReportMs: 4..20, default 10" {
     try testing.expectEqualStrings("4", normalize(.MouseReportMs, "4").?.file());
 }
 
-test "FileIoPriority (idle | low | normal, default idle) and FileRateLimit (MB/s, 0 = off, 1..10000, default 50) in [ugreen-link]" {
+test "FileIoPriority (idle | low | normal, default idle) and FileRateLimit (MB/s, 0 = off, 10..10000, default 50) in [ugreen-link]" {
     const d = parse("").config;
     try testing.expectEqual(throttle.IoLevel.idle, d.file_io_priority);
     try testing.expectEqual(@as(u32, 50), d.file_rate_limit);
@@ -1079,7 +1082,10 @@ test "FileIoPriority (idle | low | normal, default idle) and FileRateLimit (MB/s
     try testing.expectEqual(@as(u32, 0), c.file_rate_limit);
     try testing.expectEqual(throttle.IoLevel.low, parse("[ugreen-link]\nFileIoPriority=low\n").config.file_io_priority);
     try testing.expectEqual(@as(u32, 10000), parse("[ugreen-link]\nFileRateLimit=10000\n").config.file_rate_limit);
-    try testing.expectEqual(@as(u32, 1), parse("[ugreen-link]\nFileRateLimit=1\n").config.file_rate_limit);
+    try testing.expectEqual(@as(u32, 10), parse("[ugreen-link]\nFileRateLimit=10\n").config.file_rate_limit);
+    // Below 10 MB/s the receiver's HID would wait up to about 1 s per packet (G8-P3).
+    try testing.expect(!parse("[ugreen-link]\nFileRateLimit=9\n").ok());
+    try testing.expect(normalize(.FileRateLimit, "1") == null);
     // Invalid values: the default, with a warning.
     const bad = parse("[ugreen-link]\nFileRateLimit=10001\nFileIoPriority=realtime\n");
     try testing.expectEqual(@as(u32, 50), bad.config.file_rate_limit);

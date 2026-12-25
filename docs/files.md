@@ -154,7 +154,7 @@ can. Four things keep a transfer in the background. Defaults first; each can be 
 
 | Key | Default | Values |
 |---|---|---|
-| `FileRateLimit` | `50` | MB (10^6 bytes) per second, 1..10000; `0` or `off` = unlimited. Also `ugreen-link files limit [MBps\|off]`. |
+| `FileRateLimit` | `50` | MB (10^6 bytes) per second, 10..10000; `0` or `off` = unlimited. (Below 10 the sender's wait between two packets of one stream holds up the receiving PC's loop, and the mouse it forwards, for up to about 1 s; gate P3 r8 G8-P3.) Also `ugreen-link files limit [MBps\|off]`. |
 | `FileIoPriority` | `idle` | `idle`, `low`, `normal` |
 | `ReceiverPacing` | `1` | the receive side of the limit needs it (item 7 above) |
 

@@ -1673,7 +1673,7 @@ test "fail fast (4.3, D-2): the daemon does not start with an invalid value; eve
     const g = cli.Global{ .socket = try std.fmt.bufPrint(&sb, "{s}/run/control.sock", .{root}), .config_path = cfg, .quiet = true };
     try std.testing.expectEqual(@as(u8, 12), try runDaemon(daemon_mod.SimProvider, &prov, g, &.{"--wait"}, &e));
     try std.testing.expect(std.mem.indexOf(u8, e.buffered(), "daemon: config line 3: ScrollStep=0: allowed 1..1000") != null);
-    try std.testing.expect(std.mem.indexOf(u8, e.buffered(), "daemon: config line 4: FileRateLimit=fast: allowed off (0) or 1..10000") != null);
+    try std.testing.expect(std.mem.indexOf(u8, e.buffered(), "daemon: config line 4: FileRateLimit=fast: allowed off (0) or 10..10000") != null);
     try std.testing.expect(std.mem.indexOf(u8, e.buffered(), "daemon: not started") != null);
     // The socket was never created.
     try std.testing.expectError(error.FileNotFound, std.fs.cwd().statFile(g.socket.?));

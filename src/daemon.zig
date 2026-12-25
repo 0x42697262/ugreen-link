@@ -4504,13 +4504,13 @@ test "FileRateLimit: reaches the session (default 50 MB/s; 0 = unlimited) and a 
     const cfg = try std.fmt.bufPrint(&cb, "{s}/config.ini", .{root});
     r.d[0].opts.config_path = cfg;
     var buf: [4096]u8 = undefined;
-    try config.save(cfg, .FileRateLimit, "7");
+    try config.save(cfg, .FileRateLimit, "17");
     try config.save(cfg, .FileIoPriority, "low");
     try testing.expect(has(try r.request(0, "{\"id\":1,\"cmd\":\"config_reload\"}", 100, &buf), "\"reloaded\":true"));
-    try testing.expectEqual(@as(u32, 7), r.d[0].sess.settings.file_rate_mbps);
+    try testing.expectEqual(@as(u32, 17), r.d[0].sess.settings.file_rate_mbps);
     try testing.expectEqual(throttle.IoLevel.low, r.d[0].cfg.file_io_priority);
     const st = try r.request(0, "{\"id\":2,\"cmd\":\"files\"}", 100, &buf);
-    try testing.expect(has(st, "\"rate_limit_mbps\":7"));
+    try testing.expect(has(st, "\"rate_limit_mbps\":17"));
     try testing.expect(has(st, "\"io_priority\":\"low\""));
 }
 

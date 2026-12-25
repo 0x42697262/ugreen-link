@@ -362,7 +362,7 @@ Exit codes: 0, 6, 7 (transfer already running), 8 (peer timeout), 10 (canceled),
 `files limit` (ours; the app has no cap) shows or sets `[ugreen-link] FileRateLimit`, the most a
 file job moves per second in MB (10^6 bytes), both directions: `files limit 20`, `files limit off`
 (= 0, unlimited), `files limit` alone prints the current value (`FileRateLimit=50`). Allowed
-1..10000; anything else is a usage error (exit 2). Like `config set`, it works without a daemon and
+10..10000 (lower would hold up the receiving PC's mouse forwarding); anything else is a usage error (exit 2). Like `config set`, it works without a daemon and
 a running daemon applies it at once, also to a job in progress. `files status` shows it with the
 disk I/O priority: `limit: 50 MB/s, disk I/O priority: idle` (JSON: `"rate_limit_mbps":50,
 "io_priority":"idle"`). The receiving side's limit needs `ReceiverPacing=1`. Details:
@@ -509,7 +509,7 @@ ReceiverPacing=1
 # idle | low | normal: disk I/O priority of the daemon thread while a file job runs (idle = IOPRIO_CLASS_IDLE,
 # low = best effort level 7, normal = unchanged); the CPU priority is never lowered (docs/files.md "Throttling")
 FileIoPriority=idle
-# file jobs at most this many MB (10^6 bytes) per second, sending and receiving (0 = unlimited; 1..10000);
+# file jobs at most this many MB (10^6 bytes) per second, sending and receiving (0 = unlimited; 10..10000);
 # `ugreen-link files limit`; the receiving side needs ReceiverPacing=1
 FileRateLimit=50
 # unlinked edge return: the other PC's screen, e.g. 1920x1080 (off = no tracking)
