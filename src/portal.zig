@@ -711,7 +711,7 @@ pub const PortalBackend = struct {
             const code = try r.readU32();
             if (self.start_req_len > 0 and std.mem.eql(u8, path, self.start_req[0..self.start_req_len])) {
                 self.start_req_len = 0;
-                if (code != 0) return self.failWith(if (code == 1) .denied else .io_error, "InputCapture.{s}: the portal answered {d} ({s})", .{ if (self.legacy) "CreateSession" else "Start", code, if (code == 1) "cancelled by the user" else "other error" });
+                if (code != 0) return self.failWith(if (code == 1) .denied else .io_error, "InputCapture.{s}: the portal answered {d} ({s})", .{ if (self.legacy) "CreateSession" else "Start", code, if (code == 1) "canceled by the user" else "other error" });
                 var vd = try r.enterVardict();
                 self.remembered = false;
                 if (self.legacy) {
@@ -1863,7 +1863,7 @@ test "portal: the exact reason is kept for the log when InputCapture is unusable
     d.fp.deny = true;
     try d.pb.start();
     try d.pump();
-    try testing.expect(std.mem.indexOf(u8, d.pb.backend().detail(), "InputCapture.Start: the portal answered 1") != null);
+    try testing.expect(std.mem.indexOf(u8, d.pb.backend().detail(), "InputCapture.Start: the portal answered 1 (canceled by the user)") != null);
 }
 
 test "portal (gate P3 X-3, X-4): only UnknownMethod falls back to the legacy call; a malformed legacy answer ends the session" {

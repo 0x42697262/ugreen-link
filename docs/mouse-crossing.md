@@ -803,7 +803,7 @@ Findings on the user's NixOS machine (read only):
 - The journal shows `xdg-desktop-portal-kde: rejecting` at the second the daemon logged
   `off (denied)`. That message comes from `PortalDialog.qml` when the dialog **becomes invisible
   without being accepted** (closed with Escape, the window closed, or dismissed some other way), and
-  it answers the request as cancelled (Response 1, which we report as `denied`). So the dialog was
+  it answers the request as canceled (Response 1, which we report as `denied`). So the dialog was
   shown and closed about 3 s later; KDE does not auto-deny.
 - The same journal has a burst of "Created too many similar notifications in quick succession" from
   xdp-kde 35 s earlier: one "Input Capture Started" notification per activation. The daemon released
@@ -830,7 +830,7 @@ Changes:
 | X5 forwarding without a 0x50 while linked (unlinked fallback) could loop | never while linked; a crossing that started linked ends when the link drops, even with unlinked crossing on |
 | X6 an abandoned 0x50 went out later | `cancelMouseCross`: dropped before its SendCmd, or closed with FlushCmdReq when its grant arrives |
 | E1 the slam ignored `PeerPointerGain` | the slam is divided by min(gain, 1) |
-| E2 user motion cancelled against the slam | the slam has its own queue, drained first |
+| E2 user motion canceled against the slam | the slam has its own queue, drained first |
 | G1 queued acks / 0x53 survived a link loss | cleared whenever the link goes down |
 | N3 GetNameOwner does not activate the portal | StartServiceByName first |
 | N4 token file kept its mode, followed symlinks | read and written with O_NOFOLLOW, made 0600, directory chmod via an O_NOFOLLOW fd |
