@@ -29,6 +29,8 @@
               ./packaging
               # The test that every config key is listed there (build.zig "flags_md").
               ./docs/flags.md
+              # The test that every config key is in its section 4 (build.zig "cli_spec_md").
+              ./docs/cli-spec.md
             ];
           };
           nativeBuildInputs = [ zig.hook ];
