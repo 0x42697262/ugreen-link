@@ -1275,6 +1275,10 @@ test "G9-C1: config get shows FileRateLimit 1..9 from the file as 10 with the wa
     try testing.expectEqual(Exit.usage, try run(testing.allocator, g, "config", &.{ "set", "FileRateLimit", "5" }, &o, &e));
     var rb: [256]u8 = undefined;
     try testing.expectEqualStrings("[ugreen-link]\nFileRateLimit=5\n", try tmp.dir.readFile("config.ini", &rb));
+    // Setting another key keeps the line and shows its warning.
+    e.end = 0;
+    try testing.expectEqual(Exit.ok, try run(testing.allocator, g, "config", &.{ "set", "ScrollStep", "20" }, &o, &e));
+    try testing.expectEqualStrings("warning: config line 2: FileRateLimit=5: below the minimum of 10 MB/s: read as 10 (`ugreen-link config set FileRateLimit 10` updates the file)\n", e.buffered());
     // Setting it replaces the old line: no warning after that.
     e.end = 0;
     try testing.expectEqual(Exit.ok, try run(testing.allocator, g, "config", &.{ "set", "FileRateLimit", "10" }, &o, &e));
