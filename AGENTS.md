@@ -62,7 +62,9 @@ or the environment themselves.
   - the `# ugreen-link trace N` header of the trace file;
   - `"socket_protocol"` in every socket reply.
 
-  A newer version is refused, with the fix.
+  A newer version is refused, with the fix. The restore token file is the one exception: a newer or
+  broken one is deleted and the deletion is logged, which is its fix (the portal asks for the
+  permission again and saves a new token; `docs/mouse-crossing.md` section 3.1).
 - **4.5 Flags:** risky or unfinished behavior sits behind a config flag, off by default unless the
   owner decided otherwise. Every config key is listed in `docs/flags.md` (enforced by a test). Each
   flag there has an owner and a review date.

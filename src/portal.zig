@@ -77,6 +77,8 @@ pub const PortalBackend = struct {
     /// Why the session failed (or how it runs), for the log.
     detail_buf: [320]u8 = undefined,
     detail_len: usize = 0,
+    /// The detail is a note from `start` (the restore token), not a reason for a close.
+    detail_is_note: bool = false,
     /// Request paths we wait a Response on.
     start_req: [256]u8 = undefined,
     start_req_len: usize = 0,
@@ -185,6 +187,7 @@ pub const PortalBackend = struct {
         self.teardown();
         self.legacy = false;
         self.detail_len = 0;
+        self.detail_is_note = false;
         self.loadToken();
         var c = if (self.opts.test_fd) |fd| try dbus.Conn.fromFd(self.gpa, fd, .{}) else blk: {
             const addr = dbus.sessionAddress(self.opts.env.dbus_session_bus_address, self.opts.env.xdg_runtime_dir) catch return error.NoSessionBus;
@@ -472,6 +475,7 @@ pub const PortalBackend = struct {
     fn setDetail(self: *PortalBackend, comptime fmt: []const u8, args: anytype) void {
         const s = std.fmt.bufPrint(&self.detail_buf, fmt, args) catch self.detail_buf[0..];
         self.detail_len = s.len;
+        self.detail_is_note = false;
     }
 
     /// Why the session ended (or how it runs), for the log; empty if nothing is known.
@@ -481,7 +485,7 @@ pub const PortalBackend = struct {
 
     fn fail(self: *PortalBackend, why: cb.CloseReason) void {
         if (self.phase == .dead) return;
-        if (self.detail_len == 0) self.setDetail("{s}", .{@tagName(why)});
+        if (self.detail_len == 0 or self.detail_is_note) self.setDetail("{s}", .{@tagName(why)});
         self.stop();
         self.phase = .dead;
         self.push(.{ .closed = why });
@@ -838,7 +842,10 @@ pub const PortalBackend = struct {
 
     /// Read the restore token: `ugreen-link-token 1` then the token (`constants.token_version`),
     /// or the token alone (version 0, before versioning; rewritten as version 1 at the next
-    /// save). A newer version is removed (`token_error`): the desktop asks once more.
+    /// save). A file from a newer version (`TokenFileFromNewerVersion`) or with a broken header
+    /// (`TokenFileBroken`) is deleted: that is the fix, the desktop asks for the permission once
+    /// more and a new token is saved. Reported in `token_error` and at once in `detail` (logged by
+    /// the capture when the session starts, also when it never becomes ready).
     fn loadToken(self: *PortalBackend) void {
         self.token_len = 0;
         const p = self.opts.token_path orelse return;
@@ -852,9 +859,12 @@ pub const PortalBackend = struct {
         if (std.mem.startsWith(u8, body, token_magic)) {
             const nl = std.mem.indexOfScalar(u8, body, '\n') orelse body.len;
             const ver = std.fmt.parseInt(u32, std.mem.trim(u8, body[token_magic.len..nl], " \t\r"), 10) catch 0;
-            if (ver == 0 or ver > constants.token_version) {
-                self.token_error = error.TokenFileFromNewerVersion;
-                std.fs.cwd().deleteFile(p) catch {};
+            if (ver == 0) {
+                self.dropTokenFile(p, error.TokenFileBroken, "the restore token file has a broken header line; deleted it, so the desktop asks for the permission once more");
+                return;
+            }
+            if (ver > constants.token_version) {
+                self.dropTokenFile(p, error.TokenFileFromNewerVersion, "the restore token file was written by a newer ugreen-link; deleted it, so the desktop asks for the permission once more");
                 return;
             }
             body = body[@min(nl + 1, body.len)..];
@@ -863,6 +873,13 @@ pub const PortalBackend = struct {
         if (t.len == 0) return;
         std.mem.copyForwards(u8, self.token_buf[0..t.len], t);
         self.token_len = t.len;
+    }
+
+    fn dropTokenFile(self: *PortalBackend, p: []const u8, why: anyerror, note: []const u8) void {
+        self.token_error = why;
+        std.fs.cwd().deleteFile(p) catch {};
+        self.setDetail("{s}", .{note});
+        self.detail_is_note = true;
     }
 
     /// Remove a used token that was not renewed (it would only fail next time).
@@ -1683,6 +1700,50 @@ test "portal (4.4): the token file is versioned; a version 0 file (token alone) 
     try testing.expect(n.fp.last_restore_token == null);
     try testing.expectEqual(@as(?anyerror, error.TokenFileFromNewerVersion), n.lastOf(.ready).?.ready.token_error);
     try testing.expectError(error.FileNotFound, std.fs.cwd().statFile(tpath));
+}
+
+test "HR-8: a newer or broken token file is deleted and noted at load, also when the session is then denied" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmp.dir.realpath(".", &pb);
+    var tb: [std.fs.max_path_bytes]u8 = undefined;
+    const tpath = try std.fmt.bufPrint(&tb, "{s}/inputcapture.token", .{root});
+    const cases = [_]struct { []const u8, anyerror, []const u8 }{
+        .{ "ugreen-link-token 2\nfuture\n", error.TokenFileFromNewerVersion, "written by a newer ugreen-link; deleted it" },
+        .{ "ugreen-link-token x\ntok\n", error.TokenFileBroken, "broken header line; deleted it" },
+        .{ "ugreen-link-token 0\ntok\n", error.TokenFileBroken, "broken header line; deleted it" },
+    };
+    for (cases) |c| {
+        try std.fs.cwd().writeFile(.{ .sub_path = tpath, .data = c[0] });
+        var r = Rig{};
+        try r.init(.{ .token_path = tpath });
+        defer r.deinit();
+        r.fp.deny = true;
+        try r.pb.start();
+        // Noted at load, before any answer from the portal.
+        try testing.expect(std.mem.indexOf(u8, r.pb.backend().detail(), c[2]) != null);
+        try testing.expectEqual(@as(?anyerror, c[1]), r.pb.token_error);
+        try testing.expectError(error.FileNotFound, std.fs.cwd().statFile(tpath));
+        try r.pump();
+        try testing.expect(r.fp.last_restore_token == null);
+        try testing.expectEqual(cb.CloseReason.denied, r.lastOf(.closed).?.closed);
+        // The close has its own reason, not the note.
+        try testing.expect(std.mem.indexOf(u8, r.pb.backend().detail(), "deleted it") == null);
+    }
+    // A session that runs and is closed later: its reason replaces the note too.
+    try std.fs.cwd().writeFile(.{ .sub_path = tpath, .data = cases[0][0] });
+    var s = Rig{};
+    try s.init(.{ .token_path = tpath });
+    defer s.deinit();
+    s.fp.no_token = true;
+    try s.pb.start();
+    try s.pump();
+    try testing.expect(s.lastOf(.ready) != null);
+    try s.fp.srv.signal(s.fp.session(), session_iface, "Closed", null);
+    try s.pump();
+    try testing.expectEqual(cb.CloseReason.closed, s.lastOf(.closed).?.closed);
+    try testing.expectEqualStrings("closed", s.pb.backend().detail());
 }
 
 test "portal (gate N3): the portal is D-Bus-activated before its owner is asked" {

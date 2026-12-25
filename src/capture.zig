@@ -491,6 +491,9 @@ pub const Capture = struct {
             self.goOff(.unavailable);
             return;
         };
+        // A note from the start itself (the portal: a restore token file it deleted).
+        const note = self.backend.detail();
+        if (note.len > 0) self.log("{s}: {s}", .{ self.backend.name(), note });
     }
 
     fn goOff(self: *Capture, why: Reason) void {
@@ -2896,6 +2899,17 @@ test "capture: a restore token that could not be saved is logged with its error"
     r.cap.onEvent(0, .{ .ready = .{ .restored = false, .token_error = error.NotDir } });
     try testing.expect(std.mem.indexOf(u8, LogSink.text(), "mouse: restore token problem (NotDir)") != null);
     try testing.expect(std.mem.indexOf(u8, LogSink.text(), "is not remembered") == null);
+}
+
+test "HR-8: a note from the backend's start (a deleted restore token file) is logged at the start" {
+    var r = Rig{};
+    try r.arm(.{});
+    LogSink.len = 0;
+    r.cap.log_fn = LogSink.f;
+    r.cap.disable(10, .disabled);
+    r.fb.detail_text = "the restore token file was written by a newer ugreen-link; deleted it";
+    r.cap.enable(20);
+    try testing.expect(std.mem.indexOf(u8, LogSink.text(), "mouse: fake: the restore token file was written by a newer ugreen-link; deleted it") != null);
 }
 
 test "capture: 'off (unavailable)' is logged with the backend's exact reason" {

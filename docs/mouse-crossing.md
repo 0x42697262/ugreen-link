@@ -123,8 +123,13 @@ Per-host crossing states (the daemon's `capture` module):
    → Request; the `Response` signal brings `capabilities` and `restore_token`. The token is stored in
    `$XDG_STATE_HOME/ugreen-link/inputcapture.token` (0600; the directory is created 0700 the way F3 does it).
    Versioned (guidelines 4.4): first line `ugreen-link-token 1`, then the token. A file with the token
-   alone (version 0) is read and rewritten as version 1 at the next save; a newer version is removed
-   (the desktop asks once more). A token that cannot be saved is logged (`restore token problem`).
+   alone (version 0) is read and rewritten as version 1 at the next save. A file from a newer version
+   (`TokenFileFromNewerVersion`) or with a broken first line (`TokenFileBroken`) is deleted: that is
+   the fix for this file, because the desktop then asks for the permission once more and a new token
+   is saved (a token is single-use, so nothing else is lost). The deletion is logged when the capture
+   session starts (`mouse: portal: the restore token file ...; deleted it, ...`), also when the session
+   is then denied, and again as `restore token problem (...)` when it becomes ready. A token that
+   cannot be saved is logged (`restore token problem`).
    The first time, KDE shows the "Input Capture Requested" dialog. After that the token restores the
    session without a dialog.
    **Impl version 1 (Hyprland, xdph 1.5.0):** the 1.22 frontend leaves `CreateSession2` and `Start`
