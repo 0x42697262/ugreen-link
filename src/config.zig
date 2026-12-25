@@ -36,8 +36,9 @@ pub const Config = struct {
     /// Type Ctrl+Alt+Delete to the other PC when it sends 0x52 (the app's Windows build does).
     /// Default off (gate P3 W-3): a Linux peer never needs it.
     allow_peer_cad: bool = false,
-    /// ClipboardBackend: auto | wayland | x11 | none (x11 is not built; treated as none).
-    clipboard_backend: enum { auto, wayland, x11, none } = .auto,
+    /// ClipboardBackend: auto | wayland | none. (No X11 backend is built: `x11` is refused with
+    /// that hint instead of quietly meaning none; guidelines 4.5.)
+    clipboard_backend: enum { auto, wayland, none } = .auto,
     /// Mouse crossing (docs/mouse-crossing.md). Default off (D3): `ugreen-link mouse enable`.
     mouse_crossing: bool = false,
     /// Cross into a peer that is not linked (no ugreen-link there). Default off (D4).
@@ -89,8 +90,7 @@ pub const Config = struct {
     auto_paste_len: usize = 0,
 
     /// PasteDir: where `files paste` without DIR makes a new folder per paste (absolute; empty =
-    /// $XDG_DOWNLOAD_DIR/ugreen-link, fallback ~/Downloads/ugreen-link). The drag-and-drop fallback
-    /// uses the same base.
+    /// $XDG_DOWNLOAD_DIR/ugreen-link, fallback ~/Downloads/ugreen-link).
     paste_dir_buf: [256]u8 = undefined,
     paste_dir_len: usize = 0,
     /// AllowVolatilePasteDir: accept a PasteDir under /tmp, /run or /dev/shm (RAM, lost at reboot).
@@ -179,7 +179,7 @@ pub fn allowed(key: Key) []const u8 {
         .FileMode => "allowed ignore, overwrite, rename (or 0..2)",
         .KmKey => "allowed a KM hotkey (L_CTRL, L_SHIFT, L_ALT, R_CTRL, R_SHIFT, R_ALT; the others of `debug keys` with AllowExtendedKmKeys=1), its number, or none (8)",
         .AllowExtendedKmKeys, .AllowSocketHid, .AllowPeerCtrlAltDel, .AllowVolatilePasteDir, .MouseCrossing, .MouseCrossingUnlinked, .AppReturnHotkey, .HoverGuard, .ReceiverPacing => "allowed 0 or 1 (also off/on, no/yes, false/true)",
-        .ClipboardBackend => "allowed auto, wayland, x11, none",
+        .ClipboardBackend => "allowed auto, wayland, none (no X11 backend is built; X11 sessions: none)",
         .AutoPasteDir, .PasteDir => "allowed an absolute path (starting with /), or empty",
         .ReturnHotkey => "allowed none, or 2 to 4 different keys joined by + (LCTRL, LSHIFT, LALT, LMETA, RCTRL, RSHIFT, RALT, RMETA, ESC, F1..F12, SCROLLLOCK, PAUSE)",
         .EdgeResistance => "allowed 0..2000 (pixels)",
@@ -289,7 +289,7 @@ pub const Key = enum {
 const boundary_names = [_][]const u8{ "left", "right", "top", "down" };
 const clipboard_names = [_][]const u8{ "off", "on" };
 const file_names = [_][]const u8{ "ignore", "overwrite", "rename" };
-const backend_names = [_][]const u8{ "auto", "wayland", "x11", "none" };
+const backend_names = [_][]const u8{ "auto", "wayland", "none" };
 const level_names = [_][]const u8{ "error", "warn", "info", "debug" };
 const io_names = [_][]const u8{ "idle", "low", "normal" };
 /// FileRateLimit default (MB/s) and its largest value.
@@ -1033,6 +1033,11 @@ test "ClipboardBackend is stored" {
     try testing.expectEqual(.auto, parse("").config.clipboard_backend);
     try testing.expectEqual(.none, parse("[ugreen-link]\nClipboardBackend=none\n").config.clipboard_backend);
     try testing.expectEqual(.wayland, parse("[ugreen-link]\nClipboardBackend=Wayland\n").config.clipboard_backend);
+    // Not built: refused with the hint, not quietly treated as none (4.5).
+    const x = parse("[ugreen-link]\nClipboardBackend=x11\n");
+    try testing.expect(!x.ok());
+    try testing.expect(std.mem.indexOf(u8, x.problems[0].message, "no X11 backend is built") != null);
+    try testing.expect(normalize(.ClipboardBackend, "x11") == null);
 }
 
 test "AutoPasteDir and FileMode are stored" {

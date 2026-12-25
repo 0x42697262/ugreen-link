@@ -470,7 +470,7 @@ ConfigVersion=1
 AllowExtendedKmKeys=0
 # 0 | 1: allow the daemon's `hid` socket command (keyboard/mouse input into the other PC)
 AllowSocketHid=0
-# auto | wayland | x11 | none
+# auto | wayland | none (no X11 backend is built: x11 is refused with that hint)
 ClipboardBackend=auto
 # directory for incoming files when the peer pushes without an explicit paste
 AutoPasteDir=
