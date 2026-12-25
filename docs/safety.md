@@ -457,8 +457,9 @@ When the session sends them (src/session.zig `pauseIncoming`, the `job_resume` t
   **0x88** (the app checks before every `ReceiveFileData`, @0x536b), and only when more than
   `pace_ms` (400) passed since `CommandStartTime`: set on every command packet received (type &
   0x40, @0x1940b) and, while unset, on the first 0x86..0x88 delivered (@0x19582..0x195ac); unset
-  at each pause (`ClearCmmandStartTime` @0x54ae). The app's other two pause reasons (writer ring
-  short of a free chunk, writer error) never happen here: the writes are synchronous.
+  at each pause (`ClearCmmandStartTime` @0x54ae). The app's second reason, a writer ring short of
+  free chunks (@0x53e8), applies too (the writer thread's ring, below); its third, a writer error,
+  ends the job here instead.
 - The type 5 is the one thing of ours that goes out while the job's stream is mid-way: it is what
   ends the stream (`GlAbortTransfer` sets TransferAbort, `ReceiveData` leaves @0x18fea). The 0x85
   code 0 goes after it with a normal SendCmd and grant, once nothing is mid-way. Before it, other
@@ -477,3 +478,9 @@ app's full writer ring, @0x53e8), with the same type 5 → 0x85 code 0 order the
 a peer streaming faster than the limit causes at most one pause per 100 ms worth of its data. On
 the send side it only delays our own next job packet (unchanged bytes). S3 (no GetState between
 the packets of our active stream) removes commands, it adds none.
+
+The writer thread (gate P3 r8 G8-P4, docs/files.md "Throttling") adds no shape and no gate change
+either: when its ring of 8 packets has fewer than 3 free slots, the next 0x88 is preceded by the
+same pause (type 5, then the 0x85 code 0 only once the ring is half free again), counted in
+`backlog_pauses`. That is the app's own reason (`GlReceiveAndWriteFile` @0x53e8, @0x543e..0x5473).
+The `packet.checkOutbound` and transport `resume_armed` rules are unchanged.

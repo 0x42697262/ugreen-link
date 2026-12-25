@@ -440,7 +440,7 @@ pub fn Daemon(comptime Provider: type) type {
             self.sess.job_buf = self.job_buf;
             self.job_backup = try alloc.alloc(u8, packet.max_len);
             self.sess.job_backup = self.job_backup;
-            self.sess.job_sink = .{ .ctx = self, .begin = sinkBegin, .packet = sinkPacket };
+            self.sess.job_sink = .{ .ctx = self, .begin = sinkBegin, .packet = sinkPacket, .backlog = sinkBacklog };
             if (opts.mouse_backend) |b| {
                 self.mouse = capture.Capture.init(b, .{ .ctx = self, .attach = mouseAttach, .detach = mouseDetach, .cross = mouseCross, .cancel_cross = mouseCancelCross }, mouseConfig(cfg, edgeFor(cfg.boundary_mode)));
                 self.mouse.?.log_ctx = self;
@@ -1658,6 +1658,16 @@ pub fn Daemon(comptime Provider: type) type {
             if (self.writer.state != .running) return;
             self.writer.push(pkt);
             self.pollWriter();
+        }
+
+        /// The session's pause (R5) for the writer's ring: `.full` before the next 0x88, `.draining`
+        /// holds the 0x85 code 0.
+        fn sinkBacklog(ctx: *anyopaque, b: session.Backlog) bool {
+            const self = xferSelf(ctx);
+            return switch (b) {
+                .full => self.writer.backlogFull(),
+                .draining => self.writer.backlogDraining(),
+            };
         }
 
         /// What the writer has to say: progress, a refused packet (cancel the job unless it came
@@ -4550,6 +4560,72 @@ test "files (D03): destroying the daemon during a receive job stops the writer t
     try testing.expectEqual(@as(usize, throttle.prioValue(throttle.class_idle, 0)), R.calls[1].prio);
     try testing.expectEqual(@as(usize, throttle.prioValue(throttle.class_be, 4)), R.calls[2].prio);
     try testing.expectEqual(@as(usize, throttle.prioValue(throttle.class_be, 4)), R.current);
+}
+
+test "files (G8-P4): the session's pause asks the daemon's writer ring: full below 3 free slots, draining until half free" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    const d = r.d[0];
+    const Hold = struct {
+        var open: std.atomic.Value(bool) = .init(false);
+        // The writer waits before each 0x88 until `open`.
+        fn hook(pkt: []const u8) void {
+            if (pkt[0x0C] == @intFromEnum(packet.Type.data)) {
+                while (!open.load(.acquire)) std.Thread.sleep(std.time.ns_per_ms);
+            }
+        }
+    };
+    Hold.open.store(false, .release);
+    // Before the rig goes (its destroy joins the writer).
+    defer Hold.open.store(true, .release);
+    d.writer.mode = .thread;
+    d.writer.before_packet = Hold.hook;
+    var dst = testing.tmpDir(.{ .iterate = true });
+    defer dst.cleanup();
+    var dp: [std.fs.max_path_bytes]u8 = undefined;
+    const into = try dst.dir.realpath(".", &dp);
+    var rcv = try files.Receiver.init(testing.allocator, into, .overwrite);
+    try testing.expectEqual(files.Action.ok, rcv.begin(.{ .total = 6 * 16, .files = 1, .skip = packet.name_skip }));
+    try d.writer.start(rcv, .normal);
+    const sink = d.sess.job_sink.?;
+    const backlog = sink.backlog.?;
+    try testing.expect(!backlog(sink.ctx, .full) and !backlog(sink.ctx, .draining));
+    const name = [_]u16{ '\\', 'f' };
+    const times = packet.FileTimes{ .birth = packet.filetime(1), .access = packet.filetime(2), .change = packet.filetime(3) };
+    const info = packet.fileInfo(9, 2, 6 * 16, times, &name, 0x800, false);
+    d.writer.push(&info);
+    var chunk: [16]u8 = undefined;
+    @memset(&chunk, 0x5a);
+    var buf: [0x800]u8 = undefined;
+    for (0..5) |k| d.writer.push(packet.fileData(&buf, 9, @intCast(3 + k), &chunk, 0x800, false));
+    // The 0x86 is written; the first 0x88 waits: 5 of 8 slots used (3 free: no pause yet, but not
+    // half free).
+    const until = std.time.milliTimestamp() + 5_000;
+    while (d.writer.queued() != 5) {
+        if (std.time.milliTimestamp() >= until) return error.TestTimeout;
+        std.Thread.sleep(std.time.ns_per_ms);
+    }
+    try testing.expect(!backlog(sink.ctx, .full));
+    try testing.expect(backlog(sink.ctx, .draining));
+    // 6 used, 2 free: pause.
+    d.writer.push(packet.fileData(&buf, 9, 8, &chunk, 0x800, false));
+    try testing.expect(backlog(sink.ctx, .full));
+    try testing.expect(backlog(sink.ctx, .draining));
+    Hold.open.store(true, .release);
+    while (d.writer.queued() != 0) {
+        if (std.time.milliTimestamp() >= until) return error.TestTimeout;
+        std.Thread.sleep(std.time.ns_per_ms);
+    }
+    try testing.expect(!backlog(sink.ctx, .full) and !backlog(sink.ctx, .draining));
+    const end = packet.fileEnd(9, 9, .ok);
+    d.writer.push(&end);
+    d.writer.close(false);
+    while (d.receiving()) {
+        if (std.time.milliTimestamp() >= until) return error.TestTimeout;
+        r.runUntil(r.bridge.now + 1);
+    }
+    try testing.expectEqual(@as(u32, 1), d.xfer.files_done);
+    try testing.expectEqual(@as(u64, 6 * 16), d.xfer.bytes_done);
 }
 
 fn dirIsEmpty(dir: std.fs.Dir) !bool {

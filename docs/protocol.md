@@ -769,7 +769,7 @@ ranking: jobpace-findings (`/var/tmp/jobpace-findings.md`, section 6). What chan
 
 ## 12c. Receiver pacing (implemented; user decision R5 (a))
 
-The app receiver's pacing, app-exact as far as a synchronous writer allows
+The app receiver's pacing, app-exact
 (`GlReceiveAndWriteFile` @0x536b..0x54b3; jobpace-findings 1). On by default,
 `[ugreen-link] ReceiverPacing=0` turns it off (`Timing.pace_ms` = 400, 0 = off).
 
@@ -780,10 +780,12 @@ The app receiver's pacing, app-exact as far as a synchronous writer allows
 - **The check** runs before each read whose packet is the job's next **0x88** (the app runs it
   before every `ReceiveFileData`; here: the last 0x86 announced data and not all of it came yet):
   more than 400 ms since CommandStartTime (`setg` on whole seconds, `cmpl $0x61a81` on the
-  microseconds). The app's other reasons (no free chunk in the writer ring after one 10 ms retry,
-  writer error) cannot happen with synchronous writes.
+  microseconds). Or the writer thread's ring has fewer than 3 of its 8 slots free (the app: no free
+  chunk in its ring after one 10 ms retry, @0x53e8; docs/files.md "Throttling"). A writer error
+  ends the job instead.
 - **The pause:** type 5 (it ends the stream: the only thing of ours sent while a peer stream is
-  mid-way); the wait for 15 free chunks and the 10 ms on StreamPausedEvent are empty here; then the
+  mid-way); the wait until the writer's ring is half free (the app waits for 15 free chunks; the
+  10 ms on StreamPausedEvent is empty here); then the
   0x85 code 0 (target = the job's StreamId, no TxSeq; 8.4) with a SendCmd and grant once the
   stream has ended. Other packets of ours waiting (0x50, acks, clipboard, 0x53) go first in the
   pause. A failed type 5 is a job error with no 0x85 (@0x5539). A cancel during a pause sends only

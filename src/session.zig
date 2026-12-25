@@ -186,6 +186,8 @@ pub const Counters = struct {
     /// counted in `pauses`), and our job packets held back for the bucket.
     rate_pauses: u64 = 0,
     rate_waits: u64 = 0,
+    /// Pauses of the received job because the writer's ring was full (also counted in `pauses`).
+    backlog_pauses: u64 = 0,
     /// S3: polls left out while our job stream went out back to back.
     polls_skipped: u64 = 0,
 };
@@ -354,7 +356,13 @@ pub const JobSink = struct {
     begin: *const fn (ctx: *anyopaque, stream: u32, pkt: []const u8) bool,
     /// A packet of the accepted job (0x87, 0x86, 0x88, 0x07). `pkt` is valid during the call.
     packet: *const fn (ctx: *anyopaque, stream: u32, pkt: []const u8) void,
+    /// The writer's ring (R5): `.full` pauses the sender before the job's next 0x88, `.draining`
+    /// holds the pause's 0x85 code 0. Null: no ring (the packets are written in the call).
+    backlog: ?*const fn (ctx: *anyopaque, b: Backlog) bool = null,
 };
+
+/// What `JobSink.backlog` is asked: too full for the next 0x88, or not yet half free again.
+pub const Backlog = enum { full, draining };
 
 /// Our file job on the wire.
 pub const JobOut = struct {
@@ -1128,9 +1136,9 @@ pub fn Session(comptime Bus: type) type {
 
         /// Receiver pacing (R5), the check `GlReceiveAndWriteFile` runs before every
         /// `ReceiveFileData` (@0x536b..0x53c0): the next packet of `stream` is a 0x88 of the job we
-        /// receive and more than `pace_ms` passed since `CommandStartTime`. (The app's other two
-        /// reasons, no free chunk in the writer ring and a writer error, cannot happen here: the
-        /// writes are synchronous.)
+        /// receive and more than `pace_ms` passed since `CommandStartTime`, or the writer's ring is
+        /// too full for it (`JobSink.backlog`; the app pauses when its ring has no free chunk,
+        /// @0x53e8). (The app's third reason, a writer error, ends the job here instead.)
         /// FileRateLimit adds a second reason, ours: the data written ran ahead of the limit (the
         /// receive bucket is below zero). The pause is the same (type 5, then 0x85 code 0), so the
         /// sender sees nothing the app's receiver would not send (the app pauses on a full writer ring
@@ -1143,16 +1151,23 @@ pub fn Session(comptime Bus: type) type {
             if (s != stream or self.job_file_left == 0 or self.pace_resume != null) return null;
             const t = self.freshNow(now);
             if (self.pace_start) |start| if (t -| start > ms) return .timer;
+            if (self.sinkBacklog(.full)) return .backlog;
             if (self.rxLimited() and self.rx_bucket.level(t) < 0) return .rate;
             return null;
         }
 
-        const PaceWhy = enum { timer, rate };
+        const PaceWhy = enum { timer, backlog, rate };
+
+        fn sinkBacklog(self: *const Self, b: Backlog) bool {
+            const s = self.job_sink orelse return false;
+            const f = s.backlog orelse return false;
+            return f(s.ctx, b);
+        }
 
         /// The pause (@0x542c..0x54ae): type 5 ends the job's stream (`GlAbortTransfer`: the peer's
-        /// packet on its way fails, so it waits for our 0x85); the ring is drained at once (synchronous
-        /// writes); `SetPausedStreamId`, `ClearCmmandStartTime`. The 0x85 code 0 goes out with the next
-        /// transmit slot, after the stream ended (`ReceiveFileData` @0x4cbe; `aliveProc`).
+        /// packet on its way fails, so it waits for our 0x85); `SetPausedStreamId`,
+        /// `ClearCmmandStartTime`. The 0x85 code 0 goes out with the next transmit slot, after the
+        /// stream ended and the writer's ring is half free (`ReceiveFileData` @0x4cbe; `aliveProc`).
         /// Returns true when the stream ended (the type 5 passed). A failed type 5 is a job error and
         /// no 0x85 goes out (@0x5539: return 3); nothing ended the stream, so it is followed on and
         /// its packets dropped as a refused job's.
@@ -1160,6 +1175,7 @@ pub fn Session(comptime Bus: type) type {
             const s = self.job_in.?;
             self.counters.pauses += 1;
             if (why == .rate) self.counters.rate_pauses += 1;
+            if (why == .backlog) self.counters.backlog_pauses += 1;
             self.pace_need = @min(self.job_file_left, next_len -| packet.data_offset);
             self.t.?.abortTransfer() catch |e| {
                 self.cmdError("AbortTransfer (pause)", e);
@@ -1516,7 +1532,7 @@ pub fn Session(comptime Bus: type) type {
                 // peer's next packet is pending fails it, filetest-1). HID reports may go.
                 self.continueChain(now);
                 if (self.lost) return;
-                // The reads may have taken a while (each waits for its packet; writes are synchronous).
+                // The reads may have taken a while (each waits for its packet).
                 now = self.freshNow(now);
                 if (self.rx_chain != null) {
                     self.sendHid(now);
@@ -1772,6 +1788,11 @@ pub fn Session(comptime Bus: type) type {
             if (self.pace_resume) |s| {
                 if (!self.connected or self.job_in != s) {
                     self.pace_resume = null;
+                    self.pace_resume_at = null;
+                } else if (self.sinkBacklog(.draining)) {
+                    // The writer's ring is not half free yet: the code 0 waits, as the app's waits
+                    // for its drained ring (@0x543e..0x5473). The writer's eventfd wakes the loop
+                    // when it is (and AliveProc runs every 100 ms anyway).
                     self.pace_resume_at = null;
                 } else {
                     // FileRateLimit: the code 0 waits until the receive bucket is half full again

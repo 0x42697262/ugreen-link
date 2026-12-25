@@ -111,12 +111,13 @@ ugreen-link files limit 20                            # = config set FileRateLim
      stream), then the 0x85 code 2. A stop does the same before its 0xC2.
 7. **Pacing (receiver, as the app; user decision R5 (a)).** On by default
    (`[ugreen-link] ReceiverPacing=1`; set 0 to turn it off if it misbehaves). Before each read of
-   the job's next 0x88, if more than 400 ms passed since `CommandStartTime`, the receiver pauses the
-   sender (`GlReceiveAndWriteFile` x536b..0x54b3):
+   the job's next 0x88, if more than 400 ms passed since `CommandStartTime` (or the writer's ring
+   is full, "Throttling" item 1), the receiver pauses the sender (`GlReceiveAndWriteFile`
+   x536b..0x54b3):
    1. It sends type 5 (`GlAbortTransfer`). That ends the stream: the sender's next packet is not
       taken, and the sender waits for an 0x85 (item 5).
-   2. The app then waits until its writer ring has 15 free chunks and at most 10 ms more. The
-      writes here are synchronous, so nothing is left to wait for.
+   2. The app then waits until its writer ring has 15 free chunks and at most 10 ms more. Here
+      the code 0 waits until the writer thread's ring is half free again ("Throttling", item 1).
    3. It sends 0x85 code 0 to the job's StreamId, with a normal SendCmd and grant
       (`ReceiveFileData` x4cbe). Packets of ours queued while the stream came in go first
       (item 8).
@@ -181,8 +182,12 @@ can. Four things keep a transfer in the background. Defaults first; each can be 
      priority; the kernel's own writeback threads write much of the received data, which is why the
      limit and the writeback cadence below matter more for writes. The daemon's own CPU during a
      transfer is small (item 4).
-   - When the ring is full the daemon thread waits for a free slot (bounded by the disk, as the
-     synchronous writes were before).
+   - With `ReceiverPacing=1` a ring with fewer than 3 free slots pauses the sender before its next
+     0x88 (type 5; the 0x85 code 0 once the ring is half free again; counted in `backlog_pauses`),
+     as the app's receiver pauses on a full writer ring (`GlReceiveAndWriteFile` @0x53e8). Only
+     0x88 can be paused (as in the app): a run of 0x87/0x86/0x07 into a full ring, or any packet
+     with `ReceiverPacing=0`, makes the daemon thread wait for a free slot (bounded by the disk, as
+     the synchronous writes were before).
 2. **Bandwidth cap (`FileRateLimit`).** A token bucket: the limit in bytes per second, holding at
    most 100 ms worth (at least one packet; 5 MB at the default), full at the start of each job. Only
    file data (the 0x88 payload) counts.
@@ -265,11 +270,10 @@ can. Four things keep a transfer in the background. Defaults first; each can be 
   sends no 0xC3 between them.
 - **TxSeq gaps.** A received job packet whose TxSeq skips one cancels the job; the app accepts the
   gap silently and the file would be missing data.
-- **Pacing.** As the app's (type 5 + 0x85 code 0 about every 0.4 s), but only the timer: the app
-  also pauses when its writer ring is full or its writer failed, which cannot happen with the
-  synchronous writes here. A slow disk therefore holds the sender up in the bridge between pauses.
-  `FileRateLimit` adds a pause of the same shape when the received data runs ahead of the limit
-  (in place of the app's full ring).
+- **Pacing.** As the app's (type 5 + 0x85 code 0 about every 0.4 s, and when the writer's ring
+  is full: fewer than 3 of 8 packets free here, no free chunk in the app). A writer error cancels
+  the job here instead of pausing it. `FileRateLimit` adds a pause of the same shape when the
+  received data runs ahead of the limit.
 - **Throttling.** The app has none: no bandwidth cap, no I/O priority, no writeback cadence (see
   "Throttling"). The packets on the wire are the app's; only their timing changes.
 - **Sending while receiving.** This PC's own packets (0x50, clipboard, acks) wait for the next

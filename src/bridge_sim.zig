@@ -2032,9 +2032,23 @@ const JobRecorder = struct {
     bridge: ?*Bridge = null,
     delay_ms: u64 = 0,
     end_delay_ms: u64 = 0,
+    /// A writer ring as the daemon's (file_writer.zig): full once this many 0x88 were taken (null:
+    /// never), and not yet half free again while `ring_draining`. Asked `ring_asks` times.
+    ring: bool = false,
+    ring_full_after: ?usize = null,
+    ring_draining: bool = false,
+    ring_asks: usize = 0,
 
     fn sink(self: *JobRecorder) session.JobSink {
-        return .{ .ctx = self, .begin = beginFn, .packet = packetFn };
+        return .{ .ctx = self, .begin = beginFn, .packet = packetFn, .backlog = if (self.ring) backlogFn else null };
+    }
+    fn backlogFn(p: *anyopaque, b: session.Backlog) bool {
+        const self = cast(p);
+        self.ring_asks += 1;
+        return switch (b) {
+            .full => if (self.ring_full_after) |n| self.data_seen >= n else false,
+            .draining => self.ring_draining,
+        };
     }
     fn cast(p: *anyopaque) *JobRecorder {
         return @ptrCast(@alignCast(p));
@@ -3697,6 +3711,63 @@ test "R5 receiver pacing: a 300-packet job arrives byte-exact; the receiver paus
     try testing.expectEqual(@as(u64, 0), h.sess(1).counters.refused);
     try testing.expect(h.side(0).n_log < h.side(0).log.len and h.side(1).n_log < h.side(1).log.len);
     try testing.expect(bothConnected(h));
+}
+
+test "R5 + writer ring (G8-P4): a full writer ring pauses before the next 0x88 (type 5, then only the 0x85 code 0); the code 0 waits until the ring is half free again; ReceiverPacing=0 never pauses for it" {
+    const jb = try testing.allocator.alloc(u8, 4 * long_max);
+    defer testing.allocator.free(jb);
+    for (0..2) |mode| {
+        const h = try rateHarness(.{ .receiver_pacing = mode == 0 }, .{}, jb);
+        defer h.destroy();
+        h.sess(0).timing.rx_rounds = 16;
+        try testing.expect(h.runFor(3_000, bothConnected));
+        const s = h.side(0);
+        const S0 = h.sess(0);
+        var rec = JobRecorder{};
+        try scriptedJob(h, &rec, 700);
+        // The ring is full once the first 0x88 is in it.
+        rec.ring = true;
+        rec.ring_full_after = 1;
+        rec.ring_draining = true;
+        S0.job_sink = rec.sink();
+        S0.pace_start = h.bridge.now + 10_000; // no timer pause
+        const from = s.n_log;
+        s.deliver(packet.fileInfo(700, 2, 48, FakeJob.times, &FakeJob.fname, 0x800, false));
+        s.deliver(jobData16(700, 3, 0, 0x800));
+        s.deliver(jobData16(700, 4, 1, 0x800));
+        s.deliver(jobData16(700, 5, 2, 0x800));
+        s.deliver(packet.fileEnd(700, 6, .ok));
+        S0.next_poll = h.bridge.now;
+        h.runUntil(h.bridge.now + 500);
+        if (mode == 1) {
+            // Pacing off: nothing pauses; all three 0x88 are taken (the daemon's push waits for
+            // the writer then).
+            try testing.expectEqual(@as(usize, 3), rec.data_seen);
+            try testing.expectEqual(@as(u64, 0), S0.counters.pauses);
+            try testing.expectEqual(@as(usize, 0), s.aborts);
+            continue;
+        }
+        // Paused before the second 0x88; the code 0 waits while the ring drains (500 ms here).
+        try testing.expectEqual(@as(usize, 1), rec.data_seen);
+        try testing.expectEqual(@as(u64, 1), S0.counters.backlog_pauses);
+        try testing.expectEqual(@as(u64, 1), S0.counters.pauses);
+        try testing.expectEqual(@as(u64, 0), S0.counters.rate_pauses);
+        try testing.expectEqual(@as(usize, 1), s.aborts);
+        try testing.expectEqual(@as(u64, 0), S0.counters.code0_sent);
+        try testing.expect(S0.pace_resume != null);
+        // Half free: the code 0 goes out (and nothing else of ours since the pause).
+        rec.ring_full_after = null;
+        rec.ring_draining = false;
+        h.runUntil(h.bridge.now + 300);
+        try testing.expectEqual(@as(u64, 1), S0.counters.code0_sent);
+        var type0: usize = 0;
+        for (s.commands()[from..]) |cm| if (cm.op == 0 and !cm.failed) {
+            type0 += 1;
+            try testing.expect(cm.detail == 0x85 and cm.code == 0);
+        };
+        try testing.expectEqual(@as(usize, 1), type0);
+        try testing.expectEqual(@as(u64, 0), S0.counters.refused);
+    }
 }
 
 test "R5 receiver pacing off (ReceiverPacing=0 or pace_ms 0): the same job, no type 5, no 0x85 code 0, nothing sent again" {
