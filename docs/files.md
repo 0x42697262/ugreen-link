@@ -159,7 +159,7 @@ can. Four things keep a transfer in the background. Defaults first; each can be 
 
 | Key | Default | Values |
 |---|---|---|
-| `FileRateLimit` | `50` | MB (10^6 bytes) per second, 10..10000; `0` or `off` = unlimited. (Below 10 the sender's wait between two packets of one stream holds up the receiving PC's loop, and the mouse it forwards, for up to about 1 s; gate P3 r8 G8-P3.) Also `ugreen-link files limit [MBps\|off]`. |
+| `FileRateLimit` | `50` | MB (10^6 bytes) per second, 10..10000; `0` or `off` = unlimited. (Below 10 the sender's wait between two packets of one stream holds up the receiving PC's loop, and the mouse it forwards, for up to about 1 s; gate P3 r8 G8-P3.) `config set` refuses 1..9; a 1..9 already in the file (written before the minimum) is read as 10 with a warning that names the line, the old value and 10 (daemon start, `config get`); `ugreen-link files limit 10` updates the file (G9-C1). Also `ugreen-link files limit [MBps\|off]`. |
 | `FileIoPriority` | `idle` | `idle`, `low`, `normal` |
 | `ReceiverPacing` | `1` | the receive side of the limit needs it (item 7 above) |
 

@@ -141,6 +141,8 @@ pub const Problem = struct {
 
 /// The most problems kept; more are counted in `Parsed.more`.
 pub const max_problems = 16;
+/// The most warnings kept; more are counted in `Parsed.more_warnings`.
+pub const max_warnings = 8;
 
 pub const Parsed = struct {
     config: Config = .{},
@@ -153,6 +155,10 @@ pub const Parsed = struct {
     version: u32 = 0,
     /// The file cannot be used: written by a newer ugreen-link, or a broken `ConfigVersion`.
     version_error: ?Warning = null,
+    /// Values read as another one (`migrateValue`): shown, but the file is still used.
+    warnings: [max_warnings]Problem = undefined,
+    n_warnings: usize = 0,
+    more_warnings: usize = 0,
 
     pub fn ok(self: *const Parsed) bool {
         return self.n_problems == 0 and self.more == 0;
@@ -175,6 +181,25 @@ pub const Parsed = struct {
     pub fn report(self: *const Parsed, w: *std.Io.Writer, prefix: []const u8) std.Io.Writer.Error!void {
         for (self.list()) |p| try w.print("{s}{f}\n", .{ prefix, p });
         if (self.more > 0) try w.print("{s}... and {d} more\n", .{ prefix, self.more });
+    }
+
+    pub fn warningList(self: *const Parsed) []const Problem {
+        return self.warnings[0..self.n_warnings];
+    }
+
+    fn warn(self: *Parsed, p: Problem) void {
+        if (self.n_warnings == max_warnings) {
+            self.more_warnings += 1;
+            return;
+        }
+        self.warnings[self.n_warnings] = p;
+        self.n_warnings += 1;
+    }
+
+    /// Every warning, one per line, each starting with `prefix`.
+    pub fn reportWarnings(self: *const Parsed, w: *std.Io.Writer, prefix: []const u8) std.Io.Writer.Error!void {
+        for (self.warningList()) |p| try w.print("{s}{f}\n", .{ prefix, p });
+        if (self.more_warnings > 0) try w.print("{s}... and {d} more\n", .{ prefix, self.more_warnings });
     }
 };
 
@@ -207,6 +232,30 @@ pub fn allowed(key: Key) []const u8 {
 pub fn migrate(from: u32, cfg: Config) Config {
     _ = from;
     return cfg;
+}
+
+/// A value an older build accepted that this one reads as another (`migrateValue`).
+pub const Migration = struct {
+    /// The value used instead, as written in the file.
+    value: []const u8,
+    /// The warning, after `line N: KEY=OLD: `.
+    message: []const u8,
+};
+
+const rate_limit_floor_text = std.fmt.comptimePrint("{d}", .{min_rate_limit});
+
+/// Migrate one value on read (guidelines 4.4, user decision G9-C1), in any file version: the value
+/// is used as `Migration.value` with a warning, and the file is not rewritten. FileRateLimit 1..9
+/// (accepted before the 10 MB/s minimum) reads as 10.
+pub fn migrateValue(key: Key, raw: []const u8) ?Migration {
+    switch (key) {
+        .FileRateLimit => {
+            const n = std.fmt.parseInt(u32, std.mem.trim(u8, raw, " \t"), 10) catch return null;
+            if (n == 0 or n >= min_rate_limit) return null;
+            return .{ .value = rate_limit_floor_text, .message = "below the minimum of " ++ rate_limit_floor_text ++ " MB/s: read as " ++ rate_limit_floor_text ++ " (`ugreen-link config set FileRateLimit " ++ rate_limit_floor_text ++ "` updates the file)" };
+        },
+        else => return null,
+    }
 }
 
 pub const Section = enum { top, ugreen_link };
@@ -576,7 +625,12 @@ pub fn parse(text: []const u8) Parsed {
             if (sec == .ugreen_link) out.add(.{ .line = e.line, .key = e.key, .value = e.value, .message = "this key belongs at the top of the file, above [ugreen-link]" });
             continue;
         }
-        const v = normalize(key, e.value) orelse {
+        var raw = e.value;
+        if (migrateValue(key, e.value)) |m| {
+            out.warn(.{ .line = e.line, .key = e.key, .value = e.value, .message = m.message });
+            raw = m.value;
+        }
+        const v = normalize(key, raw) orelse {
             out.add(.{ .line = e.line, .key = e.key, .value = e.value, .message = allowed(key) });
             continue;
         };
@@ -1210,8 +1264,8 @@ test "FileIoPriority (idle | low | normal, default idle) and FileRateLimit (MB/s
     try testing.expectEqual(throttle.IoLevel.low, parse("[ugreen-link]\nFileIoPriority=low\n").config.file_io_priority);
     try testing.expectEqual(@as(u32, 10000), parse("[ugreen-link]\nFileRateLimit=10000\n").config.file_rate_limit);
     try testing.expectEqual(@as(u32, 10), parse("[ugreen-link]\nFileRateLimit=10\n").config.file_rate_limit);
-    // Below 10 MB/s the receiver's HID would wait up to about 1 s per packet (G8-P3).
-    try testing.expect(!parse("[ugreen-link]\nFileRateLimit=9\n").ok());
+    // Below 10 MB/s the receiver's HID would wait up to about 1 s per packet (G8-P3): `config set`
+    // refuses it; an older file's 1..9 is read as 10 with a warning (G9-C1).
     try testing.expect(normalize(.FileRateLimit, "1") == null);
     // Invalid values: the default, with a warning.
     const bad = parse("[ugreen-link]\nFileRateLimit=10001\nFileIoPriority=realtime\n");
@@ -1226,6 +1280,29 @@ test "FileIoPriority (idle | low | normal, default idle) and FileRateLimit (MB/s
     try testing.expect(normalize(.FileRateLimit, "10001") == null);
     try testing.expectEqualStrings("normal", normalize(.FileIoPriority, "Normal").?.file());
     try testing.expect(normalize(.FileIoPriority, "rt") == null);
+}
+
+test "G9-C1: FileRateLimit 1..9 in a file is read as 10 with a warning naming the line and both values, not a problem" {
+    for ([_][]const u8{ "1", "5", "9", " 9" }) |old| {
+        var tb: [96]u8 = undefined;
+        const text = try std.fmt.bufPrint(&tb, "KmKey=1\n[ugreen-link]\nConfigVersion=1\nFileRateLimit={s}\n", .{old});
+        const p = parse(text);
+        try testing.expect(p.ok());
+        try testing.expectEqual(@as(u32, 10), p.config.file_rate_limit);
+        try testing.expectEqual(@as(usize, 1), p.n_warnings);
+        var b: [512]u8 = undefined;
+        var w = std.Io.Writer.fixed(&b);
+        try p.reportWarnings(&w, "> ");
+        var want_b: [160]u8 = undefined;
+        const want = try std.fmt.bufPrint(&want_b, "> line 4: FileRateLimit={s}: below the minimum of 10 MB/s: read as 10 (`ugreen-link config set FileRateLimit 10` updates the file)\n", .{std.mem.trim(u8, old, " ")});
+        try testing.expectEqualStrings(want, w.buffered());
+    }
+    // 0 (off), 10 and up: no warning; other bad values stay problems.
+    for ([_][]const u8{ "[ugreen-link]\nFileRateLimit=0\n", "[ugreen-link]\nFileRateLimit=10\n", "" }) |t| try testing.expectEqual(@as(usize, 0), parse(t).n_warnings);
+    try testing.expect(!parse("[ugreen-link]\nFileRateLimit=-3\n").ok());
+    try testing.expect(!parse("[ugreen-link]\nFileRateLimit=10001\n").ok());
+    try testing.expect(migrateValue(.FileRateLimit, "fast") == null);
+    try testing.expect(migrateValue(.EdgeResistance, "5") == null);
 }
 
 test "ReceiverPacing: on by default (user decision R5 (a)); 0 turns it off" {

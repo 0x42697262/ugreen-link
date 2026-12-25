@@ -457,6 +457,17 @@ as version 1. A newer `ConfigVersion` (or a broken one) stops the daemon start w
 refused by `config_reload` (code `config`, the running settings stay) and by `config set` (exit 12,
 the file is not touched); the message names the line and the fix (upgrade, or remove the line).
 
+Values migrated on read (guidelines 4.4, in any `ConfigVersion`; `config.migrateValue`): a value an
+older build accepted and this one no longer allows is read as its replacement, with a warning that
+names the line, the old value and the new one. It is not a problem: the daemon starts (`daemon:
+config warning: line 4: FileRateLimit=5: below the minimum of 10 MB/s: read as 10 (...)`), and
+`config get` shows the new value, prints the warning and exits 0. The file is not rewritten; `config
+set` of that key replaces the line. `config set` itself still refuses the old values (exit 2).
+
+| Key | Old values | Read as | Why |
+|---|---|---|---|
+| `FileRateLimit` | 1..9 | 10 | the 10 MB/s minimum (gate P3 r8 G8-P3); G9-C1 |
+
 ```ini
 BoundaryMode=0
 ClipboardMode=1

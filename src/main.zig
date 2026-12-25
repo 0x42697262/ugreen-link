@@ -249,6 +249,7 @@ fn runDaemon(comptime P: type, provider: *P, g: cli.Global, args: []const []cons
         try err.writeAll("daemon: not started; fix the config file (`ugreen-link config path`), or set the values with `ugreen-link config set`\n");
         return @intFromEnum(ExitCode.config);
     }
+    try parsed.reportWarnings(err, "daemon: config warning: ");
 
     // Interface 0 stays detached for the daemon's whole life: every blockable signal stays
     // blocked (safety.md); TERM/INT/HUP/QUIT arrive through a signalfd for a clean stop.
@@ -834,6 +835,7 @@ pub const Env = struct {
         if (self.config) |c| return c;
         var buf: [64 * 1024]u8 = undefined;
         const p = config.loadFrom(self.config_path, &buf);
+        p.reportWarnings(err, "warning: config ") catch {};
         if (!p.ok()) {
             p.report(err, "config ") catch {};
             return null;
@@ -1654,6 +1656,11 @@ test "top-level dispatch: usage, --version, unknown command, daemon argument err
 const bounded_daemon_ms: i64 = 5000;
 
 fn daemonBounded(g: cli.Global, args: []const []const u8, err_out: *std.Io.Writer) !u8 {
+    return daemonBoundedOpt(g, args, err_out, false);
+}
+
+/// `daemonBounded`; with `term_when_up`, SIGTERM once the daemon listens (a start that must succeed).
+fn daemonBoundedOpt(g: cli.Global, args: []const []const u8, err_out: *std.Io.Writer, term_when_up: bool) !u8 {
     const fds = try std.posix.pipe2(.{ .CLOEXEC = true });
     const pid = linux.fork();
     if (pid == 0) {
@@ -1661,6 +1668,7 @@ fn daemonBounded(g: cli.Global, args: []const []const u8, err_out: *std.Io.Write
         _ = linux.prctl(@intFromEnum(linux.PR.SET_DUMPABLE), 0, 0, 0, 0);
         const bridge = std.heap.page_allocator.create(ugreen.bridge_sim.Bridge) catch linux.exit_group(20);
         bridge.* = .{};
+        bridge.sides[0].present = false;
         var prov = daemon_mod.SimProvider{ .bridge = bridge, .side = 0 };
         var wb: [256]u8 = undefined;
         var fw = (std.fs.File{ .handle = fds[1] }).writer(&wb);
@@ -1672,11 +1680,19 @@ fn daemonBounded(g: cli.Global, args: []const []const u8, err_out: *std.Io.Write
     defer std.posix.close(fds[0]);
     const t0 = std.time.milliTimestamp();
     var buf: [1024]u8 = undefined;
+    var termed = false;
     while (true) {
         const left = bounded_daemon_ms - (std.time.milliTimestamp() - t0);
         if (left <= 0) break;
+        if (term_when_up and !termed) {
+            if (ipc.connect(g.socket.?)) |fd| {
+                std.posix.close(fd);
+                _ = linux.kill(@intCast(pid), linux.SIG.TERM);
+                termed = true;
+            } else |_| {}
+        }
         var pfd = [1]std.posix.pollfd{.{ .fd = fds[0], .events = linux.POLL.IN, .revents = 0 }};
-        if (try std.posix.poll(&pfd, @intCast(left)) == 0) break;
+        if (try std.posix.poll(&pfd, @intCast(@min(left, 20))) == 0) continue;
         const n = std.posix.read(fds[0], &buf) catch break;
         if (n == 0) break;
         err_out.writeAll(buf[0..n]) catch {};
@@ -1753,6 +1769,21 @@ test "HR-1: a config file over the size limit stops the daemon start (exit 12), 
     const g = cli.Global{ .socket = try std.fmt.bufPrint(&sb, "{s}/run/control.sock", .{root}), .config_path = try std.fmt.bufPrint(&cb, "{s}/config.ini", .{root}), .quiet = true };
     try std.testing.expectEqual(@as(u8, 12), try daemonBounded(g, &.{"--wait"}, &e));
     try std.testing.expect(std.mem.indexOf(u8, e.buffered(), "daemon: config the config file is too large") != null);
+}
+
+test "G9-C1: FileRateLimit 1..9 in the file starts the daemon with a warning (read as 10), not exit 12" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmp.dir.realpath(".", &pb);
+    try tmp.dir.writeFile(.{ .sub_path = "config.ini", .data = "KmKey=1\n[ugreen-link]\nFileRateLimit=3\n" });
+    var sb: [std.fs.max_path_bytes]u8 = undefined;
+    var cb: [std.fs.max_path_bytes]u8 = undefined;
+    var eb: [4096]u8 = undefined;
+    var e = std.Io.Writer.fixed(&eb);
+    const g = cli.Global{ .socket = try std.fmt.bufPrint(&sb, "{s}/run/control.sock", .{root}), .config_path = try std.fmt.bufPrint(&cb, "{s}/config.ini", .{root}), .quiet = true };
+    try std.testing.expectEqual(@as(u8, 0), try daemonBoundedOpt(g, &.{"--wait"}, &e, true));
+    try std.testing.expect(std.mem.indexOf(u8, e.buffered(), "daemon: config warning: line 3: FileRateLimit=3: below the minimum of 10 MB/s: read as 10") != null);
 }
 
 /// Child: `ugreen-link daemon --wait` on a simulated bridge with no device present.

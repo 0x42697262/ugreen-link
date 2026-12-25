@@ -332,6 +332,7 @@ fn cmdHotkey(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out:
         } else |_| {}
         var buf: [64 * 1024]u8 = undefined;
         const parsed = config.loadFrom(g.config_path, &buf);
+        try parsed.reportWarnings(err, "warning: config ");
         if (!parsed.ok()) {
             try parsed.report(err, "config ");
             return Exit.config;
@@ -403,7 +404,8 @@ fn cmdConfig(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out:
         };
         if (g.json) try out.writeAll("{");
         for (keys, 0..) |k, i| {
-            const raw = config.rawValue(text, k) orelse k.default();
+            var raw = config.rawValue(text, k) orelse k.default();
+            if (config.migrateValue(k, raw)) |m| raw = m.value;
             const v = config.normalize(k, raw) orelse config.normalize(k, k.default()).?;
             if (g.json) {
                 if (i > 0) try out.writeAll(",");
@@ -419,6 +421,7 @@ fn cmdConfig(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out:
         if (g.json) try out.writeAll("}\n");
         // An invalid value shows its default above; the problems say what to fix (exit 12).
         const parsed = loaded.parsed;
+        try parsed.reportWarnings(err, "warning: config ");
         if (!parsed.ok()) {
             try parsed.report(err, "config ");
             return Exit.config;
@@ -449,6 +452,7 @@ fn cmdConfig(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out:
         // The other problems of the file (the daemon will not start or reload until they are fixed).
         var after_buf: [64 * 1024]u8 = undefined;
         const after = config.loadFrom(path, &after_buf);
+        try after.reportWarnings(err, "warning: config ");
         if (!after.ok()) {
             try after.report(err, "warning: config ");
             try err.writeAll("warning: the daemon refuses this file until these are fixed\n");
@@ -1206,6 +1210,33 @@ test "HR-2: config get reads the file as the daemon does: unreadable or too larg
     try tmp.dir.deleteFile("config.ini");
     e.end = 0;
     try testing.expectEqual(Exit.ok, try run(testing.allocator, g, "config", &.{ "get", "KmKey" }, &o, &e));
+}
+
+test "G9-C1: config get shows FileRateLimit 1..9 from the file as 10 with the warning (exit 0); config set 5 stays a usage error" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmp.dir.realpath(".", &pb);
+    var sb: [std.fs.max_path_bytes]u8 = undefined;
+    var cb: [std.fs.max_path_bytes]u8 = undefined;
+    const g = Global{ .socket = try std.fmt.bufPrint(&sb, "{s}/none.sock", .{root}), .config_path = try std.fmt.bufPrint(&cb, "{s}/config.ini", .{root}) };
+    try tmp.dir.writeFile(.{ .sub_path = "config.ini", .data = "[ugreen-link]\nFileRateLimit=5\n" });
+    var ob: [1024]u8 = undefined;
+    var o = std.Io.Writer.fixed(&ob);
+    var eb: [1024]u8 = undefined;
+    var e = std.Io.Writer.fixed(&eb);
+    try testing.expectEqual(Exit.ok, try run(testing.allocator, g, "config", &.{ "get", "FileRateLimit" }, &o, &e));
+    try testing.expectEqualStrings("FileRateLimit=10\n", o.buffered());
+    try testing.expectEqualStrings("warning: config line 2: FileRateLimit=5: below the minimum of 10 MB/s: read as 10 (`ugreen-link config set FileRateLimit 10` updates the file)\n", e.buffered());
+    o.end = 0;
+    e.end = 0;
+    try testing.expectEqual(Exit.usage, try run(testing.allocator, g, "config", &.{ "set", "FileRateLimit", "5" }, &o, &e));
+    var rb: [256]u8 = undefined;
+    try testing.expectEqualStrings("[ugreen-link]\nFileRateLimit=5\n", try tmp.dir.readFile("config.ini", &rb));
+    // Setting it replaces the old line: no warning after that.
+    e.end = 0;
+    try testing.expectEqual(Exit.ok, try run(testing.allocator, g, "config", &.{ "set", "FileRateLimit", "10" }, &o, &e));
+    try testing.expectEqualStrings("", e.buffered());
 }
 
 test "config set and mouse hotkey print the value cleanly (no garbage after it)" {
