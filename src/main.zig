@@ -1691,7 +1691,13 @@ fn daemonBounded(g: cli.Global, args: []const []const u8, err_out: *std.Io.Write
 /// `daemonBounded`; with `term_when_up`, SIGTERM once the daemon listens (a start that must succeed).
 fn daemonBoundedOpt(g: cli.Global, args: []const []const u8, err_out: *std.Io.Writer, term_when_up: bool) !u8 {
     const fds = try std.posix.pipe2(.{ .CLOEXEC = true });
-    const pid = linux.fork();
+    const fork_rc = linux.fork();
+    if (linux.E.init(fork_rc) != .SUCCESS) {
+        std.posix.close(fds[0]);
+        std.posix.close(fds[1]);
+        return error.ForkFailed;
+    }
+    const pid: linux.pid_t = @intCast(fork_rc);
     if (pid == 0) {
         std.posix.close(fds[0]);
         _ = linux.prctl(@intFromEnum(linux.PR.SET_DUMPABLE), 0, 0, 0, 0);
@@ -1707,6 +1713,12 @@ fn daemonBoundedOpt(g: cli.Global, args: []const []const u8, err_out: *std.Io.Wr
     }
     std.posix.close(fds[1]);
     defer std.posix.close(fds[0]);
+    var reaped = false;
+    errdefer if (!reaped) {
+        _ = linux.kill(pid, linux.SIG.KILL);
+        var st: u32 = 0;
+        _ = linux.waitpid(pid, &st, 0);
+    };
     const t0 = std.time.milliTimestamp();
     var buf: [1024]u8 = undefined;
     var termed = false;
@@ -1716,7 +1728,7 @@ fn daemonBoundedOpt(g: cli.Global, args: []const []const u8, err_out: *std.Io.Wr
         if (term_when_up and !termed) {
             if (ipc.connect(g.socket.?)) |fd| {
                 std.posix.close(fd);
-                _ = linux.kill(@intCast(pid), linux.SIG.TERM);
+                _ = linux.kill(pid, linux.SIG.TERM);
                 termed = true;
             } else |_| {}
         }
@@ -1728,15 +1740,17 @@ fn daemonBoundedOpt(g: cli.Global, args: []const []const u8, err_out: *std.Io.Wr
     }
     var status: u32 = 0;
     while (true) {
-        if (linux.waitpid(@intCast(pid), &status, linux.W.NOHANG) == pid) break;
+        if (linux.waitpid(pid, &status, linux.W.NOHANG) == pid) break;
         if (std.time.milliTimestamp() - t0 >= bounded_daemon_ms) {
-            _ = linux.kill(@intCast(pid), linux.SIG.KILL);
-            _ = linux.waitpid(@intCast(pid), &status, 0);
+            _ = linux.kill(pid, linux.SIG.KILL);
+            _ = linux.waitpid(pid, &status, 0);
+            reaped = true;
             std.debug.print("the daemon was still running after {d} ms (it should have refused to start)\n", .{bounded_daemon_ms});
             return error.TestUnexpectedResult;
         }
         std.Thread.sleep(10 * std.time.ns_per_ms);
     }
+    reaped = true;
     if (!linux.W.IFEXITED(status)) return error.TestUnexpectedResult;
     return @intCast(linux.W.EXITSTATUS(status));
 }
