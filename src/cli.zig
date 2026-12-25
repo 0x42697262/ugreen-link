@@ -1252,7 +1252,7 @@ test "I-8: config set on a file at the size limit that it would grow says the re
     try testing.expectEqualSlices(u8, big, back);
 }
 
-test "fail fast (4.3): config get and the offline hotkey report the file's problems (exit 12); config set warns about the others" {
+test "fail fast (4.3): config get and the offline hotkey report the file's problems (exit 12); config set lists the others as config problems" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var pb: [std.fs.max_path_bytes]u8 = undefined;
