@@ -226,6 +226,10 @@ fn daemonOptions(g: cli.Global, args: []const []const u8, err: *std.Io.Writer) e
             return null;
         }
     }
+    if (opts.trace_payloads and opts.trace_path == null) {
+        try err.writeAll("daemon: --trace-payloads needs --trace FILE (it only changes what the trace file contains)\n");
+        return null;
+    }
     return opts;
 }
 
@@ -683,6 +687,14 @@ test "daemon options: --trace FILE --trace-payloads, the other flags, usage erro
     try std.testing.expect(d == null); // --trace without FILE
     try std.testing.expect(!(try daemonOptions(.{}, &.{}, &ew)).?.trace_payloads);
     try std.testing.expect((try daemonOptions(.{}, &.{ "--device", "1:2" }, &ew)) == null);
+    // HR-7: --trace-payloads alone would change nothing: a usage error (exit 2).
+    ew.end = 0;
+    try std.testing.expect((try daemonOptions(.{}, &.{ "--wait", "--trace-payloads" }, &ew)) == null);
+    try std.testing.expect(std.mem.indexOf(u8, ew.buffered(), "--trace-payloads needs --trace FILE") != null);
+    var ob: [256]u8 = undefined;
+    var ow = std.Io.Writer.fixed(&ob);
+    ew.end = 0;
+    try std.testing.expectEqual(@as(u8, 2), try runAll(&.{ "daemon", "--trace-payloads" }, &ow, &ew, .{ .config = .{} }));
 }
 
 test "groupName parses /etc/group" {
@@ -1752,7 +1764,7 @@ fn daemonChild(sock: []const u8, cfg: []const u8, args: []const []const u8) nore
     bridge.sides[0].present = false;
     var prov = daemon_mod.SimProvider{ .bridge = bridge, .side = 0 };
     var w = std.Io.Writer.Discarding.init(&.{});
-    const code = runDaemon(daemon_mod.SimProvider, &prov, .{ .socket = sock, .config_path = cfg, .quiet = true }, &.{"--wait"}, &w.writer) catch 30;
+    const code = runDaemon(daemon_mod.SimProvider, &prov, .{ .socket = sock, .config_path = cfg, .quiet = true }, args, &w.writer) catch 30;
     linux.exit_group(code);
 }
 
@@ -1767,7 +1779,7 @@ test "daemon command: SIGTERM and SIGINT stop it cleanly (exit 0, socket removed
         var cb: [std.fs.max_path_bytes]u8 = undefined;
         const cfg = try std.fmt.bufPrint(&cb, "{s}/config.ini", .{root});
         const pid = linux.fork();
-        if (pid == 0) daemonChild(sock, cfg);
+        if (pid == 0) daemonChild(sock, cfg, &.{"--wait"});
         // Wait until it listens.
         var up = false;
         for (0..300) |_| {
@@ -1800,6 +1812,54 @@ test "daemon command: SIGTERM and SIGINT stop it cleanly (exit 0, socket removed
         try std.testing.expect(linux.W.IFEXITED(status));
         try std.testing.expectEqual(@as(u32, 0), linux.W.EXITSTATUS(status));
         try std.testing.expectError(error.FileNotFound, std.fs.cwd().statFile(sock));
+    }
+}
+
+test "HR-7: --trace-payloads reaches the trace file: its header says \"with payloads\", without the flag \"payloads redacted\"" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmp.dir.realpath(".", &pb);
+    for ([_]bool{ false, true }, 0..) |payloads, k| {
+        var sb: [std.fs.max_path_bytes]u8 = undefined;
+        const sock = try std.fmt.bufPrint(&sb, "{s}/run{d}/control.sock", .{ root, k });
+        var cb: [std.fs.max_path_bytes]u8 = undefined;
+        const cfg = try std.fmt.bufPrint(&cb, "{s}/config.ini", .{root});
+        var tb: [std.fs.max_path_bytes]u8 = undefined;
+        const trace = try std.fmt.bufPrint(&tb, "{s}/t{d}.trace", .{ root, k });
+        const with: []const []const u8 = &.{ "--wait", "--trace", trace, "--trace-payloads" };
+        const pid = linux.fork();
+        if (pid == 0) daemonChild(sock, cfg, if (payloads) with else with[0..3]);
+        var up = false;
+        for (0..300) |_| {
+            if (ipc.connect(sock)) |fd| {
+                std.posix.close(fd);
+                up = true;
+                break;
+            } else |_| std.Thread.sleep(10 * std.time.ns_per_ms);
+        }
+        _ = linux.kill(@intCast(pid), linux.SIG.TERM);
+        var status: u32 = 0;
+        var done = false;
+        for (0..300) |_| {
+            if (linux.waitpid(@intCast(pid), &status, linux.W.NOHANG) == pid) {
+                done = true;
+                break;
+            }
+            std.Thread.sleep(10 * std.time.ns_per_ms);
+        }
+        if (!done) {
+            _ = linux.kill(@intCast(pid), linux.SIG.KILL);
+            _ = linux.waitpid(@intCast(pid), &status, 0);
+        }
+        try std.testing.expect(up and done);
+        var rb: [512]u8 = undefined;
+        const text = try std.fs.cwd().readFile(trace, &rb);
+        const want = if (payloads) ", with payloads)\n" else ", payloads redacted)\n";
+        const nl = std.mem.indexOfScalar(u8, text, '\n') orelse return error.TestUnexpectedResult;
+        errdefer std.debug.print("trace header: {s}\n", .{text[0..nl]});
+        try std.testing.expect(std.mem.startsWith(u8, text, "# ugreen-link trace "));
+        try std.testing.expect(std.mem.endsWith(u8, text[0 .. nl + 1], want));
     }
 }
 
