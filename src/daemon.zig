@@ -421,6 +421,8 @@ pub fn Daemon(comptime Provider: type) type {
         auto_count: u32 = 0,
         auto_bytes: u64 = 0,
         xfer: Xfer = .{},
+        /// Reads /proc/self/io (tests: a fake).
+        proc_io: *const fn () ?ProcIo = ProcIo.now,
 
         pub fn create(alloc: std.mem.Allocator, provider: *Provider, opts: Options, cfg: config.Config) !*Self {
             const self = try alloc.create(Self);
@@ -1532,7 +1534,7 @@ pub fn Daemon(comptime Provider: type) type {
             const now = self.clock.now();
             // The idle limit counts from the start (gate P3 r2 F2-1: a reset to 0 made every job
             // look stalled on a real, boot-based clock).
-            self.xfer = .{ .dir = dir, .state = .running, .files_total = n, .bytes_total = bytes, .started = now, .last_packet = now, .writer_at = now, .auto = self.xfer.auto and dir == .in, .fresh = self.xfer.fresh and dir == .in };
+            self.xfer = .{ .dir = dir, .state = .running, .files_total = n, .bytes_total = bytes, .started = now, .last_packet = now, .writer_at = now, .auto = self.xfer.auto and dir == .in, .fresh = self.xfer.fresh and dir == .in, .io_start = self.proc_io() };
         }
 
         fn xferEnd(self: *Self, state: @TypeOf(@as(Xfer, .{}).state), comptime fmt: []const u8, args: anytype) void {
@@ -1541,6 +1543,19 @@ pub fn Daemon(comptime Provider: type) type {
             const m = std.fmt.bufPrint(&self.xfer.msg_buf, fmt, args) catch self.xfer.msg_buf[0..];
             self.xfer.msg_len = m.len;
             self.log("files: {s}", .{m});
+            // What the disk did for it, against the bytes moved (a cap of 50 MB/s that reads
+            // 100 MB/s is read amplification: read-ahead thrashing, re-reads).
+            if (self.xfer.io_start) |a| if (self.proc_io()) |b| {
+                const secs_ms = @max(self.xfer.ended -| self.xfer.started, 1);
+                self.log("files: disk {s} {d} MB for {d} MB {s} in {d}.{d:0>1} s (this process, read-ahead included)", .{
+                    if (self.xfer.dir == .out) "read" else "written",
+                    (if (self.xfer.dir == .out) b.read_bytes -| a.read_bytes else b.write_bytes -| a.write_bytes) / throttle.mb,
+                    self.xfer.bytes_done / throttle.mb,
+                    if (self.xfer.dir == .out) "sent" else "received",
+                    secs_ms / 1000,
+                    (secs_ms % 1000) / 100,
+                });
+            };
         }
 
         /// AutoPasteDir (gate P3 F-1): only after `files auto on` for this link, at most one per
@@ -2483,6 +2498,36 @@ const Xfer = struct {
     fresh: bool = false,
     msg_buf: [200]u8 = undefined,
     msg_len: usize = 0,
+    /// The process's storage reads and writes (/proc/self/io) at the job's start (2gb-run2: the
+    /// sender's disk read more than the cap). null: not readable.
+    io_start: ?ProcIo = null,
+};
+
+/// `read_bytes` and `write_bytes` of /proc/self/io: what this process (all threads) made the block
+/// layer read and write, including read-ahead.
+pub const ProcIo = struct {
+    read_bytes: u64,
+    write_bytes: u64,
+
+    pub fn parse(text: []const u8) ?ProcIo {
+        var r: ?u64 = null;
+        var w: ?u64 = null;
+        var it = std.mem.splitScalar(u8, text, '\n');
+        while (it.next()) |line| {
+            const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+            const v = std.fmt.parseInt(u64, std.mem.trim(u8, line[colon + 1 ..], " \t"), 10) catch continue;
+            const k = line[0..colon];
+            if (std.mem.eql(u8, k, "read_bytes")) r = v;
+            if (std.mem.eql(u8, k, "write_bytes")) w = v;
+        }
+        return .{ .read_bytes = r orelse return null, .write_bytes = w orelse return null };
+    }
+
+    pub fn now() ?ProcIo {
+        var buf: [1024]u8 = undefined;
+        const text = std.fs.cwd().readFile("/proc/self/io", &buf) catch return null;
+        return parse(text);
+    }
 };
 
 const WriterFail = enum { overflow, overflow_unpaced, stuck };
@@ -4664,6 +4709,62 @@ test "FileIoPriority: ioprio_set refused (EPERM): logged once, the jobs still ru
     }
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, lw.buffered(), "ioprio_set failed (PERM)"));
     r.d[0].log_out = null;
+}
+
+test "ProcIo: read_bytes and write_bytes from /proc/self/io; this process's file is readable" {
+    const io = ProcIo.parse("rchar: 1\nwchar: 2\nsyscr: 3\nsyscw: 4\nread_bytes: 4096\nwrite_bytes: 8192\ncancelled_write_bytes: 0\n").?;
+    try testing.expectEqual(@as(u64, 4096), io.read_bytes);
+    try testing.expectEqual(@as(u64, 8192), io.write_bytes);
+    try testing.expect(ProcIo.parse("rchar: 1\n") == null);
+    _ = ProcIo.now(); // may be null in a sandbox; must not fail
+}
+
+test "2gb-run2: each file job logs what the disk read (sender) or wrote (receiver) against the bytes moved" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    fileRig(r);
+    // Each daemon's counters move by 3 MB read and 5 MB written per call (start and end: one step).
+    const Fake = struct {
+        var calls: [2]u64 = .{ 0, 0 };
+        fn at(i: usize) ?ProcIo {
+            calls[i] += 1;
+            return .{ .read_bytes = calls[i] * 3_000_000, .write_bytes = calls[i] * 5_000_000 };
+        }
+        fn f0() ?ProcIo {
+            return at(0);
+        }
+        fn f1() ?ProcIo {
+            return at(1);
+        }
+    };
+    Fake.calls = .{ 0, 0 };
+    r.d[0].proc_io = Fake.f0;
+    r.d[1].proc_io = Fake.f1;
+    var logs: [2][32 * 1024]u8 = undefined;
+    var lw0 = std.Io.Writer.fixed(&logs[0]);
+    var lw1 = std.Io.Writer.fixed(&logs[1]);
+    r.d[0].opts.quiet = false;
+    r.d[1].opts.quiet = false;
+    r.d[0].log_out = &lw0;
+    r.d[1].log_out = &lw1;
+    defer r.d[0].log_out = null;
+    defer r.d[1].log_out = null;
+    var src = testing.tmpDir(.{});
+    defer src.cleanup();
+    var dst = testing.tmpDir(.{});
+    defer dst.cleanup();
+    try src.dir.writeFile(.{ .sub_path = "f.txt", .data = "hello" });
+    var sp: [std.fs.max_path_bytes]u8 = undefined;
+    const p = try src.dir.realpath("f.txt", &sp);
+    var dp: [std.fs.max_path_bytes]u8 = undefined;
+    const into = try dst.dir.realpath(".", &dp);
+    r.runUntil(r.bridge.now + 3_000);
+    const None = struct {
+        fn f(_: *TestRig) anyerror!void {}
+    };
+    _ = try ioprioJob(r, p, into, null, None.f);
+    try testing.expect(has(lw1.buffered(), "files: disk read 3 MB for 0 MB sent in "));
+    try testing.expect(has(lw0.buffered(), "files: disk written 5 MB for 0 MB received in "));
 }
 
 test "files (D03): destroying the daemon during a receive job stops the writer thread, removes the partial file and restores the writer's I/O priority on the writer thread" {
