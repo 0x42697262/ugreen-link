@@ -29,6 +29,8 @@ const posix = std.posix;
 const Allocator = std.mem.Allocator;
 const fd_t = posix.fd_t;
 const builtin = @import("builtin");
+const file_reader = @import("file_reader.zig");
+const throttle = @import("throttle.zig");
 
 /// The duplicate policy, ini `FileMode` (`s_cfg+8`, used by `MAC_CreateFileFunc` @0x13b1a).
 pub const Policy = enum(u8) { ignore = 0, overwrite = 1, rename = 2 };
@@ -73,7 +75,7 @@ pub const FsCall = struct { op: enum { sync_range, fadvise }, fd: fd_t, off: u64
 var test_fs_hook: ?*const fn (c: FsCall) void = null;
 
 /// posix_fadvise through the raw fadvise64 syscall (no libc); errors are ignored (it is advice).
-fn fadvise(fd: fd_t, off: u64, len: u64, advice: usize) void {
+pub fn fadvise(fd: fd_t, off: u64, len: u64, advice: usize) void {
     if (builtin.is_test) if (test_fs_hook) |h| h(.{ .op = .fadvise, .fd = fd, .off = off, .len = len, .flag = advice });
     _ = linux.fadvise(fd, @intCast(off), @intCast(len), advice);
 }
@@ -105,7 +107,7 @@ fn errno(rc: usize) linux.E {
     return if (s > -4096 and s < 0) @enumFromInt(-s) else .SUCCESS;
 }
 
-fn closeFd(fd: fd_t) void {
+pub fn closeFd(fd: fd_t) void {
     _ = linux.close(fd);
 }
 
@@ -602,24 +604,54 @@ pub const Offer = struct {
     }
 };
 
+/// Opens the entry `e` of `offer` for reading: below its pinned parent, no symlink in any
+/// component (F-5), and still a regular file (O_NONBLOCK: a FIFO swapped in does not block the
+/// open). Null when it cannot be opened or is something else now.
+pub fn openEntry(offer: *const Offer, e: *const Entry) ?fd_t {
+    const root = offer.roots.items[e.root].fd;
+    var fd: fd_t = undefined;
+    if (openBeneath(root, e.path[e.rel..], .{ .NONBLOCK = true }, &fd) != .SUCCESS) return null;
+    var st: linux.Statx = undefined;
+    if (statxFd(fd, &st) != .SUCCESS or !isReg(&st)) {
+        closeFd(fd);
+        return null;
+    }
+    return fd;
+}
+
+/// Reads until `dst` is full, the file ends or a read fails; returns the bytes read.
+pub fn readFull(fd: fd_t, dst: []u8) usize {
+    var got: usize = 0;
+    while (got < dst.len) {
+        const rc = linux.read(fd, dst[got..].ptr, dst.len - got);
+        switch (errno(rc)) {
+            .SUCCESS => {},
+            .INTR => continue,
+            else => return got,
+        }
+        if (rc == 0) return got;
+        got += rc;
+    }
+    return got;
+}
+
 /// Builds the packets of one send job (`SendfilesProcess` @0x132d7..0x13660). The caller
-/// transmits each packet and feeds back the peer's 0x85 codes (`skipFile`, `cancel`).
+/// transmits each packet and feeds back the peer's 0x85 codes (`skipFile`, `cancel`). The files
+/// are read ahead by a `file_reader.FileReader` (its thread, or inline); the packets are built
+/// from its chunks and never wait for the disk (`step` says `.wait` instead).
 pub const Sender = struct {
     offer: *const Offer,
     chunk: u32,
-    /// The last packet built (for `again`), and the read buffer of the next 0x88.
+    /// Opens and reads the files ahead (the daemon's, or our own inline one).
+    reader: *file_reader.FileReader,
+    own_reader: bool = false,
+    /// The last packet built (for `again`).
     last: []u8,
     last_len: usize = 0,
     name_buf: []u8,
     phase: Phase = .header,
     idx: usize = 0,
-    fd: ?fd_t = null,
     remaining: u64 = 0,
-    /// The open file's size, bytes read from it, and how far its pages were dropped from the page
-    /// cache (POSIX_FADV_DONTNEED behind the read position, one `range_sync_step` at a time).
-    file_size: u64 = 0,
-    read_off: u64 = 0,
-    dropped: u64 = 0,
     end_status: packet.FileEndStatus = .ok,
     cancelled: bool = false,
     // Progress, read by the daemon.
@@ -634,32 +666,47 @@ pub const Sender = struct {
 
     const Phase = enum { header, entries, data, end, over };
 
+    /// What `step` built: a packet, nothing yet (the reader has not read its file or chunk), or
+    /// the end of the job.
+    pub const Next = union(enum) { pkt: []u8, wait, over };
+
     /// `chunk`: data bytes per 0x88 (the peer's max packet size - 0x18), 1 ..= max_len - 0x18.
     /// Deviation from the requested signature: returns an error union, because it allocates the
-    /// packet copy for `again` (error.OutOfMemory) and checks `chunk` (error.InvalidChunk).
+    /// packet copy for `again` (error.OutOfMemory) and checks `chunk` (error.InvalidChunk). Reads
+    /// inline, in the caller (`next`), at its own I/O priority.
     pub fn init(offer: *const Offer, chunk: u32) !Sender {
+        if (chunk == 0 or chunk > packet.max_len - packet.data_offset) return error.InvalidChunk;
+        const r = try offer.gpa.create(file_reader.FileReader);
+        errdefer offer.gpa.destroy(r);
+        r.* = file_reader.FileReader.init(offer.gpa, chunk);
+        r.mode = .@"inline";
+        errdefer r.deinit();
+        var s = try initWith(offer, chunk, r, .normal);
+        s.own_reader = true;
+        return s;
+    }
+
+    /// The same with `reader` (its slots at least `chunk` bytes), which reads at `level`.
+    pub fn initWith(offer: *const Offer, chunk: u32, reader: *file_reader.FileReader, level: throttle.IoLevel) !Sender {
         if (chunk == 0 or chunk > packet.max_len - packet.data_offset) return error.InvalidChunk;
         const last = try offer.gpa.alloc(u8, packet.roundUp(chunk + packet.data_offset));
         errdefer offer.gpa.free(last);
         const name_buf = try offer.gpa.alloc(u8, 3 * packet.max_name_units);
-        return .{ .offer = offer, .chunk = chunk, .last = last, .name_buf = name_buf };
+        errdefer offer.gpa.free(name_buf);
+        try reader.start(offer, chunk, level);
+        return .{ .offer = offer, .chunk = chunk, .reader = reader, .last = last, .name_buf = name_buf };
     }
 
-    /// Closes the open file.
+    /// Stops the reading (the reader closes its file).
     pub fn deinit(self: *Sender) void {
-        self.closeFile();
+        self.reader.stop();
+        if (self.own_reader) {
+            self.reader.deinit();
+            self.offer.gpa.destroy(self.reader);
+        }
         self.offer.gpa.free(self.last);
         self.offer.gpa.free(self.name_buf);
         self.* = undefined;
-    }
-
-    fn closeFile(self: *Sender) void {
-        if (self.fd) |fd| {
-            // A large file's last pages read leave the page cache too (len 0 = to the end).
-            if (self.file_size >= range_sync_step and self.read_off > self.dropped) fadvise(fd, self.dropped, 0, linux.POSIX_FADV.DONTNEED);
-            closeFd(fd);
-        }
-        self.fd = null;
     }
 
     /// Length of the 0x88 that carries the next `min(chunk, left)` bytes (@0x15c15..0x15c58,
@@ -671,19 +718,35 @@ pub const Sender = struct {
 
     /// Build the next packet of the job into `buf` (at least `packet.roundUp(chunk + 0x18)`
     /// bytes) with StreamId `stream` and TxSeq `seq` (the 0x44 always has TxSeq 1, @0x56e3).
-    /// Returns null when the job is over. Order (files-re 2): 0x44 -> per entry 0x87, or 0x86 and
-    /// its 0x88s -> 0x07 status 0; [0x04] as files-re 2.6. A file that cannot be opened, or that
-    /// reads short, ends the job with 0x07 status 2 (@0x16014, @0x16084, @0x160bb).
+    /// Never waits: `.wait` while the reader has not read what the packet needs (call again with
+    /// the same `seq`). Order (files-re 2): 0x44 -> per entry 0x87, or 0x86 and its 0x88s -> 0x07
+    /// status 0; [0x04] as files-re 2.6. A file that cannot be opened, or that reads short, ends
+    /// the job with 0x07 status 2 (@0x16014, @0x16084, @0x160bb).
+    pub fn step(self: *Sender, buf: []u8, stream: u32, seq: u8) Next {
+        const r = self.build(buf, stream, seq);
+        switch (r) {
+            .pkt => |p| {
+                @memcpy(self.last[0..p.len], p);
+                self.last_len = p.len;
+            },
+            .over => {
+                self.reader.stop();
+                self.phase = .over;
+                self.done = true;
+            },
+            .wait => {},
+        }
+        return r;
+    }
+
+    /// `step` for callers that may wait for the disk (tests, a lone sender): null when the job is
+    /// over.
     pub fn next(self: *Sender, buf: []u8, stream: u32, seq: u8) ?[]u8 {
-        const p = self.build(buf, stream, seq) orelse {
-            self.closeFile();
-            self.phase = .over;
-            self.done = true;
-            return null;
+        while (true) switch (self.step(buf, stream, seq)) {
+            .pkt => |p| return p,
+            .over => return null,
+            .wait => std.Thread.sleep(std.time.ns_per_ms),
         };
-        @memcpy(self.last[0..p.len], p);
-        self.last_len = p.len;
-        return p;
     }
 
     /// The packet of the last `next` call again, byte for byte (resend after a failed transmit);
@@ -695,10 +758,11 @@ pub const Sender = struct {
     }
 
     /// 0x85 code 1 on a 0x88: no more data of the current file, go on with the next entry
-    /// (`TransmitDataWithResp` @0x16dc5, FileCopyStatus+4). The file counts as done.
+    /// (`TransmitDataWithResp` @0x16dc5, FileCopyStatus+4). The file counts as done; the reader
+    /// drops what it read of it and reads no more of it.
     pub fn skipFile(self: *Sender) void {
         if (self.phase != .data) return;
-        self.closeFile();
+        self.reader.skip(self.idx);
         self.files_done += 1;
         self.bytes_done +|= self.remaining;
         self.remaining = 0;
@@ -712,6 +776,54 @@ pub const Sender = struct {
     /// with it; if nothing was sent yet, `next` returns null.
     pub fn cancel(self: *Sender) void {
         self.cancelled = true;
+    }
+
+    /// The packets that follow can be built without waiting for the disk: they carry at least
+    /// `want` data bytes, or they reach the end of the job, or the reader cannot read further
+    /// ahead (its ring is full, or its reading is over).
+    pub fn ready(self: *Sender, want: u64) bool {
+        var items: [file_reader.item_count]file_reader.Item = undefined;
+        const q = self.reader.peek(&items);
+        if (q.stuck or self.cancelled) return true;
+        const entries = self.offer.entries.items;
+        var phase = self.phase;
+        var idx = self.idx;
+        var left = self.remaining;
+        var bytes: u64 = 0;
+        var i: usize = 0;
+        while (bytes < want) switch (phase) {
+            .over, .end => return true,
+            .header => phase = if (entries.len == 0) .end else .entries,
+            .entries => {
+                if (idx >= entries.len) return true;
+                const e = &entries[idx];
+                if (e.kind == .dir) {
+                    idx += 1;
+                    continue;
+                }
+                if (i == q.n) return false;
+                const it = items[i];
+                i += 1;
+                if (it.kind != .opened) return true;
+                if (e.size > 0) {
+                    phase = .data;
+                    left = e.size;
+                } else idx += 1;
+            },
+            .data => {
+                if (i == q.n) return false;
+                const it = items[i];
+                i += 1;
+                if (it.kind != .data) return true;
+                bytes += it.len;
+                left -|= it.len;
+                if (left == 0) {
+                    idx += 1;
+                    phase = .entries;
+                }
+            },
+        };
+        return true;
     }
 
     fn put(buf: []u8, p: *const packet.Packet) []u8 {
@@ -730,35 +842,57 @@ pub const Sender = struct {
         self.current = s;
     }
 
-    fn endPacket(self: *Sender, buf: []u8, stream: u32, seq: u8) []u8 {
-        self.closeFile();
+    fn endPacket(self: *Sender, buf: []u8, stream: u32, seq: u8) Next {
+        self.reader.stop();
         self.phase = .over;
         self.done = true;
         self.status = self.end_status;
-        return put(buf, &packet.fileEnd(stream, seq, self.end_status));
+        return .{ .pkt = put(buf, &packet.fileEnd(stream, seq, self.end_status)) };
     }
 
     /// After a packet built while cancelled: the job is over.
     fn endIfCancelled(self: *Sender, was_cancelled: bool) void {
         if (!was_cancelled) return;
-        self.closeFile();
+        self.reader.stop();
         self.phase = .over;
         self.done = true;
     }
 
-    fn build(self: *Sender, buf: []u8, stream: u32, seq: u8) ?[]u8 {
+    /// The reader's next item, which must belong to the current entry; null while it is not read
+    /// yet. `gone`: nothing will come (the reading is over), or the item is not this entry's.
+    fn item(self: *Sender, gone: *bool) ?file_reader.View {
+        const v = self.reader.front() orelse {
+            gone.* = self.reader.exhausted();
+            return null;
+        };
+        if (v.item.idx != self.idx) {
+            gone.* = true;
+            return null;
+        }
+        return v;
+    }
+
+    /// The file's next item is not there: wait for it, or end the job with status 2 when it never
+    /// comes.
+    fn missing(self: *Sender, gone: bool, buf: []u8, stream: u32, seq: u8) Next {
+        if (!gone) return .wait;
+        self.end_status = .read_error;
+        return self.endPacket(buf, stream, seq);
+    }
+
+    fn build(self: *Sender, buf: []u8, stream: u32, seq: u8) Next {
         const entries = self.offer.entries.items;
         const cancelling = self.cancelled;
         switch (self.phase) {
-            .over => return null,
+            .over => return .over,
             .header => {
-                if (cancelling) return null;
+                if (cancelling) return .over;
                 // Nothing to send: 0x44 {0, 0} then 0x07 status 1 (@0x13582, @0x135ad..0x135f2).
                 if (entries.len == 0) {
                     self.phase = .end;
                     self.end_status = .not_found;
                 } else self.phase = .entries;
-                return put(buf, &packet.sendFiles(stream, self.offer.total, self.offer.files));
+                return .{ .pkt = put(buf, &packet.sendFiles(stream, self.offer.total, self.offer.files)) };
             },
             .end => return self.endPacket(buf, stream, seq),
             .entries => {
@@ -769,36 +903,23 @@ pub const Sender = struct {
                     .dir => {
                         self.idx += 1;
                         defer self.endIfCancelled(cancelling);
-                        return put(buf, &packet.folderInfo(stream, seq, e.name, cancelling));
+                        return .{ .pkt = put(buf, &packet.folderInfo(stream, seq, e.name, cancelling)) };
                     },
                     .file => {
                         if (!cancelling) {
-                            // Below the pinned parent, no symlink in any component (F-5).
-                            const root = self.offer.roots.items[e.root].fd;
-                            var fd: fd_t = undefined;
-                            if (openBeneath(root, e.path[e.rel..], .{ .NONBLOCK = true }, &fd) != .SUCCESS) {
-                                self.end_status = .read_error;
-                                return self.endPacket(buf, stream, seq);
-                            }
-                            // Swapped for something else since the walk (O_NONBLOCK: a FIFO does
-                            // not block the open).
-                            var st: linux.Statx = undefined;
-                            if (statxFd(fd, &st) != .SUCCESS or !isReg(&st)) {
-                                closeFd(fd);
+                            // Opened by the reader below the pinned parent, no symlink in any
+                            // component (F-5), still a regular file (`openEntry`).
+                            var gone = false;
+                            const v = self.item(&gone) orelse return self.missing(gone, buf, stream, seq);
+                            self.reader.pop();
+                            if (v.item.kind != .opened) {
                                 self.end_status = .read_error;
                                 return self.endPacket(buf, stream, seq);
                             }
                             if (e.size > 0) {
-                                self.fd = fd;
                                 self.remaining = e.size;
-                                self.file_size = e.size;
-                                self.read_off = 0;
-                                self.dropped = 0;
-                                // Read once from start to end: more read-ahead, no cache kept.
-                                fadvise(fd, 0, 0, linux.POSIX_FADV.SEQUENTIAL);
                                 self.phase = .data;
                             } else {
-                                closeFd(fd);
                                 self.files_done += 1;
                                 self.idx += 1;
                             }
@@ -806,7 +927,7 @@ pub const Sender = struct {
                         defer self.endIfCancelled(cancelling);
                         // Zero-size file: 0x86 only, [0x04] 0x800 (@0x15e69).
                         const next_len = if (e.size > 0) self.dataLen(e.size) else packet.min_len;
-                        return put(buf, &packet.fileInfo(stream, seq, e.size, e.times, e.name, next_len, cancelling));
+                        return .{ .pkt = put(buf, &packet.fileInfo(stream, seq, e.size, e.times, e.name, next_len, cancelling)) };
                     },
                 }
             },
@@ -814,47 +935,29 @@ pub const Sender = struct {
                 const e = &entries[self.idx];
                 self.setCurrent(e.name);
                 const n: usize = @intCast(@min(@as(u64, self.chunk), self.remaining));
-                const dst = self.last[packet.data_offset..][0..n];
-                if (readFull(self.fd.?, dst) != n) {
+                var gone = false;
+                const v = self.item(&gone) orelse return self.missing(gone, buf, stream, seq);
+                if (v.item.kind != .data or v.data.len != n) {
                     // The file shrank since the walk (`fread` != planned n, @0x15ee4): status 2.
+                    self.reader.pop();
                     self.end_status = .read_error;
                     return self.endPacket(buf, stream, seq);
                 }
                 self.remaining -= n;
                 self.bytes_done +|= n;
-                self.read_off += n;
-                if (self.read_off - self.dropped >= range_sync_step) {
-                    fadvise(self.fd.?, self.dropped, self.read_off - self.dropped, linux.POSIX_FADV.DONTNEED);
-                    self.dropped = self.read_off;
-                }
                 // Not the last chunk: the next 0x88's length; the last: 0x800 (@0x15f18..0x15f4c).
                 const next_len = if (self.remaining > 0) self.dataLen(self.remaining) else packet.min_len;
-                const p = packet.fileData(buf, stream, seq, dst, next_len, cancelling);
+                const p = packet.fileData(buf, stream, seq, v.data, next_len, cancelling);
+                self.reader.pop();
                 if (self.remaining == 0) {
-                    self.closeFile();
                     self.files_done += 1;
                     self.idx += 1;
                     self.phase = .entries;
                 }
                 self.endIfCancelled(cancelling);
-                return p;
+                return .{ .pkt = p };
             },
         }
-    }
-
-    fn readFull(fd: fd_t, dst: []u8) usize {
-        var got: usize = 0;
-        while (got < dst.len) {
-            const rc = linux.read(fd, dst[got..].ptr, dst.len - got);
-            switch (errno(rc)) {
-                .SUCCESS => {},
-                .INTR => continue,
-                else => return got,
-            }
-            if (rc == 0) return got;
-            got += rc;
-        }
-        return got;
     }
 };
 
@@ -1810,7 +1913,7 @@ test "Sender: cancel marks the next packet (flags 0x03, [0x04] 0) and ends the j
         try testing.expectEqual(@as(u8, 0x03), p[0x0E]);
         try testing.expect(s.done);
         try testing.expect(s.next(&buf, 1, 9) == null);
-        try testing.expect(s.fd == null);
+        try testing.expect(s.reader.cur.fd == null);
     }
     // When the next packet is the 0x07 anyway: a normal 0x07.
     {
@@ -3379,7 +3482,7 @@ test "Receiver: writeback every 4 MiB (sync_file_range WRITE only, never WAIT), 
     }
 }
 
-test "Sender: POSIX_FADV_SEQUENTIAL at open, DONTNEED behind the read position every 4 MiB and the rest at close; small files only SEQUENTIAL" {
+test "Sender: no POSIX_FADV_SEQUENTIAL (the reader reads ahead itself), DONTNEED behind the read position every 4 MiB and the rest at close; small files no advice" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const mib: usize = 1 << 20;
@@ -3403,7 +3506,7 @@ test "Sender: POSIX_FADV_SEQUENTIAL at open, DONTNEED behind the read position e
         FsLog.n = 0;
         var got: u64 = 0;
         var seq: u8 = 1;
-        // The drops never pass the read position.
+        // The drops never pass the read position (inline, it is the data handed out).
         while (s.next(buf, 1, seq)) |pk| : (seq +%= 1) {
             if (pk[0x0C] == 0x88) got += packet.dataPayload(pk).?.len;
             for (FsLog.calls[0..@min(FsLog.n, FsLog.calls.len)]) |c| if (c.op == .fadvise and c.len != 0) {
@@ -3413,24 +3516,20 @@ test "Sender: POSIX_FADV_SEQUENTIAL at open, DONTNEED behind the read position e
         const size: u64 = if (name.len == 3) big.len else mib / 2;
         try testing.expectEqual(size, got);
         const calls = FsLog.calls[0..FsLog.n];
-        try testing.expect(calls.len >= 1);
-        try testing.expectEqual(linux.POSIX_FADV.SEQUENTIAL, calls[0].flag);
-        try testing.expectEqual(@as(u64, 0), calls[0].off);
-        try testing.expectEqual(@as(u64, 0), calls[0].len);
         if (size < range_sync_step) {
-            try testing.expectEqual(@as(usize, 1), calls.len);
+            try testing.expectEqual(@as(usize, 0), calls.len);
             continue;
         }
         // Contiguous DONTNEED ranges from 0, each at least one step, then the rest to the end.
         var next: u64 = 0;
-        for (calls[1..], 1..) |c, i| {
+        for (calls, 0..) |c, i| {
             try testing.expectEqual(FsCall{ .op = .fadvise, .fd = calls[0].fd, .off = next, .len = c.len, .flag = linux.POSIX_FADV.DONTNEED }, c);
             if (i + 1 < calls.len) {
                 try testing.expect(c.len >= range_sync_step);
                 next += c.len;
             } else try testing.expectEqual(@as(u64, 0), c.len);
         }
-        try testing.expectEqual(@as(usize, 4), calls.len); // 2 steps of 9 chunks (4.7 MB), then the rest
+        try testing.expectEqual(@as(usize, 3), calls.len); // 2 steps of 9 chunks (4.7 MB), then the rest
         try testing.expect(next < size);
     }
 }

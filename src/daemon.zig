@@ -28,6 +28,7 @@ const clipboard = @import("clipboard.zig");
 const files = @import("files.zig");
 const throttle = @import("throttle.zig");
 const file_writer = @import("file_writer.zig");
+const file_reader = @import("file_reader.zig");
 const image = @import("image.zig");
 const wayland_clip = @import("wayland_clip.zig");
 
@@ -402,6 +403,9 @@ pub fn Daemon(comptime Provider: type) type {
         offer: ?files.Offer = null,
         empty_offer: ?files.Offer = null,
         sender: ?files.Sender = null,
+        /// Reads the files of the job we send ahead, on its own thread, with its own I/O priority
+        /// (FileIoPriority); the sender takes its chunks without waiting for the disk.
+        reader: file_reader.FileReader = undefined,
         /// The job we receive: written on the writer's thread, with the writer's own I/O priority
         /// (FileIoPriority); `state != .idle` while it runs or still closes.
         writer: file_writer.FileWriter = undefined,
@@ -436,6 +440,7 @@ pub fn Daemon(comptime Provider: type) type {
                 .cfg = cfg,
                 .sess = Sess.init(settingsFrom(cfg), rx),
                 .writer = file_writer.FileWriter.init(alloc),
+                .reader = file_reader.FileReader.init(alloc, packet.max_len - packet.data_offset),
             };
             self.sess.logger = .{ .ctx = self, .func = sessLog };
             self.clip = clipboard.Clipboard.init(alloc);
@@ -468,6 +473,9 @@ pub fn Daemon(comptime Provider: type) type {
             if (self.clip_waiting) |t| self.alloc.free(t);
             self.alloc.free(self.clip_tx);
             if (self.sender) |*x| x.deinit();
+            self.sender = null;
+            // Joins the reader thread (it closes its file) before the offer goes.
+            self.reader.deinit();
             if (self.offer) |*x| x.deinit();
             if (self.empty_offer) |*x| x.deinit();
             self.alloc.free(self.job_buf);
@@ -1515,7 +1523,7 @@ pub fn Daemon(comptime Provider: type) type {
                 if (self.empty_offer == null) self.empty_offer = files.Offer.init(self.alloc, &.{}) catch return;
                 break :blk &self.empty_offer.?;
             };
-            self.sender = files.Sender.init(offer, self.jobChunk()) catch |e| {
+            self.sender = files.Sender.initWith(offer, self.jobChunk(), &self.reader, self.cfg.file_io_priority) catch |e| {
                 self.log("files: cannot start sending: {s}", .{@errorName(e)});
                 return;
             };
@@ -1525,7 +1533,7 @@ pub fn Daemon(comptime Provider: type) type {
                 self.sender = null;
                 return;
             };
-            // The reads stay on this thread at its own I/O priority (docs/files.md "Throttling").
+            // The reads run on the reader's thread at FileIoPriority (docs/files.md "Throttling").
             self.xferBegin(.out, offer.files, offer.total);
             self.log("files: sending {d} file(s), {d} bytes", .{ offer.files, offer.total });
         }
@@ -1783,6 +1791,7 @@ pub fn Daemon(comptime Provider: type) type {
         fn fileWork(self: *Self, now: u64) void {
             // Progress of the running job, and the end of a received one.
             self.pollWriter();
+            if (self.reader.takePrioNote()) |n| self.log("files: {s} failed ({s}); the reader keeps the current disk I/O priority (FileIoPriority)", .{ n.what, @tagName(n.err) });
             if (self.sender) |s| {
                 self.xfer.files_done = s.files_done;
                 self.xfer.bytes_done = s.bytes_done;
@@ -1856,6 +1865,8 @@ pub fn Daemon(comptime Provider: type) type {
                 const pv = a.get("paths") orelse return self.replyErr(cl, id, .usage, "files send: no paths");
                 if (pv != .array or pv.array.items.len == 0) return self.replyErr(cl, id, .usage, "files send: no paths");
                 if (self.sender != null) return self.replyErr(cl, id, .busy, "a file send is running");
+                // The reader thread may still be opening a file of the last send's offer.
+                if (!self.reader.offerFree()) return self.replyErr(cl, id, .busy, "the last file send is still closing; try again");
                 var paths: std.ArrayList([]const u8) = .empty;
                 defer paths.deinit(self.alloc);
                 for (pv.array.items) |p| {
@@ -2742,6 +2753,8 @@ pub const TestRig = struct {
             // priority (the ioprio tests use their own fake).
             r.d[i].writer.mode = .@"inline";
             r.d[i].writer.ioprio.sys = noIoprio;
+            r.d[i].reader.mode = .@"inline";
+            r.d[i].reader.ioprio.sys = noIoprio;
             try r.d[i].listen();
             try r.d[i].openFirst();
         }
