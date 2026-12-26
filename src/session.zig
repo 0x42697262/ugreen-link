@@ -64,6 +64,12 @@ pub const Timing = struct {
     /// this long (the source's wake, `jobDataReady`, comes sooner). Longer than `poll_busy`, so
     /// GetState polling goes on meanwhile, as in a long FileRateLimit wait.
     job_wait_ms: u64 = 20,
+    /// Resume gate: our job stream (re)starts only with enough data read ahead (`jobGate`), or after
+    /// this long anyway: at the job's start (the 0x44 must reach the receiver within the 10 s it
+    /// accepts a job after its 0x42) and at a resume (below the receiver's 15 s idle limit,
+    /// `daemon.job_idle_ms`).
+    job_gate_start_ms: u64 = 4_000,
+    job_gate_resume_ms: u64 = 8_000,
     /// Packets one receive call reads at most. A peer stream still going on after that is read
     /// on at its announced length in the very next step, without a GetState in between, and
     /// nothing of ours is transmitted until it ends (filetest-1 wedge; jobpace-findings R1, R3).
@@ -206,6 +212,10 @@ pub const Counters = struct {
     deferred_mid_chain: u64 = 0,
     /// Times our next job packet's data was not read yet (the reader thread is behind the disk).
     job_data_waits: u64 = 0,
+    /// Resume gate: starts of our job stream held until enough data was read ahead, and those that
+    /// went after the gate's time limit anyway.
+    gate_waits: u64 = 0,
+    gate_timeouts: u64 = 0,
 };
 
 pub const Peer = struct {
@@ -367,6 +377,10 @@ pub const JobSource = struct {
     skip: *const fn (ctx: *anyopaque) void,
     /// We cancel: the next packet is the canceled last one.
     cancel: *const fn (ctx: *anyopaque) void,
+    /// The packets after the pending one can be built without waiting for the disk: they carry at
+    /// least `bytes` of data, or reach the end of the job, or the source cannot read further ahead.
+    /// Null: always (a source that never waits).
+    ready: ?*const fn (ctx: *anyopaque, bytes: u64) bool = null,
 };
 
 /// The receiving side of a file job (`files.Receiver` behind the daemon).
@@ -410,6 +424,8 @@ pub const JobOut = struct {
     backup_len: usize = 0,
     /// The source had the next packet not ready: `jobDataReady` brings the next try forward.
     waiting: bool = false,
+    /// The resume gate holds the stream's start since then (`jobGate`).
+    gate_since: ?u64 = null,
 };
 
 /// A stream of HID reports (mouse crossing): the session pulls one report per slot, after any
@@ -1293,8 +1309,12 @@ pub fn Session(comptime Bus: type) type {
         fn jobWork(self: *Self, now: u64) void {
             const j = &(self.job_out orelse return);
             if (!self.connected) return self.finishJob(error.NotLinked);
-            // An 0x85 code 0 asked for the backup: it goes first, with a new grant (S2).
-            if (j.resend_backup > 0) return self.startTx(.job, now);
+            // An 0x85 code 0 asked for the backup: it goes first, with a new grant (S2), once the data
+            // that follows it is read ahead (the resume gate).
+            if (j.resend_backup > 0) {
+                if (!self.jobGate(now)) return;
+                return self.startTx(.job, now);
+            }
             if (j.paused_since) |p| {
                 // A packet was not taken: no resend of our own (S1, `GlTransmitPacketEnd`
                 // @0x18ca8..0x18d61); only the peer's 0x85 goes on, else the job ends.
@@ -1326,9 +1346,58 @@ pub fn Session(comptime Bus: type) type {
                     return;
                 }
             };
-            // The 0x44 (stream not assigned yet) and any packet of an inactive stream need a grant.
-            if (j.stream == 0 or !j.active) return self.startTx(.job, now);
+            // The 0x44 (stream not assigned yet) and any packet of an inactive stream need a grant,
+            // and the resume gate.
+            if (j.stream == 0 or !j.active) {
+                if (!self.jobGate(now)) return;
+                return self.startTx(.job, now);
+            }
             self.sendJobPacket(now);
+        }
+
+        /// Resume gate (ours; 2gb-run2): our job stream is a chain (each packet announces the next),
+        /// and the receiver sits in a blocking read for the next packet, its mouse forwarding
+        /// stalled, until it comes. So the chain (re)starts (the 0x44, the backup resend after an
+        /// 0x85 code 0, the first packet of a stream that stopped) only once the source has the
+        /// packets after the pending one read ahead: `gateBytes` of data, the rest of the job, or
+        /// all it can hold. After `job_gate_start_ms` / `job_gate_resume_ms` it starts anyway. Mid-
+        /// chain a packet not read yet still makes the receiver wait (`jobNotReady`), but only for a
+        /// disk stall that begins during a burst.
+        fn jobGate(self: *Self, now: u64) bool {
+            const j = &self.job_out.?;
+            const ready = j.src.ready orelse return true;
+            if (j.gate_since != null and now < self.job_next_at) return false;
+            if (ready(j.src.ctx, self.gateBytes())) {
+                if (j.gate_since != null) j.waiting = false;
+                j.gate_since = null;
+                return true;
+            }
+            const since = j.gate_since orelse blk: {
+                self.counters.gate_waits += 1;
+                j.gate_since = now;
+                break :blk now;
+            };
+            const limit = if (j.stream == 0) self.timing.job_gate_start_ms else self.timing.job_gate_resume_ms;
+            if (now -| since >= limit) {
+                self.counters.gate_timeouts += 1;
+                self.log("file job: the data to send was not read ahead within {d} ms; the stream starts anyway", .{limit});
+                j.gate_since = null;
+                j.waiting = false;
+                return true;
+            }
+            j.waiting = true;
+            self.job_next_at = @min(now + self.timing.job_wait_ms, since + limit);
+            return false;
+        }
+
+        /// The data read ahead before our job stream (re)starts: what goes out in one receiver pause
+        /// period while it forwards the mouse (`pace_forwarding_ms`, the case where its stall
+        /// matters) at FileRateLimit: 5 MB = 10 packets of 0x80000 at 50 MB/s. Unlimited: as much as
+        /// the source holds.
+        fn gateBytes(self: *const Self) u64 {
+            const mbps = self.settings.file_rate_mbps;
+            if (mbps == 0) return std.math.maxInt(u64);
+            return @as(u64, mbps) * throttle.mb * self.timing.pace_forwarding_ms / std.time.ms_per_s;
         }
 
         /// The grant for our job: assign the stream with the 0x44, announce a long packet of an

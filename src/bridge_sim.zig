@@ -1987,9 +1987,32 @@ const FakeJob = struct {
     avail: ?u32 = null,
     /// `next` calls answered `not_ready`.
     not_ready: usize = 0,
+    /// Answer the resume gate's `ready` (else the source has none: the gate is always open), with a
+    /// reader ring of this many chunks.
+    gate: bool = false,
+    ring: u32 = 16,
+    /// `ready` calls.
+    ready_asks: usize = 0,
 
     fn source(self: *FakeJob) session.JobSource {
-        return .{ .ctx = self, .next = nextFn, .again = againFn, .skip = skipFn, .cancel = cancelFn };
+        return .{ .ctx = self, .next = nextFn, .again = againFn, .skip = skipFn, .cancel = cancelFn, .ready = if (self.gate) readyFn else null };
+    }
+    /// The steps read ahead carry `bytes` of data, reach the 0x07, or fill the ring.
+    fn readyFn(p: *anyopaque, bytes: u64) bool {
+        const self = cast(p);
+        self.ready_asks += 1;
+        if (self.ended or self.cancelled) return true;
+        const a = self.avail orelse return true;
+        const data_end = 3 + self.chunks;
+        if (a > data_end) return true;
+        var have: u64 = 0;
+        var n: u32 = 0;
+        var st = self.step;
+        while (st < a) : (st += 1) if (st >= 3 and st < data_end) {
+            have += self.chunk;
+            n += 1;
+        };
+        return have >= bytes or n >= self.ring;
     }
     fn cast(p: *anyopaque) *FakeJob {
         return @ptrCast(@alignCast(p));
@@ -4858,6 +4881,7 @@ const SlowDisk = struct {
     fn source(self: *SlowDisk) session.JobSource {
         var s = self.job.source();
         s.ctx = self;
+        s.ready = null;
         s.next = nextFn;
         s.skip = skipFn;
         s.cancel = cancelFn;
@@ -4955,4 +4979,141 @@ test "file job (reader behind the disk): the 0x44 not ready at the grant gives t
     try testing.expectEqualSlices(u8, &.{ 0x44, 0x87, 0x86, 0x88, 0x88, 0x88, 0x07 }, rec.types[0..rec.n]);
     for (rec.seqs[0..rec.n], 1..) |s, i| try testing.expectEqual(@as(u8, @intCast(i)), s);
     try testing.expectEqual(@as(usize, 0), rec.bad);
+}
+
+/// The resume gate's rig: a long job at 10 MB/s whose gate wants 20 000 bytes read ahead (one pause
+/// period of 2 ms at the cap: 3 chunks of 0x1fe8), the receiver pausing every 400 ms.
+fn gateRig(h: *Harness, jb: []u8, rec: *JobRecorder) !void {
+    jobRig(h, jb);
+    h.sess(0).job_sink = rec.sink();
+    h.sess(1).settings.file_rate_mbps = 10;
+    h.sess(1).timing.pace_forwarding_ms = 2;
+    if (!h.runFor(5_000, bothConnected)) return error.TestNotLinked;
+}
+
+/// Step 1 ms at a time until `pred` (at most `limit` ms).
+fn stepUntil(h: *Harness, limit: u64, ctx: anytype, comptime pred: fn (*Harness, @TypeOf(ctx)) bool) !void {
+    const end = h.bridge.now + limit;
+    while (!pred(h, ctx)) {
+        if (h.bridge.now >= end) return error.TestTimeout;
+        h.runUntil(h.bridge.now + 1);
+    }
+}
+
+fn jobTypesSince(side: *const Side, from: usize) usize {
+    var n: usize = 0;
+    for (side.sent_types[from..side.n_sent]) |t| switch (t) {
+        0x44, 0x84, 0x86, 0x87, 0x88, 0x07 => n += 1,
+        else => {},
+    };
+    return n;
+}
+
+test "resume gate: after a receiver pause the backup resend waits until one pause period of data at the cap is read ahead (3 chunks here), not 2; the receiver enters no read meanwhile; then the job goes on byte-exact" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    const jb = try testing.allocator.alloc(u8, 4 * long_max);
+    defer testing.allocator.free(jb);
+    var rec = JobRecorder{};
+    try gateRig(h, jb, &rec);
+    var job = FakeJob{ .chunks = 2000, .gate = true };
+    try h.sess(1).requestJob(job.source());
+    const P = struct {
+        fn paused(x: *Harness, _: void) bool {
+            return x.sess(0).counters.pauses > 0;
+        }
+        fn gated(x: *Harness, _: void) bool {
+            return x.sess(1).counters.gate_waits > 0;
+        }
+        fn resent(x: *Harness, n: u64) bool {
+            return x.sess(1).counters.job_resends > n;
+        }
+    };
+    try stepUntil(h, 10_000, {}, P.paused);
+    try testing.expectEqual(@as(u64, 0), h.sess(1).counters.gate_waits);
+    // The reader falls behind: nothing past what is built is read.
+    job.avail = job.step;
+    try stepUntil(h, 2_000, {}, P.gated);
+    const resends = h.sess(1).counters.job_resends;
+    const in0 = h.sess(0).counters.job_packets_in;
+    const sent0 = h.side(1).n_sent;
+    const asks0 = job.ready_asks;
+    const t0 = h.bridge.now;
+    while (h.bridge.now < t0 + 2_000) {
+        h.runUntil(h.bridge.now + 1);
+        try testing.expect(h.sess(0).rx_chain == null);
+    }
+    // Held: no backup, no 0x84, nothing of the job; the receiver read nothing. Asked every 20 ms.
+    try testing.expectEqual(resends, h.sess(1).counters.job_resends);
+    try testing.expectEqual(in0, h.sess(0).counters.job_packets_in);
+    try testing.expectEqual(@as(usize, 0), jobTypesSince(h.side(1), sent0));
+    try testing.expect(job.ready_asks - asks0 <= 2_000 / h.sess(1).timing.job_wait_ms + 5);
+    // Two chunks read: not enough.
+    job.avail = job.step + 2;
+    h.runUntil(h.bridge.now + 200);
+    try testing.expectEqual(resends, h.sess(1).counters.job_resends);
+    try testing.expectEqual(@as(usize, 0), jobTypesSince(h.side(1), sent0));
+    // Three: the backup goes (within one look and a grant).
+    job.avail = job.step + 3;
+    const t1 = h.bridge.now;
+    try stepUntil(h, 1_000, resends, P.resent);
+    try testing.expect(h.bridge.now - t1 <= h.sess(1).timing.job_wait_ms + 30);
+    job.avail = null;
+    h.runUntil(h.bridge.now + 20_000);
+    try testing.expectEqual(session.RequestState.sent, h.sess(1).job_req);
+    try testing.expectEqual(@as(usize, 2000 * job.chunk), rec.bytes);
+    try testing.expectEqual(@as(usize, 0), rec.bad);
+    try testing.expectEqual(@as(u64, 0), h.sess(1).counters.gate_timeouts);
+    try testing.expect(bothConnected(h));
+}
+
+test "resume gate: the 0x44 waits up to job_gate_start_ms (4 s) for the first data, a resume up to job_gate_resume_ms (8 s); then the stream starts anyway" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    const jb = try testing.allocator.alloc(u8, 4 * long_max);
+    defer testing.allocator.free(jb);
+    var rec = JobRecorder{};
+    try gateRig(h, jb, &rec);
+    // The 0x44, 0x87 and 0x86 need no data; nothing of the file is read.
+    var job = FakeJob{ .chunks = 2000, .gate = true, .avail = 3 };
+    const sent0 = h.side(1).n_sent;
+    const t0 = h.bridge.now;
+    try h.sess(1).requestJob(job.source());
+    const P = struct {
+        fn timedOut(x: *Harness, n: u64) bool {
+            return x.sess(1).counters.gate_timeouts >= n;
+        }
+        fn paused(x: *Harness, n: u64) bool {
+            return x.sess(0).counters.pauses >= n;
+        }
+        fn gated(x: *Harness, n: u64) bool {
+            return x.sess(1).counters.gate_waits >= n;
+        }
+    };
+    try stepUntil(h, 6_000, @as(u64, 1), P.timedOut);
+    const waited = h.bridge.now - t0;
+    try testing.expect(waited >= h.sess(1).timing.job_gate_start_ms and waited <= h.sess(1).timing.job_gate_start_ms + 2);
+    try testing.expectEqual(@as(usize, 0), jobTypesSince(h.side(1), sent0));
+    job.avail = null;
+    h.runUntil(h.bridge.now + 100);
+    try testing.expectEqual(@as(u8, 0x44), rec.types[0]);
+    // A resume held past its limit.
+    const pauses = h.sess(0).counters.pauses;
+    try stepUntil(h, 10_000, pauses + 1, P.paused);
+    job.avail = job.step;
+    const gates = h.sess(1).counters.gate_waits;
+    try stepUntil(h, 2_000, gates + 1, P.gated);
+    const g0 = h.bridge.now;
+    const resends = h.sess(1).counters.job_resends;
+    try stepUntil(h, 10_000, @as(u64, 2), P.timedOut);
+    const held = h.bridge.now - g0;
+    try testing.expect(held >= h.sess(1).timing.job_gate_resume_ms - 1 and held <= h.sess(1).timing.job_gate_resume_ms + 2);
+    try testing.expectEqual(resends, h.sess(1).counters.job_resends);
+    job.avail = null;
+    h.runUntil(h.bridge.now + 20_000);
+    try testing.expect(h.sess(1).counters.job_resends > resends);
+    try testing.expectEqual(session.RequestState.sent, h.sess(1).job_req);
+    try testing.expectEqual(@as(usize, 2000 * job.chunk), rec.bytes);
+    try testing.expectEqual(@as(usize, 0), rec.bad);
+    try testing.expect(bothConnected(h));
 }

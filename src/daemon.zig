@@ -1520,6 +1520,10 @@ pub fn Daemon(comptime Provider: type) type {
             const self = xferSelf(ctx);
             return if (self.sender) |*s| s.again(buf) else null;
         }
+        fn jobSrcReady(ctx: *anyopaque, bytes: u64) bool {
+            const self = xferSelf(ctx);
+            return if (self.sender) |*s| s.ready(bytes) else true;
+        }
         fn jobSrcSkip(ctx: *anyopaque) void {
             if (xferSelf(ctx).sender) |*s| s.skipFile();
         }
@@ -1542,7 +1546,7 @@ pub fn Daemon(comptime Provider: type) type {
                 self.log("files: cannot start sending: {s}", .{@errorName(e)});
                 return;
             };
-            self.sess.requestJob(.{ .ctx = self, .next = jobSrcNext, .again = jobSrcAgain, .skip = jobSrcSkip, .cancel = jobSrcCancel }) catch |e| {
+            self.sess.requestJob(.{ .ctx = self, .next = jobSrcNext, .again = jobSrcAgain, .skip = jobSrcSkip, .cancel = jobSrcCancel, .ready = jobSrcReady }) catch |e| {
                 self.log("files: cannot start sending: {s}", .{@errorName(e)});
                 self.sender.?.deinit();
                 self.sender = null;
@@ -6391,7 +6395,8 @@ test "files (reader thread): the sender's reader held 1.5 s mid-file: no step of
     const r = try TestRig.create();
     defer r.destroy();
     fileRig(r);
-    ReaderHold.reset(4);
+    // Past the 16 chunks the resume gate waits for at the start: the hold comes mid-chain.
+    ReaderHold.reset(1 + file_reader.slot_count + 4);
     r.d[1].reader.mode = .thread;
     r.d[1].reader.before_read = ReaderHold.hook;
     // Only the reader's eventfd can bring a packet that was not ready back in time.
@@ -6405,7 +6410,7 @@ test "files (reader thread): the sender's reader held 1.5 s mid-file: no step of
     var mouse = bridge_sim.AlwaysMoving{};
     try r.d[1].sess.attachStream(mouse.src());
     defer r.d[1].sess.detachStream(error.Canceled);
-    const data = try testing.allocator.alloc(u8, 12 * rigChunk(r));
+    const data = try testing.allocator.alloc(u8, 40 * rigChunk(r));
     defer testing.allocator.free(data);
     for (data, 0..) |*b, i| b.* = @truncate(i *% 29 +% i / 509);
     try src.dir.writeFile(.{ .sub_path = "a.bin", .data = data });
@@ -6422,7 +6427,123 @@ test "files (reader thread): the sender's reader held 1.5 s mid-file: no step of
     try testing.expect(sr.worst_hid_ns / std.time.ns_per_ms < real_step_bound_ms);
     try testing.expect(r.d[0].xfer.state == .done);
     try testing.expect(r.d[1].xfer.state == .done);
-    var rb: [12 * 0x2000]u8 = undefined;
+    var rb: [40 * 0x2000]u8 = undefined;
     try testing.expectEqualSlices(u8, data, try dst.dir.readFile("a.bin", &rb));
+    try testing.expect(bothLinked(r));
+}
+
+/// Daemon 1's inline reader opens or reads only while `passed < allowed` (a disk that answers when
+/// told; the virtual clock).
+const ReaderMeter = struct {
+    var allowed: u32 = std.math.maxInt(u32);
+    var passed: u32 = 0;
+    fn reset() void {
+        allowed = std.math.maxInt(u32);
+        passed = 0;
+    }
+    fn hold() void {
+        allowed = passed;
+    }
+    fn hook() bool {
+        if (passed >= allowed) return false;
+        passed += 1;
+        return true;
+    }
+};
+
+/// Run the rig 1 ms at a time until `pred` (at most `limit` ms of virtual time).
+fn runUntilPred(r: *TestRig, limit: u64, comptime pred: fn (*TestRig) bool) !void {
+    const end = r.bridge.now + limit;
+    while (!pred(r)) {
+        if (r.bridge.now >= end) return error.TestTimeout;
+        r.runUntil(r.bridge.now + 1);
+    }
+}
+
+test "files (resume gate): the sender's reader held at a receiver pause: the backup resend waits until the reader's ring is full (16 chunks, less than one 100 ms pause period at the cap), not at 10; after job_gate_resume_ms it goes anyway; every byte arrives" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    fileRig(r);
+    ReaderMeter.reset();
+    r.d[1].reader.before_read = ReaderMeter.hook;
+    var src = testing.tmpDir(.{});
+    defer src.cleanup();
+    var dst = testing.tmpDir(.{});
+    defer dst.cleanup();
+    r.runUntil(r.bridge.now + 3_000);
+    try testing.expect(bothLinked(r));
+    // 10 MB/s: a receiver pause about every 4 MB; the gate wants 1 MB, more than the ring holds.
+    r.d[1].sess.settings.file_rate_mbps = 10;
+    const n_chunks = 1500;
+    const data = try testing.allocator.alloc(u8, n_chunks * rigChunk(r));
+    defer testing.allocator.free(data);
+    for (data, 0..) |*b, i| b.* = @truncate(i *% 13 +% i / 4093);
+    try src.dir.writeFile(.{ .sub_path = "big.bin", .data = data });
+    try offerPaths(r, src.dir, &.{"big.bin"});
+    var dp: [std.fs.max_path_bytes]u8 = undefined;
+    try r.d[0].startPaste(try dst.dir.realpath(".", &dp), .rename);
+    const P = struct {
+        var pauses: u64 = 0;
+        var gates: u64 = 0;
+        var resends: u64 = 0;
+        fn paused(x: *TestRig) bool {
+            return x.d[0].sess.counters.pauses > pauses;
+        }
+        fn gated(x: *TestRig) bool {
+            return x.d[1].sess.counters.gate_waits > gates;
+        }
+        fn resent(x: *TestRig) bool {
+            return x.d[1].sess.counters.job_resends > resends;
+        }
+        fn timedOut(x: *TestRig) bool {
+            return x.d[1].sess.counters.gate_timeouts > 0;
+        }
+    };
+    P.pauses = 0;
+    P.gates = r.d[1].sess.counters.gate_waits;
+    try runUntilPred(r, 10_000, P.paused);
+    // The disk stops answering; the ring has drained by now (the chain took it chunk by chunk).
+    ReaderMeter.hold();
+    try runUntilPred(r, 2_000, P.gated);
+    P.resends = r.d[1].sess.counters.job_resends;
+    const in0 = r.d[0].sess.counters.job_packets_in;
+    const t0 = r.bridge.now;
+    while (r.bridge.now < t0 + 1_000) {
+        r.runUntil(r.bridge.now + 1);
+        try testing.expect(r.d[0].sess.rx_chain == null);
+    }
+    try testing.expectEqual(P.resends, r.d[1].sess.counters.job_resends);
+    try testing.expectEqual(in0, r.d[0].sess.counters.job_packets_in);
+    // Ten chunks read: still held.
+    ReaderMeter.allowed += 10;
+    r.runUntil(r.bridge.now + 200);
+    try testing.expectEqual(P.resends, r.d[1].sess.counters.job_resends);
+    try testing.expectEqual(in0, r.d[0].sess.counters.job_packets_in);
+    // The disk answers: the ring fills, the backup goes.
+    ReaderMeter.allowed = std.math.maxInt(u32);
+    const t1 = r.bridge.now;
+    try runUntilPred(r, 1_000, P.resent);
+    try testing.expect(r.bridge.now - t1 <= 100);
+    try testing.expectEqual(@as(u64, 0), r.d[1].sess.counters.gate_timeouts);
+    // The next pause, held for good: the backup goes after job_gate_resume_ms.
+    P.pauses = r.d[0].sess.counters.pauses;
+    try runUntilPred(r, 10_000, P.paused);
+    ReaderMeter.hold();
+    P.gates = r.d[1].sess.counters.gate_waits;
+    try runUntilPred(r, 2_000, P.gated);
+    const g0 = r.bridge.now;
+    P.resends = r.d[1].sess.counters.job_resends;
+    try runUntilPred(r, 10_000, P.timedOut);
+    const held = r.bridge.now - g0;
+    const limit = r.d[1].sess.timing.job_gate_resume_ms;
+    try testing.expect(held + 1 >= limit and held <= limit + 2);
+    try testing.expectEqual(P.resends, r.d[1].sess.counters.job_resends);
+    ReaderMeter.allowed = std.math.maxInt(u32);
+    try runUntilPred(r, 30_000, sendDone);
+    try testing.expect(r.d[0].xfer.state == .done);
+    try testing.expect(r.d[1].xfer.state == .done);
+    const got = try dst.dir.readFileAlloc(testing.allocator, "big.bin", 64 << 20);
+    defer testing.allocator.free(got);
+    try testing.expectEqualSlices(u8, data, got);
     try testing.expect(bothLinked(r));
 }
