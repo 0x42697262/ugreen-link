@@ -6721,3 +6721,87 @@ test "files (reader thread): destroying the sending daemon in the middle of a se
     try testing.expect(!try fdOpenOn(path));
     try ReaderPrio.expectLowerRestore(throttle.prioValue(throttle.class_idle, 0));
 }
+
+fn expectSameFile(a: std.fs.Dir, b: std.fs.Dir, path: []const u8) !void {
+    const x = try a.readFileAlloc(testing.allocator, path, 8 << 20);
+    defer testing.allocator.free(x);
+    const y = try b.readFileAlloc(testing.allocator, path, 8 << 20);
+    defer testing.allocator.free(y);
+    try testing.expectEqualSlices(u8, x, y);
+}
+
+test "files (reader thread): folders, several files and empty files arrive byte-exact with the reader on its thread; a file that shrank after the offer ends the send with read_error; a cancel on the sender ends both sides" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    fileRig(r);
+    ReaderGate.held.store(false, .release);
+    ReaderGate.slow_ms = 0;
+    defer ReaderGate.slow_ms = 0;
+    r.d[1].reader.mode = .thread;
+    r.d[1].reader.before_read = ReaderGate.hook;
+    var src = testing.tmpDir(.{});
+    defer src.cleanup();
+    r.runUntil(r.bridge.now + 3_000);
+    try testing.expect(bothLinked(r));
+    const c = rigChunk(r);
+    const big = try testing.allocator.alloc(u8, 30 * c + 17);
+    defer testing.allocator.free(big);
+    for (big, 0..) |*b, i| b.* = @truncate(i *% 31 +% i / 1021);
+    try src.dir.makePath("Top/Sub");
+    try src.dir.writeFile(.{ .sub_path = "Top/Sub/big", .data = big[0 .. 5 * c + c / 2] });
+    try src.dir.writeFile(.{ .sub_path = "Top/e1", .data = "" });
+    try src.dir.writeFile(.{ .sub_path = "Top/e2", .data = "" });
+    try src.dir.writeFile(.{ .sub_path = "Top/x.txt", .data = "seven!!" });
+    try src.dir.writeFile(.{ .sub_path = "big2", .data = big });
+    try offerPaths(r, src.dir, &.{ "Top", "big2" });
+    var sr = SendRig{ .r = r };
+    sr.install();
+    {
+        var dst = testing.tmpDir(.{});
+        defer dst.cleanup();
+        var dp: [std.fs.max_path_bytes]u8 = undefined;
+        try r.d[0].startPaste(try dst.dir.realpath(".", &dp), .rename);
+        try sr.until(reader_test_limit_ms, sendDone);
+        try testing.expect(r.d[0].xfer.state == .done);
+        try testing.expect(r.d[1].xfer.state == .done);
+        try testing.expectEqual(@as(u32, 5), r.d[0].xfer.files_done);
+        for ([_][]const u8{ "Top/Sub/big", "Top/e1", "Top/e2", "Top/x.txt", "big2" }) |f| try expectSameFile(src.dir, dst.dir, f);
+    }
+    {
+        // big2 shrank to 10 chunks after the offer: status 2 after its 10th 0x88.
+        try src.dir.writeFile(.{ .sub_path = "big2", .data = big[0 .. 10 * c] });
+        defer src.dir.writeFile(.{ .sub_path = "big2", .data = big }) catch {};
+        var dst = testing.tmpDir(.{});
+        defer dst.cleanup();
+        var dp: [std.fs.max_path_bytes]u8 = undefined;
+        try r.d[0].startPaste(try dst.dir.realpath(".", &dp), .rename);
+        try sr.until(reader_test_limit_ms, sendDone);
+        try testing.expect(r.d[1].xfer.state == .failed);
+        try testing.expect(has(xferMsg(r.d[1]), "read_error"));
+        try testing.expect(r.d[0].xfer.state == .failed);
+        try testing.expectEqual(@as(u32, 4), r.d[0].xfer.files_done);
+        try testing.expectEqual(@as(u64, 5 * c + c / 2 + 7 + 10 * c), r.d[1].xfer.bytes_done);
+    }
+    {
+        // A slow disk, canceled on the sender mid-send.
+        ReaderGate.slow_ms = 3;
+        var dst = testing.tmpDir(.{});
+        defer dst.cleanup();
+        var dp: [std.fs.max_path_bytes]u8 = undefined;
+        try r.d[0].startPaste(try dst.dir.realpath(".", &dp), .rename);
+        const Mid = struct {
+            fn f(x: *TestRig) bool {
+                return x.d[1].sender != null and x.d[1].sess.counters.job_data_waits > 0 and x.d[0].xfer.files_done >= 4;
+            }
+        };
+        try sr.until(reader_test_limit_ms, Mid.f);
+        var buf: [4096]u8 = undefined;
+        try testing.expect(has(try r.request(1, "{\"id\":9,\"cmd\":\"files\",\"args\":{\"action\":\"cancel\"}}", 100, &buf), "\"canceled\":true"));
+        try sr.until(reader_test_limit_ms, sendDone);
+        try testing.expect(r.d[1].xfer.state == .canceled);
+        try testing.expect(r.d[0].xfer.state == .canceled or r.d[0].xfer.state == .failed);
+        try testing.expect(dst.dir.access("big2", .{}) == error.FileNotFound);
+    }
+    try testing.expect(sr.maxMs(1) < real_step_bound_ms);
+    try testing.expect(bothLinked(r));
+}
