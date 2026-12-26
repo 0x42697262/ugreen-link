@@ -1006,6 +1006,42 @@ test "a wrong INQUIRY (byte 0x2f != 2): only the INQUIRY goes out, MisMatch 0x10
     try testing.expectEqual(@as(usize, 1), s.count(8, null)); // KmKey on 0x10 -> 4, not before
 }
 
+test "restart-wedge-2: a bridge that never answers INQUIRY after the open is reported as unresponsive after 30 s (logged once, a replug hint); an answer clears it" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    h.hosts[1].running = false;
+    const Lines = struct {
+        n: usize = 0,
+        fn f(ctx: ?*anyopaque, msg: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (std.mem.indexOf(u8, msg, "has not answered INQUIRY for") != null and std.mem.indexOf(u8, msg, "it needs a replug") != null) self.n += 1;
+        }
+    };
+    var lines = Lines{};
+    h.sess(0).logger = .{ .ctx = &lines, .func = Lines.f };
+    const s = h.side(0);
+    // Every transfer times out from the start (the wedged bridge of restart-wedge-2).
+    while (h.bridge.now < 29_000) {
+        s.fail_next = error.Timeout;
+        h.runUntil(h.bridge.now + 1);
+    }
+    try testing.expect(h.sess(0).hasDevice());
+    try testing.expect(!h.sess(0).unresponsive);
+    while (h.bridge.now < 45_000) {
+        s.fail_next = error.Timeout;
+        h.runUntil(h.bridge.now + 1);
+    }
+    try testing.expect(h.sess(0).unresponsive);
+    try testing.expectEqual(@as(usize, 1), lines.n);
+    // It answers again (the owed reset runs within 10 s): cleared, the normal startup follows.
+    s.fail_next = null;
+    h.runUntil(h.bridge.now + 15_000);
+    try testing.expect(s.count(0x12, null) >= 1);
+    try testing.expect(!h.sess(0).unresponsive);
+    try testing.expect(h.sess(0).inquiry_failing_since == null);
+    try testing.expectEqual(@as(usize, 1), lines.n);
+}
+
 test "the Slave sends nothing until it receives a DpConnect" {
     const h = try Harness.create(testing.allocator, .{ .{}, .{} });
     defer h.destroy();

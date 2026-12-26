@@ -106,3 +106,45 @@ without the other PC's 0x85 and resends the last good packet first, as the app; 
 are limited to one per 10 s. Until a re-test confirms it, `files send` prints a note above 64 MiB.
 **If it happens again:** unplug and replug the bridge; keep both daemon logs (and run the daemons
 with `--trace FILE` for the re-test).
+
+## Bridge does not answer (INQUIRY Timeout after a daemon restart)
+
+**Seen twice** (builds a1733ec/f6efa22, `captures/restart-wedge-2/`, and after the filetest-1
+hang): after a daemon was restarted, the new daemon got only `INQUIRY: Timeout` and its owed
+Bulk-Only resets (one per 10 s) did not help; only a physical replug recovered it.
+
+**What the restart-wedge-2 logs show:**
+- The bridge stopped answering **both** PCs at about the same moment: the NixOS daemon's GetState
+  (sent at about 00:33:59Z) timed out at 00:34:05Z, the same second the old CachyOS daemon released
+  the device and usb-storage was bound again (kernel `USB Mass Storage device detected` 09:34:05
+  local). From then on NixOS got timeouts too, until the replug at 00:38:20Z re-enumerated the
+  bridge on both PCs.
+- usb-storage's own first SCSI commands then timed out and the kernel **reset the USB device**
+  (`usb 2-1: reset SuperSpeed USB device`, 09:34:08). The reset did not help either: the SCSI scan
+  kept timing out (CD-ROM found 7 s later, `sr0` attached only after 81 s).
+- The new CachyOS daemon (started 09:34:08) could only take interface 0 after usb-storage's scan
+  finished (claimed 09:35:35: the kernel holds the device during the scan); its first INQUIRY then
+  timed out, and every later one.
+- So the bridge was already stuck when the new daemon sent its first command; the INQUIRY was not
+  too early (87 s after the re-attach). Whether the old daemon's stop or something before it (both
+  daemons were restarted within about 25 s) set it off cannot be told from these logs: the old
+  CachyOS daemon's log of its last seconds is missing.
+
+**What the daemon does now (p3-fix10):** after 30 s of failed INQUIRYs since a device open,
+it logs once "the bridge has not answered INQUIRY for N s … it needs a replug" and `status`
+shows "the bridge does not answer … unplug its cable from this PC for 5 s and plug it in again".
+
+**Safe restart procedure (until the cause is known):**
+1. Restart one PC's daemon at a time. Don't restart during a file transfer.
+2. Before restarting the second PC's daemon, wait until `ugreen-link status` on the first shows
+   the link settled (`Connected`, or `ForceConnected` while the other side is stopped), and give
+   the stopped side at least 10 s after `ugreen-link stop` returned (usb-storage scans the bridge
+   after the re-attach).
+3. If `status` says the bridge does not answer: unplug the bridge's cable from that PC for 5 s
+   and plug it in again. Then keep both daemon logs (`journalctl --user` of the old and the new
+   daemon) and, for the next try, run both daemons with `--trace FILE`.
+
+**Not done: a USB port reset (USBDEVFS_RESET) from the daemon.** The kernel already did exactly
+that at 09:34:08 (usb-storage's error handling), and the bridge stayed stuck, so there is no
+evidence that it would help; it would also re-enumerate interface 1 (the bridge mouse and
+keyboard) on this PC. Revisit only with a trace where a port reset recovers the bridge.

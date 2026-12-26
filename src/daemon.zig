@@ -1351,6 +1351,8 @@ pub fn Daemon(comptime Provider: type) type {
             try s.write(ss.hasDevice());
             try s.objectField("rejected");
             try s.write(ss.rejected);
+            try s.objectField("unresponsive");
+            try s.write(ss.unresponsive);
             if (@hasDecl(Provider, "location")) if (self.provider.location()) |loc| {
                 try s.objectField("port");
                 try s.write(loc.name());

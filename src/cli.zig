@@ -220,6 +220,7 @@ pub fn printStatus(out: *std.Io.Writer, s: std.json.Value) !void {
             str(s, &.{ "device", "port" }), int(s, &.{ "device", "busnum" }) orelse 0, int(s, &.{ "device", "devnum" }) orelse 0, str(s, &.{ "device", "bcd_device" }),
         });
     } else try out.writeAll("device      : not present (unplugged, or between re-enumerations)\n");
+    if (boolean(s, &.{ "device", "unresponsive" })) try out.writeAll("              the bridge does not answer (INQUIRY fails since the open); unplug its cable from this PC for 5 s and plug it in again\n");
     const role = str(s, &.{"role"});
     try out.print("role        : {s}{s}\n", .{ role, roleNote(role) });
     try out.print("link        : {s} (code {d}", .{ str(s, &.{ "link", "status" }), int(s, &.{ "link", "code" }) orelse 0 });
@@ -1066,6 +1067,14 @@ test "I2: status shows keys or buttons still held on the other PC" {
     var w2 = std.Io.Writer.fixed(&buf);
     try printStatus(&w2, clear);
     try testing.expect(std.mem.indexOf(u8, w2.buffered(), "HID held") == null);
+    try testing.expect(std.mem.indexOf(u8, w2.buffered(), "does not answer") == null);
+    // restart-wedge-2: a bridge that does not answer INQUIRY gets the replug hint.
+    const stuck = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(),
+        \\{"device":{"present":true,"unresponsive":true}}
+    , .{});
+    var w3 = std.Io.Writer.fixed(&buf);
+    try printStatus(&w3, stuck);
+    try testing.expect(std.mem.indexOf(u8, w3.buffered(), "the bridge does not answer (INQUIRY fails since the open); unplug its cable from this PC for 5 s and plug it in again\n") != null);
 }
 
 test "mouse without a daemon: status exit 3; enable / disable save MouseCrossing; hotkey in the config; usage errors" {

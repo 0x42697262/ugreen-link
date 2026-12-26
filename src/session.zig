@@ -45,6 +45,9 @@ pub const Timing = struct {
     reinit_switch_delay: u64 = 10000,
     /// Retry a failed INQUIRY after this long.
     inquiry_retry: u64 = 1000,
+    /// INQUIRY failing this long after a device open (with the owed resets in between): the
+    /// bridge does not answer; only a replug has recovered it (restart-wedge-2).
+    inquiry_stuck_ms: u64 = 30_000,
     /// Largest packet we send in a stream: the peer's MaxPacketSize ([0x10] of its DpConnect)
     /// and this cap (tests lower it to exercise multi-packet streams).
     max_packet: u32 = packet.max_len,
@@ -427,6 +430,10 @@ pub fn Session(comptime Bus: type) type {
         /// command after the INQUIRY. Status stays MisMatch (0x10) until another device
         /// instance (a re-enumeration) is opened and passes.
         rejected: bool = false,
+        /// INQUIRY has failed since this time (null: answered, or not tried yet).
+        inquiry_failing_since: ?u64 = null,
+        /// The bridge has not answered INQUIRY for `inquiry_stuck_ms` since the open (logged once).
+        unresponsive: bool = false,
         /// Set with `rejected`: the owner must release interface 0 (re-attaching usb-storage),
         /// call `detach`, and not reopen the same device instance.
         release: bool = false,
@@ -603,6 +610,8 @@ pub fn Session(comptime Bus: type) type {
             self.release = false;
             self.phase = .inquiry;
             self.deadline = now;
+            self.inquiry_failing_since = null;
+            self.unresponsive = false;
             self.counters.device_opens += 1;
             self.resetLink();
         }
@@ -1739,8 +1748,17 @@ pub fn Session(comptime Bus: type) type {
             const r = t.inquiry() catch |e| {
                 self.cmdError("INQUIRY", e);
                 self.deadline = now + self.timing.inquiry_retry;
+                if (self.lost) return;
+                const since = self.inquiry_failing_since orelse now;
+                self.inquiry_failing_since = since;
+                if (!self.unresponsive and now -| since >= self.timing.inquiry_stuck_ms) {
+                    self.unresponsive = true;
+                    self.log("device: the bridge has not answered INQUIRY for {d} s (Bulk-Only resets did not help); it needs a replug: unplug the bridge's cable from this PC for 5 s and plug it in again (docs/known-issues.md \"Bridge does not answer\")", .{(now - since) / 1000});
+                }
                 return;
             };
+            self.inquiry_failing_since = null;
+            self.unresponsive = false;
             @memcpy(&self.inquiry_buf, &r.buf);
             self.inquiry_len = r.len;
             const info = r.info();
