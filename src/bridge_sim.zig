@@ -2256,7 +2256,76 @@ test "file job: the receiver cancels mid-job; the sender cancels mid-job (flags 
     try testing.expect(bothConnected(h));
 }
 
+/// Watches one side's transport: a SendCmd while that side's own job stream is mid-chain (its
+/// last type 0 announced a next packet and was taken) is counted.
+const MidChainWatch = struct {
+    last_ty: u8 = 0,
+    mid: bool = false,
+    pending_mid: bool = false,
+    send_cmds_mid: usize = 0,
+    send_cmds: usize = 0,
+    fn f(ctx: *anyopaque, ev: transport.Trace.Event) void {
+        const self: *MidChainWatch = @ptrCast(@alignCast(ctx));
+        switch (ev) {
+            .cbw => |c| {
+                self.last_ty = if (c[14] > 2) c[15 + 2] else 0;
+                if (self.last_ty == @intFromEnum(protocol.CommandType.send_cmd)) {
+                    self.send_cmds += 1;
+                    if (self.mid) self.send_cmds_mid += 1;
+                }
+            },
+            .data_out => |d| if (self.last_ty == @intFromEnum(protocol.CommandType.transmit_packet)) {
+                if (packet.parseHeader(d)) |h| {
+                    const job = switch (h.ty) {
+                        .send_files, .file_info, .folder_info, .data, .file_end, .stream_announce => true,
+                        else => false,
+                    };
+                    self.pending_mid = job and h.next_size != 0 and !h.last();
+                }
+            },
+            .csw => |c| if (self.last_ty == @intFromEnum(protocol.CommandType.transmit_packet)) {
+                // Taken: the stream goes on (or ends); failed: the stream is not active.
+                self.mid = c.status == 0 and self.pending_mid;
+            },
+            .failed => if (self.last_ty == @intFromEnum(protocol.CommandType.transmit_packet)) {
+                self.mid = false;
+            },
+            else => {},
+        }
+    }
+};
+
+test "2gb-run2: no SendCmd of ours while our job stream is mid-chain; a 0x50 asked for mid-stream goes out at the receiver's next pause" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    const jb = try testing.allocator.alloc(u8, 4 * long_max);
+    defer testing.allocator.free(jb);
+    jobRig(h, jb);
+    var rec = JobRecorder{};
+    h.sess(0).job_sink = rec.sink();
+    try testing.expect(h.runFor(5_000, bothConnected));
+    var watch = MidChainWatch{};
+    h.sess(1).t.?.trace = .{ .ctx = &watch, .func = MidChainWatch.f };
+    h.sess(1).timing.job_gap = 5;
+    var job = FakeJob{ .chunks = 400 };
+    try h.sess(1).requestJob(job.source());
+    while (rec.n < 20) h.runUntil(h.bridge.now + 1);
+    const t_req = h.bridge.now;
+    try h.sess(1).requestMouseCross(5, 5);
+    while (h.sess(1).cross_req == .pending and h.bridge.now < t_req + 3_000) h.runUntil(h.bridge.now + 1);
+    try testing.expectEqual(session.RequestState.sent, h.sess(1).cross_req);
+    // It waited for the stream to stop (the receiver pauses about every 0.4 s), not longer.
+    try testing.expect(h.bridge.now - t_req <= 600);
+    try testing.expect(h.sess(1).counters.deferred_mid_chain > 0);
+    h.runUntil(h.bridge.now + 20_000);
+    try testing.expectEqual(session.RequestState.sent, h.sess(1).job_req);
+    try testing.expect(watch.send_cmds > 0);
+    try testing.expectEqual(@as(usize, 0), watch.send_cmds_mid);
+}
+
 test "file job: other packets go between job packets; the job goes on with a grant and 0x84 for a long packet" {
+    // (The simulator grants a SendCmd mid our own stream; the bridge does not (2gb-run2): the 0x50
+    // now waits for the receiver's pause, see the 2gb-run2 test.)
     const h = try Harness.create(testing.allocator, .{ .{}, .{} });
     defer h.destroy();
     const jb = try testing.allocator.alloc(u8, 4 * long_max);

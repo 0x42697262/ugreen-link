@@ -74,8 +74,9 @@ ugreen-link files limit 20                            # = config set FileRateLim
    Every packet announces the next one's length, so the data goes out in the open stream without
    a grant.
 4. **Interleaving.** Other packets can go out between job packets: mouse crossing, clipboard,
-   acks. After one of them the job continues with a new grant, and a 0x84 StreamAnnounce comes
-   before a long packet (`GlTransmitPacket` @0x18959).
+   acks, but only while the job's stream is stopped (the receiver's pause, a packet not taken; see
+   "Throttling" item 4). After one of them the job continues with a new grant, and a 0x84
+   StreamAnnounce comes before a long packet (`GlTransmitPacket` @0x18959).
 5. **Pause and resume (sender, as the app; user decision P1 (a)).** If the other PC does not take a
    packet (the app's receiver pauses about every 0.4 s with a type 5 abort), the sender sends
    nothing of its own again. It keeps polling and waits up to 40 s for the other PC's 0x85
@@ -235,7 +236,15 @@ can. Four things keep a transfer in the background. Defaults first; each can be 
    desktop's working set out of the page cache. The sender reads with `POSIX_FADV_SEQUENTIAL`
    (more read-ahead) and drops what it has read, 4 MiB at a time behind the read position and the
    rest when the file is closed. Files under 4 MiB are not touched.
-4. **Polling while sending (S3, as the app).** While our job stream goes out back to back, no
+4. **No other transmit while our stream is mid-chain (2gb-run2).** Once a job packet of ours
+   announced the next one, the receiver sits in its read for it. A SendCmd of ours at that point
+   (a 0x50 crossing, an ack, the clipboard) got no grant on the hardware: after 4 s the link was
+   dropped, and the receiving PC's read failed only after 5.5 s, stalling its mouse forwarding for
+   that long. Everything else that needs a transmit now waits until the stream stops: the
+   receiver's pause (about every 0.4 s), a packet not taken, or the job's end. A crossing then
+   waits at most about 0.4 s (with the peer's `ReceiverPacing=0` until the job ends; the crossing
+   gives up after 5 s and the cursor stays). Counted as `deferred_mid_chain`.
+5. **Polling while sending (S3, as the app).** While our job stream goes out back to back, no
    GetState goes between its packets: the app pauses its polling while its own stream is active
    (`GlTransmitPacket` @0x18a7c) and resumes when the stream ends or a packet is not taken
    (@0x18c5a). Here polling resumes as soon as anything else needs the bridge (a transmit of ours,

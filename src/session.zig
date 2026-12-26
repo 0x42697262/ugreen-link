@@ -193,6 +193,9 @@ pub const Counters = struct {
     backlog_pauses: u64 = 0,
     /// S3: polls left out while our job stream went out back to back.
     polls_skipped: u64 = 0,
+    /// Steps where a transmit of something else (0x50, acks, clipboard, ...) waited because our
+    /// job stream was mid-chain.
+    deferred_mid_chain: u64 = 0,
 };
 
 pub const Peer = struct {
@@ -1698,6 +1701,19 @@ pub fn Session(comptime Bus: type) type {
         /// S3: our job stream is active and its next packet goes within the busy poll interval (back
         /// to back, or a short FileRateLimit wait): no GetState in between. Anything else of ours
         /// that needs a grant (tx), a packet not taken, a backup resend or a longer wait polls again.
+        /// Our job stream is active: its last packet announced a next one.
+        fn ownStreamMidChain(self: *const Self) bool {
+            const j = self.job_out orelse return false;
+            return self.connected and j.active and j.stream != 0 and j.paused_since == null and j.resend_backup == 0;
+        }
+
+        /// Something other than our job packets waits for a transmit of its own.
+        fn othersWaiting(self: *const Self) bool {
+            return self.cross_req == .pending or self.n_acks > 0 or self.clip_req == .pending or self.clip_send != null or
+                self.orien_pending or self.pace_resume != null or self.n_cancels > 0 or self.announce_req == .pending or
+                self.paste_req == .pending or self.km_req == .pending or self.switch_req == .pending;
+        }
+
         fn ownStreamBusy(self: *const Self, now: u64) bool {
             if (self.timing.poll_during_own_stream) return false;
             const j = self.job_out orelse return false;
@@ -1803,6 +1819,15 @@ pub fn Session(comptime Bus: type) type {
                 self.linkDown();
             }
             if (self.tx != null) return;
+            // Our job stream is mid-chain (the last packet announced the next): the receiver sits in
+            // its read for that packet, so a SendCmd of ours now gets no grant and both sides time
+            // out (2gb-run2: a 0x50 mid-stream dropped the link and stalled the receiver's HID for
+            // 5.5 s). Everything else waits until the stream stops: the receiver's pause (about
+            // every 0.4 s), a failed type 0, or the job's end.
+            if (self.ownStreamMidChain() and !self.stopping) {
+                if (self.othersWaiting()) self.counters.deferred_mid_chain += 1;
+                return self.jobWork(now);
+            }
             if (self.clip_send != null) {
                 if (!self.connected) {
                     self.clip_send = null;
