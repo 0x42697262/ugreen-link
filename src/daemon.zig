@@ -4898,6 +4898,11 @@ fn dirIsEmpty(dir: std.fs.Dir) !bool {
 /// The rig with daemon 0's writer on its thread: each pass runs both daemons once (the real time
 /// of each step is measured), then 1 ms of virtual and about 1 ms of real time, so the virtual clock
 /// keeps close to the writer thread's.
+/// Wall-clock bound for one daemon step in the threaded-writer tests. Well under the 1.5 s the
+/// writer is held (a blocking hand-off fails it), and loose enough for a loaded machine (a 50 ms
+/// bound failed once at load 30: gate P3 r10 I-4, p3-fix10).
+const real_step_bound_ms: u64 = 400;
+
 const RealRig = struct {
     r: *TestRig,
     /// The longest single daemon step, in ns.
@@ -4996,12 +5001,12 @@ test "files (G9-W1, PROBE-B): a 6-chunk file, then 3 empty files, with the write
         }
     };
     try rr.until(5_000, OnWire.f);
-    try testing.expect(rr.maxStepMs() < 50);
+    try testing.expect(rr.maxStepMs() < real_step_bound_ms);
     try testing.expect(Hold.holding.load(.acquire));
     try rr.until(5_000, rxOver);
     try testing.expect(r.d[0].xfer.state == .done);
     try testing.expectEqual(@as(u32, 4), r.d[0].xfer.files_done);
-    try testing.expect(rr.maxStepMs() < 50);
+    try testing.expect(rr.maxStepMs() < real_step_bound_ms);
     var rb: [6 * 0x2000]u8 = undefined;
     try testing.expectEqualSlices(u8, data, try dst.dir.readFile("a.bin", &rb));
     for ([_][]const u8{ "e1", "e2", "e3" }) |n| try testing.expectEqualStrings("", try dst.dir.readFile(n, &rb));
@@ -5052,7 +5057,7 @@ test "files (G9-W1): with ReceiverPacing=0 a full data queue cancels the job (it
     try rr.until(5_000, rxOver);
     try testing.expect(r.d[0].xfer.state == .failed);
     try testing.expect(has(xferMsg(r.d[0]), "set ReceiverPacing=1"));
-    try testing.expect(rr.maxStepMs() < 50);
+    try testing.expect(rr.maxStepMs() < real_step_bound_ms);
     try testing.expect(try dirIsEmpty(dst.dir));
     try testing.expectEqual(@as(u64, pushes_at_overflow), r.d[0].writer.pushes);
     // The peer was told: one 0x85 code 2 to the job's stream.
