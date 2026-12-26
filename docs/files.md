@@ -112,8 +112,11 @@ ugreen-link files limit 20                            # = config set FileRateLim
      stream), then the 0x85 code 2. A stop does the same before its 0xC2.
 7. **Pacing (receiver, as the app; user decision R5 (a)).** On by default
    (`[ugreen-link] ReceiverPacing=1`; set 0 to turn it off if it misbehaves). Before each read of
-   the job's next 0x88, if more than 400 ms passed since `CommandStartTime` (or the writer's ring
-   is full, "Throttling" item 1), the receiver pauses the sender (`GlReceiveAndWriteFile`
+   the job's next 0x88, if more than 400 ms passed since `CommandStartTime` (100 ms while this PC
+   forwards the mouse and keyboard to the other PC: the receive loop follows the stream to the
+   pause, so the mouse waits that long; 2gb-run2 measured 412 ms gaps, now about 110 ms; ours, the
+   app always uses 400 ms) (or the writer's ring is full, "Throttling" item 1), the receiver
+   pauses the sender (`GlReceiveAndWriteFile`
    x536b..0x54b3):
    1. It sends type 5 (`GlAbortTransfer`). That ends the stream: the sender's next packet is not
       taken, and the sender waits for an 0x85 (item 5).

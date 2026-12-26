@@ -2323,6 +2323,45 @@ test "2gb-run2: no SendCmd of ours while our job stream is mid-chain; a 0x50 ask
     try testing.expectEqual(@as(usize, 0), watch.send_cmds_mid);
 }
 
+/// Receiver forwarding HID while a job streams to it (sender `gap_ms` per packet): the longest
+/// time between two HID reports the receiver sends.
+fn hidGapWhileReceiving(gap_ms: u64) !u64 {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    const jb = try testing.allocator.alloc(u8, 4 * long_max);
+    defer testing.allocator.free(jb);
+    jobRig(h, jb);
+    h.sess(0).timing.rx_rounds = 1024; // follow the stream to its end, as on the hardware
+    var rec = JobRecorder{};
+    h.sess(0).job_sink = rec.sink();
+    if (!h.runFor(5_000, bothConnected)) return error.TestNotLinked;
+    var ts = TestStream{};
+    try h.sess(0).attachStream(ts.src());
+    h.sess(1).timing.job_gap = gap_ms;
+    var job = FakeJob{ .chunks = 600 };
+    try h.sess(1).requestJob(job.source());
+    while (rec.n < 10) h.runUntil(h.bridge.now + 1);
+    const s = h.side(0);
+    const from = s.n_log;
+    const t0 = h.bridge.now;
+    while (h.bridge.now < t0 + 3_000 and h.sess(1).job_out != null) {
+        ts.out.motion(1, 0);
+        h.runUntil(h.bridge.now + 1);
+    }
+    var last: ?u64 = null;
+    var worst: u64 = 0;
+    for (s.commands()[from..]) |c| if (c.op == 2) {
+        if (last) |l| worst = @max(worst, c.t - l);
+        last = c.t;
+    };
+    return worst;
+}
+
+test "2gb-run2: a PC that forwards the mouse while it receives a job sends a HID report at least every 150 ms" {
+    const worst = try hidGapWhileReceiving(10);
+    try testing.expect(worst <= 150);
+}
+
 test "file job: other packets go between job packets; the job goes on with a grant and 0x84 for a long packet" {
     // (The simulator grants a SendCmd mid our own stream; the bridge does not (2gb-run2): the 0x50
     // now waits for the receiver's pause, see the 2gb-run2 test.)
