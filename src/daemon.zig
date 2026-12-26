@@ -669,8 +669,8 @@ pub fn Daemon(comptime Provider: type) type {
         }
 
         fn pollIo(self: *Self, timeout: i32) void {
-            var fds: [max_clients + 4 + max_mouse_fds + max_clip_fds]posix.pollfd = undefined;
-            var who: [max_clients + 4 + max_mouse_fds + max_clip_fds]isize = undefined; // -1 listen, -2 signal, -3 uevent, -4 capture backend, -6 file writer, else client index
+            var fds: [max_clients + 5 + max_mouse_fds + max_clip_fds]posix.pollfd = undefined;
+            var who: [max_clients + 5 + max_mouse_fds + max_clip_fds]isize = undefined; // -1 listen, -2 signal, -3 uevent, -4 capture backend, -6 file writer, -7 file reader, else client index
             var n: usize = 0;
             if (self.listen_fd >= 0 and !self.stopping) {
                 fds[n] = .{ .fd = self.listen_fd, .events = posix.POLL.IN, .revents = 0 };
@@ -690,6 +690,11 @@ pub fn Daemon(comptime Provider: type) type {
             if (self.writer.efd) |f| {
                 fds[n] = .{ .fd = f, .events = posix.POLL.IN, .revents = 0 };
                 who[n] = -6;
+                n += 1;
+            }
+            if (self.reader.efd) |f| {
+                fds[n] = .{ .fd = f, .events = posix.POLL.IN, .revents = 0 };
+                who[n] = -7;
                 n += 1;
             }
             for (self.clients, 0..) |c, i| if (c) |cl| {
@@ -727,6 +732,11 @@ pub fn Daemon(comptime Provider: type) type {
                     -5 => clip_ready = true,
                     // The next work() takes the writer's news (fileWork; the session's pause).
                     -6 => self.writer.clearWake(),
+                    // The reader has read more: a job packet that was not ready goes at the next work().
+                    -7 => {
+                        self.reader.clearWake();
+                        self.sess.jobDataReady(self.clock.now());
+                    },
                     else => {
                         const idx: usize = @intCast(w);
                         const cl = self.clients[idx] orelse continue;
@@ -1497,9 +1507,14 @@ pub fn Daemon(comptime Provider: type) type {
             return m - packet.data_offset;
         }
 
-        fn jobSrcNext(ctx: *anyopaque, buf: []u8, stream: u32, seq: u8) ?[]u8 {
+        fn jobSrcNext(ctx: *anyopaque, buf: []u8, stream: u32, seq: u8) session.JobNext {
             const self = xferSelf(ctx);
-            return (self.sender orelse return null).next(buf, stream, seq);
+            const s = if (self.sender) |*x| x else return .over;
+            return switch (s.step(buf, stream, seq)) {
+                .pkt => |p| .{ .pkt = p },
+                .wait => .not_ready,
+                .over => .over,
+            };
         }
         fn jobSrcAgain(ctx: *anyopaque, buf: []u8) ?[]u8 {
             const self = xferSelf(ctx);
@@ -6272,4 +6287,142 @@ test "HoverGuard default on, KDE only: on Hyprland (or any non-KDE desktop) the 
     d.cfg.hover_guard = false;
     d.applyHoverGuard();
     try testing.expect(!gb.enabled);
+}
+
+// ---- the reader thread in the daemon (sender): real time, bounded ------------------------------
+
+/// Daemon 1 sends with its reader on its thread. Each daemon step is timed; the virtual clock moves
+/// 1 ms per pass with about 1 ms of real time, also inside daemon 0's reads that wait for daemon
+/// 1's next packet (the receiver's read lasts as long as the sender's disk stall, as on the
+/// hardware). Daemon 1's HID reports are timed in real time.
+const SendRig = struct {
+    r: *TestRig,
+    /// The longest single step of each daemon, in ns (daemon 0's includes the nested steps of
+    /// daemon 1 that its reads run).
+    max_ns: [2]u64 = .{ 0, 0 },
+    /// Daemon 1's HID reports seen, the real time of the last one, the longest real gap (ns).
+    hid_n: usize = 0,
+    hid_at: i128 = 0,
+    worst_hid_ns: u64 = 0,
+
+    fn install(self: *SendRig) void {
+        self.r.bridge.pump = .{ .ctx = self, .func = pump };
+        self.hid_n = self.r.bridge.sides[1].n_hid;
+        self.hid_at = std.time.nanoTimestamp();
+    }
+
+    fn iter(self: *SendRig, i: usize) void {
+        const d = self.r.d[i];
+        const t0 = std.time.nanoTimestamp();
+        _ = d.iterate(self.r.bridge.now);
+        const t1 = std.time.nanoTimestamp();
+        self.max_ns[i] = @max(self.max_ns[i], @as(u64, @intCast(t1 - t0)));
+        if (i != 1) return;
+        const n = self.r.bridge.sides[1].n_hid;
+        if (n == self.hid_n) return;
+        self.worst_hid_ns = @max(self.worst_hid_ns, @as(u64, @intCast(t1 - self.hid_at)));
+        self.hid_n = n;
+        self.hid_at = t1;
+    }
+
+    fn step(self: *SendRig) void {
+        for (self.r.d, 0..) |d, i| if (self.r.running[i] and !d.done) self.iter(i);
+        self.r.bridge.setTime(self.r.bridge.now + 1);
+        std.Thread.sleep(std.time.ns_per_ms);
+    }
+
+    fn pump(ctx: *anyopaque, waiter: u1) void {
+        const self: *SendRig = @ptrCast(@alignCast(ctx));
+        const other: u1 = waiter ^ 1;
+        const end = self.r.bridge.now + self.r.bridge.read_wait_ms;
+        while (!self.r.bridge.waitOver(waiter)) {
+            if (!self.r.running[other] or self.r.d[other].done) return;
+            self.iter(other);
+            if (self.r.bridge.waitOver(waiter) or self.r.bridge.now >= end) return;
+            self.r.bridge.setTime(self.r.bridge.now + 1);
+            std.Thread.sleep(std.time.ns_per_ms);
+        }
+    }
+
+    fn until(self: *SendRig, limit_ms: i64, comptime pred: fn (*TestRig) bool) !void {
+        const end = std.time.milliTimestamp() + limit_ms;
+        while (!pred(self.r)) {
+            if (std.time.milliTimestamp() >= end) return error.TestTimeout;
+            self.step();
+        }
+    }
+
+    fn maxMs(self: *const SendRig, i: usize) u64 {
+        return self.max_ns[i] / std.time.ns_per_ms;
+    }
+};
+
+/// How long a held reader sleeps (a disk stall), and how long a test waits in all.
+const reader_hold_ms: u64 = 1_500;
+const reader_test_limit_ms: i64 = 20_000;
+
+/// Holds daemon 1's reader once, `reader_hold_ms`, at its `at`-th open or read.
+const ReaderHold = struct {
+    var at: u32 = 4;
+    var calls: std.atomic.Value(u32) = .init(0);
+    var holding: std.atomic.Value(bool) = .init(false);
+    var done: std.atomic.Value(bool) = .init(false);
+    fn reset(k: u32) void {
+        at = k;
+        calls.store(0, .release);
+        holding.store(false, .release);
+        done.store(false, .release);
+    }
+    fn hook() bool {
+        if (calls.fetchAdd(1, .acq_rel) + 1 != at) return true;
+        holding.store(true, .release);
+        std.Thread.sleep(reader_hold_ms * std.time.ns_per_ms);
+        holding.store(false, .release);
+        done.store(true, .release);
+        return true;
+    }
+};
+
+fn sendDone(r: *TestRig) bool {
+    return r.d[1].sender == null and rxOver(r);
+}
+
+test "files (reader thread): the sender's reader held 1.5 s mid-file: no step of the sending daemon takes 400 ms, its HID reports keep going out, the reader's eventfd brings the job back; every byte arrives" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    fileRig(r);
+    ReaderHold.reset(4);
+    r.d[1].reader.mode = .thread;
+    r.d[1].reader.before_read = ReaderHold.hook;
+    // Only the reader's eventfd can bring a packet that was not ready back in time.
+    r.d[1].sess.timing.job_wait_ms = 60_000;
+    var src = testing.tmpDir(.{});
+    defer src.cleanup();
+    var dst = testing.tmpDir(.{});
+    defer dst.cleanup();
+    r.runUntil(r.bridge.now + 3_000);
+    try testing.expect(bothLinked(r));
+    var mouse = bridge_sim.AlwaysMoving{};
+    try r.d[1].sess.attachStream(mouse.src());
+    defer r.d[1].sess.detachStream(error.Canceled);
+    const data = try testing.allocator.alloc(u8, 12 * rigChunk(r));
+    defer testing.allocator.free(data);
+    for (data, 0..) |*b, i| b.* = @truncate(i *% 29 +% i / 509);
+    try src.dir.writeFile(.{ .sub_path = "a.bin", .data = data });
+    try offerPaths(r, src.dir, &.{"a.bin"});
+    var dp: [std.fs.max_path_bytes]u8 = undefined;
+    try r.d[0].startPaste(try dst.dir.realpath(".", &dp), .rename);
+    var sr = SendRig{ .r = r };
+    sr.install();
+    try sr.until(reader_test_limit_ms, sendDone);
+    try testing.expect(ReaderHold.done.load(.acquire));
+    try testing.expect(r.d[1].reader.thread != null);
+    try testing.expect(r.d[1].sess.counters.job_data_waits >= 1);
+    try testing.expect(sr.maxMs(1) < real_step_bound_ms);
+    try testing.expect(sr.worst_hid_ns / std.time.ns_per_ms < real_step_bound_ms);
+    try testing.expect(r.d[0].xfer.state == .done);
+    try testing.expect(r.d[1].xfer.state == .done);
+    var rb: [12 * 0x2000]u8 = undefined;
+    try testing.expectEqualSlices(u8, data, try dst.dir.readFile("a.bin", &rb));
+    try testing.expect(bothLinked(r));
 }

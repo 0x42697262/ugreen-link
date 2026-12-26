@@ -60,6 +60,10 @@ pub const Timing = struct {
     /// (user decision P1 (a), app-exact; jobpace-findings 2.2).
     job_retry: u64 = 1000,
     job_tries: u32 = 40,
+    /// File job: the next packet's data is not read yet (`JobNext.not_ready`): look again after
+    /// this long (the source's wake, `jobDataReady`, comes sooner). Longer than `poll_busy`, so
+    /// GetState polling goes on meanwhile, as in a long FileRateLimit wait.
+    job_wait_ms: u64 = 20,
     /// Packets one receive call reads at most. A peer stream still going on after that is read
     /// on at its announced length in the very next step, without a GetState in between, and
     /// nothing of ours is transmitted until it ends (filetest-1 wedge; jobpace-findings R1, R3).
@@ -200,6 +204,8 @@ pub const Counters = struct {
     /// Steps where a transmit of something else (0x50, acks, clipboard, ...) waited because our
     /// job stream was mid-chain.
     deferred_mid_chain: u64 = 0,
+    /// Times our next job packet's data was not read yet (the reader thread is behind the disk).
+    job_data_waits: u64 = 0,
 };
 
 pub const Peer = struct {
@@ -345,11 +351,15 @@ pub const ClipSink = struct {
     data: *const fn (ctx: *anyopaque, stream: u32, bytes: []const u8, last: bool) void,
 };
 
+/// What `JobSource.next` built: the packet, nothing yet (its data is not read yet; ask again later
+/// with the same TxSeq), or the end of the job.
+pub const JobNext = union(enum) { pkt: []u8, not_ready, over };
+
 /// The sending side of a file job (`files.Sender`): the session numbers and transmits.
 pub const JobSource = struct {
     ctx: *anyopaque,
-    /// Build the next packet into `buf` with this StreamId and TxSeq; null when the job is over.
-    next: *const fn (ctx: *anyopaque, buf: []u8, stream: u32, seq: u8) ?[]u8,
+    /// Build the next packet into `buf` with this StreamId and TxSeq. Never waits for the disk.
+    next: *const fn (ctx: *anyopaque, buf: []u8, stream: u32, seq: u8) JobNext,
     /// Build the previous packet again. Not called any more: a packet not taken stays built in
     /// `job_buf` until it goes out, and the last one that went out is kept in `job_backup` (S2).
     again: *const fn (ctx: *anyopaque, buf: []u8) ?[]u8,
@@ -398,6 +408,8 @@ pub const JobOut = struct {
     /// The last packet whose transmit succeeded (`BackupPacketAndIncreaseTxSeqByStreamId`
     /// @0x573e), in `job_backup`: its length (0 = none yet). It carries its own TxSeq.
     backup_len: usize = 0,
+    /// The source had the next packet not ready: `jobDataReady` brings the next try forward.
+    waiting: bool = false,
 };
 
 /// A stream of HID reports (mouse crossing): the session pulls one report per slot, after any
@@ -1295,7 +1307,14 @@ pub fn Session(comptime Bus: type) type {
             }
             if (now < self.job_next_at) return;
             if (j.pending == null and j.stream != 0) {
-                j.pending = j.src.next(j.src.ctx, self.job_buf.?, j.stream, j.seq) orelse return self.finishJob(null);
+                // Never waits for the disk: a packet not read yet is asked for again later (HID and
+                // everything else go on meanwhile). Mid-chain the receiver waits for it in its read.
+                switch (j.src.next(j.src.ctx, self.job_buf.?, j.stream, j.seq)) {
+                    .pkt => |p| j.pending = p,
+                    .not_ready => return self.jobNotReady(now),
+                    .over => return self.finishJob(null),
+                }
+                j.waiting = false;
             }
             // FileRateLimit: a data packet waits until the bucket holds its payload; it is sent as
             // built (never split or changed), and nothing more is read from the file meanwhile.
@@ -1326,14 +1345,24 @@ pub fn Session(comptime Bus: type) type {
             if (j.stream == 0) {
                 j.stream = self.stream_ids.next();
                 j.seq = 1;
-                j.pending = j.src.next(j.src.ctx, self.job_buf.?, j.stream, 1);
-            } else if (j.pending == null) {
-                j.pending = j.src.next(j.src.ctx, self.job_buf.?, j.stream, j.seq);
             }
-            const p = j.pending orelse {
-                self.cmdFlush() catch {};
-                return self.finishJob(null);
-            };
+            if (j.pending == null) {
+                switch (j.src.next(j.src.ctx, self.job_buf.?, j.stream, j.seq)) {
+                    .pkt => |p| j.pending = p,
+                    .not_ready => {
+                        // The grant came but the packet is not read yet: give it back; the packet
+                        // asks for a new grant once it is.
+                        self.cmdFlush() catch {};
+                        return self.jobNotReady(now);
+                    },
+                    .over => {
+                        self.cmdFlush() catch {};
+                        return self.finishJob(null);
+                    },
+                }
+                j.waiting = false;
+            }
+            const p = j.pending.?;
             if (p.len != packet.min_len) {
                 const a = packet.streamAnnounce(j.stream, @intCast(p.len));
                 self.t.?.transmitPacket(&a) catch |e| {
@@ -1343,6 +1372,23 @@ pub fn Session(comptime Bus: type) type {
                 self.counters.packets_out += 1;
             }
             self.sendJobPacket(now);
+        }
+
+        /// The source has the next packet not ready (its file or chunk is not read yet): ask again
+        /// after `job_wait_ms`, or at once when the source says it has more (`jobDataReady`).
+        fn jobNotReady(self: *Self, now: u64) void {
+            const j = &self.job_out.?;
+            if (!j.waiting) self.counters.job_data_waits += 1;
+            j.waiting = true;
+            self.job_next_at = now + self.timing.job_wait_ms;
+        }
+
+        /// The job source has read more (the reader's eventfd): a packet that was not ready is asked
+        /// for at the next step.
+        pub fn jobDataReady(self: *Self, now: u64) void {
+            const j = &(self.job_out orelse return);
+            if (!j.waiting) return;
+            self.job_next_at = @min(self.job_next_at, now);
         }
 
         /// Type 0 with the pending job packet (the stream is active, or the grant came).

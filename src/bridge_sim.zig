@@ -1983,6 +1983,10 @@ const FakeJob = struct {
     ended: bool = false,
     /// Spoil the packet of this step so the gate refuses it.
     corrupt_step: ?u32 = null,
+    /// A reader behind the disk: steps from this one on are not read yet (`not_ready`); null = all.
+    avail: ?u32 = null,
+    /// `next` calls answered `not_ready`.
+    not_ready: usize = 0,
 
     fn source(self: *FakeJob) session.JobSource {
         return .{ .ctx = self, .next = nextFn, .again = againFn, .skip = skipFn, .cancel = cancelFn };
@@ -2026,10 +2030,14 @@ const FakeJob = struct {
         }
         return null;
     }
-    fn nextFn(p: *anyopaque, buf: []u8, stream: u32, seq: u8) ?[]u8 {
+    fn nextFn(p: *anyopaque, buf: []u8, stream: u32, seq: u8) session.JobNext {
         const self = cast(p);
-        if (self.ended) return null;
-        const out = self.build(buf, self.step, stream, seq) orelse return null;
+        if (self.ended) return .over;
+        if (self.avail) |a| if (self.step >= a) {
+            self.not_ready += 1;
+            return .not_ready;
+        };
+        const out = self.build(buf, self.step, stream, seq) orelse return .over;
         if (self.corrupt_step == self.step) out[0x7F0] = 1;
         self.last_step = self.step;
         self.last_stream = stream;
@@ -2037,7 +2045,7 @@ const FakeJob = struct {
         self.built += 1;
         if (self.cancelled or self.step == 3 + self.chunks) self.ended = true;
         self.step += 1;
-        return out;
+        return .{ .pkt = out };
     }
     fn againFn(p: *anyopaque, buf: []u8) ?[]u8 {
         const self = cast(p);
@@ -4812,4 +4820,139 @@ test "FileRateLimit (receive side): the pause comes when the data written has ru
         try testing.expectEqual(@as(usize, if (start_tokens == 0) 1 else 0), rec.data_seen);
         try testing.expectEqual(start_tokens - 16 * @as(i64, @intCast(rec.data_seen)), S0.rx_bucket.tokens);
     }
+}
+
+// ---- the reader thread behind the disk (sender) ----------------------------------------------
+
+/// A mouse that never stops moving: a report waits at every slot.
+pub const AlwaysMoving = struct {
+    out: hidout.HidOut = .{},
+
+    pub fn src(self: *AlwaysMoving) session.HidSource {
+        return .{ .ctx = self, .next = next, .pending = pending, .ended = ended };
+    }
+    fn cast(ctx: *anyopaque) *AlwaysMoving {
+        return @ptrCast(@alignCast(ctx));
+    }
+    fn next(ctx: *anyopaque) ?protocol.HidReport {
+        const self = cast(ctx);
+        self.out.motion(1, 0);
+        return self.out.next();
+    }
+    fn pending(_: *anyopaque) bool {
+        return true;
+    }
+    fn ended(_: *anyopaque, _: anyerror) void {}
+};
+
+/// A `FakeJob` whose reader is behind the disk from step `from` on, for `tries` answers of
+/// `not_ready`; the bridge's time of the first and the last of them.
+const SlowDisk = struct {
+    job: FakeJob,
+    from: u32,
+    tries: usize,
+    bridge: *Bridge,
+    first: ?u64 = null,
+    last: u64 = 0,
+
+    fn source(self: *SlowDisk) session.JobSource {
+        var s = self.job.source();
+        s.ctx = self;
+        s.next = nextFn;
+        s.skip = skipFn;
+        s.cancel = cancelFn;
+        return s;
+    }
+    fn cast(p: *anyopaque) *SlowDisk {
+        return @ptrCast(@alignCast(p));
+    }
+    fn nextFn(p: *anyopaque, buf: []u8, stream: u32, seq: u8) session.JobNext {
+        const self = cast(p);
+        if (self.job.step >= self.from and self.job.not_ready < self.tries) {
+            if (self.first == null) self.first = self.bridge.now;
+            self.last = self.bridge.now;
+            self.job.not_ready += 1;
+            return .not_ready;
+        }
+        return FakeJob.nextFn(&self.job, buf, stream, seq);
+    }
+    fn skipFn(p: *anyopaque) void {
+        FakeJob.skipFn(&cast(p).job);
+    }
+    fn cancelFn(p: *anyopaque) void {
+        FakeJob.cancelFn(&cast(p).job);
+    }
+};
+
+test "file job (reader behind the disk): a packet not read yet is asked for again every job_wait_ms, never waited for; the sender's HID goes on, no SendCmd mid-chain; the job arrives byte-exact" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    const jb = try testing.allocator.alloc(u8, 4 * long_max);
+    defer testing.allocator.free(jb);
+    jobRig(h, jb);
+    h.sess(0).timing.pace_ms = 0; // no receiver pause: the stream stays mid-chain
+    var rec = JobRecorder{};
+    h.sess(0).job_sink = rec.sink();
+    try testing.expect(h.runFor(5_000, bothConnected));
+    var mouse = AlwaysMoving{};
+    try h.sess(1).attachStream(mouse.src());
+    var watch = MidChainWatch{};
+    h.sess(1).t.?.trace = .{ .ctx = &watch, .func = MidChainWatch.f };
+    // The 4th data packet (step 6) is not read for 15 tries.
+    var slow = SlowDisk{ .job = .{ .chunks = 12 }, .from = 6, .tries = 15, .bridge = h.bridge };
+    try h.sess(1).requestJob(slow.source());
+    h.runUntil(h.bridge.now + 3_000);
+    try testing.expectEqual(session.RequestState.sent, h.sess(1).job_req);
+    try testing.expectEqual(@as(usize, 15), slow.job.not_ready);
+    try testing.expectEqual(@as(u64, 1), h.sess(1).counters.job_data_waits);
+    // Asked again every 20 ms, not in a busy loop and not later.
+    const first = slow.first.?;
+    const span = slow.last - first;
+    try testing.expect(span >= 14 * h.sess(1).timing.job_wait_ms and span <= 14 * h.sess(1).timing.job_wait_ms + 20);
+    // HID reports kept going out from the sender while it waited, about every 10 ms.
+    var last_hid: ?u64 = null;
+    var worst: u64 = 0;
+    var during: usize = 0;
+    for (h.side(1).commands()) |c| if (c.op == 2 and c.t >= first and c.t <= slow.last) {
+        if (last_hid) |l| worst = @max(worst, c.t - l);
+        last_hid = c.t;
+        during += 1;
+    };
+    try testing.expect(during >= span / 20);
+    try testing.expect(worst <= 30);
+    // Nothing else of ours went out mid-chain; the receiver got every packet once, in order.
+    try testing.expectEqual(@as(usize, 0), watch.send_cmds_mid);
+    try testing.expectEqual(@as(usize, 16), rec.n);
+    for (rec.seqs[0..rec.n], 1..) |s, i| try testing.expectEqual(@as(u8, @intCast(i)), s);
+    try testing.expectEqual(@as(usize, 12 * slow.job.chunk), rec.bytes);
+    try testing.expectEqual(@as(usize, 0), rec.bad);
+    try testing.expect(bothConnected(h));
+}
+
+test "file job (reader behind the disk): the 0x44 not ready at the grant gives the grant back (FlushCmdReq) and asks again; jobDataReady brings the next try forward" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    const jb = try testing.allocator.alloc(u8, 4 * long_max);
+    defer testing.allocator.free(jb);
+    jobRig(h, jb);
+    var rec = JobRecorder{};
+    h.sess(0).job_sink = rec.sink();
+    try testing.expect(h.runFor(5_000, bothConnected));
+    var slow = SlowDisk{ .job = .{ .chunks = 3 }, .from = 0, .tries = 1, .bridge = h.bridge };
+    const flushes = h.sess(1).counters.flushes;
+    try h.sess(1).requestJob(slow.source());
+    while (slow.job.not_ready == 0 and h.bridge.now < 10_000) h.runUntil(h.bridge.now + 1);
+    try testing.expectEqual(@as(usize, 1), slow.job.not_ready);
+    try testing.expect(h.sess(1).counters.flushes > flushes);
+    const j = h.sess(1).job_out.?;
+    try testing.expect(j.waiting and j.pending == null and j.stream != 0);
+    try testing.expectEqual(slow.last + h.sess(1).timing.job_wait_ms, h.sess(1).job_next_at);
+    try testing.expect(h.bridge.now < h.sess(1).job_next_at);
+    h.sess(1).jobDataReady(h.bridge.now);
+    try testing.expectEqual(h.bridge.now, h.sess(1).job_next_at);
+    h.runUntil(h.bridge.now + 2_000);
+    try testing.expectEqual(session.RequestState.sent, h.sess(1).job_req);
+    try testing.expectEqualSlices(u8, &.{ 0x44, 0x87, 0x86, 0x88, 0x88, 0x88, 0x07 }, rec.types[0..rec.n]);
+    for (rec.seqs[0..rec.n], 1..) |s, i| try testing.expectEqual(@as(u8, @intCast(i)), s);
+    try testing.expectEqual(@as(usize, 0), rec.bad);
 }
