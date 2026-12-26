@@ -158,7 +158,7 @@ ugreen-link files limit 20                            # = config set FileRateLim
 
 A 200 MB job at the link's full speed (about 115 MB/s) made the desktop of the receiving PC lag:
 the disk was busy with a burst of writes. None of this is in the app, which copies as fast as it
-can. Four things keep a transfer in the background. Defaults first; each can be changed in
+can. Five things keep a transfer in the background. Defaults first; each can be changed in
 `[ugreen-link]` (`ugreen-link config set KEY VALUE`; a running daemon applies it at once).
 
 | Key | Default | Values |
@@ -167,7 +167,8 @@ can. Four things keep a transfer in the background. Defaults first; each can be 
 | `FileIoPriority` | `idle` | `idle`, `low`, `normal` |
 | `ReceiverPacing` | `1` | the receive side of the limit needs it (item 7 above) |
 
-1. **Disk I/O priority (`FileIoPriority`), receiving side only.** Received files are written on a
+1. **Disk I/O priority (`FileIoPriority`), both sides, never the daemon thread.** Received files
+   are written on a
    writer thread of their own (`src/file_writer.zig`); the daemon thread hands each job packet
    over, copied: a 0x88 into one of 8 data slots of 0x80000 bytes (4 MiB), a 0x87, 0x86 or 0x07
    into one of 4096 small slots of 0x800 bytes (8 MiB); one queue of descriptors keeps them in
@@ -187,9 +188,10 @@ can. Four things keep a transfer in the background. Defaults first; each can be 
      and keyboard to the other PC (a report every few ms) and answers the bridge's grants (a 6 s
      CDB timeout); an `IOPRIO_CLASS_IDLE` request can wait from 200 ms to 10 s on a busy disk, and
      the cursor would freeze that long. Its CPU priority is left alone for the same reason.
-   - **Sending:** the files are read on the daemon thread at its normal priority. The rate limit
-     (item 2) and `POSIX_FADV_SEQUENTIAL` / `DONTNEED` (item 3) bound the reads. A read-ahead
-     thread with a lowered priority is a possible later step.
+   - **Sending:** the files are read on a reader thread of their own (`src/file_reader.zig`,
+     item 6), which lowers its own I/O priority the same way (get, set, the value from before put
+     back when the job's reading is over, fails, is canceled, or the daemon stops; refusals logged
+     once). The daemon thread never calls `ioprio_set` on either side.
    - It covers disk I/O only. The USB traffic to the bridge (usbfs) is not block I/O, so the link
      itself is not slowed down. The writer's `write`, `sync_file_range` and `fsync` run at the lower
      priority; the kernel's own writeback threads write much of the received data, which is why the
@@ -236,9 +238,15 @@ can. Four things keep a transfer in the background. Defaults first; each can be 
    a file of 4 MiB or more is dropped again from offset 0 (a drop behind skips pages still under
    writeback when the disk is slower than the link). Dirty data stays at a few MiB instead of
    piling up until the kernel flushes hundreds of MB at once, and a large transfer does not push the
-   desktop's working set out of the page cache. The sender reads with `POSIX_FADV_SEQUENTIAL`
-   (more read-ahead) and drops what it has read, 4 MiB at a time behind the read position and the
-   rest when the file is closed. Files under 4 MiB are not touched.
+   desktop's working set out of the page cache. The sender's reader drops what it has read, 4 MiB
+   at a time behind its read position and the rest when the file is closed; files under 4 MiB are
+   not touched. It gives no `POSIX_FADV_SEQUENTIAL` (it did before the reader thread): the reader
+   buffers 8 MiB ahead itself (item 6), so the kernel's doubled read-ahead window adds nothing, and
+   under memory pressure (2gb-run2: swap, a 2 GB send) speculative pages beyond the read position
+   are the first to be evicted before use and read again, which is read amplification. The kernel's
+   normal read-ahead stays. The disk bytes read per job are logged against the bytes sent
+   ("files: disk read X MB for Y MB sent"; /proc/self/io of the whole process, so swap-in of the
+   daemon's own pages counts too, UNVERIFIED how much of the 2gb-run2 excess that was).
 4. **No other transmit while our stream is mid-chain (2gb-run2).** Once a job packet of ours
    announced the next one, the receiver sits in its read for it. A SendCmd of ours at that point
    (a 0x50 crossing, an ack, the clipboard) got no grant on the hardware: after 4 s the link was
@@ -257,6 +265,33 @@ can. Four things keep a transfer in the background. Defaults first; each can be 
    59.9/s). The daemon's own CPU per MB did not change measurably in that benchmark (about 0.35 ms
    per MB for both sessions and the simulated bridge, mostly copying): GetState polling was never a
    CPU cost that matters; the lag came from the disk.
+6. **Read-ahead and the resume gate (sender, 2gb-run2).** Under memory and swap pressure one
+   0x80000-byte read took seconds. On the daemon thread that stalled this PC's mouse forwarding,
+   and, because each job packet announces the next one ([0x04]) and the receiver then sits in a
+   blocking read for it, the **receiving** PC's loop and its mouse forwarding too.
+   - **Read-ahead.** A reader thread opens the job's files in order (below the pinned root, no
+     symlinks, still a regular file) and reads each one ahead into a ring of 16 chunk buffers
+     (16 x 0x80000 bytes = 8 MiB, allocated once at the first send); one queue of items (opened,
+     open failed, a chunk, a short read) keeps the order, at most 64. The daemon thread builds the
+     packets from it as before (same bytes, same backup copy) but never waits: a packet whose file or
+     chunk is not read yet is asked for again after 20 ms, or at once when the reader's eventfd says
+     it has read more (it is in the daemon's poll set). HID reports and everything else go on
+     meanwhile (`job_data_waits` counts these waits). A 0x85 code 1 drops the file's queued chunks
+     and the reader stops reading it; a cancel or the job's end stops the reader (it closes its
+     file); a file that shrank ends the job with 0x07 status 2 at the same packet as before.
+   - **Resume gate.** Our job stream is inactive at the job's start and after every receiver pause
+     (its type 5 makes our next type 0 fail; the receiver's 0x85 code 0 brings the backup resend).
+     Before the chain starts again (the 0x44, the backup resend, the first packet of a stopped
+     stream) the packets after the pending one must be read ahead: one receiver pause period while
+     it forwards the mouse (100 ms, item 7 of "How it works") at `FileRateLimit` (5 MB = 10 packets
+     of 0x80000 at 50 MB/s; unlimited: as much as the ring holds), or the rest of the job, or a full
+     ring. So the receiver enters its chained reads only with data ready for its next pause. The gate
+     waits at most 4 s at the start (the receiver takes a job only within 10 s of its 0x42) and 8 s
+     at a resume (below its 15 s idle limit, "Safety"), then the stream starts anyway
+     (`gate_waits`, `gate_timeouts`). Mid-chain, a chunk not read yet still makes the receiver wait
+     in its read (the protocol has no way around it; a [0x04] of 0 mid-file would end the job), but
+     only for a disk stall that begins within a burst. Tested in the simulator (`bridge_sim.zig`,
+     "resume gate"; `daemon.zig`, "files (resume gate)", "files (reader thread)").
 
 ## Safety
 
@@ -305,8 +340,8 @@ can. Four things keep a transfer in the background. Defaults first; each can be 
   is full: fewer than 3 of 8 data slots free here, no free chunk in the app). A writer error cancels
   the job here instead of pausing it. `FileRateLimit` adds a pause of the same shape when the
   received data runs ahead of the limit.
-- **Throttling.** The app has none: no bandwidth cap, no I/O priority, no writeback cadence (see
-  "Throttling"). The packets on the wire are the app's; only their timing changes.
+- **Throttling.** The app has none: no bandwidth cap, no I/O priority, no writeback cadence, no
+  resume gate (see "Throttling"). The packets on the wire are the app's; only their timing changes.
 - **Sending while receiving.** This PC's own packets (0x50, clipboard, acks) wait for the next
   pause, so at most about 0.4 s plus the pause; the app's receiver sends them from other threads
   while its paste thread is paused, which comes to the same. With `ReceiverPacing=0` they wait
@@ -326,7 +361,9 @@ can. Four things keep a transfer in the background. Defaults first; each can be 
   queues is canceled instead ("Throttling", item 1). With `ReceiverPacing=0` a disk slower than the
   link cancels the job that way; keep pacing on.
 - `FileIoPriority` takes effect at the next job when changed during one (`FileRateLimit` applies
-  at once). With `idle` on a disk that something else keeps busy all the time, a job can crawl; use
+  at once).
+- A cancel on the sending PC while the reader waits for the disk goes out with the next chunk (the
+  canceled 0x88 carries it, as before), so after the stall. With `idle` on a disk that something else keeps busy all the time, a job can crawl; use
   `low` then.
 - Parent folders are never made implicitly: each folder needs its own 0x87 first (as the app sends
   them), else the job is canceled. At most 64 levels. More than 1024 free inodes are needed

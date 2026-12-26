@@ -36,7 +36,7 @@ not config keys are written with their command (`daemon --trace-payloads`, `debu
 | `HoverGuard` | 1 (KDE only) | user decision; OBSERVED working on KWin 6.8.2 (mouse-crossing.md 15.2b) | user | 2027-03-31 |
 | `KeyRollover` | 6 | user decision; not app-evidenced (the app holds 1); hardware-proven | user | 2027-03-31 |
 | `ReceiverPacing` | 1 | R5 (a): app-exact pacing of a received job | user | 2027-03-31 |
-| `FileIoPriority` | idle | p3-throttle (user decision); applies to the receive writer thread only (G8-P4); idle vs low to be measured on hardware | user | 2027-03-31, or earlier after the throttle hardware test |
+| `FileIoPriority` | idle | p3-throttle (user decision); applies to the receive writer thread and the send reader thread, never the daemon thread (G8-P4); idle vs low to be measured on hardware | user | 2027-03-31, or earlier after the throttle hardware test |
 | `FileRateLimit` | 50 (MB/s) | p3-throttle (user decision); values 1..9 in an older file are read as 10 (G9-C1) | user | 2027-03-31, or earlier after the throttle hardware test |
 | `RearmAfterEscapeS` | 60 | p3-rearm; 0 = the old "off until `mouse enable`" | user | 2027-03-31, or earlier after the rearm hardware test |
 
