@@ -6547,3 +6547,177 @@ test "files (resume gate): the sender's reader held at a receiver pause: the bac
     try testing.expectEqualSlices(u8, data, got);
     try testing.expect(bothLinked(r));
 }
+
+/// A fake ioprio syscall that records the calling thread, safe to read while the reader runs.
+const ReaderPrio = struct {
+    var mu: std.Thread.Mutex = .{};
+    var calls: [16]struct { op: throttle.Sys, prio: usize, tid: linux.pid_t } = undefined;
+    var n: usize = 0;
+    var current: usize = throttle.prioValue(throttle.class_be, 4);
+    fn reset() void {
+        mu.lock();
+        defer mu.unlock();
+        n = 0;
+        current = throttle.prioValue(throttle.class_be, 4);
+    }
+    fn sys(op: throttle.Sys, which: usize, who: usize, prio: usize) usize {
+        std.debug.assert(which == 1 and who == 0);
+        mu.lock();
+        defer mu.unlock();
+        if (n < calls.len) calls[n] = .{ .op = op, .prio = prio, .tid = linux.gettid() };
+        n += 1;
+        if (op == .get) return current;
+        current = prio;
+        return 0;
+    }
+    fn count() usize {
+        mu.lock();
+        defer mu.unlock();
+        return n;
+    }
+    /// get, set `want`, set the value from before: all on one thread that is not this one.
+    fn expectLowerRestore(want: usize) !void {
+        mu.lock();
+        defer mu.unlock();
+        try testing.expectEqual(@as(usize, 3), n);
+        const tid = calls[0].tid;
+        try testing.expect(tid != linux.gettid());
+        for (calls[0..3]) |c| try testing.expectEqual(tid, c.tid);
+        try testing.expectEqual(throttle.Sys.get, calls[0].op);
+        try testing.expectEqual(want, calls[1].prio);
+        try testing.expectEqual(@as(usize, throttle.prioValue(throttle.class_be, 4)), calls[2].prio);
+        try testing.expectEqual(@as(usize, throttle.prioValue(throttle.class_be, 4)), current);
+    }
+};
+
+/// Daemon 1's reader thread waits before each open and read while `held`, else sleeps `slow_ms`.
+const ReaderGate = struct {
+    var held: std.atomic.Value(bool) = .init(false);
+    var slow_ms: u64 = 0;
+    var reads: std.atomic.Value(u32) = .init(0);
+    fn hook() bool {
+        if (held.load(.acquire)) return false;
+        _ = reads.fetchAdd(1, .acq_rel);
+        if (slow_ms > 0) std.Thread.sleep(slow_ms * std.time.ns_per_ms);
+        return true;
+    }
+};
+
+fn waitReal(limit_ms: i64, comptime pred: fn () bool) !void {
+    const end = std.time.milliTimestamp() + limit_ms;
+    while (!pred()) {
+        if (std.time.milliTimestamp() >= end) return error.TestTimeout;
+        std.Thread.sleep(std.time.ns_per_ms);
+    }
+}
+
+/// An open fd of this process on `path`.
+fn fdOpenOn(path: []const u8) !bool {
+    var dir = try std.fs.openDirAbsolute("/proc/self/fd", .{ .iterate = true });
+    defer dir.close();
+    var it = dir.iterate();
+    var lb: [std.fs.max_path_bytes]u8 = undefined;
+    while (try it.next()) |e| {
+        const l = dir.readLink(e.name, &lb) catch continue;
+        if (std.mem.eql(u8, l, path)) return true;
+    }
+    return false;
+}
+
+test "FileIoPriority (sender): the sending daemon's reader thread lowers its own I/O priority while it reads the job and puts it back after; the daemon thread never calls ioprio" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    fileRig(r);
+    ReaderPrio.reset();
+    ReaderGate.held.store(true, .release);
+    ReaderGate.slow_ms = 0;
+    defer ReaderGate.held.store(false, .release);
+    r.d[1].reader.mode = .thread;
+    r.d[1].reader.ioprio.sys = ReaderPrio.sys;
+    r.d[1].reader.before_read = ReaderGate.hook;
+    r.d[1].writer.ioprio.sys = ReaderPrio.sys;
+    r.d[0].writer.ioprio.sys = TestRig.noIoprio;
+    var src = testing.tmpDir(.{});
+    defer src.cleanup();
+    var dst = testing.tmpDir(.{});
+    defer dst.cleanup();
+    r.runUntil(r.bridge.now + 3_000);
+    try testing.expect(bothLinked(r));
+    try testing.expectEqual(throttle.IoLevel.idle, r.d[1].cfg.file_io_priority);
+    const data = try testing.allocator.alloc(u8, 20 * rigChunk(r));
+    defer testing.allocator.free(data);
+    for (data, 0..) |*b, i| b.* = @truncate(i *% 41);
+    try src.dir.writeFile(.{ .sub_path = "f.bin", .data = data });
+    try offerPaths(r, src.dir, &.{"f.bin"});
+    var dp: [std.fs.max_path_bytes]u8 = undefined;
+    try r.d[0].startPaste(try dst.dir.realpath(".", &dp), .rename);
+    var sr = SendRig{ .r = r };
+    sr.install();
+    // The reader waits at its first open: lowered already, by the reader thread.
+    const Lowered = struct {
+        fn f(x: *TestRig) bool {
+            return x.d[1].sender != null and ReaderPrio.count() >= 2;
+        }
+    };
+    try sr.until(reader_test_limit_ms, Lowered.f);
+    try testing.expectEqual(@as(usize, 2), ReaderPrio.count());
+    ReaderGate.held.store(false, .release);
+    try sr.until(reader_test_limit_ms, sendDone);
+    try testing.expect(r.d[1].xfer.state == .done);
+    const Restored = struct {
+        fn f() bool {
+            return ReaderPrio.count() >= 3;
+        }
+    };
+    try waitReal(reader_test_limit_ms, Restored.f);
+    try ReaderPrio.expectLowerRestore(throttle.prioValue(throttle.class_idle, 0));
+    const got = try dst.dir.readFileAlloc(testing.allocator, "f.bin", 1 << 20);
+    defer testing.allocator.free(got);
+    try testing.expectEqualSlices(u8, data, got);
+}
+
+test "files (reader thread): destroying the sending daemon in the middle of a send stops the reader thread: its file closed, its I/O priority put back on the reader thread" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    fileRig(r);
+    ReaderPrio.reset();
+    ReaderGate.held.store(false, .release);
+    ReaderGate.reads.store(0, .release);
+    // A slow disk: 2 ms per read, so the send is still running.
+    ReaderGate.slow_ms = 2;
+    defer ReaderGate.slow_ms = 0;
+    r.d[1].reader.mode = .thread;
+    r.d[1].reader.ioprio.sys = ReaderPrio.sys;
+    r.d[1].reader.before_read = ReaderGate.hook;
+    var src = testing.tmpDir(.{});
+    defer src.cleanup();
+    var dst = testing.tmpDir(.{});
+    defer dst.cleanup();
+    r.runUntil(r.bridge.now + 3_000);
+    try testing.expect(bothLinked(r));
+    const data = try testing.allocator.alloc(u8, 400 * rigChunk(r));
+    defer testing.allocator.free(data);
+    @memset(data, 0x6b);
+    try src.dir.writeFile(.{ .sub_path = "f.bin", .data = data });
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try src.dir.realpath("f.bin", &pb);
+    try offerPaths(r, src.dir, &.{"f.bin"});
+    var dp: [std.fs.max_path_bytes]u8 = undefined;
+    try r.d[0].startPaste(try dst.dir.realpath(".", &dp), .rename);
+    var sr = SendRig{ .r = r };
+    sr.install();
+    const Sending = struct {
+        fn f(x: *TestRig) bool {
+            return x.d[1].sender != null and x.d[1].sess.counters.job_packets_out > 30;
+        }
+    };
+    try sr.until(reader_test_limit_ms, Sending.f);
+    try testing.expect(try fdOpenOn(path));
+    try testing.expect(r.d[1].reader.thread != null);
+    r.d[1].shutdown();
+    r.d[1].destroy();
+    r.gone[1] = true;
+    r.running[1] = false;
+    try testing.expect(!try fdOpenOn(path));
+    try ReaderPrio.expectLowerRestore(throttle.prioValue(throttle.class_idle, 0));
+}
