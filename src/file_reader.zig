@@ -681,8 +681,16 @@ fn packetsEqualInfo(p: []const u8, ty: u8) !void {
 }
 
 test "FileReader (thread): a held reader never makes front or ready wait; the eventfd turns readable when the held chunk comes" {
-    var t = try Tree.init();
-    defer t.deinit();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    // More than the ring holds after the hold: the reading cannot end (and wake) on its own.
+    const big = try testing.allocator.alloc(u8, 4 * slot_count * chunk_len + 3);
+    defer testing.allocator.free(big);
+    for (big, 0..) |*b, i| b.* = @truncate(i *% 11 +% i / 509);
+    try tmp.dir.writeFile(.{ .sub_path = "big", .data = big });
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    var offer = try files.Offer.init(testing.allocator, &.{try tmp.dir.realpath("big", &pb)});
+    defer offer.deinit();
     var r = FileReader.init(testing.allocator, chunk_len);
     defer r.deinit();
     Hold.held.store(false, .release);
@@ -690,13 +698,13 @@ test "FileReader (thread): a held reader never makes front or ready wait; the ev
     r.before_read = Hold.hook;
     // Before the deinit (a failed check must not leave the reader held).
     defer Hold.held.store(false, .release);
-    var s = try files.Sender.initWith(&t.offer, chunk_len, &r, .normal);
+    var s = try files.Sender.initWith(&offer, chunk_len, &r, .normal);
     defer s.deinit();
     var buf: [chunk_len + 0x800]u8 = undefined;
     var seq: u8 = 1;
-    // 0x44, 0x87, 0x87, 0x86 big, its first 0x88.
-    while (seq <= 5) : (seq += 1) _ = s.next(&buf, 7, seq).?;
-    // The disk stops answering once the ring is drained.
+    // 0x44, 0x86, the first 0x88.
+    while (seq <= 3) : (seq += 1) _ = s.next(&buf, 7, seq).?;
+    // The disk stops answering; the ring drains.
     Hold.held.store(true, .release);
     const t0 = std.time.milliTimestamp();
     var waits: usize = 0;
@@ -731,10 +739,11 @@ test "FileReader (thread): a held reader never makes front or ready wait; the ev
     var rest: Packets = .empty;
     defer freePackets(&rest);
     while (s.next(&buf, 7, seq)) |p| : (seq +%= 1) try rest.append(testing.allocator, try testing.allocator.dupe(u8, p));
-    var want = try inlinePackets(&t.offer, null, null);
+    var want = try inlinePackets(&offer, null, null);
     defer freePackets(&want);
     const tail = want.items[want.items.len - rest.items.len ..];
     for (tail, rest.items) |a, b| try testing.expectEqualSlices(u8, a, b);
+    try testing.expectEqual(@as(usize, 1 + 1 + 4 * slot_count + 1 + 1), want.items.len);
 }
 
 test "FileReader: ready() counts the data that can go without the disk, up to the end of the job or a full ring" {
