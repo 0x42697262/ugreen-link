@@ -543,7 +543,7 @@ KeyRollover=6
 HoverGuard=1
 # 0 | 1: receiver pacing for file jobs (type 5 + 0x85 code 0 about every 0.4 s, as the app; docs/files.md)
 ReceiverPacing=1
-# idle | low | normal: disk I/O priority of the thread that writes received files (idle = IOPRIO_CLASS_IDLE,
+# idle | low | normal: disk I/O priority of the threads that write received and read sent files (idle = IOPRIO_CLASS_IDLE,
 # low = best effort level 7, normal = unchanged); the daemon thread's is never lowered (docs/files.md "Throttling")
 FileIoPriority=idle
 # file jobs at most this many MB (10^6 bytes) per second, sending and receiving (0 = unlimited; 10..10000);
