@@ -571,8 +571,9 @@ pub fn Session(comptime Bus: type) type {
         /// A report of the stream to offer again before the next one (`HidPiggyback`): one whose CBW
         /// never went out, or the state copy of one whose command failed.
         stream_carry: ?protocol.HidReport = null,
-        /// When the report riding on the command now running was taken (its slot starts then).
+        /// When the report riding on the command now running was taken, and the slot it was due at.
         piggy_taken_at: u64 = 0,
+        piggy_due: u64 = 0,
         /// The `now` of the step running (for the piggyback hook, which the transport calls).
         step_now: u64 = 0,
         /// Mouse crossing: a 0x50 to send (`SendDpMouseCross` @0x17372).
@@ -1004,6 +1005,7 @@ pub fn Session(comptime Bus: type) type {
                 return null;
             }
             self.piggy_taken_at = now;
+            self.piggy_due = self.hid_next_at;
             return r;
         }
 
@@ -1017,7 +1019,7 @@ pub fn Session(comptime Bus: type) type {
                 self.stream_carry = r;
                 return;
             }
-            self.hid_next_at = self.piggy_taken_at + self.settings.stream_gap_ms;
+            self.hid_next_at = nextSlot(self.piggy_due, self.piggy_taken_at, self.settings.stream_gap_ms);
             if (ok) {
                 self.hid_held.noteSent(r);
                 self.counters.hid_piggyback += 1;
@@ -2920,6 +2922,42 @@ pub fn Session(comptime Bus: type) type {
 fn dataBytes(p: []const u8) ?u64 {
     if (p.len < packet.data_offset or p[0x0C] != @intFromEnum(packet.Type.data)) return null;
     return (packet.dataPayload(p) orelse return null).len;
+}
+
+/// The slot after a piggybacked report that was due at `due` and went at `at` (`HidPiggyback`): on
+/// the `gap` grid, so a report that waited for a command does not push the next one back (reads
+/// every 9.8 ms would otherwise carry a report only every other read, about 20 ms apart). The
+/// average stays one report per `gap` (`MouseReportMs`); two reports are at least `gap` / 2 apart
+/// (the app's own reports go 1..11 ms apart). A report more than `gap` late starts the grid again.
+pub fn nextSlot(due: u64, at: u64, gap: u64) u64 {
+    if (at -| due >= gap) return at + gap;
+    return @max(due + gap, at + gap / 2);
+}
+
+test "nextSlot: on the grid while on time or a little late, never closer than half a gap, a new grid after a long wait" {
+    try std.testing.expectEqual(@as(u64, 110), nextSlot(100, 100, 10));
+    try std.testing.expectEqual(@as(u64, 110), nextSlot(100, 104, 10));
+    try std.testing.expectEqual(@as(u64, 114), nextSlot(100, 109, 10)); // at least 5 ms after
+    try std.testing.expectEqual(@as(u64, 120), nextSlot(100, 110, 10)); // a gap late: a new grid
+    try std.testing.expectEqual(@as(u64, 1010), nextSlot(0, 1000, 10));
+    // Reads every 9.8 ms (packets of 10 ms worth at the limit): a report on nearly every read, and
+    // over a long run one per 10 ms.
+    var due: u64 = 0;
+    var n: u64 = 0;
+    var t: u64 = 0;
+    var last: ?u64 = null;
+    var worst: u64 = 0;
+    while (t < 100_000) : (t += 98) { // in tenths of a ms
+        const now = t / 10;
+        if (now < due) continue;
+        if (last) |l| worst = @max(worst, now - l);
+        if (last) |l| try std.testing.expect(now - l >= 5);
+        last = now;
+        due = nextSlot(due, now, 10);
+        n += 1;
+    }
+    try std.testing.expect(n >= 950 and n <= 1001); // never more than one per 10 ms on average
+    try std.testing.expect(worst <= 20);
 }
 
 /// The report to send again after `r` rode on a command that failed (`HidPiggyback`), given what
