@@ -499,6 +499,7 @@ pub fn Daemon(comptime Provider: type) type {
                 .allow_peer_cad = cfg.allow_peer_cad,
                 .receiver_pacing = cfg.receiver_pacing,
                 .file_rate_mbps = cfg.file_rate_limit,
+                .hid_piggyback = cfg.hid_piggyback,
             };
         }
 
@@ -4548,6 +4549,30 @@ test "settings (gate P3 r2 D2-1): AllowPeerCtrlAltDel reaches the session, off b
     var c: config.Config = .{};
     c.allow_peer_cad = true;
     try testing.expect(D.settingsFrom(c).allow_peer_cad);
+}
+
+test "HidPiggyback: reaches the session, on by default; config set + config_reload turn it off and on" {
+    const D = Daemon(SimProvider);
+    try testing.expect(D.settingsFrom(.{}).hid_piggyback);
+    var c: config.Config = .{};
+    c.hid_piggyback = false;
+    try testing.expect(!D.settingsFrom(c).hid_piggyback);
+    const r = try TestRig.create();
+    defer r.destroy();
+    r.runUntil(1_000);
+    try testing.expect(r.d[0].sess.settings.hid_piggyback);
+    var cb: [std.fs.max_path_bytes]u8 = undefined;
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try r.tmp.dir.realpath(".", &pb);
+    const cfg = try std.fmt.bufPrint(&cb, "{s}/config.ini", .{root});
+    r.d[0].opts.config_path = cfg;
+    var buf: [4096]u8 = undefined;
+    try config.save(cfg, .HidPiggyback, "0");
+    try testing.expect(has(try r.request(0, "{\"id\":1,\"cmd\":\"config_reload\"}", 100, &buf), "\"reloaded\":true"));
+    try testing.expect(!r.d[0].sess.settings.hid_piggyback);
+    try config.save(cfg, .HidPiggyback, "1");
+    try testing.expect(has(try r.request(0, "{\"id\":2,\"cmd\":\"config_reload\"}", 100, &buf), "\"reloaded\":true"));
+    try testing.expect(r.d[0].sess.settings.hid_piggyback);
 }
 
 test "ReceiverPacing (R5): reaches the session, on by default; config set + config_reload turn it off and on" {

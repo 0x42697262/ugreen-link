@@ -541,6 +541,9 @@ KeyRollover=6
 # KDE only: lock the hidden pointer under a transparent overlay while on the other PC (mouse-crossing.md
 # 15.2b); 1 by default (hardware-proven), 0 = off; ignored on Hyprland and other desktops
 HoverGuard=1
+# 0 | 1: while crossed, each mouse/keyboard report rides in the CDB of the next transmit, receive or
+# GetState command, as the app does (keeps the cursor moving during a file transfer); 0 = type 2 only
+HidPiggyback=1
 # 0 | 1: receiver pacing for file jobs (type 5 + 0x85 code 0 about every 0.4 s, as the app; docs/files.md)
 ReceiverPacing=1
 # idle | low | normal: disk I/O priority of the threads that write received and read sent files (idle = IOPRIO_CLASS_IDLE,

@@ -70,6 +70,11 @@ pub const Config = struct {
     /// the hidden local pointer from hovering windows (docs/kwin-hover-re.md option d). On by default
     /// (user decision; OBSERVED working on KWin 6.8.2); used only in a KDE session, 0 = off.
     hover_guard: bool = true,
+    /// HidPiggyback: while crossed, each mouse/keyboard report rides in the CDB of the next transmit,
+    /// receive or GetState command when one goes out at its slot, as the app does
+    /// (`GlIssueScsiCommand` @0x8d22; docs/safety.md "HID piggyback on types 0, 1 and 4"), else it
+    /// goes as type 2. Default on (the app's behavior); 0 = type 2 only.
+    hid_piggyback: bool = true,
     /// Receiver pacing (user decision R5 (a)): pause the sender of a file job we receive about every
     /// 0.4 s with type 5 + 0x85 code 0, as the app does. Default on; 0 turns it off if it misbehaves.
     receiver_pacing: bool = true,
@@ -215,7 +220,7 @@ pub fn allowed(key: Key) []const u8 {
         .ClipboardMode => "allowed off, on (or 0, 1)",
         .FileMode => "allowed ignore, overwrite, rename (or 0..2)",
         .KmKey => "allowed a KM hotkey (L_CTRL, L_SHIFT, L_ALT, R_CTRL, R_SHIFT, R_ALT; the others of `debug keys` with AllowExtendedKmKeys=1), its number, or none (8)",
-        .AllowExtendedKmKeys, .AllowSocketHid, .AllowPeerCtrlAltDel, .AllowVolatilePasteDir, .MouseCrossing, .MouseCrossingUnlinked, .AppReturnHotkey, .HoverGuard, .ReceiverPacing => "allowed 0 or 1 (also off/on, no/yes, false/true)",
+        .AllowExtendedKmKeys, .AllowSocketHid, .AllowPeerCtrlAltDel, .AllowVolatilePasteDir, .MouseCrossing, .MouseCrossingUnlinked, .AppReturnHotkey, .HoverGuard, .HidPiggyback, .ReceiverPacing => "allowed 0 or 1 (also off/on, no/yes, false/true)",
         .ClipboardBackend => "allowed auto, wayland, none (no X11 backend is built; X11 sessions: none)",
         .AutoPasteDir, .PasteDir => "allowed an absolute path (starting with /), or empty",
         .ReturnHotkey => "allowed none, or 2 to 4 different keys joined by + (LCTRL, LSHIFT, LALT, LMETA, RCTRL, RSHIFT, RALT, RMETA, ESC, F1..F12, SCROLLLOCK, PAUSE)",
@@ -300,6 +305,7 @@ pub const Key = enum {
     MouseReportMs,
     KeyRollover,
     HoverGuard,
+    HidPiggyback,
     ReceiverPacing,
     FileIoPriority,
     FileRateLimit,
@@ -347,6 +353,7 @@ pub const Key = enum {
             .MouseReportMs => "10",
             .KeyRollover => "6",
             .HoverGuard => "1",
+            .HidPiggyback => "1",
             .ReceiverPacing => "1",
             .FileIoPriority => "idle",
             .FileRateLimit => "50",
@@ -430,7 +437,7 @@ pub fn normalize(key: Key, v: []const u8) ?Value {
             out.len = s.len;
             out.static_name = @tagName(k);
         },
-        .AllowVolatilePasteDir, .AllowExtendedKmKeys, .AllowSocketHid, .AllowPeerCtrlAltDel, .MouseCrossing, .MouseCrossingUnlinked, .AppReturnHotkey, .HoverGuard, .ReceiverPacing => {
+        .AllowVolatilePasteDir, .AllowExtendedKmKeys, .AllowSocketHid, .AllowPeerCtrlAltDel, .MouseCrossing, .MouseCrossingUnlinked, .AppReturnHotkey, .HoverGuard, .HidPiggyback, .ReceiverPacing => {
             const b = parseBool(t) orelse return null;
             out.set(if (b) "1" else "0", if (b) "on" else "off");
         },
@@ -671,6 +678,7 @@ pub fn parse(text: []const u8) Parsed {
             .MouseReportMs => out.config.mouse_report_ms = std.fmt.parseInt(u32, f, 10) catch 10,
             .KeyRollover => out.config.key_rollover = if (std.mem.eql(u8, f, "1")) 1 else 6,
             .HoverGuard => out.config.hover_guard = f[0] != '0',
+            .HidPiggyback => out.config.hid_piggyback = f[0] != '0',
             .ReceiverPacing => out.config.receiver_pacing = f[0] == '1',
             .FileIoPriority => out.config.file_io_priority = std.meta.stringToEnum(throttle.IoLevel, f) orelse .idle,
             .FileRateLimit => out.config.file_rate_limit = std.fmt.parseInt(u32, f, 10) catch default_rate_limit,
@@ -1207,6 +1215,7 @@ test "Value: the display name survives the copy for every key (no slice into a d
         .{ .MouseReportMs, "5", "5" },
         .{ .KeyRollover, "6", "6" },
         .{ .HoverGuard, "1", "on" },
+        .{ .HidPiggyback, "no", "off" },
         .{ .ReceiverPacing, "0", "off" },
         .{ .FileIoPriority, "LOW", "low" },
         .{ .FileRateLimit, "off", "off" },
@@ -1464,6 +1473,19 @@ test "HR-11: LogLevel is not built: a line with it is a warning (the file still 
     try testing.expect(!parse("[ugreen-link]\nLogLevel=loud\n").ok());
     try testing.expect(notBuilt(.LogLevel) != null);
     try testing.expect(notBuilt(.EdgeResistance) == null);
+}
+
+test "HidPiggyback: on by default (the app's GlIssueScsiCommand @0x8d22); 0 turns it off" {
+    try testing.expect(parse("").config.hid_piggyback);
+    try testing.expectEqualStrings("1", Key.HidPiggyback.default());
+    try testing.expect(!parse("[ugreen-link]\nHidPiggyback=0\n").config.hid_piggyback);
+    try testing.expect(parse("[ugreen-link]\nHidPiggyback=1\n").config.hid_piggyback);
+    try testing.expect(parse("HidPiggyback=0\n").config.hid_piggyback); // wrong section
+    try testing.expect(parse("[ugreen-link]\nHidPiggyback=2\n").config.hid_piggyback); // invalid: default
+    try testing.expectEqualStrings("0", normalize(.HidPiggyback, "off").?.file());
+    try testing.expectEqualStrings("1", normalize(.HidPiggyback, "yes").?.file());
+    try testing.expect(normalize(.HidPiggyback, "2") == null);
+    try testing.expectEqual(Section.ugreen_link, Key.HidPiggyback.section());
 }
 
 test "ReceiverPacing: on by default (user decision R5 (a)); 0 turns it off" {
