@@ -637,6 +637,47 @@ test "FileReader (thread): the packets built from the thread's chunks are those 
     }
 }
 
+test "FileReader (thread, G11-T2): more empty files than the item queue holds, with nobody taking: the queue fills to item_count and stops; drained, everything comes in order" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.makePath("Many");
+    const n_files = item_count + 36;
+    for (0..n_files) |i| {
+        var nb: [16]u8 = undefined;
+        try tmp.dir.writeFile(.{ .sub_path = try std.fmt.bufPrint(&nb, "Many/e{d:0>3}", .{i}), .data = "" });
+    }
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    var offer = try files.Offer.init(testing.allocator, &.{try tmp.dir.realpath("Many", &pb)});
+    defer offer.deinit();
+    var r = FileReader.init(testing.allocator, chunk_len);
+    defer r.deinit();
+    try r.start(&offer, chunk_len, .normal);
+    var items: [item_count]Item = undefined;
+    const deadline = std.time.milliTimestamp() + 5_000;
+    var q = r.peek(&items);
+    while (!q.stuck and std.time.milliTimestamp() < deadline) : (q = r.peek(&items)) std.Thread.sleep(std.time.ns_per_ms);
+    try testing.expect(q.stuck);
+    try testing.expectEqual(item_count, q.n);
+    // A moment later still full, nothing overwritten.
+    std.Thread.sleep(20 * std.time.ns_per_ms);
+    try testing.expectEqual(item_count, r.peek(&items).n);
+    // Drained: every file's "opened" once, in order (entry 0 is the folder).
+    var next_idx: usize = 1;
+    const end = std.time.milliTimestamp() + 5_000;
+    while (next_idx <= n_files and std.time.milliTimestamp() < end) {
+        const v = r.front() orelse {
+            std.Thread.sleep(std.time.ns_per_ms);
+            continue;
+        };
+        try testing.expectEqual(Kind.opened, v.item.kind);
+        try testing.expectEqual(next_idx, v.item.idx);
+        r.pop();
+        next_idx += 1;
+    }
+    try testing.expectEqual(n_files + 1, next_idx);
+    r.stop();
+}
+
 test "FileReader (thread): a skipped file is read no further: its queued chunks are dropped, the next file follows" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
