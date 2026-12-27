@@ -218,8 +218,17 @@ can. Five things keep a transfer in the background. Defaults first; each can be 
    - **Sending:** before each 0x88 of our job goes out, it waits until the bucket holds its payload.
      The packet goes out as it was built, never split or changed; nothing more is read from the
      file meanwhile, so reads keep to the limit too. The wait is a gap between two packets of the
-     open stream (as the app's own file reads make), about 6 ms per 0x80000 packet at 50 MB/s
-     against a 115 MB/s link.
+     open stream (as the app's own file reads make), about 6 ms per packet at 50 MB/s against a
+     115 MB/s link.
+   - **Packet size (sending; ours, the app always uses its max packet size):** at the job's start
+     the data packet length is set to what the limit lets through in 10 ms, rounded down to the
+     app's 0x800 steps, at least 0x800 and at most the peer's MaxPacketSize (0x80000): 0x7A000 at
+     50 MB/s, 0x18000 at 10 MB/s, 0x80000 unlimited (`throttle.packetForRate`, `jobChunk`). It is
+     fixed for the job. The receiver sits in a blocking read for each packet of the stream; at the
+     limit one packet takes about 10 ms, so the gap between the HID reports that ride on those reads
+     stays near 10 ms ("HID during transfers"). With 0x80000 packets at 10 MB/s it was about 52 ms.
+     The lengths are ones the app's receiver reads anyway (any multiple of 0x800 up to its
+     MaxPacketSize, `ReceiveData` @0x19210), and the gate's packet rules are unchanged.
    - **Receiving:** when the data written runs ahead of the bucket (it is below zero), the next
      0x88 is preceded by the R5 pause: type 5, and the 0x85 code 0 only once the bucket is half full
      again (and holds at least the next packet). That is the app-exact way to slow a sender: the
@@ -354,7 +363,9 @@ can. Five things keep a transfer in the background. Defaults first; each can be 
   the job here instead of pausing it. `FileRateLimit` adds a pause of the same shape when the
   received data runs ahead of the limit.
 - **Throttling.** The app has none: no bandwidth cap, no I/O priority, no writeback cadence, no
-  resume gate (see "Throttling"). The packets on the wire are the app's; only their timing changes.
+  resume gate (see "Throttling"). The packets on the wire are the app's shapes; their timing
+  changes, and at `FileRateLimit` the data packets are shorter (10 ms worth at the limit; the app
+  always uses its max packet size).
 - **Sending while receiving.** This PC's own packets (0x50, clipboard, acks) wait for the next
   pause, so at most about 0.4 s plus the pause; the app's receiver sends them from other threads
   while its paste thread is paused, which comes to the same. With `ReceiverPacing=0` they wait

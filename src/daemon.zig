@@ -1498,13 +1498,16 @@ pub fn Daemon(comptime Provider: type) type {
             return @ptrCast(@alignCast(ctx));
         }
 
-        /// Data bytes per 0x88: the peer's MaxPacketSize, our cap and the build buffer.
+        /// Data bytes per 0x88: the peer's MaxPacketSize, our cap and the build buffer, and at
+        /// `FileRateLimit` about 10 ms worth (`throttle.packetForRate`; ours, the app always uses its
+        /// max packet size). Taken once at the job's start.
         fn jobChunk(self: *const Self) u32 {
             var m: u32 = self.sess.timing.max_packet;
             if (self.sess.peer) |p| if (p.max_transfer >= packet.min_len) {
                 m = @min(m, p.max_transfer);
             };
             m = @min(m, @as(u32, @intCast(self.job_buf.len)));
+            m = throttle.packetForRate(m, self.sess.settings.file_rate_mbps);
             return m - packet.data_offset;
         }
 
@@ -5015,6 +5018,25 @@ fn offerPaths(r: *TestRig, dir: std.fs.Dir, names: []const []const u8) !void {
     try w.writeAll("]}}");
     var buf: [4096]u8 = undefined;
     try testing.expect(has(try r.request(1, w.buffered(), 100, &buf), "\"announced\":true"));
+}
+
+test "files: at FileRateLimit a job's data packet carries about 10 ms worth (0x800 steps), unlimited the peer's MaxPacketSize; taken at the job's start" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    r.runUntil(r.bridge.now + 3_000);
+    try testing.expect(bothLinked(r));
+    const d = r.d[1];
+    d.sess.timing.max_packet = packet.max_len;
+    try testing.expectEqual(@as(u32, 0x80000), d.sess.peer.?.max_transfer);
+    const cases = [_][2]u32{ .{ 0, 0x80000 }, .{ 50, 0x7A000 }, .{ 10, 0x18000 }, .{ 1000, 0x80000 } };
+    for (cases) |c| {
+        d.sess.settings.file_rate_mbps = c[0];
+        try testing.expectEqual(c[1] - packet.data_offset, d.jobChunk());
+    }
+    // The peer's smaller MaxPacketSize still caps it.
+    d.sess.peer.?.max_transfer = 0x10000;
+    d.sess.settings.file_rate_mbps = 10;
+    try testing.expectEqual(@as(u32, 0x10000 - packet.data_offset), d.jobChunk());
 }
 
 /// The file chunk of the rig's jobs.

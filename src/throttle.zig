@@ -10,6 +10,7 @@
 
 const std = @import("std");
 const linux = std.os.linux;
+const packet = @import("packet.zig");
 
 /// `FileIoPriority`.
 pub const IoLevel = enum {
@@ -125,6 +126,21 @@ pub const IoPrio = struct {
 pub const mb: u64 = 1_000_000;
 /// The bucket holds at least this much time's worth of bytes.
 pub const depth_ms: u64 = 100;
+
+/// At `FileRateLimit` one data packet of our job takes at most about this long (`packetForRate`).
+pub const packet_ms: u64 = 10;
+
+/// The length of our job's data packets (header included) at `mbps` MB/s, fixed per job (ours; the
+/// app always uses its max packet size): what goes out in `packet_ms` at the limit, rounded down to
+/// the app's 0x800 steps, at least one step and at most `cap` (the peer's MaxPacketSize and ours).
+/// At the limit a packet then takes about 10 ms, which bounds the time the receiver sits in its read
+/// for the next one (and the gap between the reports that ride on its reads). 0 = unlimited: `cap`.
+pub fn packetForRate(cap: u32, mbps: u32) u32 {
+    if (mbps == 0) return cap;
+    const bytes = @as(u64, mbps) * mb * packet_ms / std.time.ms_per_s;
+    const steps = @max(bytes / packet.min_len, 1);
+    return @intCast(@min(@as(u64, cap), steps * packet.min_len));
+}
 
 /// A token bucket on a millisecond clock: `rate` bytes per second, at most `depth` bytes saved up.
 /// Tokens may go negative (a packet that went out without a check); it then waits longer.
@@ -389,6 +405,23 @@ test "TokenBucket: rate in MB (10^6) per second, depth max(100 ms, one packet), 
     try testing.expect(!u.limited());
     u.take(0, 1 << 40);
     try testing.expectEqual(@as(u64, 0), u.waitMs(0, 1 << 30));
+}
+
+test "packetForRate: 10 ms worth at the limit in 0x800 steps, at least 0x800, at most the cap; unlimited = the cap" {
+    try testing.expectEqual(@as(u32, 0x80000), packetForRate(0x80000, 0));
+    try testing.expectEqual(@as(u32, 0x7A000), packetForRate(0x80000, 50)); // 500 000 B -> 499 712
+    try testing.expectEqual(@as(u32, 0x18000), packetForRate(0x80000, 10)); // 100 000 B -> 98 304
+    try testing.expectEqual(@as(u32, 0x2000), packetForRate(0x80000, 1)); // 10 000 B -> 8192
+    try testing.expectEqual(@as(u32, 0x80000), packetForRate(0x80000, 10_000));
+    try testing.expectEqual(@as(u32, 0x80000), packetForRate(0x80000, 53)); // 530 000 > 0x80000
+    try testing.expectEqual(@as(u32, 0x2000), packetForRate(0x2000, 50)); // a smaller cap wins
+    try testing.expectEqual(@as(u32, 0x800), packetForRate(0x800, 10));
+    for ([_]u32{ 1, 3, 7, 10, 25, 50, 99, 115, 1000 }) |r| {
+        const n = packetForRate(0x80000, r);
+        try testing.expect(packet.validReadLength(n));
+        // At the limit it takes at most 10 ms.
+        try testing.expect(@as(u64, n) * std.time.ms_per_s <= @as(u64, r) * mb * packet_ms);
+    }
 }
 
 test "TokenBucket: over a long run the bytes let through match the rate" {
