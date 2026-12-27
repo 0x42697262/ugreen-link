@@ -284,8 +284,9 @@ reports only between its chained reads, so the cursor on the other PC moved in b
 the next report.
 
 **What ugreen-link piggybacks** (`[ugreen-link] HidPiggyback=1`, the default; 0 = type 2 only, the
-behavior before): reports of the mouse-crossing stream only, at the stream's pace (`MouseReportMs`),
-in order with the type-2 reports of the same stream. Never a `debug hid` batch, a release sequence
+behavior before): reports of the mouse-crossing stream only, at the stream's pace (`MouseReportMs` on
+average, never two closer than half of it; the app's own reports go 1..11 ms apart), in order with
+the type-2 reports of the same stream. Never a `debug hid` batch, a release sequence
 (stop, send error, device open) or Ctrl+Alt+Delete: those go as type 2 only, so a release always
 gets the type-2 error path (retry, owed reset run early). A report that rode on a command that then
 failed (CSW not passed, transport error) counts as maybe held (as a failed type 2 does), and when it

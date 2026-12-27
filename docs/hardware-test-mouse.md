@@ -162,6 +162,7 @@ or ssh from NixOS.
 | M4 | Type and click in both directions (as T2/T3); Right Shift + Right Alt on either side brings that side's cursor back. | Same as M3 tests. After a hotkey return both PCs are owners (each uses its own devices) until the next crossing. |
 | M5 | While NixOS forwards, stop the CachyOS daemon from CachyOS's **own** keyboard (NixOS captures only its own devices): `./ugreen-link stop`. | The link drops (DpDisconnect); NixOS returns at once (`link_lost`), no stuck keys on CachyOS. |
 | M6 | Cross from NixOS, then press the switch's hardware button. | As T7: NixOS input back at once; after the reopen both re-arm once linked again. |
+| M7 | Mouse during a file transfer (`HidPiggyback=1`, the default): cross from NixOS, then from CachyOS's own keyboard start a 2 GB copy to NixOS (`files send` on CachyOS, `files paste` on NixOS), and move the cursor in circles on CachyOS while it runs; then the same with the copy going from NixOS to CachyOS. | The cursor moves smoothly throughout, both ways (no ~100 ms steps). `ugreen-link status --json` on NixOS: `hid_piggyback` rises during the copy, `hid_piggyback_failed` stays 0 or small. In the trace, type 1 CDBs with byte 3 = `08` and the report in bytes 8..15 (`cdb=f2..0108...`). Afterwards no button or key stays down on CachyOS. Repeat with `config set HidPiggyback 0` for comparison (record how it feels). |
 
 Record for each: what happened, `ugreen-link mouse` on both PCs, and the daemon log lines with
 `mouse:` and `0x50`.

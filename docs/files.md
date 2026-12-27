@@ -315,6 +315,44 @@ can. Five things keep a transfer in the background. Defaults first; each can be 
      "the disk did not deliver the next packet" (`job_stalls`; gate P3 r11 G11-S2). Tested in the simulator (`bridge_sim.zig`,
      "resume gate"; `daemon.zig`, "files (resume gate)", "files (reader thread)").
 
+## HID during transfers
+
+The PC that forwards the mouse and keyboard to the other PC (crossing) keeps doing so while a file
+job streams. With `HidPiggyback=1` (the default, as the app's `GlIssueScsiCommand` @0x8d22) each
+report rides in the CDB of the next transmit, receive or GetState command that goes out at its slot
+(docs/safety.md "HID piggyback on types 0, 1 and 4"); type 2 carries it only when no such command
+goes out (a quiet loop, a sender waiting for its rate bucket). So a PC that receives a job sends a
+report with nearly every chained read of the stream instead of only between its reads, and a PC
+that sends one rides its reports on its own job packets. Releases (stop, send error, device open),
+`debug hid` batches and Ctrl+Alt+Delete always go as type 2. The slots stay on the `MouseReportMs`
+grid: one report per 10 ms on average, never two closer than 5 ms.
+
+What the receiver waits for in a read is one packet of the stream, so the gap between two reports is
+about one packet time. At the link's speed a 0x80000 packet takes about 4.6 ms; at `FileRateLimit`
+the packets are sized to about 10 ms ("Throttling" item 2), so the gap stays near 10 ms at any
+rate.
+
+Measured in the simulator (`bridge_sim.zig`, "HID during transfers"; real packet times: 115 MB/s
+link, packets at a tenth of their size with time scaled to match, a mouse that moves throughout,
+2 s of a running job, the gaps between consecutive reports the forwarding PC sends, type 2 and
+piggybacked):
+
+| Forwarding PC | Rate | `HidPiggyback=1`: worst / median | `HidPiggyback=0`: worst / median | Throughput 1 / 0 |
+|---|---|---|---|---|
+| receives | unlimited | 14 / 9 ms | 116 / 14 ms | 107 / 97 MB/s |
+| receives | 50 MB/s | 20 / 10 ms | 128 / 10 ms | 50 / 50 MB/s |
+| receives | 10 MB/s | 19 / 9 ms | 119 / 10 ms | 9.9 / 9.9 MB/s |
+| sends | unlimited | 14 / 9 ms | 14 / 13 ms | 107 / 107 MB/s |
+| sends | 50 MB/s | 15 / 10 ms | 14 / 10 ms | 50 / 50 MB/s |
+| sends | 10 MB/s | 11 / 10 ms | 11 / 10 ms | 9.9 / 9.9 MB/s |
+
+With `HidPiggyback=0` the receiving PC's reports go only between its chained reads, so its worst gap
+is the receiver's pause period (100 ms while forwarding, plus the pause); its median is low because
+many reports go during the pauses. Unlimited, piggyback on is also faster: the receiver pauses the
+sender every 400 ms instead of every 100 ms. At 10 MB/s with data packets of the max size (before
+"Throttling" item 2) the receiving PC sat about 52 ms in each read: 55 / 52 ms even with piggyback.
+UNVERIFIED on the hardware (docs/hardware-test-mouse.md, M7).
+
 ## Safety
 
 - **Files appear only when complete.** Each file is written to a hidden temporary file in its
