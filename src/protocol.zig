@@ -6,7 +6,7 @@
 //!
 //! Vendor CDB layout (16 bytes):
 //!   [0] 0xF2   [1] checksum   [2] command type   [3] argument
-//!   [4..8] data length, big-endian   [8..16] zero, or the HID piggyback report (GetState only)
+//!   [4..8] data length, big-endian   [8..16] zero, or the HID piggyback report (types 0, 1, 4)
 //! The checksum makes all 16 bytes sum to 0 mod 256. Callers never pass it in.
 
 const std = @import("std");
@@ -528,7 +528,7 @@ pub const AllowError = error{
     CommandNotEnabled,
     /// Byte 3 (argument) not one the app uses for this type.
     ArgumentNotAllowed,
-    /// Bytes 8..15 not zero, other than the one evidenced piggyback on GetState.
+    /// Bytes 8..15 not zero, other than an allowed HID piggyback (`isAllowedPiggyback`).
     TrailingBytesNotAllowed,
     /// Length field (bytes 4..7) not one the app uses for this type.
     LengthNotAllowed,
@@ -542,10 +542,21 @@ pub const AllowError = error{
     PacketNotAllowed,
 };
 
-/// HID piggyback as the app does it (protocol.md 3.4): only on GetState (type 4; the app also
-/// uses types 0/1, which ugreen-link never needs), only the one evidenced report.
-fn isAllowedPiggyback(ty: CommandType, cdb: []const u8) bool {
-    return ty == .get_state and cdb[3] == hid_report_len and std.mem.eql(u8, cdb[8..16], &hid_report_dp_connect);
+/// The command types that may carry a HID report in their CDB: transmit (0), receive (1) and
+/// GetState (4), mask 0x13 (`GlIssueScsiCommand` @0x8d22).
+pub fn piggybackType(ty: CommandType) bool {
+    return ty == .transmit_packet or ty == .receive_data or ty == .get_state;
+}
+
+/// HID piggyback as the app does it (protocol.md 3.4, docs/safety.md "HID piggyback"): byte 3 = 8
+/// and bytes 8..15 = the report, on types 0, 1 and 4 only. A mouse or keyboard report must pass the
+/// type-2 rule (`isAllowedHidReportWith`); the DpConnect report rides on GetState only (narrower
+/// than the app, which may put it on 0/1 too).
+fn isAllowedPiggyback(policy: Policy, ty: CommandType, cdb: []const u8) bool {
+    if (!piggybackType(ty) or cdb[3] != hid_report_len) return false;
+    const r = cdb[8..16];
+    if (std.mem.eql(u8, r, &hid_report_dp_connect)) return ty == .get_state;
+    return isAllowedHidReportWith(policy, r);
 }
 
 /// Gate for raw bytes about to be sent. `data_out` must be the exact payload for data-out
@@ -572,7 +583,7 @@ pub fn checkAllowedWith(policy: Policy, cdb: []const u8, direction: Direction, d
     if (byteSum(cdb) != 0) return error.BadChecksum;
     const ty = std.meta.intToEnum(CommandType, cdb[2]) catch return error.UnknownCommandType;
     if (!typeEnabled(ty)) return error.CommandNotEnabled;
-    const piggyback = isAllowedPiggyback(ty, cdb);
+    const piggyback = isAllowedPiggyback(policy, ty, cdb);
     if (!piggyback) for (cdb[8..]) |b| if (b != 0) return error.TrailingBytesNotAllowed;
 
     const arg = cdb[3];
@@ -914,11 +925,12 @@ test "allowlist rejects disallowed CDBs" {
     }
 }
 
-test "allowlist rejects HID piggyback other than the evidenced one, and stray trailing bytes" {
+test "allowlist rejects a piggyback length without a report, and stray trailing bytes" {
     // Piggyback = byte 3 report length + report in bytes 8..15.
     var c = cdbWith(4, 8, 1);
     try testing.expectError(error.ArgumentNotAllowed, checkAllowed(&c, .in, 1, null));
-    c[8] = 0x01;
+    // Report ID 0 other than the DpConnect report is no report (`01 00..` would be a mouse report).
+    c[10] = 0x01;
     c[1] = checksum(&c);
     try testing.expectError(error.TrailingBytesNotAllowed, checkAllowed(&c, .in, 1, null));
     var d = cdbWith(6, 0, 0);
@@ -926,6 +938,14 @@ test "allowlist rejects HID piggyback other than the evidenced one, and stray tr
     d[1] = 0;
     d[1] = checksum(&d);
     try testing.expectError(error.TrailingBytesNotAllowed, checkAllowed(&d, .none, 0, null));
+}
+
+fn expectRefused(r: AllowError!void) !void {
+    r catch |e| switch (e) {
+        error.TrailingBytesNotAllowed, error.ArgumentNotAllowed => return,
+        else => return e,
+    };
+    return error.TestExpectedError;
 }
 
 fn withPiggyback(ty: u8, len: u32, report: [8]u8) [16]u8 {
@@ -944,10 +964,7 @@ test "GetState piggyback: exactly F2 00 04 08 00 00 00 01 00 01 00.. with the ev
     try checkRequest(&req, null);
     try testing.expectEqual(Direction.in, req.direction);
     try testing.expectEqual(@as(u32, 1), req.data_len);
-    // Any other report rides nowhere: that would be keyboard/mouse injection into the other PC.
-    try testing.expectError(error.TrailingBytesNotAllowed, checkAllowed(&withPiggyback(4, 1, .{ 2, 0, 4, 0, 0, 0, 0, 0 }), .in, 1, null));
-    try testing.expectError(error.TrailingBytesNotAllowed, checkAllowed(&withPiggyback(4, 1, .{ 1, 1, 0, 5, 5, 0, 0, 0 }), .in, 1, null));
-    // The evidenced report on other types: refused (the app uses 0/1 too; ugreen-link does not).
+    // The DpConnect report on other types: refused (the app may use 0/1 too; ugreen-link does not).
     try testing.expectError(error.TrailingBytesNotAllowed, checkAllowed(&withPiggyback(1, 0x800, hid_report_dp_connect), .in, 0x800, null));
     try testing.expectError(error.TrailingBytesNotAllowed, checkAllowed(&withPiggyback(6, 0, hid_report_dp_connect), .none, 0, null));
     try testing.expectError(error.TrailingBytesNotAllowed, checkAllowed(&withPiggyback(3, 1, hid_report_dp_connect), .out, 1, &.{0x10}));
@@ -957,6 +974,57 @@ test "GetState piggyback: exactly F2 00 04 08 00 00 00 01 00 01 00.. with the ev
     c[1] = 0;
     c[1] = checksum(&c);
     try testing.expectError(error.TrailingBytesNotAllowed, checkAllowed(&c, .in, 1, null));
+}
+
+test "HID piggyback (GlIssueScsiCommand @0x8d22): mouse and keyboard reports on types 0, 1 and 4 under the type-2 rule; nothing else" {
+    const mouse = mouseReport(1, -1, 5, -5);
+    const key = keyReport(0x02, 0x04);
+    const pkt = packet.dpAlive(3);
+    for ([_]HidReport{ mouse, key, HidHeld.key_release, HidHeld.button_release }) |r| {
+        try checkAllowed(&withPiggyback(4, 1, r), .in, 1, null);
+        try checkAllowed(&withPiggyback(1, 0x800, r), .in, 0x800, null);
+        try checkAllowed(&withPiggyback(1, 0x80000, r), .in, 0x80000, null);
+        try checkAllowed(&withPiggyback(0, 0x800, r), .out, 0x800, &pkt);
+        // Every other type: refused, the type-2 report rule notwithstanding.
+        try testing.expectError(error.TrailingBytesNotAllowed, checkAllowed(&withPiggyback(2, 8, r), .out, 8, &r));
+        try testing.expectError(error.TrailingBytesNotAllowed, checkAllowed(&withPiggyback(3, 1, r), .out, 1, &.{0x10}));
+        try testing.expectError(error.TrailingBytesNotAllowed, checkAllowed(&withPiggyback(5, 0, r), .none, 0, null));
+        try testing.expectError(error.TrailingBytesNotAllowed, checkAllowed(&withPiggyback(6, 0, r), .none, 0, null));
+        try testing.expectError(error.TrailingBytesNotAllowed, checkAllowed(&withPiggyback(8, 11, r), .out, 11, &KmKey.L_SHIFT.payload()));
+        var sw = withPiggyback(7, 0, r);
+        sw[3] = 0x80;
+        sw[1] = checksum(&sw);
+        try testing.expectError(error.TrailingBytesNotAllowed, checkAllowed(&sw, .none, 0, null));
+        // Byte 3 other than 8 with the report: refused.
+        for ([_]u8{ 0, 1, 7, 9, 0x80 }) |b3| {
+            var c = withPiggyback(1, 0x800, r);
+            c[3] = b3;
+            c[1] = checksum(&c);
+            try testing.expectError(error.TrailingBytesNotAllowed, checkAllowed(&c, .in, 0x800, null));
+        }
+    }
+    // The data phase stays checked as before: a piggyback does not let a packet the gate refuses through.
+    try testing.expectError(error.PacketNotAllowed, checkAllowed(&withPiggyback(0, 0x800, mouse), .out, 0x800, &([_]u8{0} ** 0x800)));
+    // Reports the type-2 rule refuses are refused here too.
+    const bad = [_][8]u8{
+        .{ 0, 0, 0, 0, 0, 0, 0, 0 },
+        .{ 0x01, 3, 0, 0, 0, 0, 0, 0 }, // ORed buttons
+        .{ 0x01, 0, 0, 1, 1, 1, 0, 0 }, // byte 5
+        .{ 0x02, 0, 0x32, 0, 0, 0, 0, 0 }, // usage not in KeyCodeTable
+        .{ 0x03, 0, 0, 0, 0, 0, 0, 0 }, // report ID 3
+        .{ 0x02, 0, 0x04, 0x05, 0, 0, 0, 0 }, // a second key without the rollover policy
+    };
+    for (bad) |r| {
+        // An all-zero tail is no piggyback at all: byte 3 alone is refused as an argument.
+        try expectRefused(checkAllowed(&withPiggyback(4, 1, r), .in, 1, null));
+        try expectRefused(checkAllowed(&withPiggyback(1, 0x800, r), .in, 0x800, null));
+        try expectRefused(checkAllowed(&withPiggyback(0, 0x800, r), .out, 0x800, &pkt));
+    }
+    // The rollover policy applies as for type 2.
+    const two = keyReportMulti(0, &.{ 0x04, 0x05 });
+    try checkAllowedWith(.{ .key_rollover = 6 }, &withPiggyback(1, 0x800, two), .in, 0x800, null);
+    // The DpConnect report stays on GetState only.
+    try testing.expectError(error.TrailingBytesNotAllowed, checkAllowed(&withPiggyback(0, 0x800, hid_report_dp_connect), .out, 0x800, &pkt));
 }
 
 test "KmKey payload for every allowed key" {

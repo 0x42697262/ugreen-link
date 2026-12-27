@@ -145,7 +145,16 @@ For command types 0, 1 and 4 only (mask 0x13), if a HID report is queued, `GlIss
 newest one into the CDB: byte3 = report length (8), bytes 8..15 = the report. It completes the HID request at
 once for type 4, after completion for types 0/1. OBSERVED @0x8d09..0x8d74, @0x8dd8..0x8dfd.
 So with input forwarding active, most GetState CDBs look like `F2 cs 04 08 00 00 00 01 r0 r1 … r7`.
-INFERRED from the 10–20 ms poll rate. None in cap (no forwarding).
+INFERRED from the 10–20 ms poll rate. None in cap (no forwarding). Details: `movl $0x13,%edx;
+btl %ecx,%edx` @0x8d22 (the type mask), `ReqListLast` @0x8d33 (the newest queued report), byte 3
+@0x8d4b, bytes 8..15 @0x8d57, completion for type 4 @0x8d64..0x8d6f and for types 0/1 after the
+command, whatever its result, @0x8dd4..0x8dfd; the checksum after, @0x8d79..0x8d9a. OBSERVED.
+
+ugreen-link uses it: the DpConnect report rides on the next GetState, and with
+`[ugreen-link] HidPiggyback=1` (the default) each mouse-crossing report rides on the next type 0, 1
+or 4 command when one goes out at its slot (else it goes as type 2). That keeps the cursor moving
+while a file job streams in: the receive loop's chained reads each carry a report. Gate rule and
+safety argument: docs/safety.md "HID piggyback on types 0, 1 and 4".
 
 ## 4. GetState (type 4)
 

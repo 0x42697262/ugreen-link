@@ -18,8 +18,9 @@ capture in `tests/fixtures/`):
 - Type 9 (file transfer command) is disabled; the allowlist rejects it (`CommandNotEnabled`), and
   `Command` has no variant for it. Type 5 (abort) is enabled in phase 3c, exactly as the app sends
   it (below).
-- HID piggyback: CDB byte 3 and bytes 8..15 must be zero, except for the one evidenced
-  piggyback on GetState (below).
+- HID piggyback: CDB byte 3 and bytes 8..15 must be zero, except for the evidenced
+  piggyback: the DpConnect report on GetState (below), and a mouse or keyboard report on types
+  0, 1 and 4 ("HID piggyback on types 0, 1 and 4", below).
 
 ## Phase 2 widenings
 
@@ -226,7 +227,8 @@ Still refused:
 - usages outside the table: 0x32, 0x64, 0x66..0x6A, 0xE4 and 0xE6 (the app maps RCtrl and
   ROption to 0x10/0x40);
 - a second key slot, unless 6-key rollover is opted in (below);
-- any piggyback other than the DpConnect report.
+- any piggyback other than the DpConnect report on GetState and these same shapes on types 0, 1
+  and 4 ("HID piggyback on types 0, 1 and 4", below).
 
 Only an explicit user command sends these, or crossing (`MouseCrossing=1`), or the peer's 0x52
 with `AllowPeerCtrlAltDel=1` (off by default; at most one sequence per 2 s, typed to the peer only,
@@ -234,9 +236,9 @@ phase 3d). `ugreen-link debug hid mouse|key` sends type-2
 commands, 10 ms apart. That is never faster than the app: `HidCmdProc` drains its queue with
 `RunHidCmd` @0x17e20 and usleep(1000) @0x17dfe, and `IssueHidCmd` waits up to 10 ms for a
 piggyback (@0x8eb0), so the app sends about 1..11 ms apart (its usleep(10000) @0x17df4 runs only
-after a release-all, @0x17dba; `ReceiveCtrlAltDel` sleeps 10 ms, @0x17c20). They are never piggybacked: the app can piggyback a mouse/key report on the next
-GetState (IssueHidCmd offers it for 10 ms, @0x8eb0, then sends it as type 2, @0x8ebd..0x8f01);
-ugreen-link piggybacks only the DpConnect report, which is narrower.
+after a release-all, @0x17dba; `ReceiveCtrlAltDel` sleeps 10 ms, @0x17c20). `debug hid` batches,
+release sequences and Ctrl+Alt+Delete are never piggybacked; the mouse-crossing stream is, with
+`HidPiggyback=1` (below).
 - When a daemon runs, the request goes through its socket (`hid` command). The session sends the
   reports between polls, and does not wait for a pending transmit grant: `IssueHidCmd` @0x8e07
   takes no transmit lock.
@@ -254,6 +256,43 @@ flushes the queue unsent (@0x17e27..0x17e40). Position 3 is set by `GlCursorJump
 which sends its keyboard sequence when the 0x52 packet arrives. `debug hid` sends in any role,
 link or cursor state: the shapes are the app's exactly, the timing is wider, which is acceptable
 for a command typed on purpose. Phase-3 mouse crossing must mirror the `MousePosition == 3` gate.
+
+### HID piggyback on types 0, 1 and 4
+
+**Rule** (`protocol.isAllowedPiggyback`, checked by the gate on the final CBW): CDB byte 3 = 8 and
+bytes 8..15 = a report that passes the type-2 rule above with the same policy
+(`isAllowedHidReportWith`: the app's mouse and keyboard shapes, and up to 6 keys only with
+`KeyRollover`), on command types 0 (transmit), 1 (receive) and 4 (GetState) only. The DpConnect
+report stays on GetState only. Refused: every other type, byte 3 other than 8 with a non-zero
+tail, byte 3 = 8 with a zero tail, a report the type-2 rule refuses. The data phase is checked as
+before (a type 0 still carries only a packet `packet.checkOutbound` allows; type 1 only the app's
+read lengths).
+
+**Evidence** (fw.asm, `GlIssueScsiCommand` @0x8c80..0x8e02): `movl $0x13,%edx; btl %ecx,%edx`
+@0x8d22 selects types 0, 1 and 4; if a HID request is queued the app takes the newest one
+(`ReqListLast` @0x8d33), copies its length into CDB byte 3 (@0x8d4b) and the report into bytes
+8..15 (@0x8d57), marks it taken, and completes the HID request at once for type 4
+(@0x8d64..0x8d6f), after the SCSI command completes (whatever its result) for types 0/1
+(@0x8dd4..0x8dfd). The checksum (byte 1) is computed after (@0x8d79..0x8d9a). `IssueHidCmd`
+offers each report for 10 ms (@0x8eb0) before it sends it as type 2 (@0x8ebd..0x8f01). So the app
+keeps mouse and keyboard input flowing during a transfer by riding each queued report on the next
+transmit, receive or GetState CDB.
+
+**Why we need it.** Without it, a PC that forwards the mouse while a file job streams in sends its
+reports only between its chained reads, so the cursor on the other PC moved in bursts about
+100 ms apart (2gb-run2 follow-up). With it, each read (and each transmit of our own job) carries
+the next report.
+
+**What ugreen-link piggybacks** (`[ugreen-link] HidPiggyback=1`, the default; 0 = type 2 only, the
+behavior before): reports of the mouse-crossing stream only, at the stream's pace (`MouseReportMs`),
+in order with the type-2 reports of the same stream. Never a `debug hid` batch, a release sequence
+(stop, send error, device open) or Ctrl+Alt+Delete: those go as type 2 only, so a release always
+gets the type-2 error path (retry, owed reset run early). A report that rode on a command that then
+failed (CSW not passed, transport error) counts as maybe held (as a failed type 2 does), and when it
+carried a key or button state a copy with motion and wheel zeroed goes out again first (an
+idempotent state resend), so a lost press or release cannot stick. A report whose CBW never went out
+(owed reset, gate refusal) is offered again first. INFERRED: the firmware presents a piggybacked
+report like a type-2 one (protocol.md 9.2); UNVERIFIED on the hardware.
 
 ### 6-key rollover: on by default, NOT app-evidenced (descriptor + hardware)
 
