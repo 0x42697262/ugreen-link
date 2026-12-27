@@ -598,7 +598,9 @@ What the phase-2 code does where this spec left room or differs:
   `km_keys`, `switches`, `device_opens`, and for file jobs among others `pauses`, `rate_pauses`,
   `backlog_pauses`, `deferred_mid_chain` (something waited because our job stream was mid-chain),
   `job_data_waits` (a job packet not read from the disk yet), `gate_waits` / `gate_timeouts`
-  (the resume gate), `job_stalls` (a job ended because the disk did not deliver mid-chain)) and
+  (the resume gate), `job_stalls` (a job ended because the disk did not deliver mid-chain),
+  `hid_stream` (mouse-crossing reports sent as type 2), `hid_piggyback` / `hid_piggyback_failed`
+  (reports that rode in a type 0, 1 or 4 CDB, `HidPiggyback`; failed = its command failed)) and
   `trace` (path or null). `device.unresponsive` is true when the bridge has not answered INQUIRY
   for 30 s since the open (it needs a replug; docs/known-issues.md "Bridge does not answer"). `peer` carries the peer's
   DpConnect fields (`clipboard`, `arrangement_byte`, `connect_type`, `max_transfer`).

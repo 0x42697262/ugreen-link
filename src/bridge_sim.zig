@@ -1584,9 +1584,10 @@ const TestStream = struct {
     }
 };
 
-fn typeTwoTimes(s: *const Side, out: []u64) []u64 {
+/// When each mouse or keyboard report went out: type 2, or piggybacked on a type 0, 1 or 4.
+fn hidTimes(s: *const Side, out: []u64) []u64 {
     var n: usize = 0;
-    for (s.commands()) |c| if (c.op == 2) {
+    for (s.commands()) |c| if (c.op == 2 or (c.piggyback and !std.mem.eql(u8, &c.hid, &protocol.hid_report_dp_connect))) {
         out[n] = c.t;
         n += 1;
     };
@@ -1615,10 +1616,13 @@ test "hid stream: reports are pulled one per slot, 10 ms apart, after a batch; a
     try testing.expectEqualSlices(u8, &.{ 1, 0, 0, 46, 0, 0, 0, 0 }, &s.hid_reports[2]);
     try testing.expectEqualSlices(u8, &.{ 2, 0, 4, 0, 0, 0, 0, 0 }, &s.hid_reports[3]);
     try testing.expectEqualSlices(u8, &.{ 2, 0, 0, 0, 0, 0, 0, 0 }, &s.hid_reports[4]);
+    // Type 2, or (HidPiggyback) in the CDB of a GetState due at the same slot: 10 ms apart either way.
     var tb: [64]u64 = undefined;
-    const t = typeTwoTimes(s, &tb);
+    const t = hidTimes(s, &tb);
+    try testing.expectEqual(@as(usize, 5), t.len);
     for (t[1..], t[0 .. t.len - 1]) |b, a| try testing.expect(b - a >= session.hid_gap_ms);
-    try testing.expectEqual(@as(u64, 5), h.sess(0).counters.hid_stream);
+    try testing.expectEqual(@as(u64, 5), h.sess(0).counters.hid_stream + h.sess(0).counters.hid_piggyback);
+    try testing.expect(h.sess(0).counters.hid_piggyback > 0);
     try testing.expect(!h.sess(0).hid_held.any());
     try testing.expectEqual(@as(usize, 0), ts.n_ended);
 }
@@ -1733,7 +1737,8 @@ test "hid stream: with crossing enabled, every device open starts with all keys 
 }
 
 test "hid stream: the press itself fails: it may have reached the other PC, so the release still goes out" {
-    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    // The type-2 path (HidPiggyback off, so the press cannot ride on a GetState instead).
+    const h = try Harness.create(testing.allocator, .{ .{ .hid_piggyback = false }, .{} });
     defer h.destroy();
     h.hosts[1].running = false;
     h.runUntil(1_000);
@@ -1746,6 +1751,137 @@ test "hid stream: the press itself fails: it may have reached the other PC, so t
     try testing.expectEqual(@as(usize, 1), ts.n_ended);
     try testing.expectEqual(@as(usize, 1), s.n_hid);
     try testing.expectEqualSlices(u8, &.{ 2, 0, 0, 0, 0, 0, 0, 0 }, &lastHid(s));
+}
+
+test "HidPiggyback (session hook): the stream's report at its slot only; passed: held and counted; CBW not sent: offered again; failed: maybe held and the key/button state sent again first; never during a release sequence, a batch or Ctrl+Alt+Delete" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    h.hosts[1].running = false;
+    h.runUntil(1_000);
+    const S0 = h.sess(0);
+    const p = h.hosts[0].t.piggy.?;
+    // No stream: nothing.
+    try testing.expectEqual(@as(?protocol.HidReport, null), p.take(p.ctx, .get_state));
+    var ts = TestStream{};
+    try S0.attachStream(ts.src());
+    S0.hid_next_at = 0;
+    try testing.expectEqual(@as(?protocol.HidReport, null), p.take(p.ctx, .receive_data)); // nothing waits
+    // A press rides; passed: held, counted, the next slot is stream_gap_ms after the take.
+    ts.out.buttonEvent(0x110, true);
+    const press = p.take(p.ctx, .receive_data).?;
+    try testing.expectEqualSlices(u8, &protocol.mouseReport(1, 0, 0, 0), &press);
+    p.done(p.ctx, press, true, true);
+    try testing.expect(S0.hid_held.button);
+    try testing.expectEqual(@as(u64, 1), S0.counters.hid_piggyback);
+    try testing.expectEqual(h.bridge.now + S0.settings.stream_gap_ms, S0.hid_next_at);
+    // Not before the slot.
+    ts.out.motion(5, 0);
+    try testing.expectEqual(@as(?protocol.HidReport, null), p.take(p.ctx, .transmit_packet));
+    h.bridge.setTime(S0.hid_next_at);
+    const drag = p.take(p.ctx, .transmit_packet).?;
+    try testing.expectEqualSlices(u8, &protocol.mouseReport(1, 0, 5, 0), &drag);
+    // The CBW never went out: the same report is offered again first, the slot unchanged.
+    p.done(p.ctx, drag, false, false);
+    try testing.expectEqual(h.bridge.now, S0.hid_next_at);
+    try testing.expectEqualSlices(u8, &drag, &p.take(p.ctx, .get_state).?);
+    // It went out but the command failed: maybe held; the button state again (no motion), first.
+    ts.out.motion(7, 0);
+    p.done(p.ctx, drag, true, false);
+    try testing.expectEqual(@as(u64, 1), S0.counters.hid_piggyback_failed);
+    try testing.expect(S0.hid_held.button);
+    h.bridge.setTime(S0.hid_next_at);
+    try testing.expectEqualSlices(u8, &protocol.mouseReport(1, 0, 0, 0), &p.take(p.ctx, .get_state).?);
+    p.done(p.ctx, protocol.mouseReport(1, 0, 0, 0), true, true);
+    h.bridge.setTime(S0.hid_next_at);
+    // The release fails: still maybe held, and the release (button 0) goes again.
+    ts.out.buttonEvent(0x110, false);
+    const m7 = p.take(p.ctx, .get_state).?;
+    try testing.expectEqualSlices(u8, &protocol.mouseReport(1, 0, 7, 0), &m7);
+    p.done(p.ctx, m7, true, true);
+    h.bridge.setTime(S0.hid_next_at);
+    const up = p.take(p.ctx, .get_state).?;
+    try testing.expectEqualSlices(u8, &protocol.HidHeld.button_release, &up);
+    p.done(p.ctx, up, true, false);
+    try testing.expect(S0.hid_held.button);
+    h.bridge.setTime(S0.hid_next_at);
+    try testing.expectEqualSlices(u8, &protocol.HidHeld.button_release, &p.take(p.ctx, .get_state).?);
+    p.done(p.ctx, protocol.HidHeld.button_release, true, true);
+    try testing.expect(!S0.hid_held.any());
+    // A motion lost with nothing held is not sent again.
+    h.bridge.setTime(S0.hid_next_at);
+    ts.out.motion(3, 0);
+    const m3 = p.take(p.ctx, .get_state).?;
+    p.done(p.ctx, m3, true, false);
+    try testing.expect(!S0.hid_held.any());
+    try testing.expectEqual(@as(?protocol.HidReport, null), S0.stream_carry);
+    // A key press lost: the same report again (a keyboard report is a state).
+    h.bridge.setTime(S0.hid_next_at);
+    ts.out.keyEvent(30, true);
+    const ka = p.take(p.ctx, .get_state).?;
+    try testing.expectEqualSlices(u8, &protocol.keyReport(0, 4), &ka);
+    p.done(p.ctx, ka, true, false);
+    try testing.expect(S0.hid_held.key);
+    try testing.expectEqualSlices(u8, &ka, &S0.stream_carry.?);
+    // Never while a release sequence, a batch or Ctrl+Alt+Delete is pending; never with the flag off.
+    h.bridge.setTime(S0.hid_next_at);
+    S0.hid_req = .pending;
+    S0.hid_aborting = true;
+    try testing.expectEqual(@as(?protocol.HidReport, null), p.take(p.ctx, .get_state));
+    S0.hid_aborting = false;
+    try testing.expectEqual(@as(?protocol.HidReport, null), p.take(p.ctx, .get_state));
+    S0.hid_req = .idle;
+    S0.cad_pos = 0;
+    try testing.expectEqual(@as(?protocol.HidReport, null), p.take(p.ctx, .get_state));
+    S0.cad_pos = null;
+    S0.settings.hid_piggyback = false;
+    try testing.expectEqual(@as(?protocol.HidReport, null), p.take(p.ctx, .get_state));
+    S0.settings.hid_piggyback = true;
+    try testing.expectEqualSlices(u8, &ka, &p.take(p.ctx, .get_state).?);
+    p.done(p.ctx, ka, true, true);
+    // On the wire: the stream's reports ride on the GetStates due at their slot, the release
+    // sequence of a detach goes as type 2 only.
+    const sd = h.side(0);
+    const piggy0 = sd.n_piggy;
+    ts.out.buttonEvent(0x110, true);
+    ts.out.motion(300, 0);
+    h.runUntil(h.bridge.now + 100);
+    try testing.expect(sd.n_piggy > piggy0);
+    try testing.expect(S0.hid_held.key and S0.hid_held.button);
+    const n_before = sd.n_log;
+    const piggy1 = sd.n_piggy;
+    S0.detachStream(error.Canceled);
+    h.runUntil(h.bridge.now + 100);
+    try testing.expect(!S0.hid_held.any());
+    try testing.expectEqual(piggy1, sd.n_piggy);
+    var releases: usize = 0;
+    for (sd.commands()[n_before..]) |c| {
+        if (c.op == 2) releases += 1;
+        try testing.expect(!c.piggyback);
+    }
+    try testing.expectEqual(@as(usize, 2), releases);
+}
+
+test "HidPiggyback: a report the gate would refuse is not piggybacked; the type-2 path refuses it and ends the stream with the releases" {
+    const h = try Harness.create(testing.allocator, .{ .{ .key_rollover = 1 }, .{} });
+    defer h.destroy();
+    h.hosts[1].running = false;
+    h.runUntil(1_000);
+    const S0 = h.sess(0);
+    var ts = TestStream{};
+    ts.out.rollover = 6; // builds 2-key reports the session's gate (KeyRollover=1) refuses
+    try S0.attachStream(ts.src());
+    ts.out.keyEvent(30, true);
+    ts.out.keyEvent(48, true);
+    h.runUntil(h.bridge.now + 200);
+    try testing.expectEqual(@as(usize, 1), ts.n_ended);
+    try testing.expect(session.isRefusal(ts.ended_with.?));
+    const sd = h.side(0);
+    // Only single-key and release reports reached the wire, piggybacked or not.
+    for (sd.hid_reports[0..sd.n_hid]) |r| try testing.expect(protocol.isAllowedHidReport(&r));
+    try testing.expect(!S0.hid_held.any());
+    // Exactly one refusal (the type 2): no GetState or read was refused for carrying it.
+    try testing.expectEqual(@as(u64, 1), S0.counters.refused);
+    try testing.expectEqual(@as(u64, 0), S0.counters.errors);
 }
 
 fn nextCross(h: *Harness, i: u1) ?packet.CrossInfo {
@@ -2806,8 +2942,10 @@ test "hid stream: MouseReportMs sets the pace of the stream (5 ms here), never f
     h.runUntil(start + 100);
     const s = h.side(0);
     try testing.expectEqual(@as(usize, 8), s.n_hid);
+    // Type 2 or piggybacked on a GetState: the same pace.
     var tb: [64]u64 = undefined;
-    const t = typeTwoTimes(s, &tb);
+    const t = hidTimes(s, &tb);
+    try testing.expectEqual(@as(usize, 8), t.len);
     for (t[1..], t[0 .. t.len - 1]) |b, a| try testing.expect(b - a >= 5);
     // Eight reports in well under 8 x 10 ms.
     try testing.expect(t[t.len - 1] - t[0] <= 7 * 5 + 7);

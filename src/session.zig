@@ -121,6 +121,10 @@ pub const Settings = struct {
     /// paused (R5: type 5, then 0x85 code 0 once the bucket has refilled) when its data runs ahead.
     /// The receive side needs `receiver_pacing`. The daemon's default is 50; 0 here (tests).
     file_rate_mbps: u32 = 0,
+    /// `HidPiggyback`: a report of the mouse-crossing stream rides in the CDB of the next type 0, 1
+    /// or 4 command that goes out at its slot, as the app does (`GlIssueScsiCommand` @0x8d22;
+    /// protocol.md 3.4); else it goes as type 2. Off: type 2 only.
+    hid_piggyback: bool = true,
 };
 
 /// `GlGetHbConnectionStatus` @0x16664.
@@ -167,8 +171,12 @@ pub const Counters = struct {
     km_keys: u64 = 0,
     switches: u64 = 0,
     device_opens: u64 = 0,
-    /// Reports sent from the mouse-crossing stream.
+    /// Reports sent from the mouse-crossing stream as type 2.
     hid_stream: u64 = 0,
+    /// Reports of the stream that rode in a type 0, 1 or 4 CDB (`HidPiggyback`) whose command passed,
+    /// and those whose command failed (each counted as maybe held; a key or button state is sent again).
+    hid_piggyback: u64 = 0,
+    hid_piggyback_failed: u64 = 0,
     /// 0x50 MouseCross sent / received.
     cross_out: u64 = 0,
     cross_in: u64 = 0,
@@ -558,6 +566,13 @@ pub fn Session(comptime Bus: type) type {
         hid_retried: bool = false,
         /// Mouse crossing: reports pulled one per slot when no batch is pending.
         stream: ?HidSource = null,
+        /// A report of the stream to offer again before the next one (`HidPiggyback`): one whose CBW
+        /// never went out, or the state copy of one whose command failed.
+        stream_carry: ?protocol.HidReport = null,
+        /// When the report riding on the command now running was taken (its slot starts then).
+        piggy_taken_at: u64 = 0,
+        /// The `now` of the step running (for the piggyback hook, which the transport calls).
+        step_now: u64 = 0,
         /// Mouse crossing: a 0x50 to send (`SendDpMouseCross` @0x17372).
         cross_req: RequestState = .idle,
         cross_x: u16 = 0,
@@ -653,6 +668,7 @@ pub fn Session(comptime Bus: type) type {
         pub fn attach(self: *Self, t: *T, now: u64) void {
             self.t = t;
             t.policy = self.policy();
+            t.piggy = .{ .ctx = self, .take = piggyTake, .done = piggyDone };
             self.lost = false;
             self.rejected = false;
             self.release = false;
@@ -920,6 +936,7 @@ pub fn Session(comptime Bus: type) type {
             if (self.stream != null) return error.Busy;
             if (self.hid_req == .pending and !self.hid_aborting) return error.Busy;
             self.stream = src;
+            self.stream_carry = null;
         }
 
         /// Stop pulling (the capture ended) and release what the wire holds. `ended` is not
@@ -927,6 +944,7 @@ pub fn Session(comptime Bus: type) type {
         pub fn detachStream(self: *Self, why: anyerror) void {
             if (self.stream == null) return;
             self.stream = null;
+            self.stream_carry = null;
             if (self.hid_held.any() and !(self.hid_req == .pending and self.hid_aborting)) self.abortHid(why);
         }
 
@@ -934,13 +952,15 @@ pub fn Session(comptime Bus: type) type {
         fn endStream(self: *Self, why: anyerror) void {
             const s = self.stream orelse return;
             self.stream = null;
+            self.stream_carry = null;
             s.ended(s.ctx, why);
             if (self.t != null and !self.lost and self.hid_held.any() and !(self.hid_req == .pending and self.hid_aborting)) self.abortHid(why);
         }
 
         fn sendStream(self: *Self, now: u64) void {
             const s = self.stream orelse return;
-            const r = s.next(s.ctx) orelse return;
+            const r = self.stream_carry orelse (s.next(s.ctx) orelse return);
+            self.stream_carry = null;
             self.t.?.sendHidReport(r) catch |e| {
                 self.cmdError("IssueHidCmd", e);
                 if (!isRefusal(e)) {
@@ -957,6 +977,57 @@ pub fn Session(comptime Bus: type) type {
             self.hid_held.noteSent(r);
             self.counters.hid_stream += 1;
             self.hid_next_at = now + self.settings.stream_gap_ms;
+        }
+
+        fn piggySelf(ctx: *anyopaque) *Self {
+            return @ptrCast(@alignCast(ctx));
+        }
+
+        /// The transport's piggyback hook (`HidPiggyback`): the stream's next report for a type 0, 1
+        /// or 4 command, at its slot. Never while a batch, a release sequence or Ctrl+Alt+Delete is
+        /// pending: those go as type 2 only (a release keeps the type-2 retry and the early owed
+        /// reset). A report the gate would refuse stays for the type-2 path, which ends the stream.
+        fn piggyTake(ctx: *anyopaque, _: protocol.CommandType) ?protocol.HidReport {
+            const self = piggySelf(ctx);
+            if (!self.settings.hid_piggyback) return null;
+            const s = self.stream orelse return null;
+            if (self.hid_req == .pending or self.cad_pos != null) return null;
+            const t = self.t orelse return null;
+            const now = self.freshNow(self.step_now);
+            if (now < self.hid_next_at) return null;
+            const r = self.stream_carry orelse (s.next(s.ctx) orelse return null);
+            self.stream_carry = null;
+            if (!protocol.isAllowedHidReportWith(t.policy, &r)) {
+                self.stream_carry = r;
+                return null;
+            }
+            self.piggy_taken_at = now;
+            return r;
+        }
+
+        /// After the command that carried `r`. Not sent: offered again first. Passed: on the wire.
+        /// Failed: it may have reached the other PC (the app completes the request whatever the
+        /// result, @0x8dd4..0x8dfd), so it counts as held, and a report that may have changed a key or
+        /// button goes out again first as a state copy (motion and wheel zeroed; idempotent).
+        fn piggyDone(ctx: *anyopaque, r: protocol.HidReport, cbw_sent: bool, ok: bool) void {
+            const self = piggySelf(ctx);
+            if (!cbw_sent) {
+                self.stream_carry = r;
+                return;
+            }
+            self.hid_next_at = self.piggy_taken_at + self.settings.stream_gap_ms;
+            if (ok) {
+                self.hid_held.noteSent(r);
+                self.counters.hid_piggyback += 1;
+                return;
+            }
+            self.counters.hid_piggyback_failed += 1;
+            const before = self.hid_held;
+            var maybe = self.hid_held;
+            maybe.noteSent(r);
+            self.hid_held.key = before.key or maybe.key;
+            self.hid_held.button = before.button or maybe.button;
+            self.stream_carry = stateResend(before, r);
         }
 
         /// Crossing is enabled: all keys and buttons up after a device open (unless a release
@@ -1719,6 +1790,7 @@ pub fn Session(comptime Bus: type) type {
 
         /// Do the work that is due at `now`; returns the time of the next work.
         pub fn step(self: *Self, now: u64) u64 {
+            self.step_now = now;
             self.stepInner(now);
             self.noteOwedResets();
             self.checkStatus();
@@ -1904,7 +1976,7 @@ pub fn Session(comptime Bus: type) type {
                         w = @min(w, p + self.timing.job_retry * self.timing.job_tries);
                     } else if (self.tx == null) w = @min(w, self.job_next_at);
                 }
-                if (self.stream) |s| if (s.pending(s.ctx)) {
+                if (self.stream) |s| if (s.pending(s.ctx) or self.stream_carry != null) {
                     w = @min(w, self.hid_next_at);
                 };
             }
@@ -2844,6 +2916,23 @@ pub fn Session(comptime Bus: type) type {
 fn dataBytes(p: []const u8) ?u64 {
     if (p.len < packet.data_offset or p[0x0C] != @intFromEnum(packet.Type.data)) return null;
     return (packet.dataPayload(p) orelse return null).len;
+}
+
+/// The report to send again after `r` rode on a command that failed (`HidPiggyback`), given what
+/// was held before it: a copy with motion and wheel zeroed when `r` may have changed a key or button
+/// state, else none (a lost motion is not worth a resend).
+pub fn stateResend(before: protocol.HidHeld, r: protocol.HidReport) ?protocol.HidReport {
+    switch (r[0]) {
+        protocol.hid_report_id_keyboard => {
+            if (std.mem.allEqual(u8, r[1..], 0) and !before.key) return null;
+            return r;
+        },
+        protocol.hid_report_id_mouse => {
+            if (r[1] == 0 and !before.button) return null;
+            return protocol.mouseReport(r[1], 0, 0, 0);
+        },
+        else => return null,
+    }
 }
 
 pub fn isRefusal(e: anyerror) bool {
