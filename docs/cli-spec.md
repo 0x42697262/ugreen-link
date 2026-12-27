@@ -610,7 +610,7 @@ What the phase-2 code does where this spec left room or differs:
 - `switch` waits, like the app, until no transmit request holds the device (`GlSwitchUFP` waits
   on the same lock): while the Master retries DpConnect without a peer, that can take up to 4 s.
   While our file job's stream is mid-chain, a switch or `hotkey set` also waits for the stream to
-  stop: about 0.4 s (0.1 s while forwarding the mouse), or until the job ends when the other PC
+  stop: about 0.4 s (0.1 s when the other PC forwards the mouse with `HidPiggyback=0`), or until the job ends when the other PC
   has `ReceiverPacing=0` (docs/files.md "Throttling" item 4).
 - `hotkey` (show) reads the daemon's key, or the config file when no daemon runs.
   `hotkey set` needs the daemon (exit 3 without it) and writes `KmKey=` after the send.

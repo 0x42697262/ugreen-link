@@ -2741,6 +2741,44 @@ fn hidGapWhileReceiving(gap_ms: u64) !u64 {
     return worst;
 }
 
+/// The shortest time between two pauses (type 5) of a receiver that forwards the mouse throughout a
+/// long job, with `HidPiggyback` on or off.
+fn pauseGapWhileForwarding(piggy: bool) !u64 {
+    const h = try Harness.create(testing.allocator, .{ .{ .hid_piggyback = piggy }, .{} });
+    defer h.destroy();
+    const jb = try testing.allocator.alloc(u8, 4 * long_max);
+    defer testing.allocator.free(jb);
+    jobRig(h, jb);
+    h.sess(0).timing.rx_rounds = 1024;
+    var rec = JobRecorder{};
+    h.sess(0).job_sink = rec.sink();
+    if (!h.runFor(5_000, bothConnected)) return error.TestNotLinked;
+    var mouse = AlwaysMoving{};
+    try h.sess(0).attachStream(mouse.src());
+    h.sess(1).timing.job_gap = 2;
+    var job = FakeJob{ .chunks = 2_000 };
+    try h.sess(1).requestJob(job.source());
+    const s = h.side(0);
+    const from = s.n_log;
+    h.runUntil(h.bridge.now + 3_000);
+    var last: ?u64 = null;
+    var shortest: u64 = std.math.maxInt(u64);
+    var n: usize = 0;
+    for (s.commands()[from..]) |c| if (c.op == 5) {
+        if (last) |l| shortest = @min(shortest, c.t - l);
+        last = c.t;
+        n += 1;
+    };
+    if (n < 3) return error.TestTooFewPauses;
+    return shortest;
+}
+
+test "R5 + HidPiggyback: a receiver that forwards the mouse pauses the sender after 400 ms of streaming with piggyback on (the app's), after 100 ms with it off" {
+    try testing.expect(try pauseGapWhileForwarding(true) > 400);
+    const off = try pauseGapWhileForwarding(false);
+    try testing.expect(off > 100 and off < 400);
+}
+
 test "2gb-run2: a PC that forwards the mouse while it receives a job sends a HID report at least every 150 ms" {
     const worst = try hidGapWhileReceiving(10);
     try testing.expect(worst <= 150);

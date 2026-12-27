@@ -83,9 +83,11 @@ pub const Timing = struct {
     /// then 0x85 code 0). The app: whole seconds > 0 (`setg`) or `cmpl $0x61a81` (>= 400001 us),
     /// i.e. more than 0.4 s. 0 = off (so is `Settings.receiver_pacing` false).
     pace_ms: u64 = 400,
-    /// The same while this PC forwards the mouse and keyboard (a HID stream is attached): the
-    /// receive loop follows the job's stream to the pause, so HID waits that long (2gb-run2:
-    /// 412 ms gaps). The same pause, only sooner; costs about a fifth of the throughput meanwhile.
+    /// The same while this PC forwards the mouse and keyboard (a HID stream is attached) with
+    /// `HidPiggyback` off: the receive loop follows the job's stream to the pause and type-2 reports
+    /// go only between its reads, so HID waits that long (2gb-run2: 412 ms gaps). The same pause,
+    /// only sooner; costs about a fifth of the throughput meanwhile. With `HidPiggyback` on every
+    /// read carries a report, so the app's `pace_ms` applies (docs/files.md "How it works" item 7).
     pace_forwarding_ms: u64 = 100,
     /// S3 off: poll GetState between the packets of our own active job stream too (the behavior
     /// before S3; tests and the benchmark compare both). The app does not (`GlTransmitPacket`
@@ -1323,10 +1325,12 @@ pub fn Session(comptime Bus: type) type {
             return self.paceMs() != 0 and self.rx_bucket.limited();
         }
 
-        /// The pacing limit in effect (0 = off).
+        /// The pacing limit in effect (0 = off). The shorter pause while forwarding only without
+        /// `HidPiggyback`: with it the reports ride on the reads of the stream.
         fn paceMs(self: *const Self) u64 {
             if (!self.settings.receiver_pacing) return 0;
-            return if (self.stream != null) @min(self.timing.pace_ms, self.timing.pace_forwarding_ms) else self.timing.pace_ms;
+            if (self.stream == null or self.settings.hid_piggyback) return self.timing.pace_ms;
+            return @min(self.timing.pace_ms, self.timing.pace_forwarding_ms);
         }
 
         /// Receiver pacing (R5), the check `GlReceiveAndWriteFile` runs before every

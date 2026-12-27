@@ -112,12 +112,15 @@ ugreen-link files limit 20                            # = config set FileRateLim
      stream), then the 0x85 code 2. A stop does the same before its 0xC2.
 7. **Pacing (receiver, as the app; user decision R5 (a)).** On by default
    (`[ugreen-link] ReceiverPacing=1`; set 0 to turn it off if it misbehaves). Before each read of
-   the job's next 0x88, if more than 400 ms passed since `CommandStartTime` (100 ms while this PC
-   forwards the mouse and keyboard to the other PC: the receive loop follows the stream to the
-   pause, so the mouse waits that long; 2gb-run2 measured 412 ms gaps, now about 110 ms; ours, the
-   app always uses 400 ms) (or the writer's ring is full, "Throttling" item 1), the receiver
-   pauses the sender (`GlReceiveAndWriteFile`
-   x536b..0x54b3):
+   the job's next 0x88, if more than 400 ms passed since `CommandStartTime` (or the writer's ring
+   is full, "Throttling" item 1), the receiver pauses the sender (`GlReceiveAndWriteFile`
+   x536b..0x54b3). While this PC forwards the mouse and keyboard to the other PC, each read of the
+   stream carries the next report (`HidPiggyback=1`, the default, as the app: "HID during
+   transfers" below), so the app's 400 ms costs the cursor nothing. The trade-off: anything of ours
+   that needs a transmit during the transfer (a 0x50 crossing, a clipboard change) waits for the
+   pause, up to about 0.4 s. With `HidPiggyback=0` the reports go only between the stream's reads,
+   so the limit is 100 ms while forwarding (ours; 2gb-run2 measured 412 ms gaps at 400 ms, about
+   110 ms at 100 ms), at the cost of about a fifth of the throughput meanwhile.
    1. It sends type 5 (`GlAbortTransfer`). That ends the stream: the sender's next packet is not
       taken, and the sender waits for an 0x85 (item 5).
    2. The app then waits until its writer ring has 15 free chunks and at most 10 ms more. Here
@@ -253,8 +256,9 @@ can. Five things keep a transfer in the background. Defaults first; each can be 
    dropped, and the receiving PC's read failed only after 5.5 s, stalling its mouse forwarding for
    that long. Everything else that needs a transmit now waits until the stream stops: the
    receiver's pause (about every 0.4 s), a packet not taken, or the job's end. A crossing then
-   waits at most about 0.4 s (with the peer's `ReceiverPacing=0` until the job ends; the crossing
-   gives up after 5 s and the cursor stays). Counted as `deferred_mid_chain`. The hold also covers
+   waits at most about 0.4 s (0.1 s when the receiver is ours, forwards the mouse and has
+   `HidPiggyback=0`; with the peer's `ReceiverPacing=0` until the job ends; the crossing gives up
+   after 5 s and the cursor stays). Counted as `deferred_mid_chain`. The hold also covers
    local vendor commands (SwitchUFP, KmKey), which are not SendCmds: broader than the evidence,
    kept for safety. A daemon stop cancels our job first (its next packet is the canceled last one,
    which ends the chain), then sends its 0xC2 (gate P3 r11 G11-S1).
@@ -286,15 +290,16 @@ can. Five things keep a transfer in the background. Defaults first; each can be 
      (its type 5 makes our next type 0 fail; the receiver's 0x85 code 0 brings the backup resend).
      Before the chain starts again (the 0x44, the backup resend, the first packet of a stopped
      stream) the packets after the pending one must be read ahead: one receiver pause period while
-     it forwards the mouse (100 ms, item 7 of "How it works") at `FileRateLimit` (5 MB = 10 packets
+     it forwards the mouse with `HidPiggyback=0` (100 ms, item 7 of "How it works"; the shortest
+     pause period of a receiver of ours) at `FileRateLimit` (5 MB = 10 packets
      of 0x80000 at 50 MB/s; unlimited: as much as the ring holds), or the rest of the job, or a full
      ring. So the receiver enters its chained reads only with data ready for its next pause. The gate
      waits at most 4 s at the start (the receiver takes a job only within 10 s of its 0x42) and 8 s
      at a resume (below its 15 s idle limit, "Safety"), then the stream starts anyway
      (`gate_waits`, `gate_timeouts`). Mid-chain, a chunk not read yet still makes the receiver wait
      in its read (the protocol has no way around it; a [0x04] of 0 mid-file would end the job). The
-     gate covers one 100 ms pause period; a receiver that does not forward the mouse pauses only
-     every 400 ms, so with a disk slower than the cap (run 2: about 20 MB/s under memory pressure)
+     gate covers one 100 ms pause period; any other receiver (one that does not forward the mouse,
+     or forwards it with `HidPiggyback=1`) pauses only every 400 ms, so with a disk slower than the cap (run 2: about 20 MB/s under memory pressure)
      such mid-chain waits are likely, not rare. They are bounded: a packet not read within 3 s
      (`job_stall_ms`, below the receiver's ~5.5 s read failure) ends the job with the 0x07 status 2,
      the app's shape for a file that shrank after its length was announced (@0x15ee4), logged as
