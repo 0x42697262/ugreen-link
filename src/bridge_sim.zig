@@ -52,8 +52,9 @@ pub const Cmd = struct {
     /// 0x12 for INQUIRY, else the F2 command type.
     op: u8,
     arg: u8 = 0,
-    /// GetState carried the piggyback report.
+    /// The CDB carried a piggybacked HID report (byte 3 = 8; types 0, 1, 4), and which.
     piggyback: bool = false,
+    hid: [8]u8 = .{0} ** 8,
     /// Type 0: packet type; type 8: first payload byte.
     detail: u8 = 0,
     /// Type 1: the read length.
@@ -134,6 +135,15 @@ pub const Side = struct {
     /// Type-2 reports this side sent, in order.
     hid_reports: [64][8]u8 = undefined,
     n_hid: usize = 0,
+    /// Mouse and keyboard reports that rode in a type 0, 1 or 4 CDB (also in `hid_reports`; the
+    /// DpConnect report on GetState is not counted).
+    n_piggy: usize = 0,
+    /// Watches the time between the reports this side sends (type 2 and piggybacked).
+    hid_watch: ?*HidWatch = null,
+    /// When the CBW of the command now running arrived (a piggybacked report is presented then).
+    cbw_t: u64 = 0,
+    /// Storage for packets longer than `long_max` (null: they are refused, the default).
+    big: ?*BigStore = null,
     /// The next bulk transfer on this side fails with this error (fault injection).
     fail_next: ?usbfs.Error = null,
     /// The next `fail_hid` type-2 (HID) commands on this side fail at their CBW with
@@ -212,6 +222,67 @@ pub const Side = struct {
     pub fn sent(self: *const Side) []const u8 {
         return self.sent_types[0..self.n_sent];
     }
+
+    /// The bytes of long-packet slot `l`.
+    fn longSlot(self: *Side, l: usize) []u8 {
+        if (self.big) |b| return &b.slots[l];
+        return &self.long[l];
+    }
+
+    /// The data-in staging buffer.
+    fn inBuf(self: *Side) []u8 {
+        if (self.big) |b| return &b.in;
+        return &self.in_data;
+    }
+
+    /// A report this side sent at time `t` (type 2, or piggybacked).
+    fn noteHid(self: *Side, t: u64, r: []const u8) void {
+        if (self.n_hid < self.hid_reports.len) {
+            @memcpy(&self.hid_reports[self.n_hid], r[0..8]);
+            self.n_hid += 1;
+        }
+        if (self.hid_watch) |w| w.note(t);
+    }
+};
+
+/// The longest packet a side carries with a `BigStore` (`Side.big`): a scaled 0x80000 packet (see
+/// `wire_scale`), a multiple of 0x800.
+pub const big_max: usize = 0xD000;
+
+/// Heap storage for long packets (too large to keep in every `Side`, which some tests put on the stack).
+pub const BigStore = struct {
+    slots: [inbox_depth][big_max]u8 = undefined,
+    in: [big_max]u8 = undefined,
+};
+
+/// The gaps between consecutive HID reports one side sends (type 2 and piggybacked), from `start`.
+pub const HidWatch = struct {
+    start: u64 = 0,
+    last: ?u64 = null,
+    gaps: [32768]u32 = undefined,
+    n: usize = 0,
+
+    fn note(self: *HidWatch, t: u64) void {
+        if (t < self.start) return;
+        if (self.last) |l| if (self.n < self.gaps.len) {
+            self.gaps[self.n] = @intCast(t - l);
+            self.n += 1;
+        };
+        self.last = t;
+    }
+
+    pub fn worst(self: *const HidWatch) u64 {
+        var w: u64 = 0;
+        for (self.gaps[0..self.n]) |g| w = @max(w, g);
+        return w;
+    }
+
+    /// The median gap (sorts the gaps in place).
+    pub fn median(self: *HidWatch) u64 {
+        if (self.n == 0) return 0;
+        std.mem.sort(u32, self.gaps[0..self.n], {}, std.sort.asc(u32));
+        return self.gaps[self.n / 2];
+    }
 };
 
 pub const Pump = struct {
@@ -252,6 +323,17 @@ pub const Bridge = struct {
     pump: ?Pump = null,
     pumping: bool = false,
     read_wait_ms: u64 = 6000,
+    /// Wire time (0: commands take no time, the model's default). Otherwise the data stage of a type
+    /// 0 takes its length x `wire_scale` / `link_bytes_per_ms` ms: the sender's packet crossing the
+    /// link. A read of a packet already in the bridge is free: both hosts run on this one clock, one
+    /// after the other, so charging the bytes on both ends would count the same transfer twice. A
+    /// read whose packet is not there yet waits for the sender (`pump`), and so for its wire time.
+    link_bytes_per_ms: u64 = 0,
+    /// Real bytes each simulated byte stands for (the model's packets are smaller than the real
+    /// 0x80000; `hidGap` explains the scale).
+    wire_scale: u64 = 1,
+    /// Wire time below 1 ms carried over (microseconds).
+    wire_us: u64 = 0,
 
     pub fn open(self: *Bridge, side: u1) error{DeviceNotFound}!SimBus {
         // Through a pointer: `self.sides[side].x` with a runtime index copies the whole Side in a
@@ -290,6 +372,15 @@ pub const Bridge = struct {
         self.back_at = self.now + self.reenum_ms;
     }
 
+    /// The wire time of `len` data bytes (`link_bytes_per_ms`).
+    fn chargeWire(self: *Bridge, len: usize) void {
+        if (self.link_bytes_per_ms == 0) return;
+        self.wire_us += @as(u64, len) * self.wire_scale * std.time.us_per_ms / self.link_bytes_per_ms;
+        const ms = self.wire_us / std.time.us_per_ms;
+        self.wire_us %= std.time.us_per_ms;
+        if (ms > 0) self.setTime(self.now + ms);
+    }
+
     fn peerActive(self: *const Bridge, side: u1) bool {
         const p = &self.sides[side ^ 1];
         if (!p.present) return false;
@@ -311,9 +402,10 @@ pub const Bridge = struct {
         s.in_stall = false;
         if (cb[0] == 0x12) {
             s.record(.{ .t = self.now, .op = 0x12 });
-            @memcpy(s.in_data[0..inquiry_template.len], &inquiry_template);
-            s.in_data[0x2e] = self.role(side);
-            s.in_data[0x2f] = self.inquiry_version;
+            const ib = s.inBuf();
+            @memcpy(ib[0..inquiry_template.len], &inquiry_template);
+            ib[0x2e] = self.role(side);
+            ib[0x2f] = self.inquiry_version;
             s.in_len = inquiry_template.len;
             s.in_stall = true; // 55 of 72 bytes, then the bulk-in endpoint stalls
             return;
@@ -321,15 +413,24 @@ pub const Bridge = struct {
         if (cb[0] != 0xF2 or protocol.byteSum(cb) != 0) @panic("bridge sim: not a vendor CDB (the gate should have refused it)");
         const ty = cb[2];
         var c = Cmd{ .t = self.now, .op = ty, .arg = cb[3] };
+        if ((ty == 0 or ty == 1 or ty == 4) and cb[3] == 8) {
+            // A piggybacked report: presented on the other PC like a type-2 one (INFERRED, protocol.md
+            // 9.2), at the CBW, whatever the command's result.
+            c.piggyback = true;
+            c.arg = 0;
+            @memcpy(&c.hid, cb[8..16]);
+            if (!std.mem.eql(u8, cb[8..16], &protocol.hid_report_dp_connect)) {
+                s.n_piggy += 1;
+                s.noteHid(s.cbw_t, cb[8..16]);
+            }
+        }
         switch (ty) {
             4 => {
-                c.piggyback = cb[3] == 8;
-                c.arg = 0;
                 if (s.mid_chain) s.mid_chain_polls += 1;
                 if (s.request and !s.granted and (!self.grant_needs_peer or self.peerActive(side))) s.granted = true;
                 s.last_poll = self.now;
                 const data = s.inbox_len > 0 and !(self.hide_chain_bit4 and s.mid_chain);
-                s.in_data[0] = (if (s.granted) @as(u8, 0x80) else 0) | (if (data) @as(u8, 0x10) else 0) | s.leds;
+                s.inBuf()[0] = (if (s.granted) @as(u8, 0x80) else 0) | (if (data) @as(u8, 0x10) else 0) | s.leds;
                 s.in_len = 1;
             },
             3 => {
@@ -390,9 +491,9 @@ pub const Bridge = struct {
                         @memcpy(&p.inbox[slot], out[0..packet.min_len]);
                         p.inbox_kind[slot] = 0xFF;
                         if (out.len > packet.min_len) {
-                            if (out.len > long_max) @panic("bridge sim: packet longer than the model supports");
+                            if (out.len > p.longSlot(0).len) @panic("bridge sim: packet longer than the model supports");
                             const l = slot;
-                            @memcpy(p.long[l][0..out.len], out);
+                            @memcpy(p.longSlot(l)[0..out.len], out);
                             p.long_len[l] = @intCast(out.len);
                             p.inbox_kind[slot] = @intCast(l);
                         }
@@ -404,7 +505,7 @@ pub const Bridge = struct {
             1 => {
                 const len = std.mem.readInt(u32, cb[4..8], .big);
                 c.len = len;
-                if (len > s.in_data.len) @panic("bridge sim: read larger than the model supports");
+                if (len > s.inBuf().len) @panic("bridge sim: read larger than the model supports");
                 s.last_poll = self.now;
                 if (s.inbox_len == 0 and (&self.sides[side ^ 1]).stream_open) {
                     self.waitForPacket(side);
@@ -421,15 +522,15 @@ pub const Bridge = struct {
                     s.mid_chain = false;
                 } else {
                     const kind = s.inbox_kind[s.inbox_head];
-                    const pk: []const u8 = if (kind == 0xFF) &s.inbox[s.inbox_head] else s.long[kind][0..s.long_len[kind]];
+                    const pk: []const u8 = if (kind == 0xFF) &s.inbox[s.inbox_head] else s.longSlot(kind)[0..s.long_len[kind]];
                     s.mid_chain = std.mem.readInt(u32, pk[4..8], .little) != 0 and pk[0x0E] & packet.flag_last == 0;
                     s.chain_stream = std.mem.readInt(u32, pk[8..12], .little);
                     s.inbox_kind[s.inbox_head] = 0xFF;
                     s.inbox_head = (s.inbox_head + 1) % s.inbox.len;
                     s.inbox_len -= 1;
                     const n = @min(len, pk.len);
-                    @memcpy(s.in_data[0..n], pk[0..n]);
-                    @memset(s.in_data[n..len], 0);
+                    @memcpy(s.inBuf()[0..n], pk[0..n]);
+                    @memset(s.inBuf()[n..len], 0);
                     s.in_len = len;
                 }
             },
@@ -446,10 +547,7 @@ pub const Bridge = struct {
                 // The bridge presents the report on the other PC's HID interface (INFERRED,
                 // protocol.md 9.2); the model just records it on the sending side.
                 c.detail = out[0];
-                if (s.n_hid < s.hid_reports.len) {
-                    @memcpy(&s.hid_reports[s.n_hid], out[0..8]);
-                    s.n_hid += 1;
-                }
+                s.noteHid(s.cbw_t, out[0..8]);
             },
             5 => if (s.fail_abort > 0) {
                 s.fail_abort -= 1;
@@ -463,7 +561,7 @@ pub const Bridge = struct {
                 s.mid_chain = false;
                 while (s.inbox_len > 0 and s.chain_stream != 0) {
                     const kind = s.inbox_kind[s.inbox_head];
-                    const pk: []const u8 = if (kind == 0xFF) &s.inbox[s.inbox_head] else s.long[kind][0..s.long_len[kind]];
+                    const pk: []const u8 = if (kind == 0xFF) &s.inbox[s.inbox_head] else s.longSlot(kind)[0..s.long_len[kind]];
                     if (std.mem.readInt(u32, pk[8..12], .little) != s.chain_stream) break;
                     s.inbox_kind[s.inbox_head] = 0xFF;
                     s.inbox_head = (s.inbox_head + 1) % s.inbox.len;
@@ -534,6 +632,7 @@ pub const SimBus = struct {
                     return error.Timeout;
                 }
                 s.tag = d.tag;
+                s.cbw_t = self.bridge.now;
                 s.cb = d.cb;
                 s.cb_len = d.cb_len;
                 s.data_len = d.data_len;
@@ -550,6 +649,7 @@ pub const SimBus = struct {
             .data_out => {
                 if (in) @panic("bridge sim: IN during the data-out phase");
                 if (buf.len != s.data_len) @panic("bridge sim: data-out length differs from the CBW");
+                if (s.cb[2] == 0) self.bridge.chargeWire(buf.len);
                 self.bridge.execute(self.side, buf);
                 s.residue = 0;
                 s.stage = .csw;
@@ -558,7 +658,7 @@ pub const SimBus = struct {
             .data_in => {
                 if (!in) @panic("bridge sim: OUT during the data-in phase");
                 const n = @min(buf.len, s.in_len);
-                @memcpy(buf[0..n], s.in_data[0..n]);
+                @memcpy(buf[0..n], s.inBuf()[0..n]);
                 s.residue = s.data_len - @as(u32, @intCast(n));
                 s.stage = .csw;
                 return .{ .actual = n, .stalled = s.in_stall };
