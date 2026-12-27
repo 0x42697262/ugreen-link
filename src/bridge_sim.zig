@@ -2779,6 +2779,46 @@ test "R5 + HidPiggyback: a receiver that forwards the mouse pauses the sender af
     try testing.expect(off > 100 and off < 400);
 }
 
+test "HidPiggyback: while our job stream goes out, a due report rides on the next job packet's type 0 instead of a type 2 before it" {
+    for ([_]bool{ true, false }) |piggy| {
+        const h = try Harness.create(testing.allocator, .{ .{}, .{ .hid_piggyback = piggy } });
+        defer h.destroy();
+        const jb = try testing.allocator.alloc(u8, 4 * long_max);
+        defer testing.allocator.free(jb);
+        jobRig(h, jb);
+        h.sess(0).timing.pace_ms = 0; // no receiver pause: the stream stays mid-chain
+        h.bridge.link_bytes_per_ms = long_max / 2; // a long packet takes 2 ms
+        var rec = JobRecorder{};
+        h.sess(0).job_sink = rec.sink();
+        try testing.expect(h.runFor(5_000, bothConnected));
+        var mouse = AlwaysMoving{};
+        try h.sess(1).attachStream(mouse.src());
+        var job = FakeJob{ .chunks = 200 };
+        try h.sess(1).requestJob(job.source());
+        while (rec.data_seen < 3) h.runUntil(h.bridge.now + 1);
+        const s = h.side(1);
+        const from = s.n_log;
+        while (rec.data_seen < 150) h.runUntil(h.bridge.now + 1);
+        var on_type0: usize = 0;
+        var type2: usize = 0;
+        for (s.commands()[from..]) |c| {
+            if (c.op == 0 and c.piggyback) on_type0 += 1;
+            if (c.op == 2) type2 += 1;
+        }
+        // About 300 ms of stream, a report every 10 ms.
+        if (piggy) {
+            try testing.expect(on_type0 >= 20);
+            try testing.expect(type2 <= 2);
+        } else {
+            try testing.expectEqual(@as(usize, 0), on_type0);
+            try testing.expect(type2 >= 20);
+        }
+        h.runUntil(h.bridge.now + 3_000);
+        try testing.expectEqual(session.RequestState.sent, h.sess(1).job_req);
+        try testing.expectEqual(@as(usize, 0), rec.bad);
+    }
+}
+
 test "2gb-run2: a PC that forwards the mouse while it receives a job sends a HID report at least every 150 ms" {
     const worst = try hidGapWhileReceiving(10);
     try testing.expect(worst <= 150);

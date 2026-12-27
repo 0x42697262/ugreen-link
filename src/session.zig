@@ -962,6 +962,7 @@ pub fn Session(comptime Bus: type) type {
 
         fn sendStream(self: *Self, now: u64) void {
             const s = self.stream orelse return;
+            if (self.jobPacketDue(now)) return;
             const r = self.stream_carry orelse (s.next(s.ctx) orelse return);
             self.stream_carry = null;
             self.t.?.sendHidReport(r) catch |e| {
@@ -1928,6 +1929,15 @@ pub fn Session(comptime Bus: type) type {
         fn freshNow(self: *const Self, now: u64) u64 {
             const c = self.clock orelse return now;
             return @max(now, c.now());
+        }
+
+        /// `HidPiggyback`: our job's next packet goes out later in this step (`aliveProc` ->
+        /// `jobWork`), and its type 0 carries the stream's report, so no type 2 goes before it. If the
+        /// packet does not go after all (a rate wait, data not read yet), the report goes as type 2 in
+        /// the next step.
+        fn jobPacketDue(self: *const Self, now: u64) bool {
+            return self.settings.hid_piggyback and self.connected and self.ownStreamMidChain() and self.tx == null and
+                self.rx_chain == null and now >= self.job_next_at;
         }
 
         /// Our job stream is active: its last packet announced a next one.
