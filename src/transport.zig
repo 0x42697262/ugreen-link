@@ -69,6 +69,17 @@ pub const Trace = struct {
     }
 };
 
+/// HID piggyback (protocol.md 3.4, `GlIssueScsiCommand` @0x8d22..0x8dfd): before a type 0, 1 or 4
+/// command is encoded into its CBW, `take` may hand over a report to ride in the CDB (byte 3 = 8,
+/// bytes 8..15). `done` is called exactly once for every report taken, after the command:
+/// `cbw_sent` false when nothing reached the bus (the report must be offered again), `ok` true when
+/// the command completed without error.
+pub const Piggyback = struct {
+    ctx: *anyopaque,
+    take: *const fn (ctx: *anyopaque, ty: protocol.CommandType) ?protocol.HidReport,
+    done: *const fn (ctx: *anyopaque, r: protocol.HidReport, cbw_sent: bool, ok: bool) void,
+};
+
 /// A millisecond clock (monotonic). Null in a `Transport` = CLOCK_MONOTONIC.
 pub const Clock = struct {
     ctx: ?*anyopaque = null,
@@ -139,6 +150,8 @@ pub fn Transport(comptime Bus: type) type {
         /// (docs/safety.md "Receiver pacing: 0x85 code 0": the app sends code 0 only after its
         /// `GlAbortTransfer`, @0x542c -> @0x4cbe, @0x5034 -> @0x19b1d, @0x12dec -> @0x12e0e).
         resume_armed: bool = false,
+        /// Asked for a HID report before every type 0, 1 and 4 command (null: none ride).
+        piggy: ?Piggyback = null,
 
         pub fn execute(self: *Self, cmd: protocol.Command, io: Io) Error!Completion {
             const req = try protocol.encode(cmd);
@@ -176,6 +189,25 @@ pub fn Transport(comptime Bus: type) type {
                 self.owed_reset = false;
                 self.release_waiting = false;
             }
+            // After the owed-reset check (nothing is taken while no CBW can go out), before the CBW
+            // is built and gated.
+            const p = self.piggy orelse return self.runWire(req, io, null);
+            const ty = protocol.piggybackSlot(req) orelse return self.runWire(req, io, null);
+            const r = p.take(p.ctx, ty) orelse return self.runWire(req, io, null);
+            var with = req.*;
+            protocol.attachPiggyback(&with, r);
+            var cbw_sent = false;
+            const c = self.runWire(&with, io, &cbw_sent) catch |e| {
+                p.done(p.ctx, r, cbw_sent, false);
+                return e;
+            };
+            p.done(p.ctx, r, true, true);
+            return c;
+        }
+
+        /// The CBW, data and status phases of `req`. `cbw_sent` is set once the CBW is handed to the
+        /// bus (it may have reached the device from then on, whatever the result).
+        fn runWire(self: *Self, req: *const protocol.Request, io: Io, cbw_sent: ?*bool) Error!Completion {
             const out: ?[]const u8 = if (req.direction == .out)
                 (req.fixedOut() orelse io.out orelse return error.BufferTooSmall)
             else
@@ -216,6 +248,7 @@ pub fn Transport(comptime Bus: type) type {
             }
 
             // Command phase.
+            if (cbw_sent) |f| f.* = true;
             const c = self.bus.bulk(self.ep_out, &cbw, t) catch |e| return self.recoverAfter(e);
             if (c.stalled or c.actual != bot.cbw_len) {
                 try self.recover(error.CbwFailed);
@@ -1190,6 +1223,111 @@ test "receiveData and getStateHid round trips" {
     try testing.expect((try t.getStateHid()).grantSend());
     try testing.expectEqualSlices(u8, &.{ 0xF2, 0x05, 0x01, 0x00, 0x00, 0x00, 0x08, 0x00 }, t.bus.cbws[0][15..23]);
     try testing.expectEqualSlices(u8, &.{ 0xF2, 0x00, 0x04, 0x08, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0 }, t.bus.cbws[1][15..31]);
+}
+
+/// A `Piggyback` for the transport tests: hands out `report` while `give` > 0, records every call.
+const TestPiggy = struct {
+    report: protocol.HidReport = protocol.mouseReport(0, 0, 4, -4),
+    give: usize = 0,
+    takes: [8]protocol.CommandType = undefined,
+    n_take: usize = 0,
+    dones: [8]struct { r: protocol.HidReport, cbw_sent: bool, ok: bool } = undefined,
+    n_done: usize = 0,
+
+    fn hook(self: *TestPiggy) Piggyback {
+        return .{ .ctx = self, .take = take, .done = done };
+    }
+    fn take(ctx: *anyopaque, ty: protocol.CommandType) ?protocol.HidReport {
+        const self: *TestPiggy = @ptrCast(@alignCast(ctx));
+        self.takes[self.n_take] = ty;
+        self.n_take += 1;
+        if (self.give == 0) return null;
+        self.give -= 1;
+        return self.report;
+    }
+    fn done(ctx: *anyopaque, r: protocol.HidReport, cbw_sent: bool, ok: bool) void {
+        const self: *TestPiggy = @ptrCast(@alignCast(ctx));
+        self.dones[self.n_done] = .{ .r = r, .cbw_sent = cbw_sent, .ok = ok };
+        self.n_done += 1;
+    }
+};
+
+test "piggyback hook: asked before types 0, 1 and 4 only; the report rides in the gated CDB; done once per report, with the result" {
+    var pg = TestPiggy{ .give = 3 };
+    const pk = packet.dpAlive(4);
+    var t = fake(&.{
+        .{ .out = .{} }, .{ .in = .{ .data = &.{0x10} } }, .{ .csw = .{} }, // GetState
+        .{ .out = .{} }, .{ .in = .{ .data = &pk } }, .{ .csw = .{ .status = .failed } }, // receive, CSW 1
+        .{ .out = .{} }, .{ .out = .{} }, .{ .csw = .{} }, // transmit
+        .{ .out = .{} }, .{ .out = .{} }, .{ .csw = .{} }, // type 2
+        .{ .out = .{} }, .{ .out = .{} }, .{ .csw = .{} }, // SendCmd
+        .{ .out = .{} }, .{ .csw = .{} }, // Flush
+        .{ .out = .{} }, .{ .in = .{ .data = &.{0} } }, .{ .csw = .{} }, // GetState with the DpConnect report
+        .{ .out = .{} }, .{ .in = .{ .data = &.{0} } }, .{ .csw = .{} }, // GetState, nothing to take
+    });
+    t.piggy = pg.hook();
+    _ = try t.getState();
+    var buf: [0x800]u8 = undefined;
+    try testing.expectError(error.CommandFailed, t.receiveData(&buf));
+    try t.transmitPacket(&pk);
+    try t.sendHidReport(protocol.keyReport(0, 4));
+    try t.sendCmd();
+    try t.flushCmdReq();
+    _ = try t.getStateHid();
+    _ = try t.getState();
+    // Asked for types 4, 1, 0 and the last GetState; not for 2, 3, 6, nor the DpConnect GetState.
+    try testing.expectEqualSlices(protocol.CommandType, &.{ .get_state, .receive_data, .transmit_packet, .get_state }, pg.takes[0..pg.n_take]);
+    const r = pg.report;
+    var want = try protocol.encode(.get_state);
+    protocol.attachPiggyback(&want, r);
+    try testing.expectEqualSlices(u8, want.cdb(), t.bus.cbws[0][15..31]);
+    try testing.expectEqualSlices(u8, &.{ 0xF2, want.cdb()[1], 0x04, 0x08, 0, 0, 0, 1 }, t.bus.cbws[0][15..23]);
+    try testing.expectEqual(@as(u8, 0), protocol.byteSum(t.bus.cbws[0][15..31]));
+    try testing.expectEqual(@as(u8, 0x01), t.bus.cbws[1][17]);
+    try testing.expectEqual(@as(u8, 0x08), t.bus.cbws[1][18]);
+    try testing.expectEqualSlices(u8, &r, t.bus.cbws[1][23..31]);
+    try testing.expectEqualSlices(u8, &r, t.bus.cbws[2][23..31]);
+    try testing.expectEqualSlices(u8, &pk, t.bus.outPayload(0));
+    // The type 2, SendCmd, Flush: no report in the CDB.
+    for (t.bus.cbws[3..6]) |c| for (c[23..31]) |b| try testing.expectEqual(@as(u8, 0), b);
+    // The last GetState took nothing: the plain CDB.
+    try testing.expectEqualSlices(u8, (try protocol.encode(.get_state)).cdb(), t.bus.cbws[7][15..31]);
+    try testing.expectEqual(@as(usize, 3), pg.n_done);
+    try testing.expect(pg.dones[0].cbw_sent and pg.dones[0].ok);
+    try testing.expect(pg.dones[1].cbw_sent and !pg.dones[1].ok); // the CSW failed
+    try testing.expect(pg.dones[2].cbw_sent and pg.dones[2].ok);
+    for (pg.dones[0..pg.n_done]) |d| try testing.expectEqualSlices(u8, &r, &d.r);
+}
+
+test "piggyback hook: nothing taken while a reset is owed; a report the gate refuses never reaches the bus (cbw_sent false); a lost CBW counts as sent" {
+    var clk = TestClock{};
+    var pg = TestPiggy{ .give = 10 };
+    var t = fake(&.{
+        .{ .out = .{} }, .{ .fail = error.Timeout }, // reset
+        .{ .out = .{} }, .{ .fail = error.Timeout }, // skipped: owed
+        .{ .fail = error.Timeout }, // a CBW that fails (owed reset ran first)
+    });
+    t.clock = clk.clock();
+    try testing.expectError(error.Timeout, t.flushCmdReq());
+    clk.ms += 1_000;
+    try testing.expectError(error.Timeout, t.flushCmdReq());
+    t.piggy = pg.hook();
+    try testing.expectError(error.RecoveryPending, t.getState());
+    try testing.expectEqual(@as(usize, 0), pg.n_take);
+    // A report outside the type-2 rule: the gate refuses the CDB, nothing reaches the bus.
+    clk.ms += reset_min_gap_ms;
+    t.owed_reset = false;
+    pg.report = .{ 0x01, 3, 0, 0, 0, 0, 0, 0 };
+    const pos = t.bus.pos;
+    try testing.expectError(error.TrailingBytesNotAllowed, t.getState());
+    try testing.expectEqual(pos, t.bus.pos);
+    try testing.expectEqual(@as(usize, 1), pg.n_done);
+    try testing.expect(!pg.dones[0].cbw_sent and !pg.dones[0].ok);
+    // The CBW write fails: it may have reached the device.
+    pg.report = protocol.mouseReport(1, 0, 0, 0);
+    try testing.expectError(error.Timeout, t.getState());
+    try testing.expectEqual(@as(usize, 2), pg.n_done);
+    try testing.expect(pg.dones[1].cbw_sent and !pg.dones[1].ok);
 }
 
 test "trace sees the CBW, the payload, the data-in and the CSW of every command, and failures" {

@@ -486,6 +486,26 @@ pub fn encode(cmd: Command) EncodeError!Request {
     }
 }
 
+/// The type of an encoded request that can carry a piggybacked HID report: a vendor CDB of type 0, 1
+/// or 4 whose byte 3 and bytes 8..15 are still zero (so not a GetState with the DpConnect report).
+pub fn piggybackSlot(req: *const Request) ?CommandType {
+    if (req.cdb_len != vendor_cdb_len or req.cdb_buf[0] != vendor_opcode) return null;
+    const ty = std.meta.intToEnum(CommandType, req.cdb_buf[2]) catch return null;
+    if (!piggybackType(ty) or req.cdb_buf[3] != 0) return null;
+    for (req.cdb_buf[8..]) |b| if (b != 0) return null;
+    return ty;
+}
+
+/// Put `r` into the CDB as the app does (`GlIssueScsiCommand` @0x8d4b, @0x8d57): byte 3 = the
+/// report length, bytes 8..15 = the report, then the checksum again (@0x8d79..0x8d9a). Only for a
+/// request `piggybackSlot` accepts; the gate checks the result like any other CDB.
+pub fn attachPiggyback(req: *Request, r: HidReport) void {
+    std.debug.assert(piggybackSlot(req) != null);
+    req.cdb_buf[3] = hid_report_len;
+    @memcpy(req.cdb_buf[8..16], &r);
+    req.cdb_buf[1] = checksum(&req.cdb_buf);
+}
+
 fn simple(ty: CommandType, arg: u8, dir: Direction, len: u32, fixed: []const u8) Request {
     var r = Request{
         .cdb_buf = vendorCdb(ty, arg, len),
@@ -1025,6 +1045,33 @@ test "HID piggyback (GlIssueScsiCommand @0x8d22): mouse and keyboard reports on 
     try checkAllowedWith(.{ .key_rollover = 6 }, &withPiggyback(1, 0x800, two), .in, 0x800, null);
     // The DpConnect report stays on GetState only.
     try testing.expectError(error.TrailingBytesNotAllowed, checkAllowed(&withPiggyback(0, 0x800, hid_report_dp_connect), .out, 0x800, &pkt));
+}
+
+test "attachPiggyback: types 0, 1 and 4 with an empty slot only; byte 3, bytes 8..15, checksum; the gate passes the result" {
+    const r = mouseReport(2, 0, -3, 7);
+    var gs = try encode(.get_state);
+    try testing.expectEqual(CommandType.get_state, piggybackSlot(&gs).?);
+    attachPiggyback(&gs, r);
+    try testing.expectEqualSlices(u8, &withPiggyback(4, 1, r), gs.cdb());
+    try testing.expectEqual(@as(u8, 0), byteSum(gs.cdb()));
+    try checkRequest(&gs, null);
+    // Taken: no second report.
+    try testing.expectEqual(@as(?CommandType, null), piggybackSlot(&gs));
+    var rd = try encode(.{ .receive_data = 0x1000 });
+    attachPiggyback(&rd, r);
+    try testing.expectEqualSlices(u8, &withPiggyback(1, 0x1000, r), rd.cdb());
+    try checkRequest(&rd, null);
+    var tx = try encode(.transmit_packet);
+    attachPiggyback(&tx, r);
+    try testing.expectEqualSlices(u8, &withPiggyback(0, 0x800, r), tx.cdb());
+    try checkRequest(&tx, &packet.dpAlive(2));
+    var tl = try encode(.{ .transmit_long = 0x1000 });
+    try testing.expectEqual(CommandType.transmit_packet, piggybackSlot(&tl).?);
+    // No slot: the DpConnect GetState, and every other command.
+    try testing.expectEqual(@as(?CommandType, null), piggybackSlot(&(try encode(.get_state_hid))));
+    for ([_]Command{ .vendor_inquiry, .hid_cmd, .{ .hid_report = r }, .send_cmd, .flush_cmd_req, .abort_transfer, .{ .switch_ufp = .init }, .{ .switch_km_key = .L_SHIFT } }) |c| {
+        try testing.expectEqual(@as(?CommandType, null), piggybackSlot(&(try encode(c))));
+    }
 }
 
 test "KmKey payload for every allowed key" {
