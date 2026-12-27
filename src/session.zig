@@ -64,6 +64,10 @@ pub const Timing = struct {
     /// this long (the source's wake, `jobDataReady`, comes sooner). Longer than `poll_busy`, so
     /// GetState polling goes on meanwhile, as in a long FileRateLimit wait.
     job_wait_ms: u64 = 20,
+    /// Mid-chain the receiver sits in its read for our announced packet; its read fails after about
+    /// 5.5 s (2gb-run2). A packet not read from the disk within this ends the job with the 0x07
+    /// status 2 before that (gate P3 r11 G11-S2).
+    job_stall_ms: u64 = 3000,
     /// Resume gate: our job stream (re)starts only with enough data read ahead (`jobGate`), or after
     /// this long anyway: at the job's start (the 0x44 must reach the receiver within the 10 s it
     /// accepts a job after its 0x42) and at a resume (below the receiver's 15 s idle limit,
@@ -210,6 +214,8 @@ pub const Counters = struct {
     /// Steps where a transmit of something else (0x50, acks, clipboard, ...) waited because our
     /// job stream was mid-chain.
     deferred_mid_chain: u64 = 0,
+    /// Jobs ended because the disk did not deliver a packet mid-chain within `job_stall_ms`.
+    job_stalls: u64 = 0,
     /// Times our next job packet's data was not read yet (the reader thread is behind the disk).
     job_data_waits: u64 = 0,
     /// Resume gate: starts of our job stream held until enough data was read ahead, and those that
@@ -381,6 +387,10 @@ pub const JobSource = struct {
     /// least `bytes` of data, or reach the end of the job, or the source cannot read further ahead.
     /// Null: always (a source that never waits).
     ready: ?*const fn (ctx: *anyopaque, bytes: u64) bool = null,
+    /// The disk did not deliver in time mid-chain: the next packet is the 0x07 with status 2 (the
+    /// app's shape for a file that shrank after its length was announced, @0x15ee4). Null: a source
+    /// that never waits.
+    give_up: ?*const fn (ctx: *anyopaque) void = null,
 };
 
 /// The receiving side of a file job (`files.Receiver` behind the daemon).
@@ -424,6 +434,9 @@ pub const JobOut = struct {
     backup_len: usize = 0,
     /// The source had the next packet not ready: `jobDataReady` brings the next try forward.
     waiting: bool = false,
+    /// Mid-chain and not ready since this time (`job_stall_ms`), and whether the job gave up.
+    stalled_since: ?u64 = null,
+    gave_up: bool = false,
     /// The resume gate holds the stream's start since then (`jobGate`).
     gate_since: ?u64 = null,
 };
@@ -1335,6 +1348,7 @@ pub fn Session(comptime Bus: type) type {
                     .over => return self.finishJob(null),
                 }
                 j.waiting = false;
+                j.stalled_since = null;
             }
             // FileRateLimit: a data packet waits until the bucket holds its payload; it is sent as
             // built (never split or changed), and nothing more is read from the file meanwhile.
@@ -1450,6 +1464,23 @@ pub fn Session(comptime Bus: type) type {
             if (!j.waiting) self.counters.job_data_waits += 1;
             j.waiting = true;
             self.job_next_at = now + self.timing.job_wait_ms;
+            if (!j.active) {
+                j.stalled_since = null;
+                return;
+            }
+            const since = j.stalled_since orelse now;
+            j.stalled_since = since;
+            if (now -| since < self.timing.job_stall_ms) {
+                self.job_next_at = @min(self.job_next_at, since + self.timing.job_stall_ms);
+                return;
+            }
+            const give_up = j.src.give_up orelse return;
+            if (j.gave_up) return;
+            j.gave_up = true;
+            self.counters.job_stalls += 1;
+            self.log("file job: the disk did not deliver the next packet for {d} ms; ending the job (0x07 status 2) before the other PC's read fails", .{now -| since});
+            give_up(j.src.ctx);
+            self.job_next_at = now;
         }
 
         /// The job source has read more (the reader's eventfd): a packet that was not ready is asked
@@ -1664,6 +1695,9 @@ pub fn Session(comptime Bus: type) type {
             // A job coming in mid-way: nothing of ours (the 0xC2) can go out before its stream
             // ends, so it is canceled (type 5 ends the stream, `abortIncoming`).
             if (self.rx_chain != null) if (self.job_in) |s| if (s == self.rx_chain_stream) self.cancelIncoming();
+            // A job we send: canceled too. Its next packet is the canceled last one (flags 0x03,
+            // [0x04] 0), which ends the chain; the 0xC2 waits for that (gate P3 r11 G11-S1).
+            if (self.job_out != null) self.cancelJob();
             if (self.t == null or !self.connected) {
                 // Nothing to tell the peer; a pending DpConnect attempt is abandoned.
                 self.tx = null;
@@ -1944,7 +1978,7 @@ pub fn Session(comptime Bus: type) type {
             // out (2gb-run2: a 0x50 mid-stream dropped the link and stalled the receiver's HID for
             // 5.5 s). Everything else waits until the stream stops: the receiver's pause (about
             // every 0.4 s), a failed type 0, or the job's end.
-            if (self.ownStreamMidChain() and !self.stopping) {
+            if (self.ownStreamMidChain()) {
                 if (self.othersWaiting()) self.counters.deferred_mid_chain += 1;
                 return self.jobWork(now);
             }

@@ -254,7 +254,10 @@ can. Five things keep a transfer in the background. Defaults first; each can be 
    that long. Everything else that needs a transmit now waits until the stream stops: the
    receiver's pause (about every 0.4 s), a packet not taken, or the job's end. A crossing then
    waits at most about 0.4 s (with the peer's `ReceiverPacing=0` until the job ends; the crossing
-   gives up after 5 s and the cursor stays). Counted as `deferred_mid_chain`.
+   gives up after 5 s and the cursor stays). Counted as `deferred_mid_chain`. The hold also covers
+   local vendor commands (SwitchUFP, KmKey), which are not SendCmds: broader than the evidence,
+   kept for safety. A daemon stop cancels our job first (its next packet is the canceled last one,
+   which ends the chain), then sends its 0xC2 (gate P3 r11 G11-S1).
 5. **Polling while sending (S3, as the app).** While our job stream goes out back to back, no
    GetState goes between its packets: the app pauses its polling while its own stream is active
    (`GlTransmitPacket` @0x18a7c) and resumes when the stream ends or a packet is not taken
@@ -289,8 +292,13 @@ can. Five things keep a transfer in the background. Defaults first; each can be 
      waits at most 4 s at the start (the receiver takes a job only within 10 s of its 0x42) and 8 s
      at a resume (below its 15 s idle limit, "Safety"), then the stream starts anyway
      (`gate_waits`, `gate_timeouts`). Mid-chain, a chunk not read yet still makes the receiver wait
-     in its read (the protocol has no way around it; a [0x04] of 0 mid-file would end the job), but
-     only for a disk stall that begins within a burst. Tested in the simulator (`bridge_sim.zig`,
+     in its read (the protocol has no way around it; a [0x04] of 0 mid-file would end the job). The
+     gate covers one 100 ms pause period; a receiver that does not forward the mouse pauses only
+     every 400 ms, so with a disk slower than the cap (run 2: about 20 MB/s under memory pressure)
+     such mid-chain waits are likely, not rare. They are bounded: a packet not read within 3 s
+     (`job_stall_ms`, below the receiver's ~5.5 s read failure) ends the job with the 0x07 status 2,
+     the app's shape for a file that shrank after its length was announced (@0x15ee4), logged as
+     "the disk did not deliver the next packet" (`job_stalls`; gate P3 r11 G11-S2). Tested in the simulator (`bridge_sim.zig`,
      "resume gate"; `daemon.zig`, "files (resume gate)", "files (reader thread)").
 
 ## Safety

@@ -1993,9 +1993,19 @@ const FakeJob = struct {
     ring: u32 = 16,
     /// `ready` calls.
     ready_asks: usize = 0,
+    /// The session gave up waiting for the disk (`give_up`): the next packet is the 0x07 status 2.
+    gave_up: bool = false,
+    /// Short disk stalls: the step `step` is not read before the bridge's clock reaches `until`.
+    stalls: []const Stall = &.{},
+    clock: ?*Bridge = null,
+
+    const Stall = struct { step: u32, until: u64 };
 
     fn source(self: *FakeJob) session.JobSource {
-        return .{ .ctx = self, .next = nextFn, .again = againFn, .skip = skipFn, .cancel = cancelFn, .ready = if (self.gate) readyFn else null };
+        return .{ .ctx = self, .next = nextFn, .again = againFn, .skip = skipFn, .cancel = cancelFn, .ready = if (self.gate) readyFn else null, .give_up = giveUpFn };
+    }
+    fn giveUpFn(p: *anyopaque) void {
+        cast(p).gave_up = true;
     }
     /// The steps read ahead carry `bytes` of data, reach the 0x07, or fill the ring.
     fn readyFn(p: *anyopaque, bytes: u64) bool {
@@ -2056,7 +2066,18 @@ const FakeJob = struct {
     fn nextFn(p: *anyopaque, buf: []u8, stream: u32, seq: u8) session.JobNext {
         const self = cast(p);
         if (self.ended) return .over;
+        if (self.gave_up) {
+            const e = packet.fileEnd(stream, seq, .read_error);
+            @memcpy(buf[0..e.len], &e);
+            self.ended = true;
+            self.built += 1;
+            return .{ .pkt = buf[0..e.len] };
+        }
         if (self.avail) |a| if (self.step >= a) {
+            self.not_ready += 1;
+            return .not_ready;
+        };
+        if (self.clock) |c| for (self.stalls) |st| if (self.step == st.step and c.now < st.until) {
             self.not_ready += 1;
             return .not_ready;
         };
@@ -2108,6 +2129,9 @@ const JobRecorder = struct {
     ring_full_after: ?usize = null,
     ring_draining: bool = false,
     ring_asks: usize = 0,
+    /// The type of the last packet, and [0x10] (a 0x07's status) of it.
+    last_ty: u8 = 0,
+    last_status: u8 = 0,
 
     fn sink(self: *JobRecorder) session.JobSink {
         return .{ .ctx = self, .begin = beginFn, .packet = packetFn, .backlog = if (self.ring) backlogFn else null };
@@ -2136,6 +2160,8 @@ const JobRecorder = struct {
     fn packetFn(p: *anyopaque, _: u32, pkt: []const u8) void {
         const self = cast(p);
         self.hash.update(pkt);
+        self.last_ty = pkt[0x0C];
+        self.last_status = if (pkt.len > 0x10) pkt[0x10] else 0;
         if (self.n < self.types.len) {
             self.types[self.n] = pkt[0x0C];
             self.seqs[self.n] = pkt[0x0F];
@@ -2352,6 +2378,97 @@ test "2gb-run2: no SendCmd of ours while our job stream is mid-chain; a 0x50 ask
     try testing.expectEqual(session.RequestState.sent, h.sess(1).job_req);
     try testing.expect(watch.send_cmds > 0);
     try testing.expectEqual(@as(usize, 0), watch.send_cmds_mid);
+}
+
+test "G11-S1: a stop while our job stream is mid-chain cancels the job first (the canceled packet ends the chain), then the 0xC2: no SendCmd mid-chain" {
+    // Receiver pacing on (a pause comes within 0.4 s anyway) and off (only the cancel ends the
+    // stream before the job's end).
+    for ([_]u64{ 400, 0 }) |pace| try stopMidChain(pace);
+}
+
+fn stopMidChain(pace_ms: u64) !void {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    const jb = try testing.allocator.alloc(u8, 4 * long_max);
+    defer testing.allocator.free(jb);
+    jobRig(h, jb);
+    var rec = JobRecorder{};
+    h.sess(0).job_sink = rec.sink();
+    try testing.expect(h.runFor(5_000, bothConnected));
+    var watch = MidChainWatch{};
+    h.sess(1).t.?.trace = .{ .ctx = &watch, .func = MidChainWatch.f };
+    h.sess(1).timing.job_gap = 5;
+    h.sess(0).timing.pace_ms = pace_ms;
+    var job = FakeJob{ .chunks = 4000 };
+    try h.sess(1).requestJob(job.source());
+    while (rec.n < 20) h.runUntil(h.bridge.now + 1);
+    h.sess(1).beginStop();
+    const t0 = h.bridge.now;
+    while (!h.sess(1).stop_done and h.bridge.now < t0 + 6_000) h.runUntil(h.bridge.now + 1);
+    try testing.expect(h.sess(1).stop_done);
+    try testing.expect(h.bridge.now - t0 < 2_000); // not the 4 s grant timeout
+    try testing.expect(watch.send_cmds > 0); // the 0xC2's
+    try testing.expectEqual(@as(usize, 0), watch.send_cmds_mid);
+    try testing.expect(h.sess(1).job_out == null);
+}
+
+test "G11-S2: a packet the disk does not deliver mid-chain for 3 s ends the job with the 0x07 status 2 before the receiver's read fails; no SendCmd mid-chain meanwhile" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    const jb = try testing.allocator.alloc(u8, 4 * long_max);
+    defer testing.allocator.free(jb);
+    jobRig(h, jb);
+    h.sess(0).timing.pace_ms = 0; // no receiver pauses: the stall falls mid-chain
+    var rec = JobRecorder{};
+    h.sess(0).job_sink = rec.sink();
+    try testing.expect(h.runFor(5_000, bothConnected));
+    var watch = MidChainWatch{};
+    h.sess(1).t.?.trace = .{ .ctx = &watch, .func = MidChainWatch.f };
+    var job = FakeJob{ .chunks = 400, .avail = 30 };
+    // A crossing asked for at the start waits while the stream is mid-chain.
+    const t0 = h.bridge.now;
+    try h.sess(1).requestJob(job.source());
+    h.runUntil(t0 + 5);
+    try h.sess(1).requestMouseCross(5, 5);
+    // (The simulated receiver's read pumps the sender until its packet comes, as the hardware
+    // read blocks: the whole stall can pass inside one step.)
+    while (h.sess(1).job_out != null and h.bridge.now < t0 + 10_000) h.runUntil(h.bridge.now + 1);
+    try testing.expect(job.gave_up);
+    try testing.expect(job.not_ready > 0);
+    const took = h.bridge.now - t0;
+    try testing.expect(took >= 3_000 and took < 4_000);
+    try testing.expectEqual(@as(u64, 1), h.sess(1).counters.job_stalls);
+    try testing.expectEqual(@as(?anyerror, null), h.sess(1).job_err);
+    try testing.expect(h.sess(0).connected and h.sess(1).connected);
+    try testing.expectEqual(@as(usize, 0), watch.send_cmds_mid);
+    // The receiver got the 0x07 with status 2 and ended its job; the crossing went out after.
+    try testing.expectEqual(@as(?u32, null), h.sess(0).job_in);
+    try testing.expectEqual(@as(u8, 0x07), rec.last_ty);
+    try testing.expectEqual(@as(u8, 2), rec.last_status);
+    h.runUntil(h.bridge.now + 1_000);
+    try testing.expectEqual(session.RequestState.sent, h.sess(1).cross_req);
+}
+
+test "G11-S2: short mid-chain stalls that add up to more than 3 s do not end the job (each one counts on its own)" {
+    const h = try Harness.create(testing.allocator, .{ .{}, .{} });
+    defer h.destroy();
+    const jb = try testing.allocator.alloc(u8, 4 * long_max);
+    defer testing.allocator.free(jb);
+    jobRig(h, jb);
+    h.sess(0).timing.pace_ms = 0;
+    var rec = JobRecorder{};
+    h.sess(0).job_sink = rec.sink();
+    try testing.expect(h.runFor(5_000, bothConnected));
+    const t0 = h.bridge.now;
+    const stalls = [_]FakeJob.Stall{ .{ .step = 20, .until = t0 + 2_000 }, .{ .step = 40, .until = t0 + 4_000 } };
+    var job = FakeJob{ .chunks = 60, .stalls = &stalls, .clock = h.bridge };
+    try h.sess(1).requestJob(job.source());
+    while (h.sess(1).job_out != null and h.bridge.now < t0 + 15_000) h.runUntil(h.bridge.now + 1);
+    try testing.expect(!job.gave_up);
+    try testing.expect(job.not_ready > 0);
+    try testing.expectEqual(session.RequestState.sent, h.sess(1).job_req);
+    try testing.expectEqual(@as(u64, 0), h.sess(1).counters.job_stalls);
+    try testing.expectEqual(@as(u8, 0), rec.last_status);
 }
 
 /// Receiver forwarding HID while a job streams to it (sender `gap_ms` per packet): the longest

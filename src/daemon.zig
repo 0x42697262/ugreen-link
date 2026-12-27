@@ -1531,6 +1531,10 @@ pub fn Daemon(comptime Provider: type) type {
             if (xferSelf(ctx).sender) |*s| s.cancel();
         }
 
+        fn jobSrcGiveUp(ctx: *anyopaque) void {
+            if (xferSelf(ctx).sender) |*s| s.giveUp();
+        }
+
         /// The peer pastes (0x42): send what we offer; nothing offered = the app's empty job
         /// (0x44 with no files, then 0x07 "not found", `SendfilesProcess` @0x13582).
         fn startSend(self: *Self) void {
@@ -1546,7 +1550,7 @@ pub fn Daemon(comptime Provider: type) type {
                 self.log("files: cannot start sending: {s}", .{@errorName(e)});
                 return;
             };
-            self.sess.requestJob(.{ .ctx = self, .next = jobSrcNext, .again = jobSrcAgain, .skip = jobSrcSkip, .cancel = jobSrcCancel, .ready = jobSrcReady }) catch |e| {
+            self.sess.requestJob(.{ .ctx = self, .next = jobSrcNext, .again = jobSrcAgain, .skip = jobSrcSkip, .cancel = jobSrcCancel, .ready = jobSrcReady, .give_up = jobSrcGiveUp }) catch |e| {
                 self.log("files: cannot start sending: {s}", .{@errorName(e)});
                 self.sender.?.deinit();
                 self.sender = null;

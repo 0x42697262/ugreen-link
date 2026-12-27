@@ -654,6 +654,8 @@ pub const Sender = struct {
     remaining: u64 = 0,
     end_status: packet.FileEndStatus = .ok,
     cancelled: bool = false,
+    /// `giveUp` was called: the next packet ends the job with status 2.
+    gave_up: bool = false,
     // Progress, read by the daemon.
     files_done: u32 = 0,
     bytes_done: u64 = 0,
@@ -778,6 +780,12 @@ pub const Sender = struct {
         self.cancelled = true;
     }
 
+    /// The disk did not deliver in time (session `job_stall_ms`): the next packet is the 0x07 with
+    /// status 2, as for a file that shrank after its length was announced (@0x15ee4).
+    pub fn giveUp(self: *Sender) void {
+        self.gave_up = true;
+    }
+
     /// The packets that follow can be built without waiting for the disk: they carry at least
     /// `want` data bytes, or they reach the end of the job, or the reader cannot read further
     /// ahead (its ring is full, or its reading is over).
@@ -881,6 +889,10 @@ pub const Sender = struct {
     }
 
     fn build(self: *Sender, buf: []u8, stream: u32, seq: u8) Next {
+        if (self.gave_up and self.phase != .over) {
+            self.end_status = .read_error;
+            return self.endPacket(buf, stream, seq);
+        }
         const entries = self.offer.entries.items;
         const cancelling = self.cancelled;
         switch (self.phase) {
@@ -1851,6 +1863,24 @@ test "Sender: [0x04] follows the length of the next 0x88 (chunk 0x1000, file 0x2
     try testing.expect(s.next(buf, 3, 7) == null);
     try testing.expectError(error.InvalidChunk, Sender.init(&offer, 0));
     try testing.expectError(error.InvalidChunk, Sender.init(&offer, packet.max_len - packet.data_offset + 1));
+}
+
+test "Sender: giveUp (gate P3 r11 G11-S2) makes the next packet the 0x07 with status 2 and ends the job" {
+    var t = try TestTree.init();
+    defer t.deinit();
+    var s = try Sender.init(&t.offer, 5);
+    defer s.deinit();
+    var buf: [0x800]u8 = undefined;
+    const S: u32 = 42;
+    _ = s.next(&buf, S, 1).?; // 0x44
+    _ = s.next(&buf, S, 2).?; // 0x87
+    _ = s.next(&buf, S, 3).?; // 0x86 e0
+    _ = s.next(&buf, S, 4).?; // 0x86 f5 (announces its 0x88)
+    s.giveUp();
+    try packetsEqual(&packet.fileEnd(S, 5, .read_error), s.next(&buf, S, 5).?);
+    try testing.expect(s.done);
+    try testing.expectEqual(packet.FileEndStatus.read_error, s.status);
+    try testing.expect(s.next(&buf, S, 6) == null);
 }
 
 test "Sender: skipFile after a 0x85 code 1 goes on with the next entry" {
