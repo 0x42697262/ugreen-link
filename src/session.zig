@@ -1852,9 +1852,6 @@ pub fn Session(comptime Bus: type) type {
             return @max(now, c.now());
         }
 
-        /// S3: our job stream is active and its next packet goes within the busy poll interval (back
-        /// to back, or a short FileRateLimit wait): no GetState in between. Anything else of ours
-        /// that needs a grant (tx), a packet not taken, a backup resend or a longer wait polls again.
         /// Our job stream is active: its last packet announced a next one.
         fn ownStreamMidChain(self: *const Self) bool {
             const j = self.job_out orelse return false;
@@ -1868,6 +1865,9 @@ pub fn Session(comptime Bus: type) type {
                 self.paste_req == .pending or self.km_req == .pending or self.switch_req == .pending;
         }
 
+        /// S3: our job stream is active and its next packet goes within the busy poll interval (back
+        /// to back, or a short FileRateLimit wait): no GetState in between. Anything else of ours
+        /// that needs a grant (tx), a packet not taken, a backup resend or a longer wait polls again.
         fn ownStreamBusy(self: *const Self, now: u64) bool {
             if (self.timing.poll_during_own_stream) return false;
             const j = self.job_out orelse return false;

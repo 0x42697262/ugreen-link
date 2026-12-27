@@ -595,10 +595,18 @@ What the phase-2 code does where this spec left room or differs:
   the last GetState byte, `poll_interval_ms`, `tx` = the transmit request waiting for a grant,
   `alive_age_ms`, effective `arrangement` / `clipboard`), `counters` (`get_state`, `send_cmds`,
   `grants`, `timeouts`, `packets_out`, `packets_in`, `dropped`, `flushes`, `errors`, `refused`,
-  `km_keys`, `switches`, `device_opens`) and `trace` (path or null). `peer` carries the peer's
+  `km_keys`, `switches`, `device_opens`, and for file jobs among others `pauses`, `rate_pauses`,
+  `backlog_pauses`, `deferred_mid_chain` (something waited because our job stream was mid-chain),
+  `job_data_waits` (a job packet not read from the disk yet), `gate_waits` / `gate_timeouts`
+  (the resume gate), `job_stalls` (a job ended because the disk did not deliver mid-chain)) and
+  `trace` (path or null). `device.unresponsive` is true when the bridge has not answered INQUIRY
+  for 30 s since the open (it needs a replug; docs/known-issues.md "Bridge does not answer"). `peer` carries the peer's
   DpConnect fields (`clipboard`, `arrangement_byte`, `connect_type`, `max_transfer`).
 - `switch` waits, like the app, until no transmit request holds the device (`GlSwitchUFP` waits
   on the same lock): while the Master retries DpConnect without a peer, that can take up to 4 s.
+  While our file job's stream is mid-chain, a switch or `hotkey set` also waits for the stream to
+  stop: about 0.4 s (0.1 s while forwarding the mouse), or until the job ends when the other PC
+  has `ReceiverPacing=0` (docs/files.md "Throttling" item 4).
 - `hotkey` (show) reads the daemon's key, or the config file when no daemon runs.
   `hotkey set` needs the daemon (exit 3 without it) and writes `KmKey=` after the send.
 - `watch` event kinds: `device`, `link`, `leds`, `config`, plus `switch` (SwitchUFP 0x80 sent)

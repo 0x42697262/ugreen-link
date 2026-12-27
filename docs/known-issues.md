@@ -148,3 +148,10 @@ shows "the bridge does not answer … unplug its cable from this PC for 5 s and 
 that at 09:34:08 (usb-storage's error handling), and the bridge stayed stuck, so there is no
 evidence that it would help; it would also re-enumerate interface 1 (the bridge mouse and
 keyboard) on this PC. Revisit only with a trace where a port reset recovers the bridge.
+
+## A stop waits for a hung disk read (rare)
+
+If the source or target disk of a file job hangs inside the kernel (a dead USB stick, a hard NFS
+mount, a stuck FUSE file system), `ugreen-link stop` releases the bridge and gives local input
+back, but the process exits only when the reader or writer thread's read or write returns (the
+threads are joined at exit). The bridge and input are not affected; kill the process if needed.
