@@ -69,11 +69,20 @@ pub const Trace = struct {
     }
 };
 
+/// The gate refused the bytes (nothing reached the bus).
+fn isRefusal(e: anyerror) bool {
+    inline for (@typeInfo(gate.Error).error_set.?) |x| {
+        if (e == @field(anyerror, x.name)) return true;
+    }
+    return false;
+}
+
 /// HID piggyback (protocol.md 3.4, `GlIssueScsiCommand` @0x8d22..0x8dfd): before a type 0, 1 or 4
 /// command is encoded into its CBW, `take` may hand over a report to ride in the CDB (byte 3 = 8,
 /// bytes 8..15). `done` is called exactly once for every report taken, after the command:
 /// `cbw_sent` false when nothing reached the bus (the report must be offered again), `ok` true when
-/// the command completed without error.
+/// the command completed without error. If the gate refuses the CDB with the report, the command
+/// goes without it.
 pub const Piggyback = struct {
     ctx: *anyopaque,
     take: *const fn (ctx: *anyopaque, ty: protocol.CommandType) ?protocol.HidReport,
@@ -199,6 +208,8 @@ pub fn Transport(comptime Bus: type) type {
             var cbw_sent = false;
             const c = self.runWire(&with, io, &cbw_sent) catch |e| {
                 p.done(p.ctx, r, cbw_sent, false);
+                // A report the gate refuses never fails the command itself: it goes without it.
+                if (!cbw_sent and isRefusal(e)) return self.runWire(req, io, null);
                 return e;
             };
             p.done(p.ctx, r, true, true);
@@ -1299,13 +1310,14 @@ test "piggyback hook: asked before types 0, 1 and 4 only; the report rides in th
     for (pg.dones[0..pg.n_done]) |d| try testing.expectEqualSlices(u8, &r, &d.r);
 }
 
-test "piggyback hook: nothing taken while a reset is owed; a report the gate refuses never reaches the bus (cbw_sent false); a lost CBW counts as sent" {
+test "piggyback hook: nothing taken while a reset is owed; a report the gate refuses never reaches the bus (cbw_sent false) and the command goes without it; a lost CBW counts as sent" {
     var clk = TestClock{};
     var pg = TestPiggy{ .give = 10 };
     var t = fake(&.{
         .{ .out = .{} }, .{ .fail = error.Timeout }, // reset
         .{ .out = .{} }, .{ .fail = error.Timeout }, // skipped: owed
-        .{ .fail = error.Timeout }, // a CBW that fails (owed reset ran first)
+        .{ .out = .{} }, .{ .in = .{ .data = &.{0} } }, .{ .csw = .{} }, // GetState without the refused report
+        .{ .fail = error.Timeout }, // a CBW that fails
     });
     t.clock = clk.clock();
     try testing.expectError(error.Timeout, t.flushCmdReq());
@@ -1314,13 +1326,13 @@ test "piggyback hook: nothing taken while a reset is owed; a report the gate ref
     t.piggy = pg.hook();
     try testing.expectError(error.RecoveryPending, t.getState());
     try testing.expectEqual(@as(usize, 0), pg.n_take);
-    // A report outside the type-2 rule: the gate refuses the CDB, nothing reaches the bus.
+    // A report outside the type-2 rule: the gate refuses the CDB with it; the GetState goes plain.
     clk.ms += reset_min_gap_ms;
     t.owed_reset = false;
     pg.report = .{ 0x01, 3, 0, 0, 0, 0, 0, 0 };
-    const pos = t.bus.pos;
-    try testing.expectError(error.TrailingBytesNotAllowed, t.getState());
-    try testing.expectEqual(pos, t.bus.pos);
+    _ = try t.getState();
+    try testing.expectEqual(@as(usize, 1), t.bus.n_cbw);
+    try testing.expectEqualSlices(u8, (try protocol.encode(.get_state)).cdb(), t.bus.cbws[0][15..31]);
     try testing.expectEqual(@as(usize, 1), pg.n_done);
     try testing.expect(!pg.dones[0].cbw_sent and !pg.dones[0].ok);
     // The CBW write fails: it may have reached the device.
