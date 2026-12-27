@@ -96,8 +96,9 @@ ugreen-link files limit 20                            # = config set FileRateLim
 6. **Receiving a stream (filetest-1 wedge).** The receiver follows the job's stream packet after
    packet, each read the length the previous packet announced ([0x04]), until the last packet, a
    packet announcing nothing, or a failed read, like `ReceiveData` @0x18fd0..0x1921a:
-   - After 64 packets it leaves its read loop so the daemon can do other work, but the very next
-     step reads on, without a GetState poll in between (the bridge did not show the next packet of
+   - After 64 packets it leaves its read loop so the daemon can do other work (while it forwards
+     the mouse with `HidPiggyback=1`, also whenever a report slot is due: "HID during transfers"),
+     but the very next step reads on, without a GetState poll in between (the bridge did not show the next packet of
      the stream in GetState in the filetest-1 log, so the stream stalled).
    - While a stream comes in, this PC transmits nothing of its own: no 0xC3, no 0x50, no acks, no
      clipboard, no 0x42, no job packets (a SendCmd while the other PC's next packet is pending made
@@ -325,7 +326,11 @@ goes out (a quiet loop, a sender waiting for its rate bucket). So a PC that rece
 report with nearly every chained read of the stream instead of only between its reads, and a PC
 that sends one rides its reports on its own job packets. Releases (stop, send error, device open),
 `debug hid` batches and Ctrl+Alt+Delete always go as type 2. The slots stay on the `MouseReportMs`
-grid: one report per 10 ms on average, never two closer than 5 ms.
+grid: one report per 10 ms on average, never two closer than 5 ms. The daemon reads new input only
+between two steps of its loop, so while it forwards the mouse the receive loop leaves the stream
+whenever a report slot is due (the next step reads on at once, no GetState in between, as after 64
+packets): the next read then carries the newest input, not the input from before the loop. No type 2
+goes between the reads of a stream.
 
 What the receiver waits for in a read is one packet of the stream, so the gap between two reports is
 about one packet time. At the link's speed a 0x80000 packet takes about 4.6 ms; at `FileRateLimit`
@@ -333,13 +338,14 @@ the packets are sized to about 10 ms ("Throttling" item 2), so the gap stays nea
 rate.
 
 Measured in the simulator (`bridge_sim.zig`, "HID during transfers"; real packet times: 115 MB/s
-link, packets at a tenth of their size with time scaled to match, a mouse that moves throughout,
-2 s of a running job, the gaps between consecutive reports the forwarding PC sends, type 2 and
+link, packets at a tenth of their size with time scaled to match; a mouse that moves throughout,
+its motion reaching the stream only between the forwarding PC's steps, as the daemon reads it; 2 s
+of a running job; the gaps between consecutive reports the forwarding PC sends, type 2 and
 piggybacked):
 
 | Forwarding PC | Rate | `HidPiggyback=1`: worst / median | `HidPiggyback=0`: worst / median | Throughput 1 / 0 |
 |---|---|---|---|---|
-| receives | unlimited | 14 / 9 ms | 116 / 14 ms | 107 / 97 MB/s |
+| receives | unlimited | 19 / 9 ms | 116 / 14 ms | 107 / 97 MB/s |
 | receives | 50 MB/s | 20 / 10 ms | 128 / 10 ms | 50 / 50 MB/s |
 | receives | 10 MB/s | 19 / 9 ms | 119 / 10 ms | 9.9 / 9.9 MB/s |
 | sends | unlimited | 14 / 9 ms | 14 / 13 ms | 107 / 107 MB/s |
@@ -351,6 +357,10 @@ is the receiver's pause period (100 ms while forwarding, plus the pause); its me
 many reports go during the pauses. Unlimited, piggyback on is also faster: the receiver pauses the
 sender every 400 ms instead of every 100 ms. At 10 MB/s with data packets of the max size (before
 "Throttling" item 2) the receiving PC sat about 52 ms in each read: 55 / 52 ms even with piggyback.
+With a mouse whose report waits at every slot (`AlwaysMoving`) the numbers are the same within
+3 ms. Without leaving the read loop at a due slot, the reads would carry only the input from before
+the loop: about 400 ms gaps at the receiving PC (the old "2gb-run2" test had become vacuous that
+way; it now counts piggybacked reports and feeds input between steps).
 UNVERIFIED on the hardware (docs/hardware-test-mouse.md, M7).
 
 ## Safety
