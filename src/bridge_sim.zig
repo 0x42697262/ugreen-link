@@ -2806,10 +2806,12 @@ test "HidPiggyback: while our job stream goes out, a due report rides on the nex
         try h.sess(1).attachStream(mouse.src());
         var job = FakeJob{ .chunks = 200 };
         try h.sess(1).requestJob(job.source());
-        while (rec.data_seen < 3) h.runUntil(h.bridge.now + 1);
+        const limit = h.bridge.now + 10_000;
+        while (rec.data_seen < 3 and h.bridge.now < limit) h.runUntil(h.bridge.now + 1);
         const s = h.side(1);
         const from = s.n_log;
-        while (rec.data_seen < 150) h.runUntil(h.bridge.now + 1);
+        while (rec.data_seen < 150 and h.bridge.now < limit) h.runUntil(h.bridge.now + 1);
+        try testing.expect(rec.data_seen >= 150);
         var on_type0: usize = 0;
         var type2: usize = 0;
         for (s.commands()[from..]) |c| {
