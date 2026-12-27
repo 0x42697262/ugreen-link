@@ -1331,8 +1331,8 @@ test "piggyback hook: nothing taken while a reset is owed; a report the gate ref
     t.owed_reset = false;
     pg.report = .{ 0x01, 3, 0, 0, 0, 0, 0, 0 };
     _ = try t.getState();
-    try testing.expectEqual(@as(usize, 1), t.bus.n_cbw);
-    try testing.expectEqualSlices(u8, (try protocol.encode(.get_state)).cdb(), t.bus.cbws[0][15..31]);
+    try testing.expectEqual(@as(usize, 3), t.bus.n_cbw); // the two Flushes, then this GetState
+    try testing.expectEqualSlices(u8, (try protocol.encode(.get_state)).cdb(), t.bus.cbws[2][15..31]);
     try testing.expectEqual(@as(usize, 1), pg.n_done);
     try testing.expect(!pg.dones[0].cbw_sent and !pg.dones[0].ok);
     // The CBW write fails: it may have reached the device.
