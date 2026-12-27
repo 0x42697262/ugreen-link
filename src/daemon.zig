@@ -6680,6 +6680,71 @@ test "FileIoPriority (sender): the sending daemon's reader thread lowers its own
     try testing.expectEqualSlices(u8, data, got);
 }
 
+/// Blocks the reader thread on its `at`-th call until `release` (at most 10 s): a hung open.
+const ReaderBlock = struct {
+    var at: u32 = 3;
+    var calls: std.atomic.Value(u32) = .init(0);
+    var holding: std.atomic.Value(bool) = .init(false);
+    var release: std.atomic.Value(bool) = .init(false);
+    fn reset(k: u32) void {
+        at = k;
+        calls.store(0, .release);
+        holding.store(false, .release);
+        release.store(false, .release);
+    }
+    fn hook() bool {
+        if (calls.fetchAdd(1, .acq_rel) + 1 != at) return true;
+        holding.store(true, .release);
+        var waited: u32 = 0;
+        while (!release.load(.acquire) and waited < 10_000) : (waited += 1) std.Thread.sleep(std.time.ns_per_ms);
+        holding.store(false, .release);
+        return true;
+    }
+};
+
+test "files (reader thread, G11-T1): a new send while the reader is still inside an open of the last send's offer is refused as busy (the offer is not freed under it); afterwards it works" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    fileRig(r);
+    // Calls: open a, read a's chunk, open b (held, inside the offer).
+    ReaderBlock.reset(3);
+    r.d[1].reader.mode = .thread;
+    r.d[1].reader.before_read = ReaderBlock.hook;
+    defer ReaderBlock.release.store(true, .release);
+    var src = testing.tmpDir(.{});
+    defer src.cleanup();
+    var dst = testing.tmpDir(.{});
+    defer dst.cleanup();
+    r.runUntil(r.bridge.now + 3_000);
+    try testing.expect(bothLinked(r));
+    try src.dir.writeFile(.{ .sub_path = "a", .data = "alpha" });
+    try src.dir.writeFile(.{ .sub_path = "b", .data = "bravo" });
+    try offerPaths(r, src.dir, &.{ "a", "b" });
+    var dp: [std.fs.max_path_bytes]u8 = undefined;
+    try r.d[0].startPaste(try dst.dir.realpath(".", &dp), .rename);
+    var deadline = std.time.milliTimestamp() + reader_test_limit_ms;
+    while (!ReaderBlock.holding.load(.acquire) and std.time.milliTimestamp() < deadline) r.runUntil(r.bridge.now + 1);
+    try testing.expect(ReaderBlock.holding.load(.acquire));
+    // The send ends while the reader is still in the open (the disk did not deliver mid-chain).
+    const t0 = r.bridge.now;
+    while (r.d[1].sender != null and r.bridge.now < t0 + 10_000) r.runUntil(r.bridge.now + 1);
+    try testing.expect(r.d[1].sender == null);
+    try testing.expect(ReaderBlock.holding.load(.acquire));
+    try testing.expect(!r.d[1].reader.offerFree());
+    var buf: [4096]u8 = undefined;
+    var req: [4096]u8 = undefined;
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const again = try std.fmt.bufPrint(&req, "{{\"id\":2,\"cmd\":\"files\",\"args\":{{\"action\":\"send\",\"paths\":[\"{s}\"]}}}}", .{try src.dir.realpath("a", &pb)});
+    const busy = try r.request(1, again, 100, &buf);
+    try testing.expect(has(busy, "\"code\":\"busy\""));
+    try testing.expect(has(busy, "still closing"));
+    ReaderBlock.release.store(true, .release);
+    deadline = std.time.milliTimestamp() + reader_test_limit_ms;
+    while (!r.d[1].reader.offerFree() and std.time.milliTimestamp() < deadline) std.Thread.sleep(std.time.ns_per_ms);
+    try testing.expect(r.d[1].reader.offerFree());
+    try testing.expect(has(try r.request(1, again, 100, &buf), "\"announced\":true"));
+}
+
 test "files (reader thread): destroying the sending daemon in the middle of a send stops the reader thread: its file closed, its I/O priority put back on the reader thread" {
     const r = try TestRig.create();
     defer r.destroy();
