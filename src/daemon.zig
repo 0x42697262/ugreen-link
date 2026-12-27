@@ -262,6 +262,21 @@ pub const Tracer = struct {
         self.hex(d);
     }
 
+    /// The CDB in hex; a keyboard report piggybacked in bytes 8..15 (types 0, 1, 4; protocol.md
+    /// 3.4) keeps its report id and modifiers unless `payloads`, like a type-2 one.
+    fn cdb(self: *Tracer, cb: []const u8) void {
+        const keys = cb.len == protocol.vendor_cdb_len and cb[0] == protocol.vendor_opcode and cb[3] == protocol.hid_report_len and
+            cb[8] == protocol.hid_report_id_keyboard;
+        if (self.payloads or !keys) {
+            for (cb) |b| self.w().print("{x:0>2}", .{b}) catch {};
+            return;
+        }
+        for (cb[0..10]) |b| self.w().print("{x:0>2}", .{b}) catch {};
+        var held: usize = 0;
+        for (cb[10..]) |b| held += @intFromBool(b != 0);
+        self.w().print(" (keys redacted: {d} held)", .{held}) catch {};
+    }
+
     fn onEvent(ctx: *anyopaque, ev: transport.Trace.Event) void {
         const self: *Tracer = @ptrCast(@alignCast(ctx));
         self.stamp();
@@ -274,7 +289,7 @@ pub const Tracer = struct {
                     std.mem.readInt(u32, c[8..12], .little),
                     if (c[12] & 0x80 != 0) "in" else if (std.mem.readInt(u32, c[8..12], .little) == 0) "none" else "out",
                 }) catch {};
-                for (c[15 .. 15 + cb_len]) |b| self.w().print("{x:0>2}", .{b}) catch {};
+                self.cdb(c[15 .. 15 + cb_len]);
             },
             .data_out => |d| {
                 self.w().print("OUT {d}: ", .{d.len}) catch {};
@@ -3108,6 +3123,19 @@ test "trace lines: CBW, data and CSW with trailing zeros elided" {
     try testing.expect(has(text, "# hello"));
 }
 
+/// Hands the trace test its reports to piggyback, one per command.
+const TracePiggy = struct {
+    reports: [2]protocol.HidReport,
+    n: usize = 0,
+    fn take(ctx: *anyopaque, _: protocol.CommandType) ?protocol.HidReport {
+        const self: *TracePiggy = @ptrCast(@alignCast(ctx));
+        if (self.n == self.reports.len) return null;
+        self.n += 1;
+        return self.reports[self.n - 1];
+    }
+    fn done(_: *anyopaque, _: protocol.HidReport, _: bool, _: bool) void {}
+};
+
 test "trace (4.6): clipboard and file payloads and typed keys are redacted unless --trace-payloads" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3136,6 +3164,11 @@ test "trace (4.6): clipboard and file payloads and typed keys are redacted unles
         var t = transport.Transport(bridge_sim.SimBus){ .bus = try bridge.open(0), .ep_in = 0x81, .ep_out = 0x02, .trace = tr.hook() };
         try t.sendHidReport(protocol.keyReport(0x02, 0x04));
         try t.sendHidReport(protocol.mouseReport(1, 0, 5, -3));
+        // A keyboard report piggybacked in a GetState CDB (HidPiggyback), then a mouse report.
+        var pig = TracePiggy{ .reports = .{ protocol.keyReport(0x02, 0x05), protocol.mouseReport(0, 0, 7, 0) } };
+        t.piggy = .{ .ctx = &pig, .take = TracePiggy.take, .done = TracePiggy.done };
+        _ = try t.getState();
+        _ = try t.getState();
         const h = tr.hook();
         h.func(h.ctx, .{ .data_in = &clip });
         h.func(h.ctx, .{ .data_in = &hello });
@@ -3161,19 +3194,24 @@ test "trace (4.6): clipboard and file payloads and typed keys are redacted unles
             try testing.expect(has(text, name_hex));
             try testing.expect(has(text, data_hex));
             try testing.expect(has(text, "OUT 8: 020204 (+5 zero)"));
+            try testing.expect(has(text, "0408000000010202050000000000"));
             try testing.expect(!has(text, "redacted"));
         } else {
             try testing.expect(!has(text, clip_hex));
             try testing.expect(!has(text, name_hex));
             try testing.expect(!has(text, data_hex));
             try testing.expect(has(text, "OUT 8: 0202 (keys redacted: 1 held)"));
+            // The piggybacked key: id and modifiers only (no usage 0x05 after them).
+            try testing.expect(has(text, "0408000000010202 (keys redacted: 1 held)"));
+            try testing.expect(!has(text, "040800000001020205"));
             try testing.expect(has(text, "(+40 bytes redacted, wyhash "));
             // The 0x86 and the 0x88 keep their first 0x18 bytes (header, size) and their length.
             try testing.expect(has(text, "IN  2048: 00080000 00080000 09000000 86000202 08 (+7 zero) (+2024 bytes redacted, wyhash "));
             try testing.expect(has(text, "IN  2048: 00080000 00080000 09000000 88000203 08 (+7 zero) (+2024 bytes redacted, wyhash "));
         }
-        // Mouse reports and other packets stay in full.
+        // Mouse reports and other packets stay in full, piggybacked too.
         try testing.expect(has(text, "OUT 8: 01010005 fd"));
+        try testing.expect(has(text, "0408000000010100000700000000"));
         try testing.expect(has(text, "5a"));
     }
 }
