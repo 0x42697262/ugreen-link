@@ -1873,6 +1873,16 @@ test "HidPiggyback: a report the gate would refuse is not piggybacked; the type-
     try S0.attachStream(ts.src());
     ts.out.keyEvent(30, true);
     ts.out.keyEvent(48, true);
+    // Through the hook: A alone rides; A+B (2 keys, KeyRollover=1) is not taken and stays first.
+    const p = h.hosts[0].t.piggy.?;
+    S0.hid_next_at = 0;
+    const a = p.take(p.ctx, .get_state).?;
+    try testing.expectEqualSlices(u8, &protocol.keyReport(0, 4), &a);
+    p.done(p.ctx, a, true, true);
+    h.bridge.setTime(S0.hid_next_at);
+    try testing.expectEqual(@as(?protocol.HidReport, null), p.take(p.ctx, .get_state));
+    try testing.expectEqualSlices(u8, &protocol.keyReportMulti(0, &.{ 0x04, 0x05 }), &S0.stream_carry.?);
+    try testing.expectEqual(@as(?protocol.HidReport, null), p.take(p.ctx, .receive_data));
     h.runUntil(h.bridge.now + 200);
     try testing.expectEqual(@as(usize, 1), ts.n_ended);
     try testing.expect(session.isRefusal(ts.ended_with.?));
