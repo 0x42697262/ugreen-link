@@ -789,6 +789,8 @@ fn withName(out: *std.Io.Writer, text: []const u8, key_name: []const u8, want: S
 /// The largest config file read; its readers use `max_file_bytes + 1`-byte buffers. A larger file
 /// is a problem, never cut off (a cut-off file written back would lose keys).
 pub const max_file_bytes = 64 * 1024 - 1;
+/// Room for what one `save` adds to a file (the ConfigVersion line, then the key's line).
+const edit_headroom_bytes = 8 * 1024;
 
 pub const too_large_message = std.fmt.comptimePrint("the config file is too large ({d} bytes at most)", .{max_file_bytes});
 pub const result_too_large_message = std.fmt.comptimePrint("the file would be too large with this change ({d} bytes at most)", .{max_file_bytes});
@@ -853,13 +855,13 @@ pub fn save(p_opt: ?[]const u8, key: Key, value: []const u8) SaveError!void {
     const parsed = parse(text);
     if (parsed.version_error != null) return error.NewerVersion;
     // A file without ConfigVersion gets it with this edit (migrated: it means the same).
-    var ver_buf: [72 * 1024]u8 = undefined;
+    var ver_buf: [max_file_bytes + 1 + edit_headroom_bytes]u8 = undefined;
     var vw = std.Io.Writer.fixed(&ver_buf);
     const base = if (parsed.version == 0) blk: {
         withName(&vw, text, version_key, .ugreen_link, std.fmt.comptimePrint("{d}", .{constants.config_version})) catch return error.ResultTooLarge;
         break :blk vw.buffered();
     } else text;
-    var out_buf: [80 * 1024]u8 = undefined;
+    var out_buf: [max_file_bytes + 1 + 2 * edit_headroom_bytes]u8 = undefined;
     var w = std.Io.Writer.fixed(&out_buf);
     withKey(&w, base, key, value) catch return error.ResultTooLarge;
     if (w.buffered().len > max_file_bytes) return error.ResultTooLarge;
