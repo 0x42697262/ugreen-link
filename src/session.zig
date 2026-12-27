@@ -963,6 +963,9 @@ pub fn Session(comptime Bus: type) type {
         fn sendStream(self: *Self, now: u64) void {
             const s = self.stream orelse return;
             if (self.jobPacketDue(now)) return;
+            // `HidPiggyback`: mid-way through a peer stream the next step reads on, and that read
+            // carries the report (no type 2 between the reads of a stream, as the app).
+            if (self.settings.hid_piggyback and self.rx_chain != null) return;
             const r = self.stream_carry orelse (s.next(s.ctx) orelse return);
             self.stream_carry = null;
             self.t.?.sendHidReport(r) catch |e| {
@@ -2537,10 +2540,20 @@ pub fn Session(comptime Bus: type) type {
                 len = h.next_size;
                 chained = true;
                 self.rx_chain_stream = h.stream_id;
+                if (self.reportDue(now)) break;
             }
             // Left on purpose (the loop breathes); the next step reads on at this length.
             self.rx_chain = len;
             return data_received;
+        }
+
+        /// `HidPiggyback` while forwarding: a report slot is due. The read loop then leaves the peer
+        /// stream and the next step reads on (`rx_chain`, no GetState in between, as after
+        /// `rx_rounds`), so the daemon reads new input first and the next read carries it. Without
+        /// this the reads would carry only the input that came before the loop.
+        fn reportDue(self: *const Self, now: u64) bool {
+            if (!self.settings.hid_piggyback or self.stream == null) return false;
+            return self.freshNow(now) >= self.hid_next_at;
         }
 
         fn handlePacket(self: *Self, buf: []const u8, h: packet.Header, now: u64) bool {

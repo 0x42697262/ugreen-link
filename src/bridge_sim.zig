@@ -50,6 +50,8 @@ pub const inquiry_template = [_]u8{ 0x05, 0x80, 0x00, 0x21, 0x32, 0, 0, 0 } ++ "
 
 pub const Cmd = struct {
     t: u64,
+    /// When its CBW arrived (`t` of a type 1 that waited for the peer is the end of the wait).
+    cbw_t: u64 = 0,
     /// 0x12 for INQUIRY, else the F2 command type.
     op: u8,
     arg: u8 = 0,
@@ -413,7 +415,7 @@ pub const Bridge = struct {
         }
         if (cb[0] != 0xF2 or protocol.byteSum(cb) != 0) @panic("bridge sim: not a vendor CDB (the gate should have refused it)");
         const ty = cb[2];
-        var c = Cmd{ .t = self.now, .op = ty, .arg = cb[3] };
+        var c = Cmd{ .t = self.now, .cbw_t = s.cbw_t, .op = ty, .arg = cb[3] };
         if ((ty == 0 or ty == 1 or ty == 4) and cb[3] == 8) {
             // A piggybacked report: presented on the other PC like a type-2 one (INFERRED, protocol.md
             // 9.2), at the CBW, whatever the command's result.
@@ -709,6 +711,14 @@ pub const Host = struct {
     releases: usize = 0,
 };
 
+/// Steps of one host in a row with `Harness.restep_mid_chain` (a bound against a loop).
+const restep_max: usize = 10_000;
+
+pub const InputHook = struct {
+    ctx: *anyopaque,
+    func: *const fn (ctx: *anyopaque, now: u64) void,
+};
+
 pub const Harness = struct {
     /// On the heap: `h.bridge.x` on an embedded Bridge copies all of it (both sides' buffers) to
     /// the stack in a Debug build, once per use.
@@ -720,6 +730,14 @@ pub const Harness = struct {
     reopen_ms: u64 = 200,
     /// Print session logs (debugging).
     verbose: bool = false,
+    /// Called before every step of a host, in the loop and in a pump: what the daemon's event loop
+    /// does between two steps (reads new input, for example).
+    input: [2]?InputHook = .{ null, null },
+    /// A host that left its read loop mid-way through a peer stream (its step returned with the
+    /// next read due now) is stepped again at once, before the other host, as a daemon's loop does:
+    /// the other PC runs at the same time in reality, and its packet is what the read waits for
+    /// (a pump runs it meanwhile). Off: every host steps once per round (tests act between reads).
+    restep_mid_chain: bool = false,
 
     pub fn create(alloc: std.mem.Allocator, settings: [2]session.Settings) !*Harness {
         const h = try alloc.create(Harness);
@@ -756,6 +774,7 @@ pub const Harness = struct {
         const end = self.bridge.now + self.bridge.read_wait_ms;
         while (!self.bridge.waitOver(waiter)) {
             if (!host.running or !host.sess.hasDevice() or host.sess.lost or host.sess.release) return;
+            if (self.input[waiter ^ 1]) |f| f.func(f.ctx, self.bridge.now);
             _ = host.sess.step(self.bridge.now);
             if (self.bridge.waitOver(waiter) or self.bridge.now >= end) return;
             self.bridge.setTime(self.bridge.now + 1);
@@ -799,7 +818,13 @@ pub const Harness = struct {
                         h.sess.attach(&h.t, now);
                     } else |_| h.next_open = now + self.reopen_ms;
                 }
+                if (self.input[i]) |f| f.func(f.ctx, now);
                 var w = h.sess.step(now);
+                var again: usize = 0;
+                while (self.restep_mid_chain and h.sess.rx_chain != null and !h.sess.lost and w <= self.bridge.now and again < restep_max) : (again += 1) {
+                    if (self.input[i]) |f| f.func(f.ctx, self.bridge.now);
+                    w = h.sess.step(self.bridge.now);
+                }
                 if (h.sess.lost) {
                     h.sess.detach();
                     h.next_open = now + self.reopen_ms;
@@ -1589,7 +1614,7 @@ const TestStream = struct {
 fn hidTimes(s: *const Side, out: []u64) []u64 {
     var n: usize = 0;
     for (s.commands()) |c| if (c.op == 2 or (c.piggyback and !std.mem.eql(u8, &c.hid, &protocol.hid_report_dp_connect))) {
-        out[n] = c.t;
+        out[n] = c.cbw_t;
         n += 1;
     };
     return out[0..n];
@@ -2743,11 +2768,12 @@ fn hidGapWhileReceiving(gap_ms: u64) !u64 {
         ts.out.motion(1, 0);
         h.runUntil(h.bridge.now + 1);
     }
+    // Type 2 and piggybacked reports alike (HidPiggyback).
     var last: ?u64 = null;
     var worst: u64 = 0;
-    for (s.commands()[from..]) |c| if (c.op == 2) {
-        if (last) |l| worst = @max(worst, c.t - l);
-        last = c.t;
+    for (s.commands()[from..]) |c| if (c.op == 2 or (c.piggyback and !std.mem.eql(u8, &c.hid, &protocol.hid_report_dp_connect))) {
+        if (last) |l| worst = @max(worst, c.cbw_t - l);
+        last = c.cbw_t;
     };
     return worst;
 }
@@ -2856,6 +2882,9 @@ const GapCase = struct {
     piggy: bool,
     /// The job's data packets sized from the limit (`throttle.packetForRate`), else always the max.
     rate_packets: bool = true,
+    /// The mouse: `AlwaysMoving` (a report waits at every slot) or `DispatchedMouse` (new motion only
+    /// between the forwarding PC's steps, as the daemon reads its input).
+    input: enum { always, dispatched } = .dispatched,
 };
 
 const GapRun = struct {
@@ -2894,12 +2923,20 @@ fn hidGap(c: GapCase) !GapRun {
     }
     h.bridge.link_bytes_per_ms = link_real_bytes_per_ms;
     h.bridge.wire_scale = gap_scale;
+    h.restep_mid_chain = true;
     var rec = JobRecorder{};
     h.sess(0).job_sink = rec.sink();
     if (!h.runFor(5_000, bothConnected)) return error.TestNotLinked;
     const fwd: u1 = if (c.forward_rx) 0 else 1;
-    var mouse = AlwaysMoving{};
-    try h.sess(fwd).attachStream(mouse.src());
+    var always = AlwaysMoving{};
+    var dispatched = DispatchedMouse{};
+    switch (c.input) {
+        .always => try h.sess(fwd).attachStream(always.src()),
+        .dispatched => {
+            h.input[fwd] = dispatched.hook();
+            try h.sess(fwd).attachStream(dispatched.src());
+        },
+    }
     const pkt: u32 = if (c.rate_packets) throttle.packetForRate(big_max, sim_mbps) else big_max;
     const chunk = pkt - packet.data_offset;
     // Enough data for the window and a second more at the link's or the limit's speed.
@@ -2936,12 +2973,12 @@ fn hidGap(c: GapCase) !GapRun {
 const gap_rates = [_]u32{ 0, 50, 10 };
 
 fn printGap(c: GapCase, r: GapRun) void {
-    std.debug.print("HID gaps: forwarding PC {s}, {d} MB/s, piggyback {}: worst {d} ms, median {d} ms ({d} gaps, {d} piggybacked, {d} type 2), {d} MB/s\n", .{ if (c.forward_rx) "receives" else "sends", c.real_mbps, c.piggy, r.worst, r.median, r.n, r.piggy, r.type2, r.real_mbps });
+    std.debug.print("HID gaps ({s}): forwarding PC {s}, {d} MB/s, piggyback {}: worst {d} ms, median {d} ms ({d} gaps, {d} piggybacked, {d} type 2), {d} MB/s\n", .{ @tagName(c.input), if (c.forward_rx) "receives" else "sends", c.real_mbps, c.piggy, r.worst, r.median, r.n, r.piggy, r.type2, r.real_mbps });
 }
 
 test "HID during transfers (HidPiggyback=1): the PC that forwards the mouse, receiving or sending, unlimited, at 50 and at 10 MB/s: worst gap <= 20 ms, median <= 11 ms; throughput as limited" {
-    for ([_]bool{ true, false }) |rx| for (gap_rates) |mbps| {
-        const c = GapCase{ .forward_rx = rx, .real_mbps = mbps, .piggy = true };
+    for ([_]bool{ true, false }) |rx| for (gap_rates) |mbps| for ([_]@FieldType(GapCase, "input"){ .dispatched, .always }) |input| {
+        const c = GapCase{ .forward_rx = rx, .real_mbps = mbps, .piggy = true, .input = input };
         const r = try hidGap(c);
         errdefer printGap(c, r);
         try testing.expect(r.worst <= 20);
@@ -5461,6 +5498,36 @@ pub const AlwaysMoving = struct {
     }
     fn pending(_: *anyopaque) bool {
         return true;
+    }
+    fn ended(_: *anyopaque, _: anyerror) void {}
+};
+
+/// A mouse that moves 1 unit per ms throughout, as the daemon sees it: the motion reaches the stream
+/// only when the daemon's loop reads its input, between two steps (`Harness.input`), so a step that
+/// runs long carries no newer motion.
+pub const DispatchedMouse = struct {
+    out: hidout.HidOut = .{},
+    last: ?u64 = null,
+
+    pub fn src(self: *DispatchedMouse) session.HidSource {
+        return .{ .ctx = self, .next = next, .pending = pending, .ended = ended };
+    }
+    pub fn hook(self: *DispatchedMouse) InputHook {
+        return .{ .ctx = self, .func = dispatch };
+    }
+    fn cast(ctx: *anyopaque) *DispatchedMouse {
+        return @ptrCast(@alignCast(ctx));
+    }
+    fn dispatch(ctx: *anyopaque, now: u64) void {
+        const self = cast(ctx);
+        if (self.last) |l| if (now > l) self.out.motion(@floatFromInt(now - l), 0);
+        self.last = now;
+    }
+    fn next(ctx: *anyopaque) ?protocol.HidReport {
+        return cast(ctx).out.next();
+    }
+    fn pending(ctx: *anyopaque) bool {
+        return cast(ctx).out.pending();
     }
     fn ended(_: *anyopaque, _: anyerror) void {}
 };
