@@ -35,7 +35,8 @@ const packet = @import("packet.zig");
 const transport = @import("transport.zig");
 const session = @import("session.zig");
 const hidout = @import("hidout.zig");
-const throttle_mb = @import("throttle.zig").mb;
+const throttle = @import("throttle.zig");
+const throttle_mb = throttle.mb;
 
 /// The longest packet the model carries (clipboard tests cap their packets at this).
 pub const long_max: usize = 0x2000;
@@ -2287,7 +2288,7 @@ const FakeJob = struct {
             return buf[0..p.len];
         }
         if (step < data_end) {
-            var chunk: [long_max]u8 = undefined;
+            var chunk: [big_max]u8 = undefined;
             for (chunk[0..self.chunk], 0..) |*b, i| b.* = @truncate(step * 31 + i);
             const next: u32 = if (step + 1 < data_end) dlen else packet.min_len;
             return packet.fileData(buf, stream, seq, chunk[0..self.chunk], next, cancel);
@@ -2817,6 +2818,157 @@ test "HidPiggyback: while our job stream goes out, a due report rides on the nex
         try testing.expectEqual(session.RequestState.sent, h.sess(1).job_req);
         try testing.expectEqual(@as(usize, 0), rec.bad);
     }
+}
+
+// ---- HID during transfers (docs/files.md "HID during transfers") ------------------------------
+
+/// Scaling of the HID-gap runs. The model's packets are a tenth of the real ones: a simulated byte
+/// stands for `gap_scale` real bytes on the wire (`Bridge.wire_scale`). So the largest packet,
+/// `big_max` = 0xD000, stands for 0x80000 (0xD000 x 10 = 532 480 bytes, 1.6 % more); the link moves
+/// 115 MB/s of real bytes (the speed seen on the hardware, docs/files.md "Throttling"), one type 0
+/// taking its real time (0x80000: 4.6 ms); and a FileRateLimit of L MB/s is L / 10 MB/s of simulated
+/// bytes for the session's buckets. `throttle.packetForRate` on simulated bytes then gives 0xC000 at
+/// 5 (real 50 MB/s: 9.8 ms per packet) and 0x2000 at 1 (real 10 MB/s: 8.2 ms; the 0x800 steps are ten
+/// times coarser in real bytes than on the wire, so a bit under the real 0x18000's 9.8 ms). All other
+/// timing (polls, grants, the 10 ms report slots, the receiver's pauses) is real time.
+const gap_scale: u64 = 10;
+const link_real_bytes_per_ms: u64 = 115_000;
+/// How long a run measures, from the job's third data packet on.
+const gap_window_ms: u64 = 2_000;
+
+const GapCase = struct {
+    /// The PC that forwards the mouse receives the job (else it sends it).
+    forward_rx: bool,
+    /// FileRateLimit on both PCs, in real MB/s (0 = unlimited).
+    real_mbps: u32,
+    piggy: bool,
+    /// The job's data packets sized from the limit (`throttle.packetForRate`), else always the max.
+    rate_packets: bool = true,
+};
+
+const GapRun = struct {
+    worst: u64,
+    median: u64,
+    /// Gaps measured; reports piggybacked and sent as type 2 by the forwarding PC meanwhile.
+    n: usize,
+    piggy: usize,
+    type2: usize,
+    /// Job data delivered meanwhile, in real MB/s.
+    real_mbps: u64,
+};
+
+/// A job streams from side 1 to side 0 while the forwarding PC's mouse moves throughout
+/// (`AlwaysMoving`, a report waits at every slot): the gaps between the HID reports that PC sends
+/// (type 2 and piggybacked) over `gap_window_ms`.
+fn hidGap(c: GapCase) !GapRun {
+    const sim_mbps: u32 = @intCast(c.real_mbps / gap_scale);
+    const settings = session.Settings{ .file_rate_mbps = sim_mbps, .hid_piggyback = c.piggy };
+    const h = try Harness.create(testing.allocator, .{ settings, settings });
+    defer h.destroy();
+    const jb = try testing.allocator.alloc(u8, 4 * big_max);
+    defer testing.allocator.free(jb);
+    const stores = try testing.allocator.alloc(BigStore, 2);
+    defer testing.allocator.free(stores);
+    const watch = try testing.allocator.create(HidWatch);
+    defer testing.allocator.destroy(watch);
+    for (0..2) |i| {
+        const sess = h.sess(@intCast(i));
+        sess.job_buf = jb[i * big_max ..][0..big_max];
+        sess.job_backup = jb[(2 + i) * big_max ..][0..big_max];
+        sess.timing.max_packet = big_max;
+        // Follow the stream to its end (no type 2 between batches of reads; the worst case).
+        sess.timing.rx_rounds = 1024;
+        h.side(@intCast(i)).big = &stores[i];
+    }
+    h.bridge.link_bytes_per_ms = link_real_bytes_per_ms;
+    h.bridge.wire_scale = gap_scale;
+    var rec = JobRecorder{};
+    h.sess(0).job_sink = rec.sink();
+    if (!h.runFor(5_000, bothConnected)) return error.TestNotLinked;
+    const fwd: u1 = if (c.forward_rx) 0 else 1;
+    var mouse = AlwaysMoving{};
+    try h.sess(fwd).attachStream(mouse.src());
+    const pkt: u32 = if (c.rate_packets) throttle.packetForRate(big_max, sim_mbps) else big_max;
+    const chunk = pkt - packet.data_offset;
+    // Enough data for the window and a second more at the link's or the limit's speed.
+    const sim_bytes_per_ms: u64 = if (sim_mbps == 0) link_real_bytes_per_ms / gap_scale else @as(u64, sim_mbps) * throttle_mb / std.time.ms_per_s;
+    const chunks: u32 = @intCast(sim_bytes_per_ms * (gap_window_ms + 1_000) / chunk + 10);
+    var job = FakeJob{ .chunk = chunk, .chunks = chunks };
+    try h.sess(1).requestJob(job.source());
+    const start_limit = h.bridge.now + 10_000;
+    while (rec.data_seen < 3 and h.bridge.now < start_limit) h.runUntil(h.bridge.now + 1);
+    if (rec.data_seen < 3) return error.TestJobNotStarted;
+    watch.* = .{ .start = h.bridge.now };
+    const sd = h.side(fwd);
+    sd.hid_watch = watch;
+    const piggy0 = sd.n_piggy;
+    const type2_0 = sd.count(2, null);
+    const t0 = h.bridge.now;
+    const b0 = rec.bytes;
+    while (h.bridge.now < t0 + gap_window_ms and h.sess(1).job_out != null) h.runUntil(h.bridge.now + 1);
+    sd.hid_watch = null;
+    if (h.bridge.now < t0 + gap_window_ms) return error.TestJobEndedEarly;
+    if (rec.bad != 0) return error.TestJobCorrupt;
+    const ms = h.bridge.now - t0;
+    return .{
+        .worst = watch.worst(),
+        .median = watch.median(),
+        .n = watch.n,
+        .piggy = sd.n_piggy - piggy0,
+        .type2 = sd.count(2, null) - type2_0,
+        .real_mbps = (rec.bytes - b0) * gap_scale * std.time.ms_per_s / ms / throttle_mb,
+    };
+}
+
+/// The real rates of the runs: unlimited (the link's 115 MB/s), the default 50 and the minimum 10.
+const gap_rates = [_]u32{ 0, 50, 10 };
+
+fn printGap(c: GapCase, r: GapRun) void {
+    std.debug.print("HID gaps: forwarding PC {s}, {d} MB/s, piggyback {}: worst {d} ms, median {d} ms ({d} gaps, {d} piggybacked, {d} type 2), {d} MB/s\n", .{ if (c.forward_rx) "receives" else "sends", c.real_mbps, c.piggy, r.worst, r.median, r.n, r.piggy, r.type2, r.real_mbps });
+}
+
+test "HID during transfers (HidPiggyback=1): the PC that forwards the mouse, receiving or sending, unlimited, at 50 and at 10 MB/s: worst gap <= 20 ms, median <= 11 ms; throughput as limited" {
+    for ([_]bool{ true, false }) |rx| for (gap_rates) |mbps| {
+        const c = GapCase{ .forward_rx = rx, .real_mbps = mbps, .piggy = true };
+        const r = try hidGap(c);
+        errdefer printGap(c, r);
+        try testing.expect(r.worst <= 20);
+        try testing.expect(r.median <= 11);
+        // A report about every 10 ms throughout. Receiving, nearly all ride on the job's reads;
+        // sending, on its transmits, and as type 2 while a limited sender waits for the bucket.
+        try testing.expect(r.n >= gap_window_ms / 10 * 9 / 10);
+        if (rx) try testing.expect(r.piggy > 10 * r.type2) else try testing.expect(r.piggy > 0);
+        // The job keeps its speed: the link's (about 107 MB/s with the pauses) or the limit.
+        if (mbps == 0) try testing.expect(r.real_mbps >= 100) else try testing.expect(r.real_mbps + 1 >= mbps);
+    };
+}
+
+test "HID during transfers (HidPiggyback=0, the behavior before): the receiving PC's reports wait for the end of its chained reads (about 110 ms gaps) and its job runs slower unlimited; sending was fine" {
+    for (gap_rates) |mbps| {
+        const off = GapCase{ .forward_rx = true, .real_mbps = mbps, .piggy = false };
+        const r = try hidGap(off);
+        errdefer printGap(off, r);
+        try testing.expect(r.worst >= 100 and r.worst <= 150);
+        try testing.expectEqual(@as(usize, 0), r.piggy);
+        const on = try hidGap(.{ .forward_rx = true, .real_mbps = mbps, .piggy = true });
+        // The 100 ms pauses (instead of 400) cost throughput without the limit, not with it.
+        if (mbps == 0) try testing.expect(on.real_mbps > r.real_mbps) else try testing.expect(on.real_mbps + 1 >= r.real_mbps);
+        const tx = GapCase{ .forward_rx = false, .real_mbps = mbps, .piggy = false };
+        const t = try hidGap(tx);
+        errdefer printGap(tx, t);
+        try testing.expect(t.worst <= 20);
+        try testing.expectEqual(@as(usize, 0), t.piggy);
+    }
+}
+
+test "HID during transfers: at 10 MB/s, data packets of the max size would keep the receiving PC in each read for about 50 ms (its reports with it); sized from the limit, about 8 ms" {
+    const c = GapCase{ .forward_rx = true, .real_mbps = 10, .piggy = true, .rate_packets = false };
+    const r = try hidGap(c);
+    errdefer printGap(c, r);
+    try testing.expect(r.worst >= 45);
+    try testing.expect(r.median >= 45);
+    const sized = try hidGap(.{ .forward_rx = true, .real_mbps = 10, .piggy = true });
+    try testing.expect(sized.worst <= 20);
 }
 
 test "2gb-run2: a PC that forwards the mouse while it receives a job sends a HID report at least every 150 ms" {
