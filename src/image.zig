@@ -34,7 +34,19 @@ pub const max_png_encoded: usize = pngEncodedLen(max_pixels / max_side, max_side
 /// overhead (smaller stored blocks, split IDATs, metadata chunks).
 pub const max_png_bytes: usize = max_png_encoded + 1024 * 1024;
 /// Largest inflated PNG stream: 16-bit RGBA at `max_pixels`, plus one filter byte per row.
-const max_raw_bytes: u64 = max_pixels * 8 + max_side;
+const max_raw_bytes: u64 = max_pixels * max_png_pixel_bytes + max_side * filter_byte_len;
+
+/// Channels of an RGBA and an RGB pixel; at 8 bits per sample, also their bytes.
+const rgba_channels = 4;
+const rgb_channels = 3;
+const gray_alpha_channels = 2;
+/// Bytes per pixel of `Rgba`.
+const rgba_bytes = rgba_channels;
+const bits_per_byte = 8;
+/// The largest 8-bit sample: an opaque alpha, the white of a scaled gray.
+const sample8_max = 255;
+const alpha_opaque = sample8_max;
+const alpha_clear = 0;
 
 comptime {
     // `max_png_encoded` assumes the worst shape fills `max_pixels` with `max_side` rows.
@@ -61,7 +73,7 @@ fn rgbaLen(w: u64, h: u64) Error!usize {
     if (w > max_side or h > max_side) return error.TooLarge;
     const n = w * h; // both <= 2^14: no overflow
     if (n > max_pixels) return error.TooLarge;
-    return std.math.cast(usize, n * 4) orelse error.TooLarge;
+    return std.math.cast(usize, n * rgba_bytes) orelse error.TooLarge;
 }
 
 fn be32(b: []const u8, off: usize) u32 {
@@ -88,53 +100,183 @@ fn put16le(b: []u8, off: usize, v: u16) void {
 
 const png_sig = [8]u8{ 0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n' };
 
-const Chunk = struct { kind: [4]u8, data: []const u8 };
+/// A chunk: a 4-byte big-endian data length, the 4-byte type, the data, then a 4-byte CRC of the
+/// type and the data.
+const chunk_layout = struct {
+    const type_at = 4;
+    const type_len = 4;
+    const data_at = type_at + type_len;
+    const crc_len = 4;
+    /// Length, type and CRC: the bytes of an empty chunk.
+    const overhead = data_at + crc_len;
+    const max_len = 0x7fff_ffff;
+    /// Bit 5 of the first type byte: set in ancillary chunks, clear in critical ones.
+    const ancillary_bit = 0x20;
+};
+
+const chunk_type = struct {
+    const ihdr = "IHDR";
+    const plte = "PLTE";
+    const idat = "IDAT";
+    const iend = "IEND";
+    const trns = "tRNS";
+};
+
+/// The IHDR chunk's data.
+const ihdr_layout = struct {
+    const width = 0;
+    const height = 4;
+    const depth = 8;
+    const color = 9;
+    const compression = 10;
+    const filter = 11;
+    const interlace = 12;
+    const len = 13;
+};
+const compression_deflate = 0;
+const filter_method_adaptive = 0;
+const interlace_none = 0;
+const interlace_adam7 = 1;
+
+const color_type = struct {
+    const gray = 0;
+    const rgb = 2;
+    const palette = 3;
+    const gray_alpha = 4;
+    const rgba = 6;
+};
+
+const bit_depth = struct {
+    const one = 1;
+    const two = 2;
+    const four = 4;
+    const eight = 8;
+    const sixteen = 16;
+};
+/// The bit depths each color type allows.
+const gray_depths = [_]u8{ bit_depth.one, bit_depth.two, bit_depth.four, bit_depth.eight, bit_depth.sixteen };
+const palette_depths = [_]u8{ bit_depth.one, bit_depth.two, bit_depth.four, bit_depth.eight };
+const multi_channel_depths = [_]u8{ bit_depth.eight, bit_depth.sixteen };
+/// Bytes of one 16-bit sample.
+const sample16_bytes = 2;
+/// The most bytes one pixel takes: 16-bit RGBA.
+const max_png_pixel_bytes = rgba_channels * sample16_bytes;
+
+const filter_type = struct {
+    const none = 0;
+    const sub = 1;
+    const up = 2;
+    const average = 3;
+    const paeth = 4;
+};
+/// Every scanline starts with its filter type byte.
+const filter_byte_len = 1;
+/// The filters' bytes per pixel: at least one, also below 8 bits per pixel.
+const min_filter_bpp = 1;
+
+/// A PLTE entry is R, G, B; a palette holds at most 256 entries.
+const palette_entry_len = rgb_channels;
+const palette_max_entries = 256;
+const plte_max_len = palette_max_entries * palette_entry_len;
+/// tRNS color keys: one 16-bit gray sample, or 16-bit R, G, B.
+const trns_gray_len = sample16_bytes;
+const trns_rgb_len = rgb_channels * sample16_bytes;
+
+/// The zlib container (RFC 1950).
+const zlib_format = struct {
+    const header_len = 2;
+    const adler_len = 4;
+    /// CMF: the compression method in the low nibble, log2(window size) - 8 in the high one.
+    const method_mask = 0x0f;
+    const method_deflate = 8;
+    const info_shift = 4;
+    /// A 32 KiB window.
+    const info_max = 7;
+    /// (CMF << 8 | FLG) is a multiple of this.
+    const check_mod = 31;
+    /// FLG: a preset dictionary follows.
+    const dict_bit = 0x20;
+    /// The header we write: deflate, 32 KiB window; FCHECK, no dictionary, fastest.
+    const cmf_deflate_32k = 0x78;
+    const flg_fastest = 0x01;
+};
+
+/// Stored deflate blocks (RFC 1951 3.2.4): a BFINAL/BTYPE byte, LEN, NLEN, then the bytes.
+/// `inflateExact`'s spare output byte.
+const inflate_spare = 1;
+
+const stored_block = struct {
+    const len_at = 1;
+    const nlen_at = 3;
+    const header_len = 5;
+    /// BFINAL set, BTYPE 00 (stored).
+    const last = 1;
+    const not_last = 0;
+};
+
+/// Bytes of the zlib stream `encodePng` writes for `raw_len` bytes in `blocks` stored blocks.
+fn storedZlibLen(raw_len: u64, blocks: u64) u64 {
+    return zlib_format.header_len + raw_len + stored_block.header_len * blocks + zlib_format.adler_len;
+}
+
+/// Bytes of the PNG `encodePng` writes around a `zlen`-byte zlib stream.
+fn encodedFileLen(zlen: u64) u64 {
+    return png_sig.len + (chunk_layout.overhead + ihdr_layout.len) + (chunk_layout.overhead + zlen) + chunk_layout.overhead;
+}
+
+const Chunk = struct { kind: [chunk_layout.type_len]u8, data: []const u8 };
 
 /// Reads the chunk at `pos.*` (length, type, data, CRC), checks its CRC and advances `pos`.
 fn nextChunk(png: []const u8, pos: *usize) Error!Chunk {
     const p = pos.*;
-    if (p > png.len or png.len - p < 12) return error.BadImage;
+    if (p > png.len or png.len - p < chunk_layout.overhead) return error.BadImage;
     const len = be32(png, p);
-    if (len > 0x7fff_ffff) return error.BadImage;
-    if (len > png.len - p - 12) return error.BadImage;
-    const end = p + 8 + len;
-    const kind = png[p + 4 ..][0..4].*;
+    if (len > chunk_layout.max_len) return error.BadImage;
+    if (len > png.len - p - chunk_layout.overhead) return error.BadImage;
+    const end = p + chunk_layout.data_at + len;
+    const kind = png[p + chunk_layout.type_at ..][0..chunk_layout.type_len].*;
     for (kind) |c| if (!std.ascii.isAlphabetic(c)) return error.BadImage;
-    if (Crc32.hash(png[p + 4 .. end]) != be32(png, end)) return error.BadImage;
-    pos.* = end + 4;
-    return .{ .kind = kind, .data = png[p + 8 .. end] };
+    if (Crc32.hash(png[p + chunk_layout.type_at .. end]) != be32(png, end)) return error.BadImage;
+    pos.* = end + chunk_layout.crc_len;
+    return .{ .kind = kind, .data = png[p + chunk_layout.data_at .. end] };
 }
 
 fn channelsOf(ctype: u8) u8 {
     return switch (ctype) {
-        0, 3 => 1,
-        2 => 3,
-        4 => 2,
-        6 => 4,
+        color_type.gray, color_type.palette => 1,
+        color_type.rgb => 3,
+        color_type.gray_alpha => 2,
+        color_type.rgba => 4,
         else => 0,
     };
 }
 
 fn validDepth(ctype: u8, depth: u8) bool {
-    return switch (ctype) {
-        0 => depth == 1 or depth == 2 or depth == 4 or depth == 8 or depth == 16,
-        3 => depth == 1 or depth == 2 or depth == 4 or depth == 8,
-        2, 4, 6 => depth == 8 or depth == 16,
-        else => false,
+    const allowed: []const u8 = switch (ctype) {
+        color_type.gray => &gray_depths,
+        color_type.palette => &palette_depths,
+        color_type.rgb, color_type.gray_alpha, color_type.rgba => &multi_channel_depths,
+        else => return false,
     };
+    return std.mem.indexOfScalar(u8, allowed, depth) != null;
 }
 
 const Ihdr = struct { w: u32, h: u32, depth: u8, ctype: u8 };
 
 fn parseIhdr(d: []const u8) Error!Ihdr {
-    if (d.len != 13) return error.BadImage;
-    const h: Ihdr = .{ .w = be32(d, 0), .h = be32(d, 4), .depth = d[8], .ctype = d[9] };
+    if (d.len != ihdr_layout.len) return error.BadImage;
+    const h: Ihdr = .{
+        .w = be32(d, ihdr_layout.width),
+        .h = be32(d, ihdr_layout.height),
+        .depth = d[ihdr_layout.depth],
+        .ctype = d[ihdr_layout.color],
+    };
     _ = try rgbaLen(h.w, h.h);
     if (!validDepth(h.ctype, h.depth)) return error.BadImage;
-    if (d[10] != 0 or d[11] != 0) return error.BadImage;
-    switch (d[12]) {
-        0 => {},
-        1 => return error.Unsupported, // Adam7
+    if (d[ihdr_layout.compression] != compression_deflate or d[ihdr_layout.filter] != filter_method_adaptive) return error.BadImage;
+    switch (d[ihdr_layout.interlace]) {
+        interlace_none => {},
+        interlace_adam7 => return error.Unsupported,
         else => return error.BadImage,
     }
     return h;
@@ -143,19 +285,19 @@ fn parseIhdr(d: []const u8) Error!Ihdr {
 /// Reverses the PNG filter of one scanline (`row` without the filter byte) in place.
 fn unfilter(filter: u8, row: []u8, prior: []const u8, bpp: usize) Error!void {
     switch (filter) {
-        0 => {},
-        1 => {
+        filter_type.none => {},
+        filter_type.sub => {
             var i: usize = bpp;
             while (i < row.len) : (i += 1) row[i] +%= row[i - bpp];
         },
-        2 => for (row, prior) |*x, b| {
+        filter_type.up => for (row, prior) |*x, b| {
             x.* +%= b;
         },
-        3 => for (row, 0..) |*x, i| {
+        filter_type.average => for (row, 0..) |*x, i| {
             const a: u16 = if (i >= bpp) row[i - bpp] else 0;
             x.* +%= @intCast((a + prior[i]) >> 1);
         },
-        4 => for (row, 0..) |*x, i| {
+        filter_type.paeth => for (row, 0..) |*x, i| {
             const a: u8 = if (i >= bpp) row[i - bpp] else 0;
             const c: u8 = if (i >= bpp) prior[i - bpp] else 0;
             x.* +%= paeth(a, prior[i], c);
@@ -174,19 +316,33 @@ fn paeth(a: u8, b: u8, c: u8) u8 {
     return c;
 }
 
+/// The largest sample at a bit depth below 8.
+fn lowMax(depth: u8) u8 {
+    return @intCast((@as(u16, 1) << @intCast(depth)) - 1);
+}
+
 /// Sample `x` of a row packed at `depth` < 8 bits (most significant bits first).
 fn lowSample(row: []const u8, x: usize, depth: u8) u8 {
     const bit = x * depth;
-    const shift: u3 = @intCast(8 - depth - bit % 8);
-    const mask: u8 = @intCast((@as(u16, 1) << @intCast(depth)) - 1);
-    return (row[bit / 8] >> shift) & mask;
+    const shift: u3 = @intCast(bits_per_byte - depth - bit % bits_per_byte);
+    return (row[bit / bits_per_byte] >> shift) & lowMax(depth);
+}
+
+/// The high byte of 16-bit sample `i` of `p`.
+fn high8(p: []const u8, i: usize) u8 {
+    return p[i * sample16_bytes];
+}
+
+/// 16-bit big-endian sample `i` of `p`.
+fn sample16(p: []const u8, i: usize) u16 {
+    return std.mem.readInt(u16, p[i * sample16_bytes ..][0..sample16_bytes], .big);
 }
 
 const Transparency = struct {
-    palette: [256][4]u8 = undefined,
+    palette: [palette_max_entries][rgba_channels]u8 = undefined,
     pal_len: usize = 0,
     /// tRNS color key for types 0 (gray in [0]) and 2, in the image's sample depth.
-    key: ?[3]u16 = null,
+    key: ?[rgb_channels]u16 = null,
 };
 
 /// Converts one unfiltered scanline to RGBA.
@@ -194,68 +350,67 @@ fn convertRow(hdr: Ihdr, t: *const Transparency, row: []const u8, out: []u8) Err
     const w: usize = hdr.w;
     var x: usize = 0;
     while (x < w) : (x += 1) {
-        const o = out[x * 4 ..][0..4];
+        const o = out[x * rgba_bytes ..][0..rgba_bytes];
         switch (hdr.depth) {
-            1, 2, 4 => {
+            bit_depth.one, bit_depth.two, bit_depth.four => {
                 const s = lowSample(row, x, hdr.depth);
-                if (hdr.ctype == 3) {
+                if (hdr.ctype == color_type.palette) {
                     if (s >= t.pal_len) return error.BadImage;
                     o.* = t.palette[s];
                 } else {
-                    const scale: u8 = switch (hdr.depth) {
-                        1 => 255,
-                        2 => 85,
-                        else => 17,
-                    };
+                    const scale: u8 = sample8_max / lowMax(hdr.depth);
                     const g = s * scale;
-                    o.* = .{ g, g, g, 255 };
+                    o.* = .{ g, g, g, alpha_opaque };
                     if (t.key) |k| {
-                        if (k[0] == s) o[3] = 0;
+                        if (k[0] == s) o[3] = alpha_clear;
                     }
                 }
             },
-            8 => switch (hdr.ctype) {
-                0 => {
+            bit_depth.eight => switch (hdr.ctype) {
+                color_type.gray => {
                     const g = row[x];
-                    o.* = .{ g, g, g, 255 };
+                    o.* = .{ g, g, g, alpha_opaque };
                     if (t.key) |k| {
-                        if (k[0] == g) o[3] = 0;
+                        if (k[0] == g) o[3] = alpha_clear;
                     }
                 },
-                2 => {
-                    const p = row[x * 3 ..][0..3];
-                    o.* = .{ p[0], p[1], p[2], 255 };
+                color_type.rgb => {
+                    const p = row[x * rgb_channels ..][0..rgb_channels];
+                    o.* = .{ p[0], p[1], p[2], alpha_opaque };
                     if (t.key) |k| {
-                        if (k[0] == p[0] and k[1] == p[1] and k[2] == p[2]) o[3] = 0;
+                        if (k[0] == p[0] and k[1] == p[1] and k[2] == p[2]) o[3] = alpha_clear;
                     }
                 },
-                3 => {
+                color_type.palette => {
                     if (row[x] >= t.pal_len) return error.BadImage;
                     o.* = t.palette[row[x]];
                 },
-                4 => o.* = .{ row[x * 2], row[x * 2], row[x * 2], row[x * 2 + 1] },
-                else => o.* = row[x * 4 ..][0..4].*,
+                color_type.gray_alpha => {
+                    const p = row[x * gray_alpha_channels ..][0..gray_alpha_channels];
+                    o.* = .{ p[0], p[0], p[0], p[1] };
+                },
+                else => o.* = row[x * rgba_channels ..][0..rgba_channels].*,
             },
             else => { // 16: keep the high byte; the color key compares full samples
                 const n = channelsOf(hdr.ctype);
-                const p = row[x * 2 * n ..][0 .. 2 * n];
+                const p = row[x * sample16_bytes * n ..][0 .. sample16_bytes * n];
                 switch (hdr.ctype) {
-                    0 => {
-                        o.* = .{ p[0], p[0], p[0], 255 };
+                    color_type.gray => {
+                        o.* = .{ high8(p, 0), high8(p, 0), high8(p, 0), alpha_opaque };
                         if (t.key) |k| {
-                            if (k[0] == std.mem.readInt(u16, p[0..2], .big)) o[3] = 0;
+                            if (k[0] == sample16(p, 0)) o[3] = alpha_clear;
                         }
                     },
-                    2 => {
-                        o.* = .{ p[0], p[2], p[4], 255 };
+                    color_type.rgb => {
+                        o.* = .{ high8(p, 0), high8(p, 1), high8(p, 2), alpha_opaque };
                         if (t.key) |k| {
-                            if (k[0] == std.mem.readInt(u16, p[0..2], .big) and
-                                k[1] == std.mem.readInt(u16, p[2..4], .big) and
-                                k[2] == std.mem.readInt(u16, p[4..6], .big)) o[3] = 0;
+                            if (k[0] == sample16(p, 0) and
+                                k[1] == sample16(p, 1) and
+                                k[2] == sample16(p, 2)) o[3] = alpha_clear;
                         }
                     },
-                    4 => o.* = .{ p[0], p[0], p[0], p[2] },
-                    else => o.* = .{ p[0], p[2], p[4], p[6] },
+                    color_type.gray_alpha => o.* = .{ high8(p, 0), high8(p, 0), high8(p, 0), high8(p, 1) },
+                    else => o.* = .{ high8(p, 0), high8(p, 1), high8(p, 2), high8(p, 3) },
                 }
             },
         }
@@ -268,11 +423,11 @@ fn convertRow(hdr: Ihdr, t: *const Transparency, row: []const u8, out: []u8) Err
 /// unknown critical chunks and Adam7 interlace give `error.Unsupported`.
 pub fn decodePng(gpa: Allocator, png: []const u8) Error!Rgba {
     if (png.len > max_png_bytes) return error.TooLarge;
-    if (png.len < 8 or !std.mem.eql(u8, png[0..8], &png_sig)) return error.BadImage;
+    if (png.len < png_sig.len or !std.mem.eql(u8, png[0..png_sig.len], &png_sig)) return error.BadImage;
 
-    var pos: usize = 8;
+    var pos: usize = png_sig.len;
     const first = try nextChunk(png, &pos);
-    if (!std.mem.eql(u8, &first.kind, "IHDR")) return error.BadImage;
+    if (!std.mem.eql(u8, &first.kind, chunk_type.ihdr)) return error.BadImage;
     const hdr = try parseIhdr(first.data);
 
     var t: Transparency = .{};
@@ -284,72 +439,70 @@ pub fn decodePng(gpa: Allocator, png: []const u8) Error!Rgba {
     while (true) {
         const ch = try nextChunk(png, &pos);
         const k = &ch.kind;
-        const is_idat = std.mem.eql(u8, k, "IDAT");
+        const is_idat = std.mem.eql(u8, k, chunk_type.idat);
         if (in_idat and !is_idat) idat_done = true;
-        if (std.mem.eql(u8, k, "IEND")) break;
+        if (std.mem.eql(u8, k, chunk_type.iend)) break;
         if (is_idat) {
             if (idat_done) return error.BadImage; // IDATs must be consecutive
             in_idat = true;
             try idat.appendSlice(gpa, ch.data);
-        } else if (std.mem.eql(u8, k, "PLTE")) {
+        } else if (std.mem.eql(u8, k, chunk_type.plte)) {
             if (in_idat or have_plte) return error.BadImage;
-            if (ch.data.len == 0 or ch.data.len % 3 != 0 or ch.data.len > 768) return error.BadImage;
+            if (ch.data.len == 0 or ch.data.len % palette_entry_len != 0 or ch.data.len > plte_max_len) return error.BadImage;
             have_plte = true;
-            if (hdr.ctype == 3) {
-                t.pal_len = ch.data.len / 3;
+            if (hdr.ctype == color_type.palette) {
+                t.pal_len = ch.data.len / palette_entry_len;
                 for (0..t.pal_len) |i| {
-                    const c = ch.data[i * 3 ..][0..3];
-                    t.palette[i] = .{ c[0], c[1], c[2], 255 };
+                    const c = ch.data[i * palette_entry_len ..][0..palette_entry_len];
+                    t.palette[i] = .{ c[0], c[1], c[2], alpha_opaque };
                 }
             }
-        } else if (std.mem.eql(u8, k, "tRNS")) {
+        } else if (std.mem.eql(u8, k, chunk_type.trns)) {
             // Invalid tRNS chunks are ignored, as libpng does.
             if (in_idat) return error.BadImage;
             const d = ch.data;
             switch (hdr.ctype) {
-                3 => if (have_plte and d.len <= t.pal_len) {
+                color_type.palette => if (have_plte and d.len <= t.pal_len) {
                     for (d, 0..) |a, i| t.palette[i][3] = a;
                 },
-                0 => if (d.len == 2) {
-                    t.key = .{ std.mem.readInt(u16, d[0..2], .big), 0, 0 };
+                color_type.gray => if (d.len == trns_gray_len) {
+                    t.key = .{ sample16(d, 0), 0, 0 };
                 },
-                2 => if (d.len == 6) {
-                    t.key = .{
-                        std.mem.readInt(u16, d[0..2], .big),
-                        std.mem.readInt(u16, d[2..4], .big),
-                        std.mem.readInt(u16, d[4..6], .big),
-                    };
+                color_type.rgb => if (d.len == trns_rgb_len) {
+                    t.key = .{ sample16(d, 0), sample16(d, 1), sample16(d, 2) };
                 },
                 else => {},
             }
-        } else if (std.mem.eql(u8, k, "IHDR")) {
+        } else if (std.mem.eql(u8, k, chunk_type.ihdr)) {
             return error.BadImage;
-        } else if (k[0] & 0x20 == 0) {
+        } else if (k[0] & chunk_layout.ancillary_bit == 0) {
             return error.Unsupported; // unknown critical chunk
         }
     }
     // No IDAT: `z` below is empty and refused.
-    if (hdr.ctype == 3 and !have_plte) return error.BadImage;
+    if (hdr.ctype == color_type.palette and !have_plte) return error.BadImage;
 
     // zlib header (RFC 1950): deflate, window <= 32 KiB, FCHECK, no preset dictionary.
     const z = idat.items;
-    if (z.len < 2) return error.BadImage;
-    if (z[0] & 0x0f != 8 or z[0] >> 4 > 7) return error.BadImage;
-    if ((@as(u16, z[0]) << 8 | z[1]) % 31 != 0) return error.BadImage;
-    if (z[1] & 0x20 != 0) return error.BadImage;
+    if (z.len < zlib_format.header_len) return error.BadImage;
+    const cmf = z[0];
+    const flg = z[1];
+    if (cmf & zlib_format.method_mask != zlib_format.method_deflate or cmf >> zlib_format.info_shift > zlib_format.info_max) return error.BadImage;
+    if ((@as(u16, cmf) << bits_per_byte | flg) % zlib_format.check_mod != 0) return error.BadImage;
+    if (flg & zlib_format.dict_bit != 0) return error.BadImage;
 
     const bits_pp: usize = @as(usize, channelsOf(hdr.ctype)) * hdr.depth;
-    const row_bytes: usize = (@as(usize, hdr.w) * bits_pp + 7) / 8;
-    const bpp: usize = @max(1, bits_pp / 8);
+    const row_bytes: usize = (@as(usize, hdr.w) * bits_pp + bits_per_byte - 1) / bits_per_byte;
+    const bpp: usize = @max(min_filter_bpp, bits_pp / bits_per_byte);
     const out_len = try rgbaLen(hdr.w, hdr.h);
     // The inflated stream: one filter byte, then the packed samples, per row. Bounded by the
     // pixel limit (at most 8 bytes per pixel) before anything is allocated for it.
-    const stride: usize = 1 + row_bytes;
+    const stride: usize = filter_byte_len + row_bytes;
     const raw_len = std.math.mul(usize, stride, hdr.h) catch return error.TooLarge;
     if (raw_len > max_raw_bytes) return error.TooLarge;
 
     // One spare byte: a stream that fills it holds extra data.
-    const raw = try gpa.alloc(u8, raw_len + 1);
+    const raw = try gpa.alloc(u8, raw_len + inflate_spare);
     defer gpa.free(raw);
     try inflateExact(z, raw);
     idat.clearAndFree(gpa);
@@ -360,12 +513,12 @@ pub fn decodePng(gpa: Allocator, png: []const u8) Error!Rgba {
     @memset(zero, 0);
     const px = try gpa.alloc(u8, out_len);
     errdefer gpa.free(px);
-    const out_stride: usize = @as(usize, hdr.w) * 4;
+    const out_stride: usize = @as(usize, hdr.w) * rgba_bytes;
     for (0..hdr.h) |y| {
         const line = raw[y * stride ..][0..stride];
-        const prior = if (y == 0) zero else raw[(y - 1) * stride + 1 ..][0..row_bytes];
-        try unfilter(line[0], line[1..], prior, bpp);
-        try convertRow(hdr, &t, line[1..], px[y * out_stride ..][0..out_stride]);
+        const prior = if (y == 0) zero else raw[(y - 1) * stride + filter_byte_len ..][0..row_bytes];
+        try unfilter(line[0], line[filter_byte_len..], prior, bpp);
+        try convertRow(hdr, &t, line[filter_byte_len..], px[y * out_stride ..][0..out_stride]);
     }
     return .{ .w = hdr.w, .h = hdr.h, .px = px };
 }
@@ -382,8 +535,8 @@ pub fn decodePng(gpa: Allocator, png: []const u8) Error!Rgba {
 /// checking the space left and reaches `unreachable` in `Writer.rebase` on valid streams
 /// (review G3-I1; regression test "png: fixed Huffman ..."). Re-check on every Zig upgrade.
 fn inflateExact(z: []const u8, buf: []u8) Error!void {
-    std.debug.assert(buf.len >= 1);
-    const want = buf.len - 1;
+    std.debug.assert(buf.len >= inflate_spare);
+    const want = buf.len - inflate_spare;
     var in: std.Io.Reader = .fixed(z);
     var dec = flate.Decompress.init(&in, .zlib, &.{});
     var out: std.Io.Writer = .fixed(buf);
@@ -399,42 +552,46 @@ const stored_max: u64 = 65535;
 /// Byte count of `encodePng` output for a `w` x `h` image: signature, IHDR, one IDAT (zlib
 /// header, stored blocks of 5 header bytes each, Adler-32), IEND.
 fn pngEncodedLen(w: u64, h: u64) u64 {
-    const raw_len: u64 = (w * 4 + 1) * h;
-    const blocks: u64 = @max(1, (raw_len + stored_max - 1) / stored_max);
-    return 8 + 25 + 12 + (2 + raw_len + 5 * blocks + 4) + 12;
+    const raw_len: u64 = (w * rgba_bytes + filter_byte_len) * h;
+    return encodedFileLen(storedZlibLen(raw_len, storedBlocks(raw_len)));
+}
+
+/// Stored blocks `encodePng` writes for `raw_len` bytes (at least one, also for no bytes).
+fn storedBlocks(raw_len: u64) u64 {
+    return @max(1, (raw_len + stored_max - 1) / stored_max);
 }
 
 /// Copies bytes `[off, off + dst.len)` of the unfiltered PNG stream of `img` (each row is a 0
 /// filter byte, then `w * 4` RGBA bytes) into `dst`.
 fn rawCopy(img: Rgba, off: usize, dst: []u8) void {
-    const stride: usize = @as(usize, img.w) * 4 + 1;
+    const stride: usize = @as(usize, img.w) * rgba_bytes + filter_byte_len;
     var o = off;
     var i: usize = 0;
     while (i < dst.len) {
         const row = o / stride;
         const col = o % stride;
         if (col == 0) {
-            dst[i] = 0;
-            i += 1;
-            o += 1;
+            dst[i] = filter_type.none;
+            i += filter_byte_len;
+            o += filter_byte_len;
             continue;
         }
         const n = @min(dst.len - i, stride - col);
-        const src = row * (stride - 1) + col - 1;
+        const src = row * (stride - filter_byte_len) + col - filter_byte_len;
         @memcpy(dst[i..][0..n], img.px[src..][0..n]);
         i += n;
         o += n;
     }
 }
 
-fn putChunk(out: []u8, pos: *usize, kind: *const [4]u8, data: []const u8) void {
+fn putChunk(out: []u8, pos: *usize, kind: *const [chunk_layout.type_len]u8, data: []const u8) void {
     const p = pos.*;
     put32be(out, p, @intCast(data.len));
-    @memcpy(out[p + 4 ..][0..4], kind);
-    @memcpy(out[p + 8 ..][0..data.len], data);
-    const end = p + 8 + data.len;
-    put32be(out, end, Crc32.hash(out[p + 4 .. end]));
-    pos.* = end + 4;
+    @memcpy(out[p + chunk_layout.type_at ..][0..chunk_layout.type_len], kind);
+    @memcpy(out[p + chunk_layout.data_at ..][0..data.len], data);
+    const end = p + chunk_layout.data_at + data.len;
+    put32be(out, end, Crc32.hash(out[p + chunk_layout.type_at .. end]));
+    pos.* = end + chunk_layout.crc_len;
 }
 
 /// RGBA -> PNG: color type 6, bit depth 8, filter 0 on every row, one IDAT holding a zlib
@@ -442,51 +599,55 @@ fn putChunk(out: []u8, pos: *usize, kind: *const [4]u8, data: []const u8) void {
 pub fn encodePng(gpa: Allocator, img: Rgba) Error![]u8 {
     const n = try rgbaLen(img.w, img.h);
     if (img.px.len != n) return error.BadImage;
-    const stride: u64 = @as(u64, img.w) * 4 + 1;
+    const stride: u64 = @as(u64, img.w) * rgba_bytes + filter_byte_len;
     const raw_len: u64 = stride * img.h;
-    const blocks: u64 = @max(1, (raw_len + stored_max - 1) / stored_max);
-    const zlen: u64 = 2 + raw_len + 5 * blocks + 4;
-    if (zlen > 0x7fff_ffff) return error.TooLarge;
-    const total = std.math.cast(usize, 8 + 25 + 12 + zlen + 12) orelse return error.TooLarge;
+    const blocks: u64 = storedBlocks(raw_len);
+    const zlen: u64 = storedZlibLen(raw_len, blocks);
+    if (zlen > chunk_layout.max_len) return error.TooLarge;
+    const total = std.math.cast(usize, encodedFileLen(zlen)) orelse return error.TooLarge;
     std.debug.assert(total == pngEncodedLen(img.w, img.h) and total <= max_png_encoded);
     const out = try gpa.alloc(u8, total);
     errdefer gpa.free(out);
 
-    @memcpy(out[0..8], &png_sig);
-    var pos: usize = 8;
-    var ihdr: [13]u8 = undefined;
-    put32be(&ihdr, 0, img.w);
-    put32be(&ihdr, 4, img.h);
-    ihdr[8..13].* = .{ 8, 6, 0, 0, 0 };
-    putChunk(out, &pos, "IHDR", &ihdr);
+    @memcpy(out[0..png_sig.len], &png_sig);
+    var pos: usize = png_sig.len;
+    var ihdr: [ihdr_layout.len]u8 = undefined;
+    put32be(&ihdr, ihdr_layout.width, img.w);
+    put32be(&ihdr, ihdr_layout.height, img.h);
+    ihdr[ihdr_layout.depth] = bit_depth.eight;
+    ihdr[ihdr_layout.color] = color_type.rgba;
+    ihdr[ihdr_layout.compression] = compression_deflate;
+    ihdr[ihdr_layout.filter] = filter_method_adaptive;
+    ihdr[ihdr_layout.interlace] = interlace_none;
+    putChunk(out, &pos, chunk_type.ihdr, &ihdr);
 
     const chunk = pos;
     put32be(out, chunk, @intCast(zlen));
-    @memcpy(out[chunk + 4 ..][0..4], "IDAT");
-    var p = chunk + 8;
-    out[p] = 0x78; // deflate, 32 KiB window
-    out[p + 1] = 0x01; // FCHECK: 0x7801 % 31 == 0, no dictionary, fastest
-    p += 2;
+    @memcpy(out[chunk + chunk_layout.type_at ..][0..chunk_layout.type_len], chunk_type.idat);
+    var p = chunk + chunk_layout.data_at;
+    out[p] = zlib_format.cmf_deflate_32k; // deflate, 32 KiB window
+    out[p + 1] = zlib_format.flg_fastest; // FCHECK: 0x7801 % 31 == 0, no dictionary, fastest
+    p += zlib_format.header_len;
     var adler: Adler32 = .{};
     var off: usize = 0;
     const raw: usize = @intCast(raw_len);
     var b: u64 = 0;
     while (b < blocks) : (b += 1) {
         const len: usize = @min(raw - off, stored_max);
-        out[p] = if (b + 1 == blocks) 1 else 0; // BFINAL, BTYPE 00
-        std.mem.writeInt(u16, out[p + 1 ..][0..2], @intCast(len), .little);
-        std.mem.writeInt(u16, out[p + 3 ..][0..2], ~@as(u16, @intCast(len)), .little);
-        p += 5;
+        out[p] = if (b + 1 == blocks) stored_block.last else stored_block.not_last; // BFINAL, BTYPE 00
+        std.mem.writeInt(u16, out[p + stored_block.len_at ..][0..2], @intCast(len), .little);
+        std.mem.writeInt(u16, out[p + stored_block.nlen_at ..][0..2], ~@as(u16, @intCast(len)), .little);
+        p += stored_block.header_len;
         rawCopy(img, off, out[p..][0..len]);
         adler.update(out[p..][0..len]);
         p += len;
         off += len;
     }
     put32be(out, p, adler.adler);
-    p += 4;
-    put32be(out, p, Crc32.hash(out[chunk + 4 .. p]));
-    pos = p + 4;
-    putChunk(out, &pos, "IEND", "");
+    p += zlib_format.adler_len;
+    put32be(out, p, Crc32.hash(out[chunk + chunk_layout.type_at .. p]));
+    pos = p + chunk_layout.crc_len;
+    putChunk(out, &pos, chunk_type.iend, "");
     std.debug.assert(pos == out.len);
     return out;
 }
