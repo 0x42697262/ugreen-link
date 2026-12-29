@@ -369,8 +369,6 @@ pub const protocol_field = std.fmt.comptimePrint(",\"socket_protocol\":{d}", .{c
 const uevent_bridge_product = std.fmt.comptimePrint("PRODUCT={x}/{x}/", .{ device.vendor_id, device.product_id });
 const uevent_add = "ACTION=add";
 
-/// The MIME type of a PNG image on the clipboard.
-const png_mime = "image/png";
 /// The password-manager mark's value (any case) that keeps an item on this PC.
 const password_hint_secret = "secret";
 
@@ -1712,7 +1710,7 @@ pub fn Daemon(comptime Provider: type) type {
         /// A new folder `base/YYYYMMDD-HHMMSS[-n]` (mkdir fails if it exists: never an old one).
         fn freshFolder(base: []const u8, buf: []u8, tz: ?[]const u8) ![]const u8 {
             // Local time, as the user reads it (the re-test: a 09:30 paste was named 0030, UTC).
-            var stamp_buf: [15]u8 = undefined;
+            var stamp_buf: [localtime.stamp_len]u8 = undefined;
             const stamp = localtime.nowStamp(&stamp_buf, tz);
             var n: u32 = 1;
             while (n < limits.max_fresh_folders) : (n += 1) {
@@ -2189,7 +2187,7 @@ pub fn Daemon(comptime Provider: type) type {
                 self.log(.clipboard_image_send_busy, .{});
                 return;
             }
-            var img = (if (std.mem.eql(u8, mime, png_mime)) image.decodePng(self.alloc, bytes) else if (image.bmpFileDib(bytes)) |dib| image.decodeDib(self.alloc, dib) else error.BadImage) catch |e| {
+            var img = (if (std.mem.eql(u8, mime, image.mime.png)) image.decodePng(self.alloc, bytes) else if (image.bmpFileDib(bytes)) |dib| image.decodeDib(self.alloc, dib) else error.BadImage) catch |e| {
                 self.log(.clipboard_image_read_failed, .{@errorName(e)});
                 return;
             };
@@ -6372,7 +6370,7 @@ test "files paste without DIR (user decision G3-F4): a new 0700 folder per paste
     try testing.expect(has(a, "\"code\":\"usage\""));
     _ = try r.request(1, try std.fmt.bufPrint(&req, "{{\"id\":2,\"cmd\":\"files\",\"args\":{{\"action\":\"send\",\"paths\":[\"{s}\"]}}}}", .{p}), 100, &buf);
     // Local now before the paste (the folder is named between this and the check below).
-    var lb0: [15]u8 = undefined;
+    var lb0: [localtime.stamp_len]u8 = undefined;
     const local_before = localtime.nowStamp(&lb0, r.d[0].opts.env.tz);
     a = try r.request(0, "{\"id\":3,\"cmd\":\"files\",\"args\":{\"action\":\"paste\"}}", 100, &buf);
     try testing.expect(has(a, "\"pasting\":true"));
@@ -6396,7 +6394,7 @@ test "files paste without DIR (user decision G3-F4): a new 0700 folder per paste
     // Local time, today (the re-test: the name was UTC): the date of local now before or after
     // the paste (either: the test may cross midnight, gate 7 I5). The offset itself is pinned
     // with fixture zones in localtime.zig (G7-M1 L-utc).
-    var lb: [15]u8 = undefined;
+    var lb: [localtime.stamp_len]u8 = undefined;
     const local_after = localtime.nowStamp(&lb, r.d[0].opts.env.tz);
     if (!std.mem.eql(u8, local_before[0..9], sub[0..9])) try testing.expectEqualStrings(local_after[0..9], sub[0..9]);
     const st = try bd.statFile(sub);

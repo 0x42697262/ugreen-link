@@ -971,8 +971,8 @@ const file_magic = struct {
     const webp_at = 8;
 };
 
-const mime = struct {
-    const png = "image/png";
+pub const mime = struct {
+    pub const png = "image/png";
     const jpeg = "image/jpeg";
     const gif = "image/gif";
     const tiff = "image/tiff";
