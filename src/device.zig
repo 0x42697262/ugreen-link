@@ -15,12 +15,16 @@ pub const sysfs_usb_devices = "/sys/bus/usb/devices";
 
 pub const Location = struct {
     /// sysfs device name, e.g. "4-2".
-    name_buf: [32]u8 = undefined,
+    name_buf: [name_buf_len]u8 = undefined,
     name_len: u8 = 0,
     busnum: u16,
     devnum: u16,
     /// bConfigurationValue from sysfs (0 = unconfigured / unknown).
     configuration: u8 = 0,
+
+    pub const name_buf_len = 32;
+    /// The longest sysfs device name `findIn` takes.
+    pub const max_name_len = name_buf_len - 1;
 
     pub fn name(self: *const Location) []const u8 {
         return self.name_buf[0..self.name_len];
@@ -36,6 +40,12 @@ pub const Location = struct {
 };
 
 pub const FindError = error{ DeviceNotFound, MultipleDevices, SysfsUnreadable };
+
+/// A buffer for one sysfs attribute (`idVendor`, `busnum`, ...).
+const sysfs_attr_buf_len = 16;
+/// sysfs writes `idVendor` and `idProduct` in hex, the other numbers in decimal.
+const sysfs_id_radix = 16;
+const sysfs_number_radix = 10;
 
 fn readSysfsAttr(dir: std.fs.Dir, path: []const u8, buf: []u8) ?[]const u8 {
     const data = dir.readFile(path, buf) catch return null;
@@ -56,18 +66,18 @@ pub fn findIn(root: []const u8, vid: u16, pid: u16) FindError!Location {
     while (it.next() catch return error.SysfsUnreadable) |entry| {
         // Interfaces ("4-2:1.0") have a colon; devices and root hubs ("usb4") do not.
         if (std.mem.indexOfScalar(u8, entry.name, ':') != null) continue;
-        if (entry.name.len > 31) continue;
+        if (entry.name.len > Location.max_name_len) continue;
         var sub = dir.openDir(entry.name, .{}) catch continue;
         defer sub.close();
-        var b1: [16]u8 = undefined;
-        var b2: [16]u8 = undefined;
+        var b1: [sysfs_attr_buf_len]u8 = undefined;
+        var b2: [sysfs_attr_buf_len]u8 = undefined;
         const v = readSysfsAttr(sub, "idVendor", &b1) orelse continue;
         const p = readSysfsAttr(sub, "idProduct", &b2) orelse continue;
-        if ((std.fmt.parseInt(u16, v, 16) catch continue) != vid) continue;
-        if ((std.fmt.parseInt(u16, p, 16) catch continue) != pid) continue;
-        const bus = std.fmt.parseInt(u16, readSysfsAttr(sub, "busnum", &b1) orelse continue, 10) catch continue;
-        const dev = std.fmt.parseInt(u16, readSysfsAttr(sub, "devnum", &b1) orelse continue, 10) catch continue;
-        const cfg = std.fmt.parseInt(u8, readSysfsAttr(sub, "bConfigurationValue", &b1) orelse "0", 10) catch 0;
+        if ((std.fmt.parseInt(u16, v, sysfs_id_radix) catch continue) != vid) continue;
+        if ((std.fmt.parseInt(u16, p, sysfs_id_radix) catch continue) != pid) continue;
+        const bus = std.fmt.parseInt(u16, readSysfsAttr(sub, "busnum", &b1) orelse continue, sysfs_number_radix) catch continue;
+        const dev = std.fmt.parseInt(u16, readSysfsAttr(sub, "devnum", &b1) orelse continue, sysfs_number_radix) catch continue;
+        const cfg = std.fmt.parseInt(u8, readSysfsAttr(sub, "bConfigurationValue", &b1) orelse "0", sysfs_number_radix) catch 0;
         var loc = Location{ .busnum = bus, .devnum = dev, .configuration = cfg };
         @memcpy(loc.name_buf[0..entry.name.len], entry.name);
         loc.name_len = @intCast(entry.name.len);
@@ -91,6 +101,42 @@ const desc_endpoint = 5;
 pub const class_mass_storage = 0x08;
 pub const protocol_bulk_only = 0x50;
 
+/// Descriptor layouts (USB 2.0 section 9.6). Every descriptor starts with bLength and
+/// bDescriptorType.
+const desc = struct {
+    const length_offset = 0;
+    const type_offset = 1;
+    const header_len = 2;
+    /// Device: idVendor, idProduct.
+    const device_len = 18;
+    const device_vendor_offset = 8;
+    const device_product_offset = 10;
+    /// Configuration: wTotalLength, bConfigurationValue.
+    const config_len = 9;
+    const config_total_offset = 2;
+    const config_value_offset = 5;
+    /// Interface: bInterfaceNumber, bAlternateSetting, bInterfaceClass, bInterfaceProtocol.
+    const interface_len = 9;
+    const interface_number_offset = 2;
+    const interface_alt_offset = 3;
+    const interface_class_offset = 5;
+    const interface_protocol_offset = 7;
+    /// Endpoint: bEndpointAddress (bit 7 IN), bmAttributes (bits 0..1 the transfer type),
+    /// wMaxPacketSize (bits 0..10 the size).
+    const endpoint_len = 7;
+    const endpoint_address_offset = 2;
+    const endpoint_attributes_offset = 3;
+    const endpoint_mps_offset = 4;
+    const endpoint_dir_in: u8 = 0x80;
+    const endpoint_xfer_mask: u8 = 0x03;
+    const endpoint_xfer_bulk: u8 = 2;
+    const endpoint_mps_mask: u16 = 0x7ff;
+};
+
+fn readU16(b: []const u8, offset: usize) u16 {
+    return std.mem.readInt(u16, b[offset..][0..@sizeOf(u16)], .little);
+}
+
 pub const StorageEndpoints = struct {
     interface: u8,
     bulk_in: u8,
@@ -111,19 +157,19 @@ pub const DescriptorError = error{
 /// device descriptor followed by the full configuration descriptor(s).
 /// `configuration` selects the active configuration (0 = the first one).
 pub fn parseStorageEndpoints(blob: []const u8, vid: u16, pid: u16, configuration: u8, iface: u8) DescriptorError!StorageEndpoints {
-    if (blob.len < 18 or blob[0] != 18 or blob[1] != desc_device) return error.MalformedDescriptors;
-    if (std.mem.readInt(u16, blob[8..10], .little) != vid or std.mem.readInt(u16, blob[10..12], .little) != pid)
+    if (blob.len < desc.device_len or blob[desc.length_offset] != desc.device_len or blob[desc.type_offset] != desc_device) return error.MalformedDescriptors;
+    if (readU16(blob, desc.device_vendor_offset) != vid or readU16(blob, desc.device_product_offset) != pid)
         return error.WrongDevice;
 
-    var pos: usize = 18;
+    var pos: usize = desc.device_len;
     // Find the configuration.
     var cfg_end: usize = 0;
-    while (pos + 9 <= blob.len) {
-        const len = blob[pos];
-        if (len < 2 or blob[pos + 1] != desc_config) return error.MalformedDescriptors;
-        const total = std.mem.readInt(u16, blob[pos + 2 ..][0..2], .little);
-        if (total < 9 or pos + total > blob.len) return error.MalformedDescriptors;
-        const value = blob[pos + 5];
+    while (pos + desc.config_len <= blob.len) {
+        const len = blob[pos + desc.length_offset];
+        if (len < desc.header_len or blob[pos + desc.type_offset] != desc_config) return error.MalformedDescriptors;
+        const total = readU16(blob, pos + desc.config_total_offset);
+        if (total < desc.config_len or pos + total > blob.len) return error.MalformedDescriptors;
+        const value = blob[pos + desc.config_value_offset];
         if (configuration == 0 or value == configuration) {
             cfg_end = pos + total;
             pos += len;
@@ -135,29 +181,29 @@ pub fn parseStorageEndpoints(blob: []const u8, vid: u16, pid: u16, configuration
     var in_iface = false;
     var seen_iface = false;
     var ep = StorageEndpoints{ .interface = iface, .bulk_in = 0, .bulk_out = 0, .max_packet_in = 0, .max_packet_out = 0 };
-    while (pos + 2 <= cfg_end) {
-        const len = blob[pos];
-        const ty = blob[pos + 1];
-        if (len < 2 or pos + len > cfg_end) return error.MalformedDescriptors;
+    while (pos + desc.header_len <= cfg_end) {
+        const len = blob[pos + desc.length_offset];
+        const ty = blob[pos + desc.type_offset];
+        if (len < desc.header_len or pos + len > cfg_end) return error.MalformedDescriptors;
         const d = blob[pos .. pos + len];
         switch (ty) {
             desc_interface => {
-                if (len < 9) return error.MalformedDescriptors;
+                if (len < desc.interface_len) return error.MalformedDescriptors;
                 // Alternate setting 0 only.
-                in_iface = d[2] == iface and d[3] == 0;
+                in_iface = d[desc.interface_number_offset] == iface and d[desc.interface_alt_offset] == 0;
                 if (in_iface) {
                     seen_iface = true;
-                    if (d[5] != class_mass_storage) return error.NoStorageInterface;
-                    if (d[7] != protocol_bulk_only) return error.NotBulkOnly;
+                    if (d[desc.interface_class_offset] != class_mass_storage) return error.NoStorageInterface;
+                    if (d[desc.interface_protocol_offset] != protocol_bulk_only) return error.NotBulkOnly;
                 }
             },
             desc_endpoint => if (in_iface) {
-                if (len < 7) return error.MalformedDescriptors;
-                const addr = d[2];
-                const xfer = d[3] & 0x03;
-                const mps = std.mem.readInt(u16, d[4..6], .little) & 0x7ff;
-                if (xfer == 2) {
-                    if (addr & 0x80 != 0) {
+                if (len < desc.endpoint_len) return error.MalformedDescriptors;
+                const addr = d[desc.endpoint_address_offset];
+                const xfer = d[desc.endpoint_attributes_offset] & desc.endpoint_xfer_mask;
+                const mps = readU16(d, desc.endpoint_mps_offset) & desc.endpoint_mps_mask;
+                if (xfer == desc.endpoint_xfer_bulk) {
+                    if (addr & desc.endpoint_dir_in != 0) {
                         if (ep.bulk_in == 0) {
                             ep.bulk_in = addr;
                             ep.max_packet_in = mps;
