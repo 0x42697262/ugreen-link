@@ -129,7 +129,7 @@ test "keymap: every mapped key is a usage the app can send, and the gate accepts
     try testing.expectEqual(@as(usize, 100), mapped);
 }
 
-test "keymap: the rows agree with the evdev names" {
+test "keymap: every row agrees with the evdev name of its key" {
     var named: usize = 0;
     inline for (rows) |row| {
         if (@hasDecl(evdev, "key_" ++ row.name)) {
@@ -147,8 +147,7 @@ test "keymap: the rows agree with the evdev names" {
         };
         try testing.expect(found);
     }
-    // esc, w, a, s, l, scrolllock, pause
-    try testing.expectEqual(@as(usize, 7), named);
+    try testing.expectEqual(rows.len, named);
     // No code twice.
     for (rows, 0..) |row, i| for (rows[i + 1 ..]) |other| try testing.expect(row.code != other.code);
 }
