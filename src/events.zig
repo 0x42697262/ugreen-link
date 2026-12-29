@@ -415,7 +415,7 @@ test "the log-event lint: what it catches and what it lets through" {
 
 test "every log call of the application logic names an event, and every event is logged somewhere" {
     var used: std.EnumSet(Event) = .initEmpty();
-    inline for (keys.app_files ++ keys.wayland_files) |name| {
+    inline for (keys.linted_files) |name| {
         if (uncatalogedLog(@embedFile(name), &used)) |f| {
             std.debug.print("{s}:{d}: a log call without an event of events.zig: {s}\n", .{ name, f.line_no, f.text });
             return error.TestUnexpectedResult;
