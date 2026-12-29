@@ -1057,7 +1057,7 @@ pub fn Session(comptime Bus: type) type {
             self.hid_retried = false;
             // Both count as held until they are out (the ledger may not know what the peer holds).
             self.hid_held = .{ .key = true, .button = true };
-            self.log(.warn, "hid: all keys and buttons up after the device open (mouse crossing is enabled)", .{});
+            self.log(.debug, "hid: all keys and buttons up after the device open (mouse crossing is enabled)", .{});
         }
 
         /// Send a 0x50 MouseCross with the entry point (0..4095 each). Linked only: the app sends it
@@ -1388,7 +1388,7 @@ pub fn Session(comptime Bus: type) type {
             self.t.?.abortTransfer() catch |e| {
                 self.cmdError("AbortTransfer (pause)", e);
                 if (self.lost) return true;
-                self.log(.warn, "file job: the pause of stream {d} failed; job ended", .{s});
+                self.log(.err, "file job: the pause of stream {d} failed; job ended", .{s});
                 self.job_in = null;
                 self.addRefused(s);
                 self.clearPace();
@@ -1416,7 +1416,7 @@ pub fn Session(comptime Bus: type) type {
                 // A packet was not taken: no resend of our own (S1, `GlTransmitPacketEnd`
                 // @0x18ca8..0x18d61); only the peer's 0x85 goes on, else the job ends.
                 if (now -| p >= self.timing.job_retry * self.timing.job_tries) {
-                    self.log(.warn, "file job: no answer from the other PC for {d} ms; job ended", .{now -| p});
+                    self.log(.err, "file job: no answer from the other PC for {d} ms; job ended", .{now -| p});
                     self.finishJob(error.Timeout);
                     self.cmdFlush() catch {};
                 }
@@ -1562,7 +1562,7 @@ pub fn Session(comptime Bus: type) type {
             if (j.gave_up) return;
             j.gave_up = true;
             self.counters.job_stalls += 1;
-            self.log(.warn, "file job: the disk did not deliver the next packet for {d} ms; ending the job (0x07 status 2) before the other PC's read fails", .{now -| since});
+            self.log(.err, "file job: the disk did not deliver the next packet for {d} ms; ending the job (0x07 status 2) before the other PC's read fails", .{now -| since});
             give_up(j.src.ctx);
             self.job_next_at = now;
         }
@@ -1620,13 +1620,13 @@ pub fn Session(comptime Bus: type) type {
             j.active = false;
             j.fails += 1;
             if (j.fails >= job_rounds) {
-                self.log(.warn, "file job: packet {d} not taken {d} times; job ended", .{ j.seq, j.fails });
+                self.log(.err, "file job: packet {d} not taken {d} times; job ended", .{ j.seq, j.fails });
                 self.finishJob(error.Timeout);
                 self.cmdFlush() catch {};
                 return;
             }
             j.paused_since = now;
-            self.log(.warn, "file job: packet {d} not taken; waiting for the other PC (0x85)", .{j.seq});
+            self.log(.debug, "file job: packet {d} not taken; waiting for the other PC (0x85)", .{j.seq});
         }
 
         /// Resend the backup after an 0x85 code 0 (`GlTransmitPacket(backup, retrans=1)`
@@ -1654,7 +1654,7 @@ pub fn Session(comptime Bus: type) type {
             self.counters.packets_out += 1;
             self.counters.job_resends += 1;
             self.alive_time = now;
-            self.log(.warn, "file job: packet {d} sent again (the other PC asked for it)", .{h.tx_seq});
+            self.log(.debug, "file job: packet {d} sent again (the other PC asked for it)", .{h.tx_seq});
             j.resend_backup = 0;
             j.active = h.next_size != 0 and !h.last();
             self.job_next_at = now + 1;
@@ -1682,10 +1682,10 @@ pub fn Session(comptime Bus: type) type {
             j.paused_since = null;
             j.active = false;
             if (j.backup_len == 0) {
-                self.log(.warn, "file job: the other PC asks for a resend (code {d}); no packet went out yet", .{code});
+                self.log(.debug, "file job: the other PC asks for a resend (code {d}); no packet went out yet", .{code});
                 return;
             }
-            self.log(.warn, "file job: the other PC asks for a resend (code {d}): the last packet it got first", .{code});
+            self.log(.debug, "file job: the other PC asks for a resend (code {d}): the last packet it got first", .{code});
             j.resend_backup = backup_tries;
         }
 
@@ -2031,14 +2031,14 @@ pub fn Session(comptime Bus: type) type {
             // A new INQUIRY starts a new device session: the peer-version bit is cleared too.
             self.connect_error = if (info.matchesApp() and info.gene_offset.? == 0x28) 0 else 1;
             self.push(.{ .device_opened = .{ .role = self.role } });
-            self.log(.warn, "device: INQUIRY {d} bytes, role {c}, check {s}", .{
+            self.log(.info, "device: INQUIRY {d} bytes, role {c}, check {s}", .{
                 r.len, if (self.role) |ro| ro.letter() else '?', if (self.connect_error == 0) "ok" else "FAILED (MisMatch)",
             });
             if (self.connect_error & 1 != 0) {
                 self.rejected = true;
                 self.release = true;
                 self.phase = .idle;
-                self.log(.warn, "device: INQUIRY check failed (\"GENE\" at 0x28 and byte 0x2f == 2 required): no further commands; released until it re-enumerates", .{});
+                self.log(.err, "device: INQUIRY check failed (\"GENE\" at 0x28 and byte 0x2f == 2 required): no further commands; released until it re-enumerates", .{});
                 return;
             }
             if (!self.started_once) {
@@ -2341,7 +2341,7 @@ pub fn Session(comptime Bus: type) type {
                 // waited for the grant: close the request instead of sending (gate P3 r6 I2).
                 self.tx = null;
                 self.last_tx_end = now;
-                self.log(.warn, "transmit request for 0x42 closed: the paste was canceled", .{});
+                self.log(.info, "transmit request for 0x42 closed: the paste was canceled", .{});
                 self.cmdFlush() catch {};
                 return;
             }
@@ -2381,7 +2381,7 @@ pub fn Session(comptime Bus: type) type {
             self.counters.packets_out += 1;
             self.tx = null;
             self.last_tx_end = now;
-            self.log(.warn, "sent 0x{x:0>2} (stream {d})", .{ @intFromEnum(tx.kind.ty()), id });
+            self.log(.debug, "sent 0x{x:0>2} (stream {d})", .{ @intFromEnum(tx.kind.ty()), id });
             switch (tx.kind) {
                 // A successful 0xC1/0xC3 resets the alive timer (@0x18e9a..0x18eab).
                 .connect => {
@@ -2563,7 +2563,7 @@ pub fn Session(comptime Bus: type) type {
             if (!self.connected) {
                 // @0x19081..0x190af: 0xC3 while disconnected -> answer 0xC2; drop all but 0xC1.
                 if (h.ty == .dp_alive) {
-                    self.log(.warn, "received 0xC3 while not linked: answering 0xC2", .{});
+                    self.log(.info, "received 0xC3 while not linked: answering 0xC2", .{});
                     self.answer_disconnect = true;
                 }
                 if (h.ty != .dp_connect) {
@@ -2596,7 +2596,7 @@ pub fn Session(comptime Bus: type) type {
                     return true;
                 },
                 .dp_disconnect => {
-                    self.log(.warn, "peer sent 0xC2: disconnected", .{});
+                    self.log(.info, "peer sent 0xC2: disconnected", .{});
                     self.linkDown();
                     return true;
                 },
@@ -2608,7 +2608,7 @@ pub fn Session(comptime Bus: type) type {
                     // Format 1: the peer has files to paste (`CopyFileUrlToPasteboard` @0x79b4,
                     // not gated by clipboard sharing).
                     if (ch.format == packet.clip_format_files) {
-                        self.log(.warn, "the other PC offers files (0x41 format 1)", .{});
+                        self.log(.debug, "the other PC offers files (0x41 format 1)", .{});
                         self.push(.files_offered);
                         return true;
                     }
@@ -2631,7 +2631,7 @@ pub fn Session(comptime Bus: type) type {
                     const mirror = [_]u32{ 1, 0, 3, 2 };
                     if (o.arrangement_byte >= 1 and o.arrangement_byte <= 4) self.arrangement = mirror[o.arrangement_byte - 1];
                     self.clipboard = o.clipboard;
-                    self.log(.warn, "peer changed the arrangement / clipboard (0x53): arrangement {d}, clipboard {s}", .{ self.arrangement, if (self.clipboard) "on" else "off" });
+                    self.log(.info, "peer changed the arrangement / clipboard (0x53): arrangement {d}, clipboard {s}", .{ self.arrangement, if (self.clipboard) "on" else "off" });
                     self.push(.{ .chg_orien = .{ .arrangement = self.arrangement, .clipboard = self.clipboard } });
                     return false;
                 },
@@ -2639,7 +2639,7 @@ pub fn Session(comptime Bus: type) type {
                     self.alive_time = now;
                     self.counters.acks_in += 1;
                     if (packet.parseResponse(buf)) |r| if (r.code != packet.resp_end_of_stream)
-                        self.log(.warn, "peer response code {d} for stream {d}", .{ r.code, r.target });
+                        self.log(.debug, "peer response code {d} for stream {d}", .{ r.code, r.target });
                     if (packet.parseResponse(buf)) |r| if (r.code != packet.resp_end_of_stream) {
                         if (self.job_out) |j| if (j.stream != 0 and j.stream == r.target) self.jobResponse(r.code, now);
                     };
@@ -2665,7 +2665,7 @@ pub fn Session(comptime Bus: type) type {
                     if (self.cad_pos == null) {
                         self.cad_last = now;
                         self.cad_pos = 0;
-                        self.log(.warn, "peer asked for Ctrl+Alt+Delete (0x52): typing it to the peer through the bridge", .{});
+                        self.log(.info, "peer asked for Ctrl+Alt+Delete (0x52): typing it to the peer through the bridge", .{});
                         self.push(.ctrl_alt_del);
                     }
                     return false;
@@ -2674,7 +2674,7 @@ pub fn Session(comptime Bus: type) type {
                 .paste_files => {
                     self.alive_time = now;
                     self.counters.paste_in += 1;
-                    self.log(.warn, "the other PC asks for our files (0x42)", .{});
+                    self.log(.debug, "the other PC asks for our files (0x42)", .{});
                     self.push(.paste_requested);
                     return false;
                 },
@@ -2708,7 +2708,7 @@ pub fn Session(comptime Bus: type) type {
                         self.rx_bucket = self.newRxBucket();
                         self.paste_req = .idle;
                         self.counters.jobs_in += 1;
-                        self.log(.warn, "file job: receiving stream {d}", .{h.stream_id});
+                        self.log(.info, "file job: receiving stream {d}", .{h.stream_id});
                     } else {
                         self.counters.jobs_refused += 1;
                         self.log(.warn, "file job: refused stream {d} (no paste of ours is waiting for it)", .{h.stream_id});
@@ -2736,7 +2736,7 @@ pub fn Session(comptime Bus: type) type {
                 },
                 else => {
                     self.counters.dropped += 1;
-                    self.log(.warn, "dropped peer packet type 0x{x:0>2} ({d} bytes): not handled in phase 2", .{ @intFromEnum(h.ty), buf.len });
+                    self.log(.debug, "dropped peer packet type 0x{x:0>2} ({d} bytes): not handled in phase 2", .{ @intFromEnum(h.ty), buf.len });
                     return true;
                 },
             }
@@ -2791,11 +2791,11 @@ pub fn Session(comptime Bus: type) type {
             const d: i8 = @bitCast(h.tx_seq -% self.job_rx_seq);
             if (d < 0) {
                 self.counters.job_dups += 1;
-                self.log(.warn, "file job: packet with TxSeq {d} dropped (sent again; {d} expected)", .{ h.tx_seq, self.job_rx_seq });
+                self.log(.debug, "file job: packet with TxSeq {d} dropped (sent again; {d} expected)", .{ h.tx_seq, self.job_rx_seq });
                 return false;
             }
             if (d > 0) {
-                self.log(.warn, "file job: TxSeq {d} where {d} was expected: packets are missing; canceling the job", .{ h.tx_seq, self.job_rx_seq });
+                self.log(.err, "file job: TxSeq {d} where {d} was expected: packets are missing; canceling the job", .{ h.tx_seq, self.job_rx_seq });
                 self.cancelIncomingWith(error.PacketsMissing);
                 return false;
             }
@@ -2809,7 +2809,7 @@ pub fn Session(comptime Bus: type) type {
             self.peer = .{ .clipboard = c.clipboard, .arrangement_byte = c.arrangement_byte, .connect_type = c.connect_type, .max_transfer = c.max_transfer };
             const slave = self.role == .slave;
             if (!c.versionsOk()) {
-                self.log(.warn, "peer DpConnect version 0x{x:0>4}/0x{x:0>4}: MisMatch", .{ c.version_a, c.version_b });
+                self.log(.err, "peer DpConnect version 0x{x:0>4}/0x{x:0>4}: MisMatch", .{ c.version_a, c.version_b });
                 self.connect_error |= 2;
                 if (slave) self.answer_connect = true;
                 self.linkDown();
@@ -2831,7 +2831,7 @@ pub fn Session(comptime Bus: type) type {
             if (code == self.status_seen) return;
             self.status_seen = code;
             self.push(.{ .link = .{ .status = self.status(), .code = code } });
-            self.log(.warn, "link: {s} ({d})", .{ self.status().name(), code });
+            self.log(.info, "link: {s} ({d})", .{ self.status().name(), code });
             // No SwitchKmKey to a device that failed the INQUIRY check (the app never uses it).
             if (self.rejected) return;
             const key = self.settings.km_key orelse return; // index 8: nothing is sent
@@ -2911,16 +2911,16 @@ pub fn Session(comptime Bus: type) type {
             };
             switch (e) {
                 error.DeviceLost, error.Poisoned => {
-                    if (!self.lost) self.log(.warn, "{s}: device gone ({s})", .{ what, @errorName(e) });
+                    if (!self.lost) self.log(.info, "{s}: device gone ({s})", .{ what, @errorName(e) });
                     self.lost = true;
                 },
                 else => {
                     if (isRefusal(e)) {
                         self.counters.refused += 1;
-                        self.log(.warn, "{s}: REFUSED by the allowlist ({s})", .{ what, @errorName(e) });
+                        self.log(.err, "{s}: REFUSED by the allowlist ({s})", .{ what, @errorName(e) });
                     } else {
                         self.counters.errors += 1;
-                        self.log(.warn, "{s}: {s}", .{ what, @errorName(e) });
+                        self.log(if (e == error.Timeout) .warn else .err, "{s}: {s}", .{ what, @errorName(e) });
                     }
                 },
             }

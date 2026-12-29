@@ -310,7 +310,7 @@ fn runDaemon(comptime P: type, provider: *P, g: cli.Global, args: []const []cons
     }
     defer if (opts.trace_path != null) tracer.file.close();
     d.openUevents();
-    d.log(.warn, "ugreen-link {s} daemon: socket {s}{s}{s}", .{ daemon_mod.version, opts.socket_path, if (opts.trace_path != null) ", trace " else "", opts.trace_path orelse "" });
+    d.log(.info, "ugreen-link {s} daemon: socket {s}{s}{s}", .{ daemon_mod.version, opts.socket_path, if (opts.trace_path != null) ", trace " else "", opts.trace_path orelse "" });
     d.openFirst() catch |e| {
         try reportError(err, e, null);
         d.shutdown();

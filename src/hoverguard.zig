@@ -565,7 +565,7 @@ pub const HoverGuard = struct {
                     self.unmap_cb = 0;
                     if (self.state == .unmapping) {
                         self.state = .ready;
-                        self.log(.warn, "overlay removed", .{});
+                        self.log(.debug, "overlay removed", .{});
                     }
                 }
             },
@@ -593,11 +593,11 @@ pub const HoverGuard = struct {
                     const s = try r.getU32();
                     const x: i32 = @bitCast(try r.getU32());
                     const y: i32 = @bitCast(try r.getU32());
-                    self.log(.warn, "pointer enter {s} at {f},{f}", .{ self.whose(s), Fixed{ .v = x }, Fixed{ .v = y } });
+                    self.log(.debug, "pointer enter {s} at {f},{f}", .{ self.whose(s), Fixed{ .v = x }, Fixed{ .v = y } });
                 },
                 op.pointer.ev_leave => if (self.opts.verbose) {
                     _ = try r.getU32();
-                    self.log(.warn, "pointer leave {s}", .{self.whose(try r.getU32())});
+                    self.log(.debug, "pointer leave {s}", .{self.whose(try r.getU32())});
                 },
                 else => {},
             },
@@ -618,12 +618,12 @@ pub const HoverGuard = struct {
                     self.is_locked = true;
                     self.got_locked = true;
                     self.counters.locked += 1;
-                    self.log(.warn, "pointer locked", .{});
+                    self.log(.debug, "pointer locked", .{});
                 },
                 op.locked_pointer.ev_unlocked => {
                     self.is_locked = false;
                     self.counters.unlocked += 1;
-                    self.log(.warn, "pointer unlocked by the compositor", .{});
+                    self.log(.debug, "pointer unlocked by the compositor", .{});
                 },
                 else => {},
             },
@@ -679,9 +679,9 @@ pub const HoverGuard = struct {
         }
         self.state = .ready;
         if (!self.opts.lock) {
-            self.log(.warn, "ready (layer shell v{d}; pointer lock off)", .{self.layer_shell_version});
+            self.log(.info, "ready (layer shell v{d}; pointer lock off)", .{self.layer_shell_version});
         } else if (self.canLock()) {
-            self.log(.warn, "ready (layer shell v{d}, pointer constraints)", .{self.layer_shell_version});
+            self.log(.info, "ready (layer shell v{d}, pointer constraints)", .{self.layer_shell_version});
         } else if (!self.no_lock_logged) {
             self.no_lock_logged = true;
             const why = if (self.constraints == 0)
@@ -720,7 +720,7 @@ pub const HoverGuard = struct {
                 self.reqArgs(self.surface, op.surface.req_commit, &.{});
                 if (self.state == .mapping) {
                     self.state = .mapped;
-                    self.log(.warn, "overlay mapped {d}x{d}{s}", .{ w, h, if (self.locked_pointer != 0) ", pointer lock requested" else ", no pointer lock" });
+                    self.log(.debug, "overlay mapped {d}x{d}{s}", .{ w, h, if (self.locked_pointer != 0) ", pointer lock requested" else ", no pointer lock" });
                 }
             },
             op.layer_surface.ev_closed => {

@@ -497,7 +497,7 @@ pub const Capture = struct {
         self.barriers_pending = false;
         self.enabled = false;
         self.backend.start() catch |e| {
-            self.log(.warn, "capture backend {s} failed to start: {s}", .{ self.backend.name(), @errorName(e) });
+            self.log(.err, "capture backend {s} failed to start: {s}", .{ self.backend.name(), @errorName(e) });
             self.logStartNote();
             self.goOff(.unavailable);
             return;
@@ -517,11 +517,11 @@ pub const Capture = struct {
         self.reason = why;
         self.enabled = false;
         self.barriers_pending = false;
-        self.log(.warn, "off ({s})", .{why.name()});
+        self.log(.info, "off ({s})", .{why.name()});
     }
 
     fn logDisabled(self: *Capture, why: DisabledWhy) void {
-        self.log(.warn, "capturing disabled ({s}): {s}", .{ @tagName(why), why.text() });
+        self.log(if (why == .own) .debug else .info, "capturing disabled ({s}): {s}", .{ @tagName(why), why.text() });
     }
 
     /// Hyprland: a Disabled while nothing was captured is set up again, at most three times a
@@ -565,9 +565,9 @@ pub const Capture = struct {
         const timer = why == .escaped;
         self.rearm = .{ .why = why, .off_at = now, .since = @max(now, @max(self.last_input, @max(self.last_motion, self.last_stray))), .timer = timer };
         if (timer)
-            self.log(.warn, "crossing comes back on by itself in {d} s, or soon after a device reopen or relink (RearmAfterEscapeS)", .{self.rearmDelay() / 1000})
+            self.log(.info, "crossing comes back on by itself in {d} s, or soon after a device reopen or relink (RearmAfterEscapeS)", .{self.rearmDelay() / 1000})
         else
-            self.log(.warn, "crossing comes back on by itself at a device reopen or relink (RearmAfterEscapeS)", .{});
+            self.log(.info, "crossing comes back on by itself at a device reopen or relink (RearmAfterEscapeS)", .{});
     }
 
     fn setBarriers(self: *Capture) void {
@@ -582,7 +582,7 @@ pub const Capture = struct {
         }
         self.enabled = false;
         self.backend.setBarriers(b) catch |e| {
-            self.log(.warn, "setting barriers failed: {s}", .{@errorName(e)});
+            self.log(.err, "setting barriers failed: {s}", .{@errorName(e)});
             self.backend.stop();
             self.goOff(.io_error);
             return;
@@ -596,7 +596,7 @@ pub const Capture = struct {
     fn enableBackend(self: *Capture) void {
         self.needs_barriers = false;
         self.backend.enable() catch |e| {
-            self.log(.warn, "enabling capture failed: {s}", .{@errorName(e)});
+            self.log(.err, "enabling capture failed: {s}", .{@errorName(e)});
             return;
         };
         self.enabled = true;
@@ -621,7 +621,7 @@ pub const Capture = struct {
         self.now = now;
         switch (ev) {
             .ready => |r| {
-                self.log(.warn, "capture session ready ({s}{s})", .{ self.backend.name(), if (r.restored) ", restored" else "" });
+                self.log(.info, "capture session ready ({s}{s})", .{ self.backend.name(), if (r.restored) ", restored" else "" });
                 self.permission_restored = r.restored;
                 self.permission_remembered = r.remembered;
                 if (r.token_error) |e| self.log(.warn, "restore token problem ({s}): the desktop may ask for the permission again", .{@errorName(e)});
@@ -719,7 +719,7 @@ pub const Capture = struct {
                 self.goOff(r);
                 const d = self.backend.detail();
                 if (d.len > 0) self.log(.warn, "why: {s}", .{d});
-                if (r == .unavailable) self.log(.warn, "{s} offers no usable InputCapture; mouse crossing stays off until `ugreen-link mouse enable`", .{self.backend.name()});
+                if (r == .unavailable) self.log(.err, "{s} offers no usable InputCapture; mouse crossing stays off until `ugreen-link mouse enable`", .{self.backend.name()});
                 // A session that broke is reopened after a pause; a refusal is final.
                 if (self.wanted and (r == .session_closed or r == .io_error)) self.retry_at = now + 5000;
                 if (r == .denied or r == .unavailable) self.wanted = false;
@@ -737,7 +737,7 @@ pub const Capture = struct {
 
     fn onActivated(self: *Capture, now: u64, id: u32, cursor: ?Point) void {
         self.counters.activations += 1;
-        if (cursor) |c| self.log(.warn, "activated {d} at ({d:.1}, {d:.1})", .{ id, c.x, c.y }) else self.log(.warn, "activated {d} (no position)", .{id});
+        if (cursor) |c| self.log(.debug, "activated {d} at ({d:.1}, {d:.1})", .{ id, c.x, c.y }) else self.log(.debug, "activated {d} (no position)", .{id});
         // A loop (activate, release, activate, .. at every motion at the edge): stop it.
         if (self.loop_window_start == null or now -| self.loop_window_start.? >= 1000) {
             self.loop_window_start = now;
@@ -942,7 +942,7 @@ pub const Capture = struct {
         {
             // One line per run: which input came without an Activated (diagnosis, switch-twice-2).
             if (self.stray_release_at == null or self.stray_release_at.? < self.stray_since.?)
-                self.log(.warn, "{s} input arrives without an Activated from the portal ({s}); releasing", .{ kind, self.state.name() });
+                self.log(.debug, "{s} input arrives without an Activated from the portal ({s}); releasing", .{ kind, self.state.name() });
             self.stray_release_at = now;
             self.backend.release(self.activation_id, self.releasePoint(2));
         }
@@ -996,7 +996,7 @@ pub const Capture = struct {
         self.sink.cross(self.sink.ctx, e.x, e.y) catch |err| {
             // Never forward without the 0x50 while linked: the peer may be capturing too, and
             // both would echo each other's input (gate X5).
-            self.log(.warn, "cannot send the 0x50 MouseCross: {s}", .{@errorName(err)});
+            self.log(.err, "cannot send the 0x50 MouseCross: {s}", .{@errorName(err)});
             self.releaseTo(.cross_failed, 1);
             return;
         };
@@ -1037,7 +1037,7 @@ pub const Capture = struct {
                 self.state = if (self.enabled) .armed else .idle;
             },
             // Not capturing: Wayland gives us no way to place the cursor.
-            else => self.log(.warn, "the other PC sent the cursor here; it stays where it is", .{}),
+            else => self.log(.debug, "the other PC sent the cursor here; it stays where it is", .{}),
         }
         self.quiet_until = now + self.cfg.quiet_ms;
     }
@@ -1079,7 +1079,7 @@ pub const Capture = struct {
 
     fn cross(self: *Capture, now: u64) void {
         self.sink.attach(self.sink.ctx, .{ .cap = self }) catch |e| {
-            self.log(.warn, "cannot forward: {s}", .{@errorName(e)});
+            self.log(.err, "cannot forward: {s}", .{@errorName(e)});
             self.releaseTo(.no_device, 1);
             return;
         };
@@ -1120,7 +1120,7 @@ pub const Capture = struct {
             .bottom => self.forwardMotion(0, extra),
             .top => self.forwardMotion(0, -extra),
         };
-        self.log(.warn, "forwarding to the other PC (activation {d})", .{self.activation_id});
+        self.log(.debug, "forwarding to the other PC (activation {d})", .{self.activation_id});
     }
 
     /// Forward motion; unlinked with a known peer size, track the peer cursor along the crossing
@@ -1147,7 +1147,7 @@ pub const Capture = struct {
             nv = 0;
             if (self.back_push >= @max(self.cfg.edge_resistance, 1)) {
                 self.virt = 0;
-                self.log(.warn, "the cursor came back over the other PC's edge", .{});
+                self.log(.debug, "the cursor came back over the other PC's edge", .{});
                 self.returnHome(.edge_return);
                 return;
             }
@@ -1194,7 +1194,7 @@ pub const Capture = struct {
         if (was == .forwarding) {
             self.sink.detach(self.sink.ctx, reasonError(why));
             self.counters.returns += 1;
-            self.log(.warn, "back on this PC ({s})", .{why.name()});
+            self.log(.debug, "back on this PC ({s})", .{why.name()});
         }
         self.out.reset();
         self.n_down = 0;
@@ -1336,7 +1336,7 @@ pub const Capture = struct {
                 if (self.rearm) |q| if (self.state == .off) {
                     const due = self.rearmDue(q);
                     if (now >= due) {
-                        self.log(.warn, "re-arming crossing: it was off ({s}) for {d} s; {s}", .{ q.why.name(), (now -| q.off_at) / 1000, q.link orelse "the cooldown passed" });
+                        self.log(.info, "re-arming crossing: it was off ({s}) for {d} s; {s}", .{ q.why.name(), (now -| q.off_at) / 1000, q.link orelse "the cooldown passed" });
                         self.rearm = null;
                         self.wanted = true;
                         self.startBackend();
