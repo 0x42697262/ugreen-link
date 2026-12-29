@@ -17,6 +17,7 @@ const bot = @import("bot.zig");
 const usbfs = @import("usbfs.zig");
 const device = @import("device.zig");
 const gate = @import("gate.zig");
+const packet = @import("packet.zig");
 const limits = @import("limits.zig");
 
 /// The driver name of an interface claimed through usbfs (another process holds the bridge).
@@ -1215,8 +1216,6 @@ test "panicReattach never uses the old fd number after the port was closed (pois
     try testing.expectEqualSlices(Kind, &.{ .open, .connect, .close }, k[before..]);
     try testing.expectEqual(@as(posix.fd_t, 11), f.events[before + 1].fd);
 }
-
-const packet = @import("packet.zig");
 
 test "transmitPacket: the gated 0x800-byte packet is what goes on the wire; others never reach the bus" {
     var t = fake(&.{ .{ .out = .{} }, .{ .out = .{} }, .{ .csw = .{} } });
