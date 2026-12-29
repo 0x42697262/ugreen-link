@@ -231,9 +231,11 @@ pub fn allowed(key: Key) []const u8 {
         .AutoPasteDir, .PasteDir => "allowed an absolute path (starting with /), or empty",
         .ReturnHotkey => "allowed none, or 2 to 4 different keys joined by + (LCTRL, LSHIFT, LALT, LMETA, RCTRL, RSHIFT, RALT, RMETA, ESC, F1..F12, SCROLLLOCK, PAUSE)",
         .EdgeResistance => rangeText(.EdgeResistance, " (pixels)"),
-        .PointerScale, .PeerPointerGain => scale_text,
+        .PointerScale => scaleText(.PointerScale),
+        .PeerPointerGain => scaleText(.PeerPointerGain),
         .ScrollStep => rangeText(.ScrollStep, " (pixels per wheel click)"),
-        .IdleReleaseS, .RearmAfterEscapeS => rangeText(.IdleReleaseS, " (seconds; 0 = never)"),
+        .IdleReleaseS => rangeText(.IdleReleaseS, seconds_unit),
+        .RearmAfterEscapeS => rangeText(.RearmAfterEscapeS, seconds_unit),
         .MouseReportMs => rangeText(.MouseReportMs, " (milliseconds)"),
         .KeyRollover => "allowed " ++ rollover_single_text ++ " or " ++ rollover_full_text,
         .FileIoPriority => "allowed idle, low, normal",
@@ -388,11 +390,14 @@ fn rangeText(comptime key: Key, comptime unit: []const u8) []const u8 {
     return comptime "allowed " ++ rangeDigits(key) ++ unit;
 }
 
-/// "allowed 0.10..10.00 (at most two decimals)", from PointerScale's range in hundredths.
-const scale_text = blk: {
-    const r = spec(.PointerScale);
-    break :blk std.fmt.comptimePrint("allowed {d}.{d:0>2}..{d}.{d:0>2} (at most two decimals)", .{ r.min / hundredths, r.min % hundredths, r.max / hundredths, r.max % hundredths });
-};
+/// The unit of IdleReleaseS and RearmAfterEscapeS in their problem message.
+const seconds_unit = " (seconds; 0 = never)";
+
+/// "allowed 0.10..10.00 (at most two decimals)", from the key's range in hundredths.
+fn scaleText(comptime key: Key) []const u8 {
+    const r = comptime spec(key);
+    return comptime std.fmt.comptimePrint("allowed {d}.{d:0>2}..{d}.{d:0>2} (at most two decimals)", .{ r.min / hundredths, r.min % hundredths, r.max / hundredths, r.max % hundredths });
+}
 
 /// PointerScale and PeerPointerGain are kept in hundredths (100 = 1.0).
 pub const hundredths = 100;
@@ -428,7 +433,7 @@ fn defaultFlag(comptime key: Key) bool {
 }
 
 fn defaultPct(comptime key: Key) u32 {
-    return comptime parseScalePct(spec(key).default).?;
+    return comptime parseScalePct(key, spec(key).default).?;
 }
 
 fn defaultEnum(comptime E: type, comptime key: Key) E {
@@ -574,7 +579,7 @@ pub fn normalize(key: Key, v: []const u8) ?Value {
             out.name_is_file = true;
         },
         .PointerScale, .PeerPointerGain => {
-            const pct = parseScalePct(t) orelse return null;
+            const pct = parseScalePct(key, t) orelse return null;
             const s = std.fmt.bufPrint(&out.buf, "{d}.{d:0>2}", .{ pct / hundredths, pct % hundredths }) catch return null;
             out.len = s.len;
             out.name_is_file = true;
@@ -601,8 +606,9 @@ fn parseScreen(v: []const u8) ?[2]u32 {
     return .{ w, h };
 }
 
-/// "1", "1.0", "0.75", "2.5" -> hundredths, 10..1000 (0.1 .. 10.0). At most two decimals.
-fn parseScalePct(v: []const u8) ?u32 {
+/// "1", "1.0", "0.75", "2.5" -> hundredths, in `key`'s range (PointerScale, PeerPointerGain:
+/// 10..1000, 0.1 .. 10.0). At most two decimals.
+fn parseScalePct(key: Key, v: []const u8) ?u32 {
     const dot = std.mem.indexOfScalar(u8, v, '.');
     const whole_s = if (dot) |d| v[0..d] else v;
     const frac_s = if (dot) |d| v[d + 1 ..] else "";
@@ -613,7 +619,7 @@ fn parseScalePct(v: []const u8) ?u32 {
     var frac: u32 = 0;
     if (frac_s.len > 0) frac = (std.fmt.parseInt(u32, frac_s, 10) catch return null) * (if (frac_s.len == 1) @as(u32, hundredths / 10) else 1);
     const pct = whole * hundredths + frac;
-    const r = spec(.PointerScale);
+    const r = spec(key);
     if (pct < r.min or pct > r.max) return null;
     return pct;
 }
@@ -754,8 +760,8 @@ pub fn parse(text: []const u8) Parsed {
             .ReceiverPacing => out.config.receiver_pacing = f[0] == '1',
             .FileIoPriority => out.config.file_io_priority = std.meta.stringToEnum(throttle.IoLevel, f) orelse defaults.file_io_priority,
             .FileRateLimit => out.config.file_rate_limit = std.fmt.parseInt(u32, f, 10) catch defaults.file_rate_limit,
-            .PointerScale => out.config.pointer_scale_pct = parseScalePct(f) orelse defaults.pointer_scale_pct,
-            .PeerPointerGain => out.config.peer_gain_pct = parseScalePct(f) orelse defaults.peer_gain_pct,
+            .PointerScale => out.config.pointer_scale_pct = parseScalePct(.PointerScale, f) orelse defaults.pointer_scale_pct,
+            .PeerPointerGain => out.config.peer_gain_pct = parseScalePct(.PeerPointerGain, f) orelse defaults.peer_gain_pct,
             .PeerScreen => {
                 const wh = parseScreen(f) orelse [2]u32{ 0, 0 };
                 out.config.peer_w = wh[0];
@@ -1352,6 +1358,29 @@ test "PeerScreen and PeerPointerGain: parsed, bounded, off by default" {
     try testing.expect(normalize(.PeerScreen, "1920") == null);
     try testing.expect(normalize(.PeerScreen, "70000x1080") == null);
     try testing.expectEqual(@as(u32, 0), parse("[ugreen-link]\nPeerScreen=off\n").config.peer_w);
+}
+
+test "PeerPointerGain and RearmAfterEscapeS: parsed and described from their own spec rows" {
+    var b2: [64]u8 = undefined;
+    inline for (.{ Key.PointerScale, Key.PeerPointerGain }) |key| {
+        const r = comptime spec(key);
+        var b: [16]u8 = undefined;
+        inline for (.{ .{ r.min, r.min }, .{ r.max, r.max }, .{ r.min - 1, null }, .{ r.max + 1, null } }) |c| {
+            const text = try std.fmt.bufPrint(&b, "{d}.{d:0>2}", .{ c[0] / hundredths, c[0] % hundredths });
+            try testing.expectEqual(@as(?u32, c[1]), parseScalePct(key, text));
+        }
+        const want = try std.fmt.bufPrint(&b2, "allowed {d}.{d:0>2}..{d}.{d:0>2} (at most two decimals)", .{ r.min / hundredths, r.min % hundredths, r.max / hundredths, r.max % hundredths });
+        try testing.expectEqualStrings(want, allowed(key));
+    }
+    inline for (.{ Key.IdleReleaseS, Key.RearmAfterEscapeS }) |key| {
+        const r = comptime spec(key);
+        try testing.expectEqualStrings(try std.fmt.bufPrint(&b2, "allowed {d}..{d} (seconds; 0 = never)", .{ r.min, r.max }), allowed(key));
+    }
+    // Today's texts: the paired keys have the same ranges, so the same text.
+    try testing.expectEqualStrings("allowed 0.10..10.00 (at most two decimals)", allowed(.PointerScale));
+    try testing.expectEqualStrings("allowed 0.10..10.00 (at most two decimals)", allowed(.PeerPointerGain));
+    try testing.expectEqualStrings("allowed 0..86400 (seconds; 0 = never)", allowed(.IdleReleaseS));
+    try testing.expectEqualStrings("allowed 0..86400 (seconds; 0 = never)", allowed(.RearmAfterEscapeS));
 }
 
 test "flags (4.5): every config key is listed in docs/flags.md (as a flag with an owner and review date, or as a setting)" {
