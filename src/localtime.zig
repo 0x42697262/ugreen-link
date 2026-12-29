@@ -13,6 +13,42 @@ const linux = std.os.linux;
 /// Zoneinfo folders searched for a `$TZ` name (NixOS keeps them under /etc/zoneinfo).
 const zone_dirs = [_][]const u8{ "/etc/zoneinfo", "/usr/share/zoneinfo", "/usr/lib/zoneinfo" };
 const max_tzif: usize = 256 * 1024;
+/// `$TZ` may start with this before a zone name.
+const tz_name_prefix = ':';
+/// Longer `$TZ` names are not looked up.
+const max_zone_name_len = 200;
+/// A `$TZ` name holding this is not looked up.
+const parent_dir = "..";
+
+/// The TZif format (RFC 8536 3): a header, the data block, and for version 2+ a second header,
+/// a 64-bit data block and the footer.
+const tzif = struct {
+    const magic = "TZif";
+    const version_at = 4;
+    /// The first version with the 64-bit block and the footer.
+    const version_2 = '2';
+    /// isutcnt, isstdcnt, leapcnt, timecnt, typecnt, charcnt: 4 bytes each.
+    const counts_at = 20;
+    const counts = 6;
+    const count_len = 4;
+    const header_len = 44;
+    /// Larger counts are refused (a sanity bound, not from the RFC).
+    const max_count: u32 = 1 << 20;
+    /// Transition times: 4 bytes in the v1 block, 8 in the v2+ block.
+    const time_len_v1 = 4;
+    const time_len_v2 = 8;
+    /// One type index per transition.
+    const type_index_len = 1;
+    /// ttinfo: a 4-byte UTC offset, isdst, the abbreviation index.
+    const ttinfo_len = 6;
+    /// A leap second record: a time (`time_len_*`) and a 4-byte correction.
+    const leap_correction_len = 4;
+    /// The std/wall and UT/local indicators: one byte each.
+    const indicator_len = 1;
+    /// The footer: the TZ string between two of these.
+    const footer_delim = '\n';
+    const min_footer_len = 2;
+};
 
 /// Where zone files are read from: the zoneinfo folders for a `$TZ` name, then the fallback file.
 pub const ZoneSource = struct {
@@ -38,9 +74,9 @@ pub fn utcOffsetIn(t: i64, tz_env: ?[]const u8, src: ZoneSource) i32 {
 
 fn readZone(buf: []u8, tz_env: ?[]const u8, src: ZoneSource) ?[]const u8 {
     if (tz_env) |raw| {
-        const name = if (raw.len > 0 and raw[0] == ':') raw[1..] else raw;
+        const name = if (raw.len > 0 and raw[0] == tz_name_prefix) raw[1..] else raw;
         // Only plain zone names: no absolute paths, no `..` (a TZ value is not trusted with paths).
-        if (name.len > 0 and name.len < 200 and name[0] != '/' and std.mem.indexOf(u8, name, "..") == null) {
+        if (name.len > 0 and name.len < max_zone_name_len and name[0] != std.fs.path.sep and std.mem.indexOf(u8, name, parent_dir) == null) {
             for (src.dirs) |d| {
                 var pb: [std.fs.max_path_bytes]u8 = undefined;
                 const p = std.fmt.bufPrint(&pb, "{s}/{s}", .{ d, name }) catch continue;
@@ -62,55 +98,62 @@ fn be32(b: []const u8) u32 {
 pub fn offsetAt(data: []const u8, t: i64) ?i32 {
     var d = data;
     var hdr = parseHeader(d) orelse return null;
-    var tsize: usize = 4;
-    if (hdr.version >= '2') {
+    var tsize: usize = tzif.time_len_v1;
+    if (hdr.version >= tzif.version_2) {
         // Skip the v1 block to the second header.
-        const v1 = 44 + hdr.timecnt * 5 + hdr.typecnt * 6 + hdr.charcnt + hdr.leapcnt * 8 + hdr.isstdcnt + hdr.isutcnt;
+        const v1 = blockEnd(hdr, tsize);
         if (v1 > d.len) return null;
         d = d[v1..];
         hdr = parseHeader(d) orelse return null;
-        tsize = 8;
+        tsize = tzif.time_len_v2;
     }
     if (hdr.typecnt == 0) return null;
-    const times_at: usize = 44;
+    const times_at: usize = tzif.header_len;
     const idx_at = times_at + hdr.timecnt * tsize;
-    const types_at = idx_at + hdr.timecnt;
-    const chars_at = types_at + hdr.typecnt * 6;
+    const types_at = idx_at + hdr.timecnt * tzif.type_index_len;
     // The whole data block must be there (leap seconds: 4 + 4 bytes in v1, 8 + 4 in v2+).
-    const end = chars_at + hdr.charcnt + hdr.leapcnt * (tsize + 4) + hdr.isstdcnt + hdr.isutcnt;
+    const end = blockEnd(hdr, tsize);
     if (end > d.len) return null;
     var ty: usize = 0;
     var last: i64 = 0;
     var i: usize = 0;
     while (i < hdr.timecnt) : (i += 1) {
         const at = times_at + i * tsize;
-        const tt: i64 = if (tsize == 8) @bitCast(std.mem.readInt(u64, d[at..][0..8], .big)) else @as(i32, @bitCast(be32(d[at..])));
+        const tt: i64 = if (tsize == tzif.time_len_v2) @bitCast(std.mem.readInt(u64, d[at..][0..tzif.time_len_v2], .big)) else @as(i32, @bitCast(be32(d[at..])));
         last = tt;
         if (tt > t) break;
-        ty = d[idx_at + i];
+        ty = d[idx_at + i * tzif.type_index_len];
     }
     if (ty >= hdr.typecnt) return null;
-    if (tsize == 8 and (hdr.timecnt == 0 or t > last)) {
+    if (tsize == tzif.time_len_v2 and (hdr.timecnt == 0 or t > last)) {
         if (footer(d[end..])) |s| if (parsePosix(s)) |z| if (z.offsetAt(t)) |o| return o;
     }
-    return @bitCast(be32(d[types_at + ty * 6 ..]));
+    return @bitCast(be32(d[types_at + ty * tzif.ttinfo_len ..]));
+}
+
+/// The end of the header and data block at the start of `d`, whose header is `hdr`, with
+/// `tsize`-byte times: header, times, type indexes, ttinfos, abbreviations, leap second records,
+/// std/wall and UT/local indicators.
+fn blockEnd(hdr: Header, tsize: usize) usize {
+    return tzif.header_len + hdr.timecnt * tsize + hdr.timecnt * tzif.type_index_len + hdr.typecnt * tzif.ttinfo_len +
+        hdr.charcnt + hdr.leapcnt * (tsize + tzif.leap_correction_len) + hdr.isstdcnt * tzif.indicator_len + hdr.isutcnt * tzif.indicator_len;
 }
 
 /// The TZ string of a v2+ footer (`\n` TZ `\n` right after the v2 data block), or null.
 fn footer(rest: []const u8) ?[]const u8 {
-    if (rest.len < 2 or rest[0] != '\n') return null;
-    const n = std.mem.indexOfScalar(u8, rest[1..], '\n') orelse return null;
+    if (rest.len < tzif.min_footer_len or rest[0] != tzif.footer_delim) return null;
+    const n = std.mem.indexOfScalar(u8, rest[1..], tzif.footer_delim) orelse return null;
     return rest[1..][0..n];
 }
 
 const Header = struct { version: u8, isutcnt: usize, isstdcnt: usize, leapcnt: usize, timecnt: usize, typecnt: usize, charcnt: usize };
 
 fn parseHeader(d: []const u8) ?Header {
-    if (d.len < 44 or !std.mem.eql(u8, d[0..4], "TZif")) return null;
-    const lim: u32 = 1 << 20;
-    const v = [_]u32{ be32(d[20..]), be32(d[24..]), be32(d[28..]), be32(d[32..]), be32(d[36..]), be32(d[40..]) };
-    for (v) |x| if (x > lim) return null;
-    return .{ .version = d[4], .isutcnt = v[0], .isstdcnt = v[1], .leapcnt = v[2], .timecnt = v[3], .typecnt = v[4], .charcnt = v[5] };
+    if (d.len < tzif.header_len or !std.mem.eql(u8, d[0..tzif.magic.len], tzif.magic)) return null;
+    var v: [tzif.counts]u32 = undefined;
+    for (&v, 0..) |*x, i| x.* = be32(d[tzif.counts_at + i * tzif.count_len ..]);
+    for (v) |x| if (x > tzif.max_count) return null;
+    return .{ .version = d[tzif.version_at], .isutcnt = v[0], .isstdcnt = v[1], .leapcnt = v[2], .timecnt = v[3], .typecnt = v[4], .charcnt = v[5] };
 }
 
 /// A POSIX TZ string as a TZif footer has it (RFC 8536 3.3):
