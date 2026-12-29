@@ -10,25 +10,26 @@ const paths = @import("paths.zig");
 const posix = std.posix;
 const linux = std.os.linux;
 const limits = @import("limits.zig");
+const Exit = @import("exit.zig").Code;
 
 /// The size of `sockaddr_un.sun_path`.
 const sun_path_bytes = @typeInfo(@FieldType(posix.sockaddr.un, "path")).array.len;
 
 /// Error codes in replies, with the CLI exit code each maps to (cli-spec.md "Exit codes").
 pub const ErrorCode = enum(u8) {
-    @"error" = 1,
-    usage = 2,
-    no_daemon = 3,
-    no_device = 4,
-    permission = 5,
-    not_linked = 6,
-    busy = 7,
-    timeout = 8,
-    refused = 9,
-    canceled = 10,
-    mismatch = 11,
+    @"error" = Exit.failed.int(),
+    usage = Exit.usage.int(),
+    no_daemon = Exit.no_daemon.int(),
+    no_device = Exit.no_device.int(),
+    permission = Exit.permission.int(),
+    not_linked = Exit.not_linked.int(),
+    busy = Exit.busy.int(),
+    timeout = Exit.timeout.int(),
+    refused = Exit.refused.int(),
+    canceled = Exit.canceled.int(),
+    mismatch = Exit.mismatch.int(),
     /// The config file cannot be used (a newer or broken version, invalid values).
-    config = 12,
+    config = Exit.config.int(),
 
     pub fn exitCode(self: ErrorCode) u8 {
         return @intFromEnum(self);

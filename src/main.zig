@@ -71,17 +71,7 @@ const usage =
 ;
 
 /// Exit codes from docs/cli-spec.md.
-const ExitCode = enum(u8) {
-    ok = 0,
-    failed = 1,
-    usage = 2,
-    no_device = 4,
-    permission = 5,
-    busy = 7,
-    timeout = 8,
-    refused = 9,
-    config = 12,
-};
+const ExitCode = ugreen.exit.Code;
 
 fn exitCodeFor(e: anyerror) ExitCode {
     return switch (e) {
@@ -139,7 +129,7 @@ fn runAll(args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer, en
             i += 1;
         } else if (std.mem.eql(u8, a, "--version")) {
             try out.print("ugreen-link {s}\n", .{daemon_mod.version});
-            return 0;
+            return ExitCode.ok.int();
         } else break;
     }
     // Without --config: the default path, resolved once (null when neither XDG_CONFIG_HOME nor
@@ -149,7 +139,7 @@ fn runAll(args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer, en
     const rest = args[i..];
     if (rest.len == 0 or isHelp(rest[0])) {
         try (if (rest.len == 0) err else out).writeAll(top_usage);
-        return if (rest.len == 0) @intFromEnum(ExitCode.usage) else 0;
+        return if (rest.len == 0) ExitCode.usage.int() else ExitCode.ok.int();
     }
     const cmd = rest[0];
     if (std.mem.eql(u8, cmd, "debug")) {
@@ -318,7 +308,7 @@ fn runDaemon(comptime P: type, provider: *P, g: cli.Global, args: []const []cons
         return @intFromEnum(exitCodeFor(e));
     };
     d.run();
-    return 0;
+    return ExitCode.ok.int();
 }
 
 fn run(args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer, env: Env) error{WriteFailed}!ExitCode {
@@ -1341,18 +1331,42 @@ const PipeSys = struct {
     }
 };
 
+/// Exit statuses of the test child processes (beside the `ExitCode` a command returns).
+const ChildExit = enum(u8) {
+    /// The scripted device could not be attached.
+    attach_failed = 10,
+    /// Zig's own fault handler is not installed: the `.keep` case would prove nothing.
+    no_zig_handler = 12,
+    /// The bridge simulator could not be allocated.
+    no_memory = 20,
+    /// The command under test returned an error.
+    run_error = 30,
+    /// The command under test did not print the expected text.
+    wrong_text = 31,
+    /// The process survived the signal.
+    survived = 33,
+    /// The previous handler ran (chained).
+    chained = 42,
+    /// The previous handler got another signal than the one sent.
+    wrong_signal = 43,
+
+    fn exit(self: ChildExit) noreturn {
+        linux.exit_group(@intFromEnum(self));
+    }
+};
+
 var chain_pipe_fd: i32 = -1;
 fn fakePreviousHandler(_: i32) callconv(.c) void {
     _ = linux.write(chain_pipe_fd, "P", 1);
-    linux.exit_group(42);
+    ChildExit.chained.exit();
 }
 
 fn fakePreviousSiginfo(sig: i32, info: *const linux.siginfo_t, ctx: ?*anyopaque) callconv(.c) void {
     // Proves the 3-argument SA_SIGINFO form was called with the real siginfo and context.
     const b = [_]u8{ 'P', @intCast(info.signo), if (ctx != null) 'X' else '-' };
-    if (info.signo != sig) linux.exit_group(43);
+    if (info.signo != sig) ChildExit.wrong_signal.exit();
     _ = linux.write(chain_pipe_fd, &b, b.len);
-    linux.exit_group(42);
+    ChildExit.chained.exit();
 }
 
 /// What the previous disposition of the signal is when `installFaultHandlers` runs.
@@ -1364,13 +1378,13 @@ const Trigger = enum { tkill, kill, fault, illegal };
 
 /// Child process: attach a scripted device (CONNECT writes `C` to the pipe), set the previous
 /// disposition, install the fault handlers, deliver `sig`. If the process survives, it writes
-/// `R` and exits 33. Never returns.
+/// `R` and exits `ChildExit.survived`. Never returns.
 fn faultChild(sig: u6, pipe_w: i32, prev_kind: PrevKind, trigger: Trigger) noreturn {
     _ = linux.prctl(@intFromEnum(linux.PR.SET_DUMPABLE), 0, 0, 0, 0); // no core files
     _ = linux.syscall1(.alarm, 5); // a looping handler must fail the test, not hang it
     var ps = PipeSys{ .pipe_fd = pipe_w };
     const s = ps.sys();
-    var dev = transport.attachWithSys(&s) catch linux.exit_group(10);
+    var dev = transport.attachWithSys(&s) catch ChildExit.attach_failed.exit();
     _ = &dev;
     chain_pipe_fd = pipe_w;
     // Note: SIG.DFL is the null handler, so `.keep` is a separate case, not a null.
@@ -1393,7 +1407,7 @@ fn faultChild(sig: u6, pipe_w: i32, prev_kind: PrevKind, trigger: Trigger) noret
         var cur: linux.Sigaction = undefined;
         _ = linux.sigaction(sig, null, &cur);
         const raw = @intFromPtr(cur.handler.handler);
-        if (raw == @intFromPtr(linux.SIG.DFL) or raw == @intFromPtr(linux.SIG.IGN) or cur.flags & linux.SA.SIGINFO == 0) linux.exit_group(12);
+        if (raw == @intFromPtr(linux.SIG.DFL) or raw == @intFromPtr(linux.SIG.IGN) or cur.flags & linux.SA.SIGINFO == 0) ChildExit.no_zig_handler.exit();
         // Zig's dump goes to stderr: keep the test output clean.
         const devnull = linux.open("/dev/null", .{ .ACCMODE = .WRONLY }, 0);
         if (linux.E.init(devnull) == .SUCCESS) _ = linux.dup2(@intCast(devnull), 2);
@@ -1412,7 +1426,7 @@ fn faultChild(sig: u6, pipe_w: i32, prev_kind: PrevKind, trigger: Trigger) noret
         .illegal => asm volatile ("ud2"), // SIGILL, si_code ILL_ILLOPN > 0
     }
     _ = linux.write(pipe_w, "R", 1);
-    linux.exit_group(33);
+    ChildExit.survived.exit();
 }
 
 const ChildResult = struct { status: u32, pipe_buf: [8]u8, pipe_len: usize };
@@ -1440,7 +1454,7 @@ test "fault signals re-attach usb-storage, then chain to the previous handler or
         const got = r.pipe_buf[0..r.pipe_len];
         errdefer std.debug.print("signal {d} chain={} status=0x{x} pipe='{s}'\n", .{ sig, chain, r.status, got });
         if (chain) {
-            try std.testing.expect(linux.W.IFEXITED(r.status) and linux.W.EXITSTATUS(r.status) == 42);
+            try std.testing.expect(linux.W.IFEXITED(r.status) and linux.W.EXITSTATUS(r.status) == @intFromEnum(ChildExit.chained));
             try std.testing.expectEqualStrings("CP", got); // re-attach first, then the old handler
         } else {
             try std.testing.expect(linux.W.IFSIGNALED(r.status) and linux.W.TERMSIG(r.status) == sig);
@@ -1454,7 +1468,7 @@ test "a signal inherited as SIG_IGN and sent with kill stays ignored: no re-atta
         const r = try runFaultChild(sig, .ign, trigger);
         const got = r.pipe_buf[0..r.pipe_len];
         errdefer std.debug.print("signal {d} status=0x{x} pipe='{s}'\n", .{ sig, r.status, got });
-        try std.testing.expect(linux.W.IFEXITED(r.status) and linux.W.EXITSTATUS(r.status) == 33);
+        try std.testing.expect(linux.W.IFEXITED(r.status) and linux.W.EXITSTATUS(r.status) == @intFromEnum(ChildExit.survived));
         try std.testing.expectEqualStrings("R", got);
     };
 }
@@ -1526,7 +1540,7 @@ test "SA_SIGINFO previous handler (the form Zig's handler uses) gets signo, info
         const r = try runFaultChild(sig, .siginfo, .tkill);
         const got = r.pipe_buf[0..r.pipe_len];
         errdefer std.debug.print("signal {d} status=0x{x} pipe='{any}'\n", .{ sig, r.status, got });
-        try std.testing.expect(linux.W.IFEXITED(r.status) and linux.W.EXITSTATUS(r.status) == 42);
+        try std.testing.expect(linux.W.IFEXITED(r.status) and linux.W.EXITSTATUS(r.status) == @intFromEnum(ChildExit.chained));
         try std.testing.expectEqualSlices(u8, &.{ 'C', 'P', sig, 'X' }, got);
     }
 }
@@ -1555,7 +1569,7 @@ fn blockedFaultChild(sig: u6, pipe_w: i32) noreturn {
     installFaultHandlers();
     var ps = PipeSys{ .pipe_fd = pipe_w };
     const s = ps.sys();
-    var dev = transport.attachWithSys(&s) catch linux.exit_group(10);
+    var dev = transport.attachWithSys(&s) catch ChildExit.attach_failed.exit();
     _ = &dev;
     _ = blockSignals();
     switch (sig) {
@@ -1567,7 +1581,7 @@ fn blockedFaultChild(sig: u6, pipe_w: i32) noreturn {
         else => _ = linux.tkill(linux.gettid(), sig),
     }
     _ = linux.write(pipe_w, "R", 1);
-    linux.exit_group(33);
+    ChildExit.survived.exit();
 }
 
 test "fault signals inherited as blocked are unblocked while detached: real fault re-attaches" {
@@ -1603,7 +1617,7 @@ fn rearmChild(pipe_w: i32) noreturn {
     installFaultHandlers();
     var ps = PipeSys{ .pipe_fd = pipe_w };
     const s = ps.sys();
-    var dev = transport.attachWithSys(&s) catch linux.exit_group(10);
+    var dev = transport.attachWithSys(&s) catch ChildExit.attach_failed.exit();
     _ = &dev;
     _ = blockSignals();
     _ = linux.tkill(linux.gettid(), linux.SIG.SEGV);
@@ -1612,7 +1626,7 @@ fn rearmChild(pipe_w: i32) noreturn {
     const p: *volatile u8 = @ptrFromInt(8);
     p.* = 1;
     _ = linux.write(pipe_w, "R", 1);
-    linux.exit_group(33);
+    ChildExit.survived.exit();
 }
 
 test "after ignored kills our handler is re-armed: a later real fault still re-attaches" {
@@ -1698,13 +1712,13 @@ fn daemonBoundedOpt(g: cli.Global, args: []const []const u8, err_out: *std.Io.Wr
     if (pid == 0) {
         std.posix.close(fds[0]);
         _ = linux.prctl(@intFromEnum(linux.PR.SET_DUMPABLE), 0, 0, 0, 0);
-        const bridge = std.heap.page_allocator.create(ugreen.bridge_sim.Bridge) catch linux.exit_group(20);
+        const bridge = std.heap.page_allocator.create(ugreen.bridge_sim.Bridge) catch ChildExit.no_memory.exit();
         bridge.* = .{};
         bridge.sides[0].present = false;
         var prov = daemon_mod.SimProvider{ .bridge = bridge, .side = 0 };
         var wb: [256]u8 = undefined;
         var fw = (std.fs.File{ .handle = fds[1] }).writer(&wb);
-        const code = runDaemon(daemon_mod.SimProvider, &prov, g, args, &fw.interface) catch 30;
+        const code = runDaemon(daemon_mod.SimProvider, &prov, g, args, &fw.interface) catch @intFromEnum(ChildExit.run_error);
         fw.interface.flush() catch {};
         linux.exit_group(code);
     }
@@ -1850,12 +1864,12 @@ test "daemon command: --log-level debug wins over LogLevel=error in the file (th
 fn daemonChild(sock: []const u8, cfg: []const u8, args: []const []const u8) noreturn {
     _ = linux.prctl(@intFromEnum(linux.PR.SET_DUMPABLE), 0, 0, 0, 0);
     _ = linux.syscall1(.alarm, 10); // a hung child dies instead of hanging the test (if SIGALRM is not blocked)
-    const bridge = std.heap.page_allocator.create(ugreen.bridge_sim.Bridge) catch linux.exit_group(20);
+    const bridge = std.heap.page_allocator.create(ugreen.bridge_sim.Bridge) catch ChildExit.no_memory.exit();
     bridge.* = .{};
     bridge.sides[0].present = false;
     var prov = daemon_mod.SimProvider{ .bridge = bridge, .side = 0 };
     var w = std.Io.Writer.Discarding.init(&.{});
-    const code = runDaemon(daemon_mod.SimProvider, &prov, .{ .socket = sock, .config_path = cfg, .quiet = true }, args, &w.writer) catch 30;
+    const code = runDaemon(daemon_mod.SimProvider, &prov, .{ .socket = sock, .config_path = cfg, .quiet = true }, args, &w.writer) catch @intFromEnum(ChildExit.run_error);
     linux.exit_group(code);
 }
 
@@ -2050,8 +2064,8 @@ test "HR-5: debug hid through the daemon checks socket_protocol like the CLI and
     if (pid == 0) {
         var cw = std.Io.Writer.Discarding.init(&.{});
         var ce = std.Io.Writer.fixed(&eb);
-        const code = run(&.{ "debug", "hid", "key", "4" }, &cw.writer, &ce, .{ .open = no_device, .config = .{}, .socket = sock, .hid_reply_timeout_ms = 200 }) catch linux.exit_group(30);
-        if (std.mem.indexOf(u8, ce.buffered(), "no reply from the daemon within 200 ms") == null) linux.exit_group(31);
+        const code = run(&.{ "debug", "hid", "key", "4" }, &cw.writer, &ce, .{ .open = no_device, .config = .{}, .socket = sock, .hid_reply_timeout_ms = 200 }) catch ChildExit.run_error.exit();
+        if (std.mem.indexOf(u8, ce.buffered(), "no reply from the daemon within 200 ms") == null) ChildExit.wrong_text.exit();
         linux.exit_group(@intFromEnum(code));
     }
     var status: u32 = 0;

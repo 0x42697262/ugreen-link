@@ -27,13 +27,15 @@ pub const Global = struct {
 
 /// Exit codes (docs/cli-spec.md).
 pub const Exit = struct {
-    pub const ok: u8 = 0;
-    pub const failed: u8 = 1;
-    pub const usage: u8 = 2;
-    pub const no_daemon: u8 = 3;
-    pub const timeout: u8 = 8;
-    pub const canceled: u8 = 10;
-    pub const config: u8 = 12;
+    const Code = ugreen.exit.Code;
+    pub const ok: u8 = Code.ok.int();
+    pub const failed: u8 = Code.failed.int();
+    pub const usage: u8 = Code.usage.int();
+    pub const no_daemon: u8 = Code.no_daemon.int();
+    pub const no_device: u8 = Code.no_device.int();
+    pub const timeout: u8 = Code.timeout.int();
+    pub const canceled: u8 = Code.canceled.int();
+    pub const config: u8 = Code.config.int();
 };
 
 pub const client_commands = [_][]const u8{ "status", "switch", "hotkey", "config", "arrangement", "mouse", "clipboard", "files", "watch", "stop", "version" };
@@ -311,7 +313,7 @@ fn cmdStatus(alloc: std.mem.Allocator, g: Global, out: *std.Io.Writer, err: *std
     if (g.json) {
         try out.print("{s}\n", .{r.raw_body});
     } else try printStatus(out, r.body);
-    return if (boolean(r.body, &.{ "device", "present" })) Exit.ok else 4;
+    return if (boolean(r.body, &.{ "device", "present" })) Exit.ok else Exit.no_device;
 }
 
 fn cmdSwitch(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
