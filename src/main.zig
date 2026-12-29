@@ -19,7 +19,9 @@ const top_usage =
     \\
     \\Commands:
     \\  daemon [--wait] [--trace FILE [--trace-payloads]] [--no-reattach] [--device auto]
-    \\                           own the bridge and run the Data Link session (foreground)
+    \\         [--log-level error|warn|info|debug]
+    \\                           own the bridge and run the Data Link session (foreground);
+    \\                           --log-level overrides LogLevel (default warn) for this run
     \\  status                   device, role, link state, last GetState, counters
     \\  switch [--require-link] [--wait SECONDS]
     \\                           "Invoke Port-Switching" (SwitchUFP 0x80)
@@ -208,6 +210,13 @@ fn daemonOptions(g: cli.Global, args: []const []const u8, err: *std.Io.Writer) e
         } else if (std.mem.eql(u8, a, "--trace") and i + 1 < args.len) {
             opts.trace_path = args[i + 1];
             i += 1;
+        } else if (std.mem.eql(u8, a, "--log-level")) {
+            const v = if (i + 1 < args.len) args[i + 1] else "";
+            opts.log_level = ugreen.logging.Level.parse(v) orelse {
+                try err.print("daemon: --log-level takes error, warn, info or debug, got '{s}'\n", .{v});
+                return null;
+            };
+            i += 1;
         } else if (std.mem.eql(u8, a, "--device") and i + 1 < args.len) {
             if (!std.mem.eql(u8, args[i + 1], "auto")) {
                 try err.writeAll("daemon: --device takes only 'auto' in this version (one bridge per PC, found by 05e3:0627)\n");
@@ -301,7 +310,7 @@ fn runDaemon(comptime P: type, provider: *P, g: cli.Global, args: []const []cons
     }
     defer if (opts.trace_path != null) tracer.file.close();
     d.openUevents();
-    d.log("ugreen-link {s} daemon: socket {s}{s}{s}", .{ daemon_mod.version, opts.socket_path, if (opts.trace_path != null) ", trace " else "", opts.trace_path orelse "" });
+    d.log(.warn, "ugreen-link {s} daemon: socket {s}{s}{s}", .{ daemon_mod.version, opts.socket_path, if (opts.trace_path != null) ", trace " else "", opts.trace_path orelse "" });
     d.openFirst() catch |e| {
         try reportError(err, e, null);
         d.shutdown();
@@ -705,6 +714,24 @@ test "daemon options: --trace FILE --trace-payloads, the other flags, usage erro
     var ow = std.Io.Writer.fixed(&ob);
     ew.end = 0;
     try std.testing.expectEqual(@as(u8, 2), try runAll(&.{ "daemon", "--trace-payloads" }, &ow, &ew, .{ .config = .{} }));
+}
+
+test "daemon options: --log-level LEVEL overrides LogLevel; a bad or missing value is a usage error (exit 2)" {
+    var eb: [512]u8 = undefined;
+    var ew = std.Io.Writer.fixed(&eb);
+    try std.testing.expect((try daemonOptions(.{}, &.{"--wait"}, &ew)).?.log_level == null);
+    try std.testing.expectEqual(ugreen.logging.Level.debug, (try daemonOptions(.{}, &.{ "--log-level", "DEBUG", "--wait" }, &ew)).?.log_level.?);
+    try std.testing.expectEqual(ugreen.logging.Level.err, (try daemonOptions(.{}, &.{ "--log-level", "error" }, &ew)).?.log_level.?);
+    try std.testing.expectEqualStrings("", ew.buffered());
+    try std.testing.expect((try daemonOptions(.{}, &.{ "--log-level", "loud" }, &ew)) == null);
+    try std.testing.expect(std.mem.indexOf(u8, ew.buffered(), "daemon: --log-level takes error, warn, info or debug, got 'loud'") != null);
+    ew.end = 0;
+    try std.testing.expect((try daemonOptions(.{}, &.{"--log-level"}, &ew)) == null);
+    var ob: [256]u8 = undefined;
+    var ow = std.Io.Writer.fixed(&ob);
+    ew.end = 0;
+    try std.testing.expectEqual(@as(u8, 2), try runAll(&.{ "daemon", "--log-level", "loud" }, &ow, &ew, .{ .config = .{} }));
+    try std.testing.expect(std.mem.indexOf(u8, ew.buffered(), "--log-level takes") != null);
 }
 
 test "groupName parses /etc/group" {
@@ -1796,6 +1823,26 @@ test "G9-C1: FileRateLimit 1..9 in the file starts the daemon with a warning (re
     const g = cli.Global{ .socket = try std.fmt.bufPrint(&sb, "{s}/run/control.sock", .{root}), .config_path = try std.fmt.bufPrint(&cb, "{s}/config.ini", .{root}), .quiet = true };
     try std.testing.expectEqual(@as(u8, 0), try daemonBoundedOpt(g, &.{"--wait"}, &e, true));
     try std.testing.expect(std.mem.indexOf(u8, e.buffered(), "daemon: config warning: line 3: FileRateLimit=3: below the minimum of 10 MB/s: read as 10") != null);
+}
+
+test "daemon command: --log-level debug wins over LogLevel=error in the file (the start line is written); without it the start line is not" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmp.dir.realpath(".", &pb);
+    try tmp.dir.writeFile(.{ .sub_path = "config.ini", .data = "[ugreen-link]\nLogLevel=error\n" });
+    var cb: [std.fs.max_path_bytes]u8 = undefined;
+    const cfg = try std.fmt.bufPrint(&cb, "{s}/config.ini", .{root});
+    for ([_]bool{ true, false }, 0..) |flag, k| {
+        var sb: [std.fs.max_path_bytes]u8 = undefined;
+        var eb: [4096]u8 = undefined;
+        var e = std.Io.Writer.fixed(&eb);
+        const g = cli.Global{ .socket = try std.fmt.bufPrint(&sb, "{s}/run{d}/control.sock", .{ root, k }), .config_path = cfg };
+        const args: []const []const u8 = &.{ "--wait", "--log-level", "debug" };
+        try std.testing.expectEqual(@as(u8, 0), try daemonBoundedOpt(g, if (flag) args else args[0..1], &e, true));
+        errdefer std.debug.print("flag {}: {s}\n", .{ flag, e.buffered() });
+        try std.testing.expectEqual(flag, std.mem.indexOf(u8, e.buffered(), " daemon: socket ") != null);
+    }
 }
 
 /// Child: `ugreen-link daemon --wait` on a simulated bridge with no device present.

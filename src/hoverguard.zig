@@ -58,6 +58,7 @@ const Allocator = std.mem.Allocator;
 const wl = @import("wayland_clip.zig");
 const capture_backend = @import("capture_backend.zig");
 const Env = @import("env.zig").Env;
+const logging = @import("logging.zig");
 
 const Wire = wl.Wire;
 const Msg = wl.Msg;
@@ -159,7 +160,7 @@ pub const Options = struct {
     /// Also log wl_pointer enter/leave (diagnostics; too chatty for the daemon).
     verbose: bool = false,
 };
-pub const LogFn = *const fn (ctx: ?*anyopaque, msg: []const u8) void;
+pub const LogFn = logging.Fn;
 pub const State = enum { off, connecting, ready, mapping, mapped, unmapping, failed };
 
 pub const Counters = struct {
@@ -361,7 +362,7 @@ pub const HoverGuard = struct {
         if (!self.engaged()) return;
         if (self.locked_pointer != 0 and !self.got_locked) {
             self.counters.lock_refused += 1;
-            self.log("the compositor never locked the pointer (no keyboard focus for the overlay?)", .{});
+            self.log(.warn, "the compositor never locked the pointer (no keyboard focus for the overlay?)", .{});
         }
         // The lock goes first: KWin drops the Release warp while the pointer is locked.
         self.destroy(self.locked_pointer, op.locked_pointer.req_destroy);
@@ -413,7 +414,7 @@ pub const HoverGuard = struct {
         if (!self.engaged()) return;
         self.counters.uncaptured_input += 1;
         self.uncaptured = true;
-        self.log("a {s} press reached the overlay: the compositor is not capturing; overlay removed", .{what});
+        self.log(.warn, "a {s} press reached the overlay: the compositor is not capturing; overlay removed", .{what});
         self.disengage();
     }
 
@@ -423,17 +424,17 @@ pub const HoverGuard = struct {
         return self.opts.lock and self.constraints != 0 and self.pointer != 0 and self.layer_shell_version >= 4;
     }
 
-    fn log(self: *HoverGuard, comptime fmt: []const u8, args: anytype) void {
+    fn log(self: *HoverGuard, level: logging.Level, comptime fmt: []const u8, args: anytype) void {
         const f = self.log_fn orelse return;
         var buf: [320]u8 = undefined;
         var w = std.Io.Writer.fixed(&buf);
         w.print("hover guard: " ++ fmt, args) catch {};
-        f(self.log_ctx, w.buffered());
+        f(self.log_ctx, level, w.buffered());
     }
 
     /// Compositor error, EOF, a full buffer: everything off, the connection closed.
     fn fail(self: *HoverGuard, comptime fmt: []const u8, args: anytype) void {
-        self.log(fmt ++ "; hover guard off", args);
+        self.log(.warn, fmt ++ "; hover guard off", args);
         self.wire.close();
         self.reset();
         self.state = .failed;
@@ -564,7 +565,7 @@ pub const HoverGuard = struct {
                     self.unmap_cb = 0;
                     if (self.state == .unmapping) {
                         self.state = .ready;
-                        self.log("overlay removed", .{});
+                        self.log(.warn, "overlay removed", .{});
                     }
                 }
             },
@@ -592,11 +593,11 @@ pub const HoverGuard = struct {
                     const s = try r.getU32();
                     const x: i32 = @bitCast(try r.getU32());
                     const y: i32 = @bitCast(try r.getU32());
-                    self.log("pointer enter {s} at {f},{f}", .{ self.whose(s), Fixed{ .v = x }, Fixed{ .v = y } });
+                    self.log(.warn, "pointer enter {s} at {f},{f}", .{ self.whose(s), Fixed{ .v = x }, Fixed{ .v = y } });
                 },
                 op.pointer.ev_leave => if (self.opts.verbose) {
                     _ = try r.getU32();
-                    self.log("pointer leave {s}", .{self.whose(try r.getU32())});
+                    self.log(.warn, "pointer leave {s}", .{self.whose(try r.getU32())});
                 },
                 else => {},
             },
@@ -617,12 +618,12 @@ pub const HoverGuard = struct {
                     self.is_locked = true;
                     self.got_locked = true;
                     self.counters.locked += 1;
-                    self.log("pointer locked", .{});
+                    self.log(.warn, "pointer locked", .{});
                 },
                 op.locked_pointer.ev_unlocked => {
                     self.is_locked = false;
                     self.counters.unlocked += 1;
-                    self.log("pointer unlocked by the compositor", .{});
+                    self.log(.warn, "pointer unlocked by the compositor", .{});
                 },
                 else => {},
             },
@@ -678,9 +679,9 @@ pub const HoverGuard = struct {
         }
         self.state = .ready;
         if (!self.opts.lock) {
-            self.log("ready (layer shell v{d}; pointer lock off)", .{self.layer_shell_version});
+            self.log(.warn, "ready (layer shell v{d}; pointer lock off)", .{self.layer_shell_version});
         } else if (self.canLock()) {
-            self.log("ready (layer shell v{d}, pointer constraints)", .{self.layer_shell_version});
+            self.log(.warn, "ready (layer shell v{d}, pointer constraints)", .{self.layer_shell_version});
         } else if (!self.no_lock_logged) {
             self.no_lock_logged = true;
             const why = if (self.constraints == 0)
@@ -689,7 +690,7 @@ pub const HoverGuard = struct {
                 "layer shell below v4 has no on-demand keyboard focus, which a lock needs"
             else
                 "the seat has no pointer";
-            self.log("ready (layer shell v{d}) without a pointer lock: {s}; the overlay still takes the hover", .{ self.layer_shell_version, why });
+            self.log(.warn, "ready (layer shell v{d}) without a pointer lock: {s}; the overlay still takes the hover", .{ self.layer_shell_version, why });
         }
     }
 
@@ -701,14 +702,14 @@ pub const HoverGuard = struct {
                 const h = try r.getU32();
                 self.reqArgs(self.layer_surface, op.layer_surface.req_ack_configure, &.{serial});
                 if (w == 0 or h == 0 or w > 16384 or h > 16384) {
-                    self.log("overlay configured with size {d}x{d}; removed", .{ w, h });
+                    self.log(.warn, "overlay configured with size {d}x{d}; removed", .{ w, h });
                     return self.disengage();
                 }
                 if (self.buffer == 0 or w != self.buf_w or h != self.buf_h) {
                     self.destroy(self.buffer, op.buffer.req_destroy);
                     self.buffer = 0;
                     self.createBuffer(w, h) catch |e| {
-                        self.log("cannot create the {d}x{d} shm buffer ({s}); overlay removed", .{ w, h, @errorName(e) });
+                        self.log(.warn, "cannot create the {d}x{d} shm buffer ({s}); overlay removed", .{ w, h, @errorName(e) });
                         return self.disengage();
                     };
                     if (self.state == .failed) return;
@@ -719,11 +720,11 @@ pub const HoverGuard = struct {
                 self.reqArgs(self.surface, op.surface.req_commit, &.{});
                 if (self.state == .mapping) {
                     self.state = .mapped;
-                    self.log("overlay mapped {d}x{d}{s}", .{ w, h, if (self.locked_pointer != 0) ", pointer lock requested" else ", no pointer lock" });
+                    self.log(.warn, "overlay mapped {d}x{d}{s}", .{ w, h, if (self.locked_pointer != 0) ", pointer lock requested" else ", no pointer lock" });
                 }
             },
             op.layer_surface.ev_closed => {
-                self.log("overlay closed by the compositor", .{});
+                self.log(.warn, "overlay closed by the compositor", .{});
                 self.disengage();
             },
             else => {},
@@ -797,7 +798,7 @@ pub const GuardedBackend = struct {
         if (self.guard.settled()) return self.sendPending();
         const now = self.clock_fn(self.clock_ctx);
         if (now -| p.since >= release_wait_ms) {
-            self.guard.log("no answer from the compositor after {d} ms; sending the Release anyway", .{release_wait_ms});
+            self.guard.log(.warn, "no answer from the compositor after {d} ms; sending the Release anyway", .{release_wait_ms});
             self.sendPending();
         }
     }
@@ -1253,7 +1254,7 @@ const testing = std.testing;
 
 const LogSink = struct {
     buf: std.ArrayList(u8) = .empty,
-    fn write(ctx: ?*anyopaque, msg: []const u8) void {
+    fn write(ctx: ?*anyopaque, _: logging.Level, msg: []const u8) void {
         const self: *LogSink = @ptrCast(@alignCast(ctx.?));
         self.buf.appendSlice(testing.allocator, msg) catch {};
         self.buf.append(testing.allocator, '\n') catch {};

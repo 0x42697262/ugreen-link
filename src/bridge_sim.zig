@@ -37,6 +37,7 @@ const transport = @import("transport.zig");
 const session = @import("session.zig");
 const hidout = @import("hidout.zig");
 const throttle = @import("throttle.zig");
+const logging = @import("logging.zig");
 const throttle_mb = throttle.mb;
 
 /// The longest packet the model carries (clipboard tests cap their packets at this).
@@ -789,7 +790,7 @@ pub const Harness = struct {
         self.alloc.destroy(self);
     }
 
-    fn logFn(ctx: ?*anyopaque, msg: []const u8) void {
+    fn logFn(ctx: ?*anyopaque, _: logging.Level, msg: []const u8) void {
         const self: *Harness = @ptrCast(@alignCast(ctx.?));
         if (self.verbose) std.debug.print("[{d:>7}] {s}\n", .{ self.bridge.now, msg });
     }
@@ -1139,7 +1140,7 @@ test "restart-wedge-2: a bridge that never answers INQUIRY after the open is rep
     h.hosts[1].running = false;
     const Lines = struct {
         n: usize = 0,
-        fn f(ctx: ?*anyopaque, msg: []const u8) void {
+        fn f(ctx: ?*anyopaque, _: logging.Level, msg: []const u8) void {
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
             if (std.mem.indexOf(u8, msg, "has not answered INQUIRY for") != null and std.mem.indexOf(u8, msg, "it needs a replug") != null) self.n += 1;
         }
@@ -4935,7 +4936,7 @@ test "G7-T2: a key held on the other PC whose release meets an owed reset goes u
     h.runUntil(1_000);
     const Lines = struct {
         early: usize = 0,
-        fn f(ctx: ?*anyopaque, msg: []const u8) void {
+        fn f(ctx: ?*anyopaque, _: logging.Level, msg: []const u8) void {
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
             if (std.mem.indexOf(u8, msg, "Bulk-Only reset recovery sent to the bridge (owed early, for a key release") != null) self.early += 1;
         }
@@ -5039,7 +5040,7 @@ test "owed reset wait (gate P3 r7 G7-M1 S-pendlog): one log line, no error count
     h.runUntil(1_000);
     const Count = struct {
         n_wait: usize = 0,
-        fn f(ctx: ?*anyopaque, msg: []const u8) void {
+        fn f(ctx: ?*anyopaque, _: logging.Level, msg: []const u8) void {
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
             if (std.mem.indexOf(u8, msg, "waiting for the owed") != null) self.n_wait += 1;
         }

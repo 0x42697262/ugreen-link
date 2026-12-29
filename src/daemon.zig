@@ -32,6 +32,7 @@ const file_writer = @import("file_writer.zig");
 const file_reader = @import("file_reader.zig");
 const image = @import("image.zig");
 const wayland_clip = @import("wayland_clip.zig");
+const logging = @import("logging.zig");
 
 pub const version = "0.1.0";
 pub const app_version = "1.0.001 (\"1.0.005\")";
@@ -49,6 +50,8 @@ pub const Options = struct {
     /// `--trace-payloads`: the trace keeps user data (see `Tracer.payloads`).
     trace_payloads: bool = false,
     quiet: bool = false,
+    /// `--log-level`: overrides `LogLevel` for this run, also over a `config_reload`; null = the config's.
+    log_level: ?logging.Level = null,
     /// Input capture for mouse crossing (the portal backend); null = no crossing in this run.
     mouse_backend: ?capture_backend.CaptureBackend = null,
     /// KDE hover guard between the capture and the portal backend (`HoverGuard=1`); null = none.
@@ -306,9 +309,10 @@ pub const Tracer = struct {
         self.w().writeByte('\n') catch {};
     }
 
-    pub fn note(self: *Tracer, msg: []const u8) void {
+    /// A log line, at any level (the trace is not filtered): `# [LEVEL] MESSAGE`.
+    pub fn note(self: *Tracer, level: logging.Level, msg: []const u8) void {
         self.stamp();
-        self.w().print("# {s}\n", .{msg}) catch {};
+        self.w().print("# [{s}] {s}\n", .{ level.name(), msg }) catch {};
     }
 
     pub fn flush(self: *Tracer) void {
@@ -557,7 +561,7 @@ pub fn Daemon(comptime Provider: type) type {
             self.open_err = null;
             if (@hasDecl(Provider, "location")) {
                 if (self.provider.location()) |loc| {
-                    self.log("device: 05e3:0627 at {s} (bus {d}, dev {d}), interface 0 claimed", .{ loc.name(), loc.busnum, loc.devnum });
+                    self.log(.warn, "device: 05e3:0627 at {s} (bus {d}, dev {d}), interface 0 claimed", .{ loc.name(), loc.busnum, loc.devnum });
                 }
             }
             self.sess.attach(t, now);
@@ -567,11 +571,11 @@ pub fn Daemon(comptime Provider: type) type {
             if (self.open_err != null and self.open_err.? == e) return;
             self.open_err = e;
             switch (e) {
-                error.DeviceNotFound => self.log("device: 05e3:0627 not present; waiting for it", .{}),
-                error.PermissionDenied => self.log("device: permission denied on the usbfs node (udev rule missing, or not applied yet); retrying", .{}),
-                error.InterfaceBusy => self.log("device: interface 0 is held by another process; retrying", .{}),
-                error.DeviceRejected => self.log("device: this bridge failed the INQUIRY check (status MisMatch 0x10); interface 0 released; it is checked again after it re-enumerates", .{}),
-                else => self.log("device: open failed ({s}); retrying", .{@errorName(e)}),
+                error.DeviceNotFound => self.log(.warn, "device: 05e3:0627 not present; waiting for it", .{}),
+                error.PermissionDenied => self.log(.warn, "device: permission denied on the usbfs node (udev rule missing, or not applied yet); retrying", .{}),
+                error.InterfaceBusy => self.log(.warn, "device: interface 0 is held by another process; retrying", .{}),
+                error.DeviceRejected => self.log(.warn, "device: this bridge failed the INQUIRY check (status MisMatch 0x10); interface 0 released; it is checked again after it re-enumerates", .{}),
+                else => self.log(.warn, "device: open failed ({s}); retrying", .{@errorName(e)}),
             }
         }
 
@@ -608,7 +612,7 @@ pub fn Daemon(comptime Provider: type) type {
             if (self.sess.lost) {
                 self.provider.close();
                 self.sess.detach();
-                self.log("device: gone (re-enumeration or unplug); reopening", .{});
+                self.log(.warn, "device: gone (re-enumeration or unplug); reopening", .{});
                 self.next_open = now + reopen_delay_ms;
                 wake = now;
             } else if (self.sess.release) {
@@ -658,7 +662,7 @@ pub fn Daemon(comptime Provider: type) type {
 
         pub fn beginStop(self: *Self, why: []const u8) void {
             if (self.stopping) return;
-            self.log("stopping ({s})", .{why});
+            self.log(.warn, "stopping ({s})", .{why});
             self.stopping = true;
             // Local input first: end forwarding (the session sends the releases) and the capture.
             if (self.mouse) |*m| m.disable(self.clock.now(), .stopped);
@@ -670,7 +674,7 @@ pub fn Daemon(comptime Provider: type) type {
             if (self.sess.hasDevice()) {
                 self.provider.close();
                 self.sess.detach();
-                self.log("device: released interface 0{s}", .{if (self.opts.reattach) ", usb-storage re-attached" else " (--no-reattach: usb-storage left detached)"});
+                self.log(.warn, "device: released interface 0{s}", .{if (self.opts.reattach) ", usb-storage re-attached" else " (--no-reattach: usb-storage left detached)"});
             }
             for (&self.clients) |*c| if (c.*) |cl| {
                 self.flushClient(cl);
@@ -788,10 +792,10 @@ pub fn Daemon(comptime Provider: type) type {
             gb.setEnabled(on);
             if (self.cfg.hover_guard and !kde and !self.guard_skip_logged) {
                 self.guard_skip_logged = true;
-                self.log("hover guard: not a KDE session (XDG_CURRENT_DESKTOP={s}); not used", .{self.opts.env.xdg_current_desktop orelse "unset"});
+                self.log(.warn, "hover guard: not a KDE session (XDG_CURRENT_DESKTOP={s}); not used", .{self.opts.env.xdg_current_desktop orelse "unset"});
             }
             if (!on) return;
-            if (gb.guard.state == .off) gb.guard.connect(self.opts.env) catch |e| self.log("hover guard: cannot connect to the compositor ({s}); crossing works without it", .{@errorName(e)});
+            if (gb.guard.state == .off) gb.guard.connect(self.opts.env) catch |e| self.log(.warn, "hover guard: cannot connect to the compositor ({s}); crossing works without it", .{@errorName(e)});
         }
 
         /// The guard's deferred Release, and its belt and braces: the overlay is never up unless
@@ -847,7 +851,7 @@ pub fn Daemon(comptime Provider: type) type {
                 if (uid == null or uid.? != self.own_uid) {
                     if (!self.refused_logged) {
                         self.refused_logged = true;
-                        if (uid) |u| self.log("control socket: refused a client running as uid {d} (not this user)", .{u}) else self.log("control socket: refused a client whose uid is unknown", .{});
+                        if (uid) |u| self.log(.warn, "control socket: refused a client running as uid {d} (not this user)", .{u}) else self.log(.warn, "control socket: refused a client whose uid is unknown", .{});
                     }
                     posix.close(fd);
                     continue;
@@ -1041,7 +1045,7 @@ pub fn Daemon(comptime Provider: type) type {
             if (self.anyPending(.switch_ufp)) return self.replyErr(cl, id, .busy, "a switch is already pending");
             self.sess.requestSwitch() catch return self.replyErr(cl, id, .no_device, "no device");
             cl.pending = .{ .id = id, .kind = .switch_ufp, .wait_ms = wait_ms, .link_at_request = st };
-            self.log("switch requested (link: {s})", .{st.name()});
+            self.log(.warn, "switch requested (link: {s})", .{st.name()});
         }
 
         fn cmdHotkeySet(self: *Self, cl: *Client, id: i64, args: ?std.json.ObjectMap) void {
@@ -1093,11 +1097,11 @@ pub fn Daemon(comptime Provider: type) type {
                 mw.writeAll("the config file has problems; the running settings stay. ") catch {};
                 for (p.list(), 0..) |pr, i| mw.print("{s}{f}", .{ if (i > 0) "; " else "", pr }) catch break;
                 if (p.more > 0) mw.print("; ... and {d} more", .{p.more}) catch {};
-                self.log("{s}", .{mw.buffered()});
+                self.log(.warn, "{s}", .{mw.buffered()});
                 return self.replyErr(cl, id, .config, mw.buffered());
             }
-            for (p.warningList()) |w| self.log("config warning: {f}", .{w});
-            if (p.more_warnings > 0) self.log("config warning: ... and {d} more", .{p.more_warnings});
+            for (p.warningList()) |w| self.log(.warn, "config warning: {f}", .{w});
+            if (p.more_warnings > 0) self.log(.warn, "config warning: ... and {d} more", .{p.more_warnings});
             const old = self.cfg;
             self.cfg = p.config;
             self.applyMouseConfig(old);
@@ -1505,6 +1509,8 @@ pub fn Daemon(comptime Provider: type) type {
             try self.writeFilesFields(s);
             try s.objectField("trace");
             try s.write(self.opts.trace_path);
+            try s.objectField("log_level");
+            try s.write(self.logLevel().name());
             try s.endObject();
         }
 
@@ -1559,7 +1565,7 @@ pub fn Daemon(comptime Provider: type) type {
         /// (0x44 with no files, then 0x07 "not found", `SendfilesProcess` @0x13582).
         fn startSend(self: *Self) void {
             if (self.sender != null) {
-                self.log("files: the other PC asks for our files, but a send is running", .{});
+                self.log(.warn, "files: the other PC asks for our files, but a send is running", .{});
                 return;
             }
             const offer: *files.Offer = if (self.offer) |*o| o else blk: {
@@ -1567,18 +1573,18 @@ pub fn Daemon(comptime Provider: type) type {
                 break :blk &self.empty_offer.?;
             };
             self.sender = files.Sender.initWith(offer, self.jobChunk(), &self.reader, self.cfg.file_io_priority) catch |e| {
-                self.log("files: cannot start sending: {s}", .{@errorName(e)});
+                self.log(.warn, "files: cannot start sending: {s}", .{@errorName(e)});
                 return;
             };
             self.sess.requestJob(.{ .ctx = self, .next = jobSrcNext, .again = jobSrcAgain, .skip = jobSrcSkip, .cancel = jobSrcCancel, .ready = jobSrcReady, .give_up = jobSrcGiveUp }) catch |e| {
-                self.log("files: cannot start sending: {s}", .{@errorName(e)});
+                self.log(.warn, "files: cannot start sending: {s}", .{@errorName(e)});
                 self.sender.?.deinit();
                 self.sender = null;
                 return;
             };
             // The reads run on the reader's thread at FileIoPriority (docs/files.md "Throttling").
             self.xferBegin(.out, offer.files, offer.total);
-            self.log("files: sending {d} file(s), {d} bytes", .{ offer.files, offer.total });
+            self.log(.warn, "files: sending {d} file(s), {d} bytes", .{ offer.files, offer.total });
         }
 
         fn xferBegin(self: *Self, dir: @TypeOf(@as(Xfer, .{}).dir), n: u32, bytes: u64) void {
@@ -1593,12 +1599,12 @@ pub fn Daemon(comptime Provider: type) type {
             self.xfer.ended = self.clock.now();
             const m = std.fmt.bufPrint(&self.xfer.msg_buf, fmt, args) catch self.xfer.msg_buf[0..];
             self.xfer.msg_len = m.len;
-            self.log("files: {s}", .{m});
+            self.log(.warn, "files: {s}", .{m});
             // What the disk did for it, against the bytes moved (a cap of 50 MB/s that reads
             // 100 MB/s is read amplification: read-ahead thrashing, re-reads).
             if (self.xfer.io_start) |a| if (self.proc_io()) |b| {
                 const secs_ms = @max(self.xfer.ended -| self.xfer.started, 1);
-                self.log("files: disk {s} {d} MB for {d} MB {s} in {d}.{d:0>1} s (this process, read-ahead included)", .{
+                self.log(.warn, "files: disk {s} {d} MB for {d} MB {s} in {d}.{d:0>1} s (this process, read-ahead included)", .{
                     if (self.xfer.dir == .out) "read" else "written",
                     (if (self.xfer.dir == .out) b.read_bytes -| a.read_bytes else b.write_bytes -| a.write_bytes) / throttle.mb,
                     self.xfer.bytes_done / throttle.mb,
@@ -1615,34 +1621,34 @@ pub fn Daemon(comptime Provider: type) type {
         fn autoPaste(self: *Self) void {
             const base = self.cfg.autoPasteDir() orelse return;
             if (!self.auto_armed) {
-                self.log("files: the other PC offers files; `ugreen-link files auto on` lets AutoPasteDir take them", .{});
+                self.log(.warn, "files: the other PC offers files; `ugreen-link files auto on` lets AutoPasteDir take them", .{});
                 return;
             }
             const now = self.clock.now();
             if (self.last_auto) |l| if (now -| l < auto_paste_gap_ms) {
-                self.log("files: an offer within {d} s of the last automatic paste; not taken", .{auto_paste_gap_ms / 1000});
+                self.log(.warn, "files: an offer within {d} s of the last automatic paste; not taken", .{auto_paste_gap_ms / 1000});
                 return;
             };
             // Busy: no folder is made (gate P3 r2 F2-4).
             if (self.receiving() or self.sender != null or self.xfer.state == .waiting) {
-                self.log("files: an offer while a transfer runs; not taken", .{});
+                self.log(.warn, "files: an offer while a transfer runs; not taken", .{});
                 return;
             }
             // A running total per armed link (gate P3 r2 F2-3): then off until `files auto on`.
             if (self.auto_count >= auto_max_pastes or self.auto_bytes >= auto_max_bytes) {
                 self.auto_armed = false;
-                self.log("files: automatic paste took {d} offers / {d} MiB on this link; off until `ugreen-link files auto on`", .{ self.auto_count, self.auto_bytes >> 20 });
+                self.log(.warn, "files: automatic paste took {d} offers / {d} MiB on this link; off until `ugreen-link files auto on`", .{ self.auto_count, self.auto_bytes >> 20 });
                 return;
             }
             var pb: [4096]u8 = undefined;
             const dir = freshFolder(base, &pb, self.opts.env.tz) catch |e| {
-                self.log("files: AutoPasteDir: cannot make a new folder in {s}: {s}", .{ base, @errorName(e) });
+                self.log(.warn, "files: AutoPasteDir: cannot make a new folder in {s}: {s}", .{ base, @errorName(e) });
                 return;
             };
             self.last_auto = now;
             self.startPaste(dir, .rename) catch |e| {
                 posix.rmdir(dir) catch {};
-                self.log("files: AutoPasteDir paste not started: {s}", .{@errorName(e)});
+                self.log(.warn, "files: AutoPasteDir paste not started: {s}", .{@errorName(e)});
                 return;
             };
             self.auto_count += 1;
@@ -1677,7 +1683,7 @@ pub fn Daemon(comptime Provider: type) type {
             self.paste_dir_len = dir.len;
             self.paste_policy = policy;
             self.xfer = .{ .dir = .in, .state = .waiting, .started = self.clock.now() };
-            self.log("files: asking the other PC for its files, into {s}", .{dir});
+            self.log(.warn, "files: asking the other PC for its files, into {s}", .{dir});
         }
 
         /// The limits of an automatic paste's receiver.
@@ -1734,7 +1740,7 @@ pub fn Daemon(comptime Provider: type) type {
             self.writer.push(pkt) catch {
                 // Never wait for the disk on this thread (gate P3 r9 G9-W1): the job ends.
                 self.xfer.writer_fail = if (self.sess.settings.receiver_pacing) .overflow else .overflow_unpaced;
-                self.log("files: the writer's queue is full; canceling the job", .{});
+                self.log(.warn, "files: the writer's queue is full; canceling the job", .{});
                 self.sess.cancelIncoming();
                 return;
             };
@@ -1771,7 +1777,7 @@ pub fn Daemon(comptime Provider: type) type {
         /// A failed I/O priority call of the writer (the first only; the job goes on as it is).
         fn logPrioNote(self: *Self) void {
             const n = self.writer.takePrioNote() orelse return;
-            self.log("files: {s} failed ({s}); the writer keeps the current disk I/O priority (FileIoPriority)", .{ n.what, @tagName(n.err) });
+            self.log(.warn, "files: {s} failed ({s}); the writer keeps the current disk I/O priority (FileIoPriority)", .{ n.what, @tagName(n.err) });
         }
 
         fn rxEnd(self: *Self, res: file_writer.Result) void {
@@ -1834,7 +1840,7 @@ pub fn Daemon(comptime Provider: type) type {
         fn fileWork(self: *Self, now: u64) void {
             // Progress of the running job, and the end of a received one.
             self.pollWriter();
-            if (self.reader.takePrioNote()) |n| self.log("files: {s} failed ({s}); the reader keeps the current disk I/O priority (FileIoPriority)", .{ n.what, @tagName(n.err) });
+            if (self.reader.takePrioNote()) |n| self.log(.warn, "files: {s} failed ({s}); the reader keeps the current disk I/O priority (FileIoPriority)", .{ n.what, @tagName(n.err) });
             if (self.sender) |s| {
                 self.xfer.files_done = s.files_done;
                 self.xfer.bytes_done = s.bytes_done;
@@ -1858,7 +1864,7 @@ pub fn Daemon(comptime Provider: type) type {
                 self.xfer.writer_taken = taken;
                 self.xfer.writer_at = now;
             } else if (now -| self.xfer.writer_at >= job_idle_ms) {
-                self.log("files: the writer took nothing for {d} s; canceling the job", .{job_idle_ms / 1000});
+                self.log(.warn, "files: the writer took nothing for {d} s; canceling the job", .{job_idle_ms / 1000});
                 self.xfer.writer_fail = .stuck;
                 self.sess.cancelIncoming();
                 return;
@@ -1868,7 +1874,7 @@ pub fn Daemon(comptime Provider: type) type {
                 return;
             }
             if (now -| self.xfer.last_packet >= job_idle_ms) {
-                self.log("files: the other PC sent nothing for {d} s; canceling the job", .{job_idle_ms / 1000});
+                self.log(.warn, "files: the other PC sent nothing for {d} s; canceling the job", .{job_idle_ms / 1000});
                 self.xfer.stalled = true;
                 self.sess.cancelIncoming();
             }
@@ -1886,7 +1892,7 @@ pub fn Daemon(comptime Provider: type) type {
                 self.auto_armed = on;
                 self.auto_count = 0;
                 self.auto_bytes = 0;
-                self.log("files: automatic paste {s}", .{if (on) "on for this link" else "off"});
+                self.log(.warn, "files: automatic paste {s}", .{if (on) "on for this link" else "off"});
                 return self.replyOk(cl, id, if (on) "{\"auto\":true}" else "{\"auto\":false}");
             }
             if (std.mem.eql(u8, action, "cancel")) {
@@ -1928,7 +1934,7 @@ pub fn Daemon(comptime Provider: type) type {
                 self.offer = o;
                 self.sess.requestAnnounce() catch {};
                 var b: [160]u8 = undefined;
-                self.log("files: offering {d} file(s), {d} bytes ({d} skipped)", .{ o.files, o.total, o.skipped });
+                self.log(.warn, "files: offering {d} file(s), {d} bytes ({d} skipped)", .{ o.files, o.total, o.skipped });
                 return self.replyOk(cl, id, std.fmt.bufPrint(&b, "{{\"files\":{d},\"bytes\":{d},\"skipped\":{d},\"announced\":true}}", .{ o.files, o.total, o.skipped }) catch "{}");
             }
             if (std.mem.eql(u8, action, "paste")) {
@@ -1972,7 +1978,7 @@ pub fn Daemon(comptime Provider: type) type {
             };
             var pb: [std.fs.max_path_bytes]u8 = undefined;
             const dir = freshFolder(base, &pb, self.opts.env.tz) catch |e| {
-                self.log("files: cannot make a new folder in {s}: {s}", .{ base, @errorName(e) });
+                self.log(.warn, "files: cannot make a new folder in {s}: {s}", .{ base, @errorName(e) });
                 return self.replyErr(cl, id, errorCodeFor(e), "cannot make a new folder in PasteDir");
             };
             self.startPaste(dir, .rename) catch |e| {
@@ -2005,7 +2011,7 @@ pub fn Daemon(comptime Provider: type) type {
             const real = std.fs.cwd().realpath(base, &rb) catch return error.Create;
             if (config.isVolatilePath(base) or config.isVolatilePath(real)) {
                 if (!self.cfg.allow_volatile_paste_dir) return error.Volatile;
-                self.log("files: warning: PasteDir {s} is in RAM (tmpfs) and is lost at reboot", .{real});
+                self.log(.warn, "files: warning: PasteDir {s} is in RAM (tmpfs) and is lost at reboot", .{real});
             }
             return base;
         }
@@ -2075,17 +2081,17 @@ pub fn Daemon(comptime Provider: type) type {
                 .image => |im| return self.applyImage(im.format, im.bytes),
             };
             const w = if (self.wl) |*x| x else {
-                self.log("clipboard: received a text, but there is no clipboard connection", .{});
+                self.log(.warn, "clipboard: received a text, but there is no clipboard connection", .{});
                 return;
             };
             w.setText(text) catch |e| {
-                self.log("clipboard: cannot set the received text: {s}", .{@errorName(e)});
+                self.log(.warn, "clipboard: cannot set the received text: {s}", .{@errorName(e)});
                 return;
             };
             // A late read of our old item must not go out over this one (gate P3 r2 C2-1).
             self.clip_sel = 0;
             // No length in the log: an unmarked password's length is private too (C2-5).
-            self.log("clipboard: received a text from the other PC", .{});
+            self.log(.warn, "clipboard: received a text from the other PC", .{});
         }
 
         /// A received image (format 2, the app's DIB) is decoded and set as image/png. Nothing the peer
@@ -2094,7 +2100,7 @@ pub fn Daemon(comptime Provider: type) type {
             const w = if (self.wl) |*x| x else return;
             if (format != packet.clip_format_dib) return;
             var img = image.decodeDib(self.alloc, bytes) catch |e| {
-                self.log("clipboard: received an image this PC cannot read ({s})", .{@errorName(e)});
+                self.log(.warn, "clipboard: received an image this PC cannot read ({s})", .{@errorName(e)});
                 return;
             };
             defer img.deinit(self.alloc);
@@ -2105,16 +2111,16 @@ pub fn Daemon(comptime Provider: type) type {
                 self.alloc.free(canon);
             } else |_| {}
             const png = image.encodePng(self.alloc, img) catch |e| {
-                self.log("clipboard: cannot convert the received image: {s}", .{@errorName(e)});
+                self.log(.warn, "clipboard: cannot convert the received image: {s}", .{@errorName(e)});
                 return;
             };
             defer self.alloc.free(png);
             w.setImage(png) catch |e| {
-                self.log("clipboard: cannot set the received image: {s}", .{@errorName(e)});
+                self.log(.warn, "clipboard: cannot set the received image: {s}", .{@errorName(e)});
                 return;
             };
             self.clip_sel = 0;
-            self.log("clipboard: received an image ({d} bytes) from the other PC", .{bytes.len});
+            self.log(.warn, "clipboard: received an image ({d} bytes) from the other PC", .{bytes.len});
         }
 
         /// The DIB of a BMP file, when its pixels start right after the header (and masks), as
@@ -2138,25 +2144,25 @@ pub fn Daemon(comptime Provider: type) type {
             if (!self.sess.clipboard or self.sess.status() != .connected or !self.clipOwner()) return;
             if (self.sess.peer) |p| if (p.connect_type == 4) return;
             if (self.sess.clip_req == .pending) {
-                self.log("clipboard: an image was copied while a send was running; not sent", .{});
+                self.log(.warn, "clipboard: an image was copied while a send was running; not sent", .{});
                 return;
             }
             var img = (if (std.mem.eql(u8, mime, "image/png")) image.decodePng(self.alloc, bytes) else if (bmpDib(bytes)) |dib| image.decodeDib(self.alloc, dib) else error.BadImage) catch |e| {
-                self.log("clipboard: cannot read the copied image ({s}); not sent", .{@errorName(e)});
+                self.log(.warn, "clipboard: cannot read the copied image ({s}); not sent", .{@errorName(e)});
                 return;
             };
             defer img.deinit(self.alloc);
             const dib = image.encodeDib(self.alloc, img) catch |e| {
-                self.log("clipboard: cannot convert the copied image: {s}", .{@errorName(e)});
+                self.log(.warn, "clipboard: cannot convert the copied image: {s}", .{@errorName(e)});
                 return;
             };
             const wire = self.clip.localImage(dib, true) orelse return;
             self.sess.requestClipboardFormat(wire, packet.clip_format_dib) catch |e| {
-                self.log("clipboard: cannot send the image: {s}", .{@errorName(e)});
+                self.log(.warn, "clipboard: cannot send the image: {s}", .{@errorName(e)});
                 self.clip.sendDone();
                 return;
             };
-            self.log("clipboard: sending an image ({d} x {d}) to the other PC", .{ img.w, img.h });
+            self.log(.warn, "clipboard: sending an image ({d} x {d}) to the other PC", .{ img.w, img.h });
         }
 
         /// This PC owns the cursor (it is not forwarding input to the other PC).
@@ -2174,7 +2180,7 @@ pub fn Daemon(comptime Provider: type) type {
             // Reads that hang (a source that never closes its pipe) end at their deadline.
             w.expire();
             while (w.nextEvent()) |ev| switch (ev) {
-                .ready => self.log("clipboard: connected to the compositor", .{}),
+                .ready => self.log(.warn, "clipboard: connected to the compositor", .{}),
                 .selection => |s| {
                     self.clip_sel = s.id;
                     // Read only what could be sent now (gate P3 r3 G3-C4).
@@ -2183,7 +2189,7 @@ pub fn Daemon(comptime Provider: type) type {
                     // there is no text.
                     if (!s.has_text) {
                         if (s.has_image and s.secret_hint) {
-                            self.log("clipboard: an image marked secret was not shared", .{});
+                            self.log(.warn, "clipboard: an image marked secret was not shared", .{});
                         } else if (s.has_image) w.readImage(s.id) catch |e| self.clipReadFailed(e);
                         continue;
                     }
@@ -2197,7 +2203,7 @@ pub fn Daemon(comptime Provider: type) type {
                         w.readText(h.id) catch |e| self.clipReadFailed(e);
                     } else {
                         _ = self.clip.localText("x", true, self.sess.clipboard);
-                        self.log("clipboard: an item marked secret (or with an unreadable mark) was not shared", .{});
+                        self.log(.warn, "clipboard: an item marked secret (or with an unreadable mark) was not shared", .{});
                     }
                 },
                 .image => |im| if (im.id == self.clip_sel) {
@@ -2211,7 +2217,7 @@ pub fn Daemon(comptime Provider: type) type {
                 .selection_cleared => self.clip_sel = 0,
                 .source_cancelled => {},
                 .closed => |why| {
-                    self.log("clipboard: the compositor connection ended ({s}); retrying in 5 s", .{@tagName(why)});
+                    self.log(.warn, "clipboard: the compositor connection ended ({s}); retrying in 5 s", .{@tagName(why)});
                     w.deinit();
                     self.wl = null;
                     self.wl_retry_at = self.clock.now() + 5000;
@@ -2231,7 +2237,7 @@ pub fn Daemon(comptime Provider: type) type {
         fn clipReadFailed(self: *Self, e: anyerror) void {
             if (e == error.StaleSelection) return;
             self.clip_read_errors += 1;
-            self.log("clipboard: cannot read the new item: {s}", .{@errorName(e)});
+            self.log(.warn, "clipboard: cannot read the new item: {s}", .{@errorName(e)});
         }
 
         /// The local clipboard has new text: send it if sharing is on, the link is up and this PC
@@ -2246,11 +2252,11 @@ pub fn Daemon(comptime Provider: type) type {
             }
             const wire = self.clip.localText(text, false, true) orelse return;
             self.sess.requestClipboard(wire) catch |e| {
-                self.log("clipboard: cannot send: {s}", .{@errorName(e)});
+                self.log(.warn, "clipboard: cannot send: {s}", .{@errorName(e)});
                 self.clip.sendDone();
                 return;
             };
-            self.log("clipboard: sending a text to the other PC", .{});
+            self.log(.warn, "clipboard: sending a text to the other PC", .{});
         }
 
         fn clipWork(self: *Self, now: u64) void {
@@ -2263,12 +2269,12 @@ pub fn Daemon(comptime Provider: type) type {
                 } else |e| {
                     c.deinit();
                     self.wl_retry_at = now + 30_000;
-                    self.log("clipboard: no Wayland compositor ({s}); clipboard sharing is off for now", .{@errorName(e)});
+                    self.log(.warn, "clipboard: no Wayland compositor ({s}); clipboard sharing is off for now", .{@errorName(e)});
                 }
             }
             switch (self.sess.clip_req) {
                 .sent, .failed => {
-                    if (self.sess.clip_req == .failed) self.log("clipboard: send failed: {s}", .{if (self.sess.clip_err) |e| @errorName(e) else "?"});
+                    if (self.sess.clip_req == .failed) self.log(.warn, "clipboard: send failed: {s}", .{if (self.sess.clip_err) |e| @errorName(e) else "?"});
                     self.sess.clip_req = .idle;
                     self.clip.sendDone();
                     if (self.clip_waiting) |t| {
@@ -2473,16 +2479,23 @@ pub fn Daemon(comptime Provider: type) type {
 
         // ---- logging ---------------------------------------------------------------------
 
-        fn sessLog(ctx: ?*anyopaque, msg: []const u8) void {
+        fn sessLog(ctx: ?*anyopaque, level: logging.Level, msg: []const u8) void {
             const self: *Self = @ptrCast(@alignCast(ctx.?));
-            self.log("{s}", .{msg});
+            self.log(level, "{s}", .{msg});
         }
 
-        pub fn log(self: *Self, comptime fmt: []const u8, args: anytype) void {
+        /// The effective log level: `--log-level`, else the config's `LogLevel` (read again at
+        /// every `config_reload`).
+        pub fn logLevel(self: *const Self) logging.Level {
+            return self.opts.log_level orelse self.cfg.log_level;
+        }
+
+        /// One log line: always into the trace, to stderr only at the effective level or below.
+        pub fn log(self: *Self, level: logging.Level, comptime fmt: []const u8, args: anytype) void {
             var buf: [512]u8 = undefined;
             const msg = std.fmt.bufPrint(&buf, fmt, args) catch buf[0..];
-            if (self.tracer) |tr| tr.note(msg);
-            if (self.opts.quiet) return;
+            if (self.tracer) |tr| tr.note(level, msg);
+            if (self.opts.quiet or !level.enabled(self.logLevel())) return;
             const out = self.log_out orelse return;
             if (self.opts.json_log) {
                 var tb: [32]u8 = undefined;
@@ -2492,13 +2505,15 @@ pub fn Daemon(comptime Provider: type) type {
                 s.write(isoNow(&tb)) catch return;
                 s.objectField("event") catch return;
                 s.write("log") catch return;
+                s.objectField("level") catch return;
+                s.write(level.name()) catch return;
                 s.objectField("message") catch return;
                 s.write(msg) catch return;
                 s.endObject() catch return;
                 out.writeByte('\n') catch return;
             } else {
                 var tb: [32]u8 = undefined;
-                out.print("{s} {s}\n", .{ isoNow(&tb), msg }) catch return;
+                out.print("{s} {s}: {s}\n", .{ isoNow(&tb), level.name(), msg }) catch return;
             }
         }
 
@@ -3111,7 +3126,7 @@ test "trace lines: CBW, data and CSW with trailing zeros elided" {
     bridge.sides[0].granted = true;
     _ = try t.getState();
     try t.transmitPacket(&packet.dpAlive(3));
-    tr.note("hello");
+    tr.note(.debug, "hello");
     tr.flush();
     f.close();
     var rb: [4096]u8 = undefined;
@@ -3121,7 +3136,7 @@ test "trace lines: CBW, data and CSW with trailing zeros elided" {
     try testing.expect(has(text, "IN  1: 80"));
     try testing.expect(has(text, "CSW status=0 residue=0"));
     try testing.expect(has(text, "OUT 2048: 00080000 00000000 03000000 c3000100 (+2032 zero)"));
-    try testing.expect(has(text, "# hello"));
+    try testing.expect(has(text, "# [debug] hello"));
 }
 
 /// Hands the trace test its reports to piggyback, one per command.
@@ -3519,6 +3534,111 @@ test "config_reload (G9-C1): a FileRateLimit below 10 is applied as 10 and logge
     try testing.expect(has(ok, "\"reloaded\":true"));
     try testing.expectEqual(@as(u32, 10), r.d[0].sess.settings.file_rate_mbps);
     try testing.expect(has(lw.buffered(), "config warning: line 2: FileRateLimit=3: below the minimum of 10 MB/s"));
+}
+
+/// A trace file in `r`'s temp dir, hooked to daemon `i` (`traceText` reads it back).
+fn rigTrace(r: *TestRig, i: usize, tr: *Tracer) !void {
+    tr.* = .{ .file = try r.tmp.dir.createFile("log-levels.trace", .{ .read = true }), .clock = r.d[i].clock };
+    tr.init();
+    r.d[i].tracer = tr;
+}
+
+fn traceText(r: *TestRig, tr: *Tracer, buf: []u8) ![]const u8 {
+    tr.flush();
+    return r.tmp.dir.readFile("log-levels.trace", buf);
+}
+
+test "log levels: at warn (the default) a warn and an error line are written, info and debug not; at debug all four; --json carries the level; the trace gets every line" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    const d = r.d[0];
+    var logbuf: [4096]u8 = undefined;
+    var lw = std.Io.Writer.fixed(&logbuf);
+    d.opts.quiet = false;
+    d.log_out = &lw;
+    defer d.log_out = null;
+    var tr: Tracer = undefined;
+    try rigTrace(r, 0, &tr);
+    defer {
+        d.tracer = null;
+        tr.file.close();
+    }
+    try testing.expectEqual(logging.Level.warn, d.logLevel());
+    d.log(.err, "line-e1", .{});
+    d.log(.warn, "line-w1", .{});
+    d.log(.info, "line-i1", .{});
+    d.log(.debug, "line-d1", .{});
+    try testing.expect(has(lw.buffered(), "Z error: line-e1\n"));
+    try testing.expect(has(lw.buffered(), "Z warn: line-w1\n"));
+    try testing.expect(!has(lw.buffered(), "line-i1"));
+    try testing.expect(!has(lw.buffered(), "line-d1"));
+    lw.end = 0;
+    d.cfg.log_level = .debug;
+    d.log(.err, "line-e2", .{});
+    d.log(.warn, "line-w2", .{});
+    d.log(.info, "line-i2", .{});
+    d.log(.debug, "line-d2", .{});
+    for ([_][]const u8{ "error: line-e2", "warn: line-w2", "info: line-i2", "debug: line-d2" }) |l| try testing.expect(has(lw.buffered(), l));
+    lw.end = 0;
+    d.opts.json_log = true;
+    d.cfg.log_level = .info;
+    d.log(.err, "line-e3", .{});
+    d.log(.info, "line-i3", .{});
+    d.log(.debug, "line-d3", .{});
+    try testing.expect(has(lw.buffered(), "\"event\":\"log\",\"level\":\"error\",\"message\":\"line-e3\"}\n"));
+    try testing.expect(has(lw.buffered(), "\"event\":\"log\",\"level\":\"info\",\"message\":\"line-i3\"}\n"));
+    try testing.expect(!has(lw.buffered(), "line-d3"));
+    var tb: [4096]u8 = undefined;
+    const text = try traceText(r, &tr, &tb);
+    for ([_][]const u8{ "# [error] line-e1\n", "# [warn] line-w1\n", "# [info] line-i1\n", "# [debug] line-d1\n", "# [debug] line-d2\n", "# [debug] line-d3\n" }) |l| try testing.expect(has(text, l));
+}
+
+test "log levels: config_reload applies LogLevel; --log-level wins over the file and survives a reload; status shows the effective level; the trace gets every line" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    r.runUntil(600);
+    const d = r.d[0];
+    var logbuf: [4096]u8 = undefined;
+    var lw = std.Io.Writer.fixed(&logbuf);
+    d.opts.quiet = false;
+    d.log_out = &lw;
+    defer d.log_out = null;
+    var tr: Tracer = undefined;
+    try rigTrace(r, 0, &tr);
+    defer {
+        d.tracer = null;
+        tr.file.close();
+    }
+    var buf: [8192]u8 = undefined;
+    try testing.expect(has(try r.request(0, "{\"id\":1,\"cmd\":\"status\"}", 100, &buf), "\"log_level\":\"warn\""));
+    d.log(.debug, "debug-before", .{});
+    try testing.expect(!has(lw.buffered(), "debug-before"));
+    // `config set LogLevel debug` writes the file and asks for a reload.
+    var cb: [std.fs.max_path_bytes]u8 = undefined;
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try r.tmp.dir.realpath(".", &pb);
+    const cfg = try std.fmt.bufPrint(&cb, "{s}/config.ini", .{root});
+    try config.save(cfg, .LogLevel, "debug");
+    d.opts.config_path = cfg;
+    try testing.expect(has(try r.request(0, "{\"id\":2,\"cmd\":\"config_reload\"}", 100, &buf), "\"reloaded\":true"));
+    try testing.expectEqual(logging.Level.debug, d.logLevel());
+    d.log(.debug, "debug-after", .{});
+    try testing.expect(has(lw.buffered(), "debug: debug-after"));
+    try testing.expect(has(try r.request(0, "{\"id\":3,\"cmd\":\"status\"}", 100, &buf), "\"log_level\":\"debug\""));
+    // `--log-level error`: the file's debug does not apply, before or after a reload.
+    d.opts.log_level = .err;
+    try testing.expect(has(try r.request(0, "{\"id\":4,\"cmd\":\"config_reload\"}", 100, &buf), "\"reloaded\":true"));
+    try testing.expectEqual(logging.Level.debug, d.cfg.log_level);
+    try testing.expectEqual(logging.Level.err, d.logLevel());
+    lw.end = 0;
+    d.log(.warn, "warn-under-flag", .{});
+    d.log(.err, "error-under-flag", .{});
+    try testing.expect(!has(lw.buffered(), "warn-under-flag"));
+    try testing.expect(has(lw.buffered(), "error: error-under-flag"));
+    try testing.expect(has(try r.request(0, "{\"id\":5,\"cmd\":\"status\"}", 100, &buf), "\"log_level\":\"error\""));
+    var tb: [8192]u8 = undefined;
+    const text = try traceText(r, &tr, &tb);
+    for ([_][]const u8{ "# [debug] debug-before\n", "# [debug] debug-after\n", "# [warn] warn-under-flag\n", "# [error] error-under-flag\n" }) |l| try testing.expect(has(text, l));
 }
 
 test "config_reload (4.3): invalid values are refused with every problem listed; the running settings stay" {
