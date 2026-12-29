@@ -12,6 +12,7 @@
 //! is little-endian.
 
 const std = @import("std");
+const packet = @This();
 
 /// Minimum packet size and the size of every packet this phase sends (`GetMinPacketSize`).
 pub const min_len: u32 = 0x800;
@@ -41,15 +42,133 @@ pub const Type = enum(u8) {
     _,
 };
 
-/// The type byte [0x0C] and the response code byte [0x0D] (`parseHeader`).
+/// Header fields (`parseHeader`): u32 Length [0x00], u32 NextPacketSize [0x04], u32 StreamId
+/// [0x08], the type byte [0x0C], the response code byte [0x0D], flags [0x0E] and TxSeq [0x0F].
+pub const length_offset = 0x00;
+pub const next_size_offset = 0x04;
+pub const stream_id_offset = 0x08;
 pub const type_offset = 0x0C;
 pub const resp_offset = 0x0D;
+pub const flags_offset = 0x0E;
+pub const tx_seq_offset = 0x0F;
 /// Type bit 0x40: a command packet (`CommandStartTime`, @0x19405).
 pub const type_bit_command: u8 = 0x40;
+
+/// Payload field offsets of each packet type (protocol.md 8). `end` is the first byte after the
+/// evidenced fields: `checkOutbound` refuses a non-zero byte from there on.
+pub const field = struct {
+    /// 0xC1 DpConnect: u32 MaxTransfer, u16 version A, u16 version B, clipboard, arrangement + 1,
+    /// ConnectType.
+    pub const connect = struct {
+        pub const max_transfer = 0x10;
+        pub const version_a = 0x14;
+        pub const version_b = 0x16;
+        pub const clipboard = 0x18;
+        pub const arrangement = 0x19;
+        pub const connect_type = 0x1A;
+        pub const end = 0x1B;
+    };
+    /// 0x53 ChgOrien: arrangement + 1, bit 0 clipboard.
+    pub const chg_orien = struct {
+        pub const arrangement = 0x10;
+        pub const clipboard = 0x11;
+        pub const end = 0x12;
+    };
+    /// 0x42 PasteFiles: the drag byte.
+    pub const paste_files = struct {
+        pub const drag = 0x10;
+        pub const end = 0x11;
+    };
+    /// 0x85 response: u32 StreamId it answers.
+    pub const response = struct {
+        pub const target = 0x10;
+        pub const end = 0x14;
+    };
+    /// 0x50 MouseCross: u16 X, u16 Y, the drag byte.
+    pub const mouse_cross = struct {
+        pub const x = 0x10;
+        pub const y = 0x12;
+        pub const drag = 0x14;
+        pub const end = 0x15;
+    };
+    /// 0x41 clipboard header: u64 total size, format.
+    pub const clip_header = struct {
+        pub const total = 0x10;
+        pub const format = 0x18;
+        pub const end = 0x19;
+    };
+    /// 0x88 data: u32 DataSize, zero up to the data.
+    pub const data = struct {
+        pub const size = 0x10;
+        pub const pad = 0x14;
+        pub const payload = 0x18;
+    };
+    /// 0x44 SendFiles: u64 total bytes, u32 files, u16 name units to skip.
+    pub const send_files = struct {
+        pub const total = 0x10;
+        pub const files = 0x18;
+        pub const skip = 0x1C;
+        pub const end = 0x1E;
+    };
+    /// 0x86 FileInfo and 0x87 FolderInfo: u64 size, three u64 FILETIMEs, u32 attributes, u32 name
+    /// length in units, the UTF-16LE name.
+    pub const entry = struct {
+        pub const size = 0x10;
+        pub const birth = 0x18;
+        pub const access = 0x20;
+        pub const change = 0x28;
+        pub const attributes = 0x30;
+        pub const name_len = 0x34;
+        pub const name = 0x38;
+    };
+    /// 0x07 FileEnd: the status byte.
+    pub const file_end = struct {
+        pub const status = 0x10;
+        pub const end = 0x11;
+    };
+};
+
 /// 0x86 FileInfo: the file size, u64 at [0x10] (`fileInfo`).
-pub const file_info_size_offset = 0x10;
+pub const file_info_size_offset = field.entry.size;
 /// 0x07 FileEnd: the status byte [0x10] (`fileEnd`).
-pub const file_end_status_offset = 0x10;
+pub const file_end_status_offset = field.file_end.status;
+
+/// A field byte that holds a bool (0 or 1), and its bit when read.
+pub const bool_byte_max: u8 = 1;
+pub const bool_bit: u8 = 0x01;
+
+/// The four arrangements (0 Left, 1 Right, 2 Top, 3 Down) and their wire byte, arrangement + 1.
+pub const arrangement_count: u32 = 4;
+pub const arrangement_byte_min: u8 = 1;
+pub const arrangement_byte_max: u8 = arrangement_byte_min + arrangement_count - 1;
+/// Table @0x1ba80: the peer's arrangement seen from this side (Left<->Right, Top<->Down).
+pub const arrangement_mirror = [arrangement_count]u32{ 1, 0, 3, 2 };
+
+/// The wire byte of an arrangement: arrangement + 1, or the first when out of range (cmovb
+/// @0x16f17, @0x16fae..0x16fbf).
+pub fn arrangementByte(arrangement: u32) u8 {
+    if (arrangement < arrangement_count) return @intCast(arrangement + arrangement_byte_min);
+    return arrangement_byte_min;
+}
+
+pub fn validArrangementByte(b: u8) bool {
+    return b >= arrangement_byte_min and b <= arrangement_byte_max;
+}
+
+/// The arrangement a peer's wire byte means for this side (`arrangement_mirror`); null when the
+/// byte is out of 1..4 (the app keeps its own value).
+pub fn mirroredArrangement(b: u8) ?u32 {
+    if (!validArrangementByte(b)) return null;
+    return arrangement_mirror[b - arrangement_byte_min];
+}
+
+fn readField(comptime T: type, buf: []const u8, offset: usize) T {
+    return std.mem.readInt(T, buf[offset..][0..@sizeOf(T)], .little);
+}
+
+fn writeField(comptime T: type, buf: []u8, offset: usize, v: T) void {
+    std.mem.writeInt(T, buf[offset..][0..@sizeOf(T)], v, .little);
+}
 
 /// Flags byte [0x0E].
 pub const flag_last: u8 = 0x01;
@@ -81,13 +200,13 @@ pub const Header = struct {
 pub fn parseHeader(buf: []const u8) ?Header {
     if (buf.len < header_len) return null;
     return .{
-        .length = std.mem.readInt(u32, buf[0..4], .little),
-        .next_size = std.mem.readInt(u32, buf[4..8], .little),
-        .stream_id = std.mem.readInt(u32, buf[8..12], .little),
-        .ty = @enumFromInt(buf[0x0C]),
-        .resp = buf[0x0D],
-        .flags = buf[0x0E],
-        .tx_seq = buf[0x0F],
+        .length = readField(u32, buf, length_offset),
+        .next_size = readField(u32, buf, next_size_offset),
+        .stream_id = readField(u32, buf, stream_id_offset),
+        .ty = @enumFromInt(buf[type_offset]),
+        .resp = buf[resp_offset],
+        .flags = buf[flags_offset],
+        .tx_seq = buf[tx_seq_offset],
     };
 }
 
@@ -108,11 +227,11 @@ pub const Packet = [min_len]u8;
 
 pub fn header(ty: Type, stream_id: u32) Packet {
     var p = [_]u8{0} ** min_len;
-    std.mem.writeInt(u32, p[0..4], min_len, .little); // Length
+    writeField(u32, &p, length_offset, min_len); // Length
     // [0x04] NextPacketSize = 0 (8-byte store of 0x800 at [0x00]).
-    std.mem.writeInt(u32, p[8..12], stream_id, .little);
-    p[0x0C] = @intFromEnum(ty);
-    p[0x0E] = flag_last;
+    writeField(u32, &p, stream_id_offset, stream_id);
+    p[type_offset] = @intFromEnum(ty);
+    p[flags_offset] = flag_last;
     return p;
 }
 
@@ -129,13 +248,13 @@ pub const ConnectParams = struct {
 /// assigns (@0x189fd).
 pub fn dpConnect(stream_id: u32, p: ConnectParams) Packet {
     var b = header(.dp_connect, stream_id);
-    std.mem.writeInt(u32, b[0x10..0x14], max_len, .little);
-    std.mem.writeInt(u16, b[0x14..0x16], version_a, .little);
-    std.mem.writeInt(u16, b[0x16..0x18], version_b, .little);
-    b[0x18] = @intFromBool(p.clipboard);
+    writeField(u32, &b, field.connect.max_transfer, max_len);
+    writeField(u16, &b, field.connect.version_a, version_a);
+    writeField(u16, &b, field.connect.version_b, version_b);
+    b[field.connect.clipboard] = @intFromBool(p.clipboard);
     // arrangement + 1, or 1 when out of range (cmovb @0x16f17).
-    b[0x19] = if (p.arrangement < 4) @intCast(p.arrangement + 1) else 1;
-    b[0x1A] = connect_type;
+    b[field.connect.arrangement] = arrangementByte(p.arrangement);
+    b[field.connect.connect_type] = connect_type;
     return b;
 }
 
@@ -155,8 +274,8 @@ pub fn dpAlive(stream_id: u32) Packet {
 /// file drag is enabled, @0x17406). We never send a drag.
 pub fn mouseCross(stream_id: u32, x: u16, y: u16) Packet {
     var p = header(.mouse_cross, stream_id);
-    std.mem.writeInt(u16, p[0x10..0x12], @min(x, max_cross_coord), .little);
-    std.mem.writeInt(u16, p[0x12..0x14], @min(y, max_cross_coord), .little);
+    writeField(u16, &p, field.mouse_cross.x, @min(x, max_cross_coord));
+    writeField(u16, &p, field.mouse_cross.y, @min(y, max_cross_coord));
     return p;
 }
 
@@ -164,8 +283,8 @@ pub fn mouseCross(stream_id: u32, x: u16, y: u16) Packet {
 /// (1..4; 1 if out of range, @0x16fae..0x16fbf), [0x11] bit0 = clipboard sharing (@0x16fc7..0x16fd0).
 pub fn chgOrien(stream_id: u32, arrangement: u32, clipboard: bool) Packet {
     var p = header(.chg_orien, stream_id);
-    p[0x10] = if (arrangement < 4) @intCast(arrangement + 1) else 1;
-    p[0x11] = @intFromBool(clipboard);
+    p[field.chg_orien.arrangement] = arrangementByte(arrangement);
+    p[field.chg_orien.clipboard] = @intFromBool(clipboard);
     return p;
 }
 
@@ -173,8 +292,8 @@ pub const OrienInfo = struct { arrangement_byte: u8, clipboard: bool };
 
 /// A received 0x53 (`ReceiveDpChgOrien` @0x1709a reads [0x10] and [0x11] bit0).
 pub fn parseChgOrien(buf: []const u8) ?OrienInfo {
-    if (buf.len < 0x12) return null;
-    return .{ .arrangement_byte = buf[0x10], .clipboard = buf[0x11] & 1 != 0 };
+    if (buf.len < field.chg_orien.end) return null;
+    return .{ .arrangement_byte = buf[field.chg_orien.arrangement], .clipboard = buf[field.chg_orien.clipboard] & bool_bit != 0 };
 }
 
 /// The 0x85 end-of-stream acknowledgement (`ReceiveData` @0x1918a..0x191bb): type 0x85,
@@ -183,15 +302,15 @@ pub const resp_end_of_stream: u8 = 4;
 
 pub fn ackEndOfStream(stream_id: u32, target: u32) Packet {
     var p = header(.response, stream_id);
-    p[0x0D] = resp_end_of_stream;
-    std.mem.writeInt(u32, p[0x10..0x14], target, .little);
+    p[resp_offset] = resp_end_of_stream;
+    writeField(u32, &p, field.response.target, target);
     return p;
 }
 
 /// A received 0x85: its code and the StreamId it answers.
 pub fn parseResponse(buf: []const u8) ?struct { code: u8, target: u32 } {
-    if (buf.len < 0x14) return null;
-    return .{ .code = buf[0x0D], .target = std.mem.readInt(u32, buf[0x10..0x14], .little) };
+    if (buf.len < field.response.end) return null;
+    return .{ .code = buf[resp_offset], .target = readField(u32, buf, field.response.target) };
 }
 
 /// Entry coordinates are 0..4095 (value * 4096 / size, @0xe778).
@@ -201,11 +320,11 @@ pub const CrossInfo = struct { x: u16, y: u16, drag: bool };
 
 /// A received 0x50 (`ReceiveDpMouseCross` @0x174ef reads [0x10], [0x12], [0x14]).
 pub fn parseMouseCross(buf: []const u8) ?CrossInfo {
-    if (buf.len < 0x15) return null;
+    if (buf.len < field.mouse_cross.end) return null;
     return .{
-        .x = @min(std.mem.readInt(u16, buf[0x10..0x12], .little), max_cross_coord),
-        .y = @min(std.mem.readInt(u16, buf[0x12..0x14], .little), max_cross_coord),
-        .drag = buf[0x14] != 0,
+        .x = @min(readField(u16, buf, field.mouse_cross.x), max_cross_coord),
+        .y = @min(readField(u16, buf, field.mouse_cross.y), max_cross_coord),
+        .drag = buf[field.mouse_cross.drag] != 0,
     };
 }
 
@@ -227,21 +346,19 @@ pub const ConnectInfo = struct {
     /// Slave side: arrangement = table @0x1ba80 {1, 0, 3, 2}[[0x19] - 1] (Left<->Right,
     /// Top<->Down); null when [0x19] is out of 1..4 (the app keeps its own value).
     pub fn mirroredArrangement(self: ConnectInfo) ?u32 {
-        const mirror = [_]u32{ 1, 0, 3, 2 };
-        if (self.arrangement_byte < 1 or self.arrangement_byte > 4) return null;
-        return mirror[self.arrangement_byte - 1];
+        return packet.mirroredArrangement(self.arrangement_byte);
     }
 };
 
 pub fn parseDpConnect(buf: []const u8) ?ConnectInfo {
-    if (buf.len < 0x1B) return null;
+    if (buf.len < field.connect.end) return null;
     return .{
-        .max_transfer = std.mem.readInt(u32, buf[0x10..0x14], .little),
-        .version_a = std.mem.readInt(u16, buf[0x14..0x16], .little),
-        .version_b = std.mem.readInt(u16, buf[0x16..0x18], .little),
-        .clipboard = buf[0x18] & 1 != 0,
-        .arrangement_byte = buf[0x19],
-        .connect_type = buf[0x1A],
+        .max_transfer = readField(u32, buf, field.connect.max_transfer),
+        .version_a = readField(u16, buf, field.connect.version_a),
+        .version_b = readField(u16, buf, field.connect.version_b),
+        .clipboard = buf[field.connect.clipboard] & bool_bit != 0,
+        .arrangement_byte = buf[field.connect.arrangement],
+        .connect_type = buf[field.connect.connect_type],
     };
 }
 
@@ -268,37 +385,37 @@ pub fn checkOutbound(data: []const u8) OutboundError!void {
         .dp_connect => blk: {
             const c = parseDpConnect(data).?;
             if (c.max_transfer != max_len or !c.versionsOk()) return error.PacketNotAllowed;
-            if (data[0x18] > 1) return error.PacketNotAllowed;
-            if (c.arrangement_byte < 1 or c.arrangement_byte > 4) return error.PacketNotAllowed;
+            if (data[field.connect.clipboard] > bool_byte_max) return error.PacketNotAllowed;
+            if (!validArrangementByte(c.arrangement_byte)) return error.PacketNotAllowed;
             if (c.connect_type != connect_type) return error.PacketNotAllowed;
-            break :blk 0x1B;
+            break :blk field.connect.end;
         },
         .dp_disconnect, .dp_alive => header_len,
         // Phase 3 (docs/safety.md "Phase 3a"): `chgOrien` and the end-of-stream ack only.
         .chg_orien => blk: {
-            if (data[0x10] < 1 or data[0x10] > 4) return error.PacketNotAllowed;
-            if (data[0x11] > 1) return error.PacketNotAllowed;
-            break :blk 0x12;
+            if (!validArrangementByte(data[field.chg_orien.arrangement])) return error.PacketNotAllowed;
+            if (data[field.chg_orien.clipboard] > bool_byte_max) return error.PacketNotAllowed;
+            break :blk field.chg_orien.end;
         },
         // Phase 3c: 0x42 PasteFiles, clipboard paste only (`SendDpPasteFiles` @0x17992, drag 0).
         .paste_files => blk: {
-            if (data[0x10] != 0) return error.PacketNotAllowed;
-            break :blk 0x11;
+            if (data[field.paste_files.drag] != 0) return error.PacketNotAllowed;
+            break :blk field.paste_files.end;
         },
         .response => blk: {
             // Code 4 end-of-stream ack (3a); code 2 cancel of a file job (3c, `SendRespPacket`);
             // code 0 resume after our own pause (R5, `SendRespPacket` @0x4e25 from @0x4cbe). Codes 1
             // and 3 stay refused. The transport adds the order: code 0 only after our type 5.
             if (h.resp != resp_end_of_stream and h.resp != resp_cancel and h.resp != resp_resume) return error.PacketNotAllowed;
-            if (std.mem.readInt(u32, data[0x10..0x14], .little) == 0) return error.PacketNotAllowed;
-            break :blk 0x14;
+            if (readField(u32, data, field.response.target) == 0) return error.PacketNotAllowed;
+            break :blk field.response.end;
         },
         // Phase 3b (docs/safety.md "Mouse crossing"): the shape of `mouseCross`, no drag.
         .mouse_cross => blk: {
-            if (std.mem.readInt(u16, data[0x10..0x12], .little) > max_cross_coord) return error.PacketNotAllowed;
-            if (std.mem.readInt(u16, data[0x12..0x14], .little) > max_cross_coord) return error.PacketNotAllowed;
-            if (data[0x14] != 0) return error.PacketNotAllowed;
-            break :blk 0x15;
+            if (readField(u16, data, field.mouse_cross.x) > max_cross_coord) return error.PacketNotAllowed;
+            if (readField(u16, data, field.mouse_cross.y) > max_cross_coord) return error.PacketNotAllowed;
+            if (data[field.mouse_cross.drag] != 0) return error.PacketNotAllowed;
+            break :blk field.mouse_cross.end;
         },
         else => return error.PacketNotAllowed,
     };
@@ -315,7 +432,11 @@ pub const max_clip_image: u64 = 64 * 1024 * 1024 + 64;
 /// The longest clipboard text we send or accept: 4 MiB of UTF-16 (2 Mi code units), plus the NUL.
 pub const max_clip_bytes: u64 = 4 * 1024 * 1024 + 2;
 /// Payload bytes per data packet: [0x10] u32 DataSize, data from 0x18.
-pub const data_offset: u32 = 0x18;
+pub const data_offset: u32 = field.data.payload;
+/// TxSeq of the 0x41 clipboard header (`GlTransmitPacket` @0x18acd) and of the 0x44 SendFiles.
+pub const first_tx_seq: u8 = 1;
+/// The shortest DIB: a 40-byte header and a pixel.
+pub const min_dib_bytes: u64 = 44;
 
 /// `SendDpClipboard` @0x17631 (format != 1): header 0x41 with flags 0x02 (@0x17713), [0x04] = the
 /// first data packet's length (@0x17703; rounded by `GlTransmitPacket` @0x1893f), [0x10] u64
@@ -327,11 +448,11 @@ pub fn clipHeader(stream_id: u32, total: u64, first_chunk: u32) Packet {
 /// The same for another format: 2 (an image as a DIB) is the only other one we send.
 pub fn clipHeaderFormat(stream_id: u32, total: u64, first_chunk: u32, format: u8) Packet {
     var p = header(.clipboard, stream_id);
-    p[0x0E] = flag_sequenced;
-    p[0x0F] = 1;
-    std.mem.writeInt(u32, p[4..8], roundUp(first_chunk + data_offset), .little);
-    std.mem.writeInt(u64, p[0x10..0x18], total, .little);
-    p[0x18] = format;
+    p[flags_offset] = flag_sequenced;
+    p[tx_seq_offset] = first_tx_seq;
+    writeField(u32, &p, next_size_offset, roundUp(first_chunk + data_offset));
+    writeField(u64, &p, field.clip_header.total, total);
+    p[field.clip_header.format] = format;
     return p;
 }
 
@@ -342,13 +463,13 @@ pub fn clipData(buf: []u8, stream_id: u32, seq: u8, chunk: []const u8, next_chun
     const len = roundUp(@intCast(chunk.len + data_offset));
     const p = buf[0..len];
     @memset(p, 0);
-    std.mem.writeInt(u32, p[0..4], len, .little);
-    std.mem.writeInt(u32, p[4..8], if (next_chunk == 0) 0 else roundUp(next_chunk + data_offset), .little);
-    std.mem.writeInt(u32, p[8..12], stream_id, .little);
-    p[0x0C] = @intFromEnum(Type.data);
-    p[0x0E] = flag_sequenced | (if (next_chunk == 0) flag_last else 0);
-    p[0x0F] = seq;
-    std.mem.writeInt(u32, p[0x10..0x14], @intCast(chunk.len), .little);
+    writeField(u32, p, length_offset, len);
+    writeField(u32, p, next_size_offset, if (next_chunk == 0) 0 else roundUp(next_chunk + data_offset));
+    writeField(u32, p, stream_id_offset, stream_id);
+    p[type_offset] = @intFromEnum(Type.data);
+    p[flags_offset] = flag_sequenced | (if (next_chunk == 0) flag_last else 0);
+    p[tx_seq_offset] = seq;
+    writeField(u32, p, field.data.size, @intCast(chunk.len));
     @memcpy(p[data_offset..][0..chunk.len], chunk);
     return p;
 }
@@ -362,16 +483,16 @@ fn checkClipboardOutbound(data: []const u8, h: Header) OutboundError!void {
             // [0x04] 0, total 0, [0x18] 1.
             if (h.flags == flag_last) {
                 if (data.len != min_len or h.tx_seq != 0 or h.next_size != 0) return error.PacketNotAllowed;
-                if (std.mem.readInt(u64, data[0x10..0x18], .little) != 0 or data[0x18] != clip_format_files) return error.PacketNotAllowed;
-                for (data[0x19..]) |b| if (b != 0) return error.PacketNotAllowed;
+                if (readField(u64, data, field.clip_header.total) != 0 or data[field.clip_header.format] != clip_format_files) return error.PacketNotAllowed;
+                for (data[field.clip_header.end..]) |b| if (b != 0) return error.PacketNotAllowed;
                 return;
             }
-            if (data.len != min_len or h.flags != flag_sequenced or h.tx_seq != 1) return error.PacketNotAllowed;
+            if (data.len != min_len or h.flags != flag_sequenced or h.tx_seq != first_tx_seq) return error.PacketNotAllowed;
             if (!validReadLength(h.next_size)) return error.PacketNotAllowed;
-            const total = std.mem.readInt(u64, data[0x10..0x18], .little);
+            const total = readField(u64, data, field.clip_header.total);
             // Text (format 7) up to 4 MiB of UTF-16; an image (format 2, the DIB of
             // `SendClipboardDataWithImage` @0x6a62) up to `max_clip_image`.
-            const cap: u64 = switch (data[0x18]) {
+            const cap: u64 = switch (data[field.clip_header.format]) {
                 clip_format_text => max_clip_bytes,
                 clip_format_dib => max_clip_image,
                 else => return error.PacketNotAllowed,
@@ -379,11 +500,11 @@ fn checkClipboardOutbound(data: []const u8, h: Header) OutboundError!void {
             if (total == 0 or total > cap) return error.PacketNotAllowed;
             // A DIB is at least a 40-byte header and a pixel (gate P3 r3 G3-W3; the Mac receiver reads
             // biSize unchecked, @0x7250).
-            if (data[0x18] == clip_format_dib and total < 44) return error.PacketNotAllowed;
+            if (data[field.clip_header.format] == clip_format_dib and total < min_dib_bytes) return error.PacketNotAllowed;
             // [0x04] is the first data packet: never longer than the data needs (@0x176df..0x17708,
             // gate P3 W-4).
             if (h.next_size > roundUp(@intCast(@min(total, max_len - data_offset) + data_offset))) return error.PacketNotAllowed;
-            for (data[0x19..]) |b| if (b != 0) return error.PacketNotAllowed;
+            for (data[field.clip_header.end..]) |b| if (b != 0) return error.PacketNotAllowed;
         },
         .data => {
             const last = h.flags == flag_sequenced | flag_last;
@@ -392,9 +513,9 @@ fn checkClipboardOutbound(data: []const u8, h: Header) OutboundError!void {
             if (h.tx_seq == 0) return error.PacketNotAllowed;
             if (last != (h.next_size == 0)) return error.PacketNotAllowed;
             if (!last and !validReadLength(h.next_size)) return error.PacketNotAllowed;
-            const size = std.mem.readInt(u32, data[0x10..0x14], .little);
+            const size = readField(u32, data, field.data.size);
             if (size == 0 or size > max_len or roundUp(size + data_offset) != data.len) return error.PacketNotAllowed;
-            for (data[0x14..data_offset]) |b| if (b != 0) return error.PacketNotAllowed;
+            for (data[field.data.pad..data_offset]) |b| if (b != 0) return error.PacketNotAllowed;
             for (data[data_offset + size ..]) |b| if (b != 0) return error.PacketNotAllowed;
         },
         else => unreachable,
@@ -403,14 +524,14 @@ fn checkClipboardOutbound(data: []const u8, h: Header) OutboundError!void {
 
 /// A received 0x41 header: total size and format.
 pub fn parseClipHeader(buf: []const u8) ?struct { total: u64, format: u8 } {
-    if (buf.len < 0x19) return null;
-    return .{ .total = std.mem.readInt(u64, buf[0x10..0x18], .little), .format = buf[0x18] };
+    if (buf.len < field.clip_header.end) return null;
+    return .{ .total = readField(u64, buf, field.clip_header.total), .format = buf[field.clip_header.format] };
 }
 
 /// A received 0x88: its payload (bounded by the packet).
 pub fn dataPayload(buf: []const u8) ?[]const u8 {
     if (buf.len < data_offset) return null;
-    const size = std.mem.readInt(u32, buf[0x10..0x14], .little);
+    const size = readField(u32, buf, field.data.size);
     if (size > buf.len - data_offset) return null;
     return buf[data_offset..][0..size];
 }
@@ -427,17 +548,24 @@ pub const resp_resume: u8 = 0;
 
 /// The packet is an 0x85 with code 0 (the transport lets it out only right after our type 5).
 pub fn isResume(data: []const u8) bool {
-    return data.len >= header_len and data[0x0C] == @intFromEnum(Type.response) and data[0x0D] == resp_resume;
+    return data.len >= header_len and data[type_offset] == @intFromEnum(Type.response) and data[resp_offset] == resp_resume;
 }
 /// [0x1C] of 0x44: UTF-16 units to skip at the start of every name (the leading `\`, @0x158b9).
 pub const name_skip: u16 = 1;
 /// [0x30] of 0x86: FILE_ATTRIBUTE_ARCHIVE (@0x15c96).
 pub const file_attributes: u32 = 0x20;
 /// Name field: UTF-16LE from 0x38, length in units at [0x34]; it must fit the 0x800 packet.
-pub const name_offset: usize = 0x38;
-pub const max_name_units: u32 = (min_len - name_offset) / 2;
+pub const name_offset: usize = field.entry.name;
+/// Bytes per UTF-16 unit of a name.
+pub const name_unit_len = @sizeOf(u16);
+pub const max_name_units: u32 = (min_len - name_offset) / name_unit_len;
+/// The shortest names: `\A\` for a folder, `\a` for a file.
+pub const min_folder_name_units: u32 = 3;
+pub const min_file_name_units: u32 = 2;
 /// FILETIME of the Unix epoch (@0x15c64): seconds * 10^7 + this.
 pub const filetime_epoch: u64 = 116444736000000000;
+/// FILETIME ticks (100 ns) per second.
+pub const filetime_ticks_per_s: u64 = 10_000_000;
 
 /// FILETIME of a Unix time in whole seconds (the app drops tv_nsec); times before 1970 become the
 /// epoch.
@@ -445,21 +573,21 @@ pub fn filetime(secs: i64) u64 {
     if (secs <= 0) return filetime_epoch;
     // Far-future times (a file dated year 60000) saturate at the largest whole-second FILETIME
     // (gate P3 r2 F2-6: the multiplication overflowed).
-    const max_secs: u64 = (std.math.maxInt(u64) - filetime_epoch) / 10_000_000;
+    const max_secs: u64 = (std.math.maxInt(u64) - filetime_epoch) / filetime_ticks_per_s;
     const s: u64 = @min(@as(u64, @intCast(secs)), max_secs);
-    return s * 10_000_000 + filetime_epoch;
+    return s * filetime_ticks_per_s + filetime_epoch;
 }
 
 /// Unix seconds of a received FILETIME (`MAC_getFileName` @0x1389b: 0 if not after the epoch).
 pub fn unixTime(ft: u64) i64 {
     if (ft <= filetime_epoch) return 0;
-    return @intCast((ft - filetime_epoch) / 10_000_000);
+    return @intCast((ft - filetime_epoch) / filetime_ticks_per_s);
 }
 
 /// 0x41 format 1 (`SendDpClipboard` @0x176aa..0x176bd with format 1): flags 0x01, [0x04] 0.
 pub fn clipFiles(stream_id: u32) Packet {
     var p = header(.clipboard, stream_id);
-    p[0x18] = clip_format_files;
+    p[field.clip_header.format] = clip_format_files;
     return p;
 }
 
@@ -471,33 +599,33 @@ pub fn pasteFiles(stream_id: u32) Packet {
 /// 0x85 with a code for a job stream (`SendRespPacket` @0x4e25 / `SendDpResponse` @0x172e2).
 pub fn response(stream_id: u32, code: u8, target: u32) Packet {
     var p = header(.response, stream_id);
-    p[0x0D] = code;
-    std.mem.writeInt(u32, p[0x10..0x14], target, .little);
+    p[resp_offset] = code;
+    writeField(u32, &p, field.response.target, target);
     return p;
 }
 
 fn jobHeader(ty: Type, stream_id: u32, seq: u8, next_len: u32, cancel: bool) Packet {
     var p = header(ty, stream_id);
-    std.mem.writeInt(u32, p[4..8], if (cancel) 0 else next_len, .little);
-    p[0x0E] = flag_sequenced | (if (cancel) flag_last else 0);
-    p[0x0F] = seq;
+    writeField(u32, &p, next_size_offset, if (cancel) 0 else next_len);
+    p[flags_offset] = flag_sequenced | (if (cancel) flag_last else 0);
+    p[tx_seq_offset] = seq;
     return p;
 }
 
 /// 0x44 SendFiles (`MAC_sendFilesPacket` @0x15853): total bytes, number of files (folders not
 /// counted), the name prefix to skip. The job's stream; TxSeq 1.
 pub fn sendFiles(stream_id: u32, total: u64, files: u32) Packet {
-    var p = jobHeader(.send_files, stream_id, 1, min_len, false);
-    std.mem.writeInt(u64, p[0x10..0x18], total, .little);
-    std.mem.writeInt(u32, p[0x18..0x1C], files, .little);
-    std.mem.writeInt(u16, p[0x1C..0x1E], name_skip, .little);
+    var p = jobHeader(.send_files, stream_id, first_tx_seq, min_len, false);
+    writeField(u64, &p, field.send_files.total, total);
+    writeField(u32, &p, field.send_files.files, files);
+    writeField(u16, &p, field.send_files.skip, name_skip);
     return p;
 }
 
 fn putName(p: *Packet, name: []const u16) void {
     std.debug.assert(name.len <= max_name_units);
-    std.mem.writeInt(u32, p[0x34..0x38], @intCast(name.len), .little);
-    for (name, 0..) |u, i| std.mem.writeInt(u16, p[name_offset + 2 * i ..][0..2], u, .little);
+    writeField(u32, p, field.entry.name_len, @intCast(name.len));
+    for (name, 0..) |u, i| writeField(u16, p, name_offset + name_unit_len * i, u);
 }
 
 /// 0x87 FolderInfo (`MAC_sendFolderInfoPacket` @0x15a0e): `\Top\Sub\` (leading and trailing `\`),
@@ -515,11 +643,11 @@ pub const FileTimes = struct { birth: u64, access: u64, change: u64 };
 /// first data packet's length, or 0x800 for an empty file.
 pub fn fileInfo(stream_id: u32, seq: u8, size: u64, times: FileTimes, name: []const u16, next_len: u32, cancel: bool) Packet {
     var p = jobHeader(.file_info, stream_id, seq, next_len, cancel);
-    std.mem.writeInt(u64, p[0x10..0x18], size, .little);
-    std.mem.writeInt(u64, p[0x18..0x20], times.birth, .little);
-    std.mem.writeInt(u64, p[0x20..0x28], times.access, .little);
-    std.mem.writeInt(u64, p[0x28..0x30], times.change, .little);
-    std.mem.writeInt(u32, p[0x30..0x34], file_attributes, .little);
+    writeField(u64, &p, field.entry.size, size);
+    writeField(u64, &p, field.entry.birth, times.birth);
+    writeField(u64, &p, field.entry.access, times.access);
+    writeField(u64, &p, field.entry.change, times.change);
+    writeField(u32, &p, field.entry.attributes, file_attributes);
     putName(&p, name);
     return p;
 }
@@ -530,13 +658,13 @@ pub fn fileData(buf: []u8, stream_id: u32, seq: u8, chunk: []const u8, next_len:
     const len = roundUp(@intCast(chunk.len + data_offset));
     const p = buf[0..len];
     @memset(p, 0);
-    std.mem.writeInt(u32, p[0..4], len, .little);
-    std.mem.writeInt(u32, p[4..8], if (cancel) 0 else next_len, .little);
-    std.mem.writeInt(u32, p[8..12], stream_id, .little);
-    p[0x0C] = @intFromEnum(Type.data);
-    p[0x0E] = flag_sequenced | (if (cancel) flag_last else 0);
-    p[0x0F] = seq;
-    std.mem.writeInt(u32, p[0x10..0x14], @intCast(chunk.len), .little);
+    writeField(u32, p, length_offset, len);
+    writeField(u32, p, next_size_offset, if (cancel) 0 else next_len);
+    writeField(u32, p, stream_id_offset, stream_id);
+    p[type_offset] = @intFromEnum(Type.data);
+    p[flags_offset] = flag_sequenced | (if (cancel) flag_last else 0);
+    p[tx_seq_offset] = seq;
+    writeField(u32, p, field.data.size, @intCast(chunk.len));
     @memcpy(p[data_offset..][0..chunk.len], chunk);
     return p;
 }
@@ -547,8 +675,8 @@ pub const FileEndStatus = enum(u8) { ok = 0, not_found = 1, read_error = 2 };
 
 pub fn fileEnd(stream_id: u32, seq: u8, status: FileEndStatus) Packet {
     var p = jobHeader(.file_end, stream_id, seq, 0, false);
-    p[0x0E] = flag_sequenced | flag_last;
-    p[0x10] = @intFromEnum(status);
+    p[flags_offset] = flag_sequenced | flag_last;
+    p[field.file_end.status] = @intFromEnum(status);
     return p;
 }
 
@@ -556,8 +684,8 @@ pub fn fileEnd(stream_id: u32, seq: u8, status: FileEndStatus) Packet {
 /// that is no longer active; [0x04] its length, flags 0x02, no TxSeq.
 pub fn streamAnnounce(stream_id: u32, next_len: u32) Packet {
     var p = header(.stream_announce, stream_id);
-    std.mem.writeInt(u32, p[4..8], next_len, .little);
-    p[0x0E] = flag_sequenced;
+    writeField(u32, &p, next_size_offset, next_len);
+    p[flags_offset] = flag_sequenced;
     return p;
 }
 
@@ -565,11 +693,11 @@ pub const JobInfo = struct { total: u64, files: u32, skip: u16 };
 
 /// A received 0x44.
 pub fn parseSendFiles(buf: []const u8) ?JobInfo {
-    if (buf.len < 0x1E) return null;
+    if (buf.len < field.send_files.end) return null;
     return .{
-        .total = std.mem.readInt(u64, buf[0x10..0x18], .little),
-        .files = std.mem.readInt(u32, buf[0x18..0x1C], .little),
-        .skip = std.mem.readInt(u16, buf[0x1C..0x1E], .little),
+        .total = readField(u64, buf, field.send_files.total),
+        .files = readField(u32, buf, field.send_files.files),
+        .skip = readField(u16, buf, field.send_files.skip),
     };
 }
 
@@ -583,69 +711,90 @@ pub const EntryInfo = struct {
 /// A received 0x86 / 0x87: null when the name does not fit the packet.
 pub fn parseEntry(buf: []const u8) ?EntryInfo {
     if (buf.len < name_offset) return null;
-    const n = std.mem.readInt(u32, buf[0x34..0x38], .little);
-    if (n > (buf.len - name_offset) / 2) return null;
+    const n = readField(u32, buf, field.entry.name_len);
+    if (n > (buf.len - name_offset) / name_unit_len) return null;
     return .{
-        .size = std.mem.readInt(u64, buf[0x10..0x18], .little),
+        .size = readField(u64, buf, field.entry.size),
         .times = .{
-            .birth = std.mem.readInt(u64, buf[0x18..0x20], .little),
-            .access = std.mem.readInt(u64, buf[0x20..0x28], .little),
-            .change = std.mem.readInt(u64, buf[0x28..0x30], .little),
+            .birth = readField(u64, buf, field.entry.birth),
+            .access = readField(u64, buf, field.entry.access),
+            .change = readField(u64, buf, field.entry.change),
         },
-        .name = buf[name_offset..][0 .. 2 * n],
+        .name = buf[name_offset..][0 .. name_unit_len * n],
     };
 }
 
 fn validFiletime(ft: u64) bool {
-    return ft >= filetime_epoch and (ft - filetime_epoch) % 10_000_000 == 0;
+    return ft >= filetime_epoch and (ft - filetime_epoch) % filetime_ticks_per_s == 0;
 }
+
+/// UTF-16 units of a job name (`checkJobName`): the separator, the refused units (C0 controls,
+/// DEL and C1, `/`, the bidi embeddings U+202A..U+202E and isolates U+2066..U+2069), the
+/// surrogate ranges, and the dot components `.` and `..`.
+const name_unit = struct {
+    const separator: u16 = '\\';
+    const slash: u16 = '/';
+    const dot: u16 = '.';
+    const max_dots = 2;
+    const first_printable: u16 = 0x20;
+    const del: u16 = 0x7F;
+    const c1_last: u16 = 0x9F;
+    const bidi_embed_first: u16 = 0x202A;
+    const bidi_embed_last: u16 = 0x202E;
+    const bidi_isolate_first: u16 = 0x2066;
+    const bidi_isolate_last: u16 = 0x2069;
+    const high_surrogate_first: u16 = 0xD800;
+    const high_surrogate_last: u16 = 0xDBFF;
+    const low_surrogate_first: u16 = 0xDC00;
+    const low_surrogate_last: u16 = 0xDFFF;
+};
 
 /// A job name both the Mac and the Windows receivers take as a plain relative path (gate P3 W-2;
 /// the app's receiver joins `..` as it comes, files-re 4.2): `\A\B\` (folder) or `\A\b` (file),
 /// non-empty components, none `.` or `..`, no `/`, no control unit (< 0x20, 0x7F..0x9F), no
 /// unpaired surrogate.
 fn checkJobName(data: []const u8, folder: bool) OutboundError!usize {
-    const n = std.mem.readInt(u32, data[0x34..0x38], .little);
-    if (n < (if (folder) @as(u32, 3) else 2) or n > max_name_units) return error.PacketNotAllowed;
-    const units = data[name_offset..][0 .. 2 * n];
+    const n = readField(u32, data, field.entry.name_len);
+    if (n < (if (folder) min_folder_name_units else min_file_name_units) or n > max_name_units) return error.PacketNotAllowed;
+    const units = data[name_offset..][0 .. name_unit_len * n];
     const unit = struct {
         fn at(u: []const u8, i: usize) u16 {
-            return std.mem.readInt(u16, u[2 * i ..][0..2], .little);
+            return readField(u16, u, name_unit_len * i);
         }
     }.at;
-    if (unit(units, 0) != '\\' or (unit(units, n - 1) == '\\') != folder) return error.PacketNotAllowed;
+    if (unit(units, 0) != name_unit.separator or (unit(units, n - 1) == name_unit.separator) != folder) return error.PacketNotAllowed;
     // Components between the separators.
     var start: usize = 1;
     var i: usize = 1;
     while (i <= n) : (i += 1) {
-        const end_here = i == n or unit(units, i) == '\\';
+        const end_here = i == n or unit(units, i) == name_unit.separator;
         if (!end_here) {
             const u = unit(units, i);
-            if (u < 0x20 or (u >= 0x7F and u <= 0x9F) or u == '/') return error.PacketNotAllowed;
+            if (u < name_unit.first_printable or (u >= name_unit.del and u <= name_unit.c1_last) or u == name_unit.slash) return error.PacketNotAllowed;
             // Bidi controls: a name that looks different in a file manager (r2 W2-11).
-            if ((u >= 0x202A and u <= 0x202E) or (u >= 0x2066 and u <= 0x2069)) return error.PacketNotAllowed;
-            if (u >= 0xD800 and u <= 0xDBFF) {
+            if ((u >= name_unit.bidi_embed_first and u <= name_unit.bidi_embed_last) or (u >= name_unit.bidi_isolate_first and u <= name_unit.bidi_isolate_last)) return error.PacketNotAllowed;
+            if (u >= name_unit.high_surrogate_first and u <= name_unit.high_surrogate_last) {
                 if (i + 1 >= n) return error.PacketNotAllowed;
                 const lo = unit(units, i + 1);
-                if (lo < 0xDC00 or lo > 0xDFFF) return error.PacketNotAllowed;
+                if (lo < name_unit.low_surrogate_first or lo > name_unit.low_surrogate_last) return error.PacketNotAllowed;
                 i += 1;
-            } else if (u >= 0xDC00 and u <= 0xDFFF) return error.PacketNotAllowed;
+            } else if (u >= name_unit.low_surrogate_first and u <= name_unit.low_surrogate_last) return error.PacketNotAllowed;
             continue;
         }
         // A folder's trailing separator ends the last component; nothing follows it.
         if (i == n and folder) break;
         const len = i - start;
         if (len == 0) return error.PacketNotAllowed;
-        if (len <= 2) {
+        if (len <= name_unit.max_dots) {
             var dots = true;
             for (start..i) |k| {
-                if (unit(units, k) != '.') dots = false;
+                if (unit(units, k) != name_unit.dot) dots = false;
             }
             if (dots) return error.PacketNotAllowed;
         }
         start = i + 1;
     }
-    return name_offset + 2 * n;
+    return name_offset + name_unit_len * n;
 }
 
 /// The file job in the shapes of `SendfilesProcess` (docs/safety.md "Phase 3c"): all 0x800 bytes,
@@ -656,9 +805,9 @@ fn checkJobOutbound(data: []const u8, h: Header) OutboundError!void {
     if (!cancel and h.flags != flag_sequenced) return error.PacketNotAllowed;
     const end: usize = switch (h.ty) {
         .send_files => blk: {
-            if (cancel or h.tx_seq != 1 or h.next_size != min_len) return error.PacketNotAllowed;
-            if (std.mem.readInt(u16, data[0x1C..0x1E], .little) != name_skip) return error.PacketNotAllowed;
-            break :blk 0x1E;
+            if (cancel or h.tx_seq != first_tx_seq or h.next_size != min_len) return error.PacketNotAllowed;
+            if (readField(u16, data, field.send_files.skip) != name_skip) return error.PacketNotAllowed;
+            break :blk field.send_files.end;
         },
         .stream_announce => blk: {
             if (cancel or h.tx_seq != 0) return error.PacketNotAllowed;
@@ -667,17 +816,17 @@ fn checkJobOutbound(data: []const u8, h: Header) OutboundError!void {
         },
         .file_end => blk: {
             if (!cancel or h.tx_seq == 0 or h.next_size != 0) return error.PacketNotAllowed;
-            if (data[0x10] > @intFromEnum(FileEndStatus.read_error)) return error.PacketNotAllowed;
-            break :blk 0x11;
+            if (data[field.file_end.status] > @intFromEnum(FileEndStatus.read_error)) return error.PacketNotAllowed;
+            break :blk field.file_end.end;
         },
         .folder_info => blk: {
             if (h.tx_seq == 0 or h.next_size != (if (cancel) @as(u32, 0) else min_len)) return error.PacketNotAllowed;
-            for (data[0x10..0x34]) |b| if (b != 0) return error.PacketNotAllowed;
+            for (data[field.entry.size..field.entry.name_len]) |b| if (b != 0) return error.PacketNotAllowed;
             break :blk try checkJobName(data, true);
         },
         .file_info => blk: {
             if (h.tx_seq == 0) return error.PacketNotAllowed;
-            const size = std.mem.readInt(u64, data[0x10..0x18], .little);
+            const size = readField(u64, data, field.entry.size);
             if (cancel) {
                 if (h.next_size != 0) return error.PacketNotAllowed;
             } else if (size == 0) {
@@ -686,8 +835,8 @@ fn checkJobOutbound(data: []const u8, h: Header) OutboundError!void {
                 if (!validReadLength(h.next_size)) return error.PacketNotAllowed;
                 if (size < max_len and h.next_size > roundUp(@as(u32, @intCast(size)) + data_offset)) return error.PacketNotAllowed;
             }
-            for ([_]usize{ 0x18, 0x20, 0x28 }) |o| if (!validFiletime(std.mem.readInt(u64, data[o..][0..8], .little))) return error.PacketNotAllowed;
-            if (std.mem.readInt(u32, data[0x30..0x34], .little) != file_attributes) return error.PacketNotAllowed;
+            for ([_]usize{ field.entry.birth, field.entry.access, field.entry.change }) |o| if (!validFiletime(readField(u64, data, o))) return error.PacketNotAllowed;
+            if (readField(u32, data, field.entry.attributes) != file_attributes) return error.PacketNotAllowed;
             break :blk try checkJobName(data, false);
         },
         else => unreachable,
@@ -711,6 +860,22 @@ pub fn validReadLength(len: u32) bool {
 // ---------------------------------------------------------------------------------------------
 
 const testing = std.testing;
+
+test "arrangement byte and mirror equal the former inline tables (session's ChgOrien table)" {
+    const former_mirror = [_]u32{ 1, 0, 3, 2 };
+    var b: u16 = 0;
+    while (b <= 0xFF) : (b += 1) {
+        const byte: u8 = @intCast(b);
+        const want: ?u32 = if (byte >= 1 and byte <= 4) former_mirror[byte - 1] else null;
+        try testing.expectEqual(want, mirroredArrangement(byte));
+        try testing.expectEqual(want, (ConnectInfo{ .max_transfer = 0, .version_a = 0, .version_b = 0, .clipboard = false, .arrangement_byte = byte, .connect_type = 0 }).mirroredArrangement());
+        try testing.expectEqual(byte >= 1 and byte <= 4, validArrangementByte(byte));
+    }
+    for ([_]u32{ 0, 1, 2, 3, 4, 5, 9, 0xFF, std.math.maxInt(u32) }) |a| {
+        const want: u8 = if (a < 4) @intCast(a + 1) else 1;
+        try testing.expectEqual(want, arrangementByte(a));
+    }
+}
 
 test "DpConnect field offsets follow SendDpConnect @0x16ea2 and GlTransmitPacket @0x18ab9" {
     const p = dpConnect(7, .{ .clipboard = true, .arrangement = 2 });
