@@ -4117,6 +4117,46 @@ fn fileRig(r: *TestRig) void {
     }
 }
 
+test "M7 (daemon end to end): a PC that forwards the mouse while a file streams in sends the capture's input on its reads (piggyback on type 1), not only on polls" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    fileRig(r);
+    r.d[0].sess.timing.rx_rounds = 1024; // follow the stream as on the hardware
+    r.bridge.link_bytes_per_ms = bridge_sim.long_max / 4; // a data packet takes about 4 ms on the wire
+    var fb = capture.FakeBackend{};
+    const m = withMouse(r, 0, &fb, .{});
+    try armMouse(r, &fb, m);
+    try crossMouse(r, &fb, m, 1);
+    var src = testing.tmpDir(.{});
+    defer src.cleanup();
+    var dst = testing.tmpDir(.{});
+    defer dst.cleanup();
+    const data = try testing.allocator.alloc(u8, 200 * rigChunk(r));
+    defer testing.allocator.free(data);
+    for (data, 0..) |*b, i| b.* = @truncate(i *% 13);
+    try src.dir.writeFile(.{ .sub_path = "big.bin", .data = data });
+    try offerPaths(r, src.dir, &.{"big.bin"});
+    var dp: [std.fs.max_path_bytes]u8 = undefined;
+    try r.d[0].startPaste(try dst.dir.realpath(".", &dp), .rename);
+    const sd = &r.bridge.sides[0];
+    while (!r.d[0].receiving() and r.bridge.now < 20_000) r.runUntil(r.bridge.now + 1);
+    try testing.expect(r.d[0].receiving());
+    var piggy_reads: usize = 0;
+    const from = sd.n_log;
+    const t0 = r.bridge.now;
+    // The user moves the mouse throughout (through the backend, as the compositor's input).
+    while (r.d[0].receiving() and r.bridge.now < t0 + 30_000) {
+        fb.push(.{ .motion = .{ .dx = 2, .dy = 1 } });
+        r.runUntil(r.bridge.now + 1);
+    }
+    for (sd.commands()[from..]) |c| if (c.op == 1 and c.piggyback) {
+        piggy_reads += 1;
+    };
+    try testing.expect(m.counters.inputs > 50);
+    try testing.expect(piggy_reads > 30);
+    try testing.expect(r.d[0].sess.counters.hid_piggyback >= piggy_reads);
+}
+
 test "files: send on one PC, paste on the other: the tree arrives; status, events and refusals" {
     const r = try TestRig.create();
     defer r.destroy();
