@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Captured input -> the app's HID reports (docs/mouse-crossing.md section 4).
 //!
 //! Pure: no I/O, no clock. The capture feeds evdev-level events (`motion`, `button`, `key`,

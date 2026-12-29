@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! ~/.config/ugreen-link/config.ini (or $XDG_CONFIG_HOME/ugreen-link/config.ini).
 //!
 //! The four app keys sit at the top level with the app's names and numeric values

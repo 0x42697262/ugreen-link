@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! File transfer, phase 3c (docs/files-re.md sections 2, 3, 4): the job the app runs after a
 //! 0x42 PasteFiles, in both roles.
 //!

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! UGREEN CM691 host-bridge (05e3:0627) vendor command set.
 //!
 //! Reference: ~/ugreen-re/notes/protocol.md (static analysis of the macOS app) and the

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Golden-vector tests: the encoder and the Bulk-Only codec must reproduce the bytes the real
 //! app sent (tests/fixtures/capture-*.hex) and the static-analysis table (protocol-md.hex).
 

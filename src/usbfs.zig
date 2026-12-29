@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Minimal Linux usbfs (/dev/bus/usb/BBB/DDD) bindings. No libusb, no libc.
 //! Struct layouts and ioctl numbers follow <linux/usbdevice_fs.h>; the tests pin the x86_64
 //! values (taken from the kernel UAPI header with `zig cc`).

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! The final gate: runs on the exact 31 CBW bytes handed to the bulk-out endpoint and on the
 //! data-out slice that follows. Nothing reaches the wire without passing it.
 //!

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! File-transfer throttling (docs/files.md "Throttling"): the I/O priority of the receiving side's
 //! writer thread while a job is received (`IoPrio`, `FileIoPriority`; file_writer.zig), and the
 //! token bucket behind `FileRateLimit` (`TokenBucket`). Ours, not the app's: the app copies as fast

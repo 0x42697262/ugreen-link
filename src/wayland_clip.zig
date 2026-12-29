@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Minimal non-blocking Wayland clipboard client (ext-data-control-v1, fallback
 //! zwlr_data_control_manager_v1). Pure Zig, no libc.
 //!

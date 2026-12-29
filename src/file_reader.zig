@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! The sending side's reader (docs/files.md "Throttling"): the files of a job we send are read on a
 //! thread of their own, ahead of the packets, so a disk that is slow (memory pressure, swap, an I/O
 //! priority that the disk serves last) never holds up the daemon thread, which forwards the mouse

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! ugreen-link command line: `daemon` (phase 2), the client commands that talk to it over the
 //! control socket (`cli.zig`), and the phase-1 `debug` subcommands that open the bridge directly.
 

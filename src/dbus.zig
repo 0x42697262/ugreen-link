@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Minimal non-blocking D-Bus client: session bus address parsing, SASL EXTERNAL with unix fd
 //! negotiation, message marshalling (little-endian out, both byte orders in), a value `Reader`
 //! and `Builder`, and a connection (`Conn`) driven by a single-threaded poll loop. `TestServer`

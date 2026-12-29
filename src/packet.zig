@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Data Link packets between the two PCs (docs/protocol.md sections 7 and 8).
 //!
 //! The packets we build, each in the exact shape of the app's builder: 0xC1 DpConnect, 0xC2

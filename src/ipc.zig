@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Local control socket (docs/cli-spec.md section 1): path, listen, connect, error codes.
 //! Wire format: one JSON object per line, request `{"id":1,"cmd":"…","args":{…}}`, reply
 //! `{"id":1,"ok":true,"result":{…}}` or `{"id":1,"ok":false,"error":{"code":"…","message":"…"}}`.

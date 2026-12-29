@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Data Link session: the app's startup sequence, GetState polling, transmit requests and
 //! grants, packet receive, DpConnect / DpAlive / DpDisconnect, link status and the KM hotkey
 //! re-send, as a single-threaded state machine.

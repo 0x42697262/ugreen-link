@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! The xdg-desktop-portal InputCapture backend (docs/mouse-crossing.md 3.1, 3a).
 //!
 //! D-Bus side (`dbus.zig`): Registry.Register (best effort), CreateSession2, Start (permission;

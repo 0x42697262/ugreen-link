@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Bridge simulator for tests: an in-process model of the CM691 host bridge with two host
 //! sides, so two `Session`s can link up, time out, switch and re-enumerate without hardware.
 //!

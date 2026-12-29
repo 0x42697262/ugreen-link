@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! The input-capture backend interface (docs/mouse-crossing.md, "Backends").
 //!
 //! The crossing state machine (`capture.zig`) only talks to this interface, so another way to

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! The receiving side's writer (docs/files.md "Throttling"): the packets of a received file job
 //! are written on a thread of their own, so a disk that is slow (or an I/O priority that the disk
 //! serves last) never holds up the daemon thread, which forwards the mouse and keyboard.

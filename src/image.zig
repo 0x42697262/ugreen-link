@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Clipboard images (docs: clip-img-re sections 1.3, 2.3, 2.4).
 //!
 //! The app sends an image as clipboard format 2: a BMP file without its 14-byte file header (a

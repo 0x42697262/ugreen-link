@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! evdev key and button codes (what libei delivers) to the app's HID report values
 //! (docs/mouse-crossing.md 4.1, 4.2).
 //!

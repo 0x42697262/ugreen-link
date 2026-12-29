@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Client commands (docs/cli-spec.md section 3): each sends one request over the control
 //! socket and prints the reply. `config` and `arrangement` edit the file and work without a
 //! daemon; they ask a running daemon to reload.

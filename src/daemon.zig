@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! `ugreen-link daemon`: owns the bridge (interface 0 stays claimed), runs the session, and
 //! serves the control socket (JSON lines, docs/cli-spec.md section 1).
 //!

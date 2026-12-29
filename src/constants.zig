@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Format versions of everything ugreen-link persists or speaks to another process (guidelines
 //! 4.4; docs/cli-spec.md "Versions"). A reader accepts every older version (migrating on read)
 //! and refuses a newer one with the fix.

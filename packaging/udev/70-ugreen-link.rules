@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 # ugreen-link: user access to the UGREEN CM691 USB-C Sharing Switch host bridge
 # (Genesys Logic 05e3:0627) through usbfs (/dev/bus/usb/BBB/DDD), without root.
 #

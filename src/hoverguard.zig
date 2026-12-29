@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! The KWin hover guard (docs/kwin-hover-re.md, section 2 option (d)).
 //!
 //! While an InputCapture is active, KWin keeps moving the hidden pointer and sends

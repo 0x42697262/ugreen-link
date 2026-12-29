@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! The mouse-crossing state machine (docs/mouse-crossing.md sections 2, 5, 6).
 //!
 //! Pure: it talks to a `CaptureBackend` (the compositor) and to a `Sink` (the session's HID

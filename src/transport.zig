@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Bulk-Only Transport state machine over an abstract bus, plus the usbfs-backed `Device`.
 //!
 //! Every command goes through `protocol.checkAllowed` right before its CBW is written; there is

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Clipboard sharing: text, and images as the app's format 2 (a DIB) (docs/clipboard.md;
 //! protocol.md 8.9; docs/clip-img-re.md).
 //!

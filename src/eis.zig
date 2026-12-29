@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Receiver-side client of the libei / EIS wire protocol ("ei" protocol). Pure Zig, no libc.
 //!
 //! The InputCapture portal's ConnectToEIS hands us a Unix stream socket to the compositor's EIS

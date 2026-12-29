@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Finding the host bridge: sysfs lookup by vendor/product ID (the bus address changes after
 //! every hardware switch) and USB descriptor parsing (endpoints are never hard-coded).
 

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Local time for folder names (`files paste` / AutoPasteDir: `YYYYmmdd-HHMMSS` in the user's
 //! time zone, as the hardware re-test asked). Pure Zig, no libc: the UTC offset comes from the
 //! TZif file of `$TZ` (an `Area/City` name, optionally with a leading `:`), else /etc/localtime.

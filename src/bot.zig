@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! USB Mass Storage Bulk-Only Transport (BOT) wrappers: CBW (31 bytes) and CSW (13 bytes).
 //! Little-endian on the wire. Pure encode/decode, no I/O.
 

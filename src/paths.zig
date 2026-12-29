@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Paths derived from the environment (guidelines 4.3): pure functions of an `env.Env` and a
 //! buffer, so every rule about unset, empty or relative values is in one place and tested with
 //! literal values.

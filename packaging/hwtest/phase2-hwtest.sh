@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Phase 2 hardware test, one command per laptop:
 #
 #   ./phase2-hwtest.sh                  # run on each laptop (NixOS and CachyOS)

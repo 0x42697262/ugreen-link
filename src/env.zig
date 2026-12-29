@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! The process environment, read once at the entry (guidelines 4.3): `main` calls
 //! `Env.fromProcess()` and passes the result down; no other code calls getenv. Tests build an
 //! `Env` literal instead of setting variables. Derived paths are in `paths.zig`.
