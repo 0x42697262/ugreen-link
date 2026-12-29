@@ -26,6 +26,7 @@ const protocol = @import("protocol.zig");
 const logging = @import("logging.zig");
 const limits = @import("limits.zig");
 const timing = @import("timing.zig");
+const evdev = @import("evdev.zig");
 
 const CaptureBackend = backend_mod.CaptureBackend;
 pub const Edge = backend_mod.Edge;
@@ -123,16 +124,24 @@ pub const Chord = struct {
 
     fn keyCode(n: []const u8) ?u32 {
         const names = [_]struct { []const u8, u32 }{
-            .{ "LCTRL", 29 },   .{ "LSHIFT", 42 },      .{ "LALT", 56 },   .{ "LMETA", 125 }, .{ "LSUPER", 125 },
-            .{ "RCTRL", 97 },   .{ "RSHIFT", 54 },      .{ "RALT", 100 },  .{ "RMETA", 126 }, .{ "RSUPER", 126 },
-            .{ "ESC", 1 },      .{ "SCROLLLOCK", 70 },  .{ "PAUSE", 119 },
+            .{ "LCTRL",      evdev.key_leftctrl },
+            .{ "LSHIFT",     evdev.key_leftshift },
+            .{ "LALT",       evdev.key_leftalt },
+            .{ "LMETA",      evdev.key_leftmeta },
+            .{ "LSUPER",     evdev.key_leftmeta },
+            .{ "RCTRL",      evdev.key_rightctrl },
+            .{ "RSHIFT",     evdev.key_rightshift },
+            .{ "RALT",       evdev.key_rightalt },
+            .{ "RMETA",      evdev.key_rightmeta },
+            .{ "RSUPER",     evdev.key_rightmeta },
+            .{ "ESC",        evdev.key_esc },
+            .{ "SCROLLLOCK", evdev.key_scrolllock },
+            .{ "PAUSE",      evdev.key_pause },
         };
         for (names) |e| if (std.ascii.eqlIgnoreCase(n, e[0])) return e[1];
         if (n.len >= 2 and (n[0] == 'F' or n[0] == 'f')) {
             const f = std.fmt.parseInt(u32, n[1..], 10) catch return null;
-            if (f >= 1 and f <= 10) return 58 + f; // F1 = 59 .. F10 = 68
-            if (f == 11) return 87;
-            if (f == 12) return 88;
+            if (f >= 1 and f <= evdev.function_keys.len) return evdev.function_keys[f - 1];
         }
         return null;
     }
@@ -142,10 +151,10 @@ pub const Chord = struct {
 /// (hotkey index 0 of the table @0x10d0c).
 /// Opt-in only (`AppReturnHotkey=1`): Left Shift is the switch firmware's default KM hotkey
 /// (KmKey L_SHIFT), so it takes no part by default.
-pub const app_hotkey = Chord{ .codes = .{ 42, 56, 0, 0 }, .len = 2 };
+pub const app_hotkey = Chord{ .codes = .{ evdev.key_leftshift, evdev.key_leftalt, 0, 0 }, .len = 2 };
 
 /// The default return hotkey: Right Shift + Right Alt (user decision; no left-hand modifier).
-pub const default_hotkey = Chord{ .codes = .{ 54, 100, 0, 0 }, .len = 2 };
+pub const default_hotkey = Chord{ .codes = .{ evdev.key_rightshift, evdev.key_rightalt, 0, 0 }, .len = 2 };
 
 pub const Config = struct {
     /// Where the cursor leaves this PC (from BoundaryMode).
@@ -1745,7 +1754,7 @@ test "capture: a key or click while pending releases at once; pending times out 
     var r = Rig{};
     try r.arm(.{});
     r.cap.onEvent(1, .{ .activated = .{ .activation_id = 1, .cursor = null, .barrier_id = 1 } });
-    r.cap.onEvent(2, .{ .key = .{ .code = 30, .pressed = true } });
+    r.cap.onEvent(2, .{ .key = .{ .code = evdev.key_a, .pressed = true } });
     try testing.expectEqual(State.armed, r.cap.state);
     try testing.expectEqual(Reason.pending_input, r.cap.last_return);
     r.cap.onEvent(2000, .{ .activated = .{ .activation_id = 2, .cursor = null, .barrier_id = 1 } });
@@ -1763,12 +1772,12 @@ test "capture: the default hotkey RShift+RAlt returns; nothing of it reaches the
     var r = Rig{};
     try r.arm(.{});
     try r.crossRight(1, 1);
-    r.cap.onEvent(2, .{ .key = .{ .code = 30, .pressed = true } });
-    r.cap.onEvent(3, .{ .key = .{ .code = 30, .pressed = false } });
+    r.cap.onEvent(2, .{ .key = .{ .code = evdev.key_a, .pressed = true } });
+    r.cap.onEvent(3, .{ .key = .{ .code = evdev.key_a, .pressed = false } });
     r.fs.drain();
     try testing.expectEqual(@as(usize, 3), r.fs.n_sent); // the push motion, A down, A up
-    r.cap.onEvent(4, .{ .key = .{ .code = 54, .pressed = true } });
-    r.cap.onEvent(5, .{ .key = .{ .code = 100, .pressed = true } });
+    r.cap.onEvent(4, .{ .key = .{ .code = evdev.key_rightshift, .pressed = true } });
+    r.cap.onEvent(5, .{ .key = .{ .code = evdev.key_rightalt, .pressed = true } });
     try testing.expectEqual(State.armed, r.cap.state);
     try testing.expectEqual(Reason.hotkey, r.cap.last_return);
     try testing.expectEqual(@as(usize, 1), r.fs.detaches);
@@ -1779,8 +1788,8 @@ test "capture: the default hotkey RShift+RAlt returns; nothing of it reaches the
     try testing.expectEqual(@as(f64, 500), rel.cursor.?.y);
     // Either order of the chord.
     try r.crossRight(2000, 2);
-    r.cap.onEvent(2001, .{ .key = .{ .code = 100, .pressed = true } });
-    r.cap.onEvent(2002, .{ .key = .{ .code = 54, .pressed = true } });
+    r.cap.onEvent(2001, .{ .key = .{ .code = evdev.key_rightalt, .pressed = true } });
+    r.cap.onEvent(2002, .{ .key = .{ .code = evdev.key_rightshift, .pressed = true } });
     try testing.expectEqual(State.armed, r.cap.state);
 }
 
@@ -1790,9 +1799,9 @@ test "capture: LShift+LAlt is the app's hotkey only with AppReturnHotkey; by def
     try r.crossRight(1, 1);
     r.fs.drain();
     const before = r.fs.n_sent;
-    r.cap.onEvent(2, .{ .key = .{ .code = 42, .pressed = true } });
-    r.cap.onEvent(3, .{ .key = .{ .code = 56, .pressed = true } });
-    r.cap.onEvent(4, .{ .key = .{ .code = 30, .pressed = true } });
+    r.cap.onEvent(2, .{ .key = .{ .code = evdev.key_leftshift, .pressed = true } });
+    r.cap.onEvent(3, .{ .key = .{ .code = evdev.key_leftalt, .pressed = true } });
+    r.cap.onEvent(4, .{ .key = .{ .code = evdev.key_a, .pressed = true } });
     try testing.expectEqual(State.forwarding, r.cap.state);
     r.fs.drain();
     // Shift+Alt+A reached the peer.
@@ -1800,16 +1809,16 @@ test "capture: LShift+LAlt is the app's hotkey only with AppReturnHotkey; by def
     var a = Rig{};
     try a.arm(.{ .app_hotkey = true });
     try a.crossRight(1, 1);
-    a.cap.onEvent(2, .{ .key = .{ .code = 42, .pressed = true } });
-    a.cap.onEvent(3, .{ .key = .{ .code = 56, .pressed = true } });
+    a.cap.onEvent(2, .{ .key = .{ .code = evdev.key_leftshift, .pressed = true } });
+    a.cap.onEvent(3, .{ .key = .{ .code = evdev.key_leftalt, .pressed = true } });
     try testing.expectEqual(State.armed, a.cap.state);
     try testing.expectEqual(Reason.app_hotkey, a.cap.last_return);
     // No return hotkey at all: RShift+RAlt is forwarded too.
     var n = Rig{};
     try n.arm(.{ .hotkey = null });
     try n.crossRight(1, 1);
-    n.cap.onEvent(2, .{ .key = .{ .code = 54, .pressed = true } });
-    n.cap.onEvent(3, .{ .key = .{ .code = 100, .pressed = true } });
+    n.cap.onEvent(2, .{ .key = .{ .code = evdev.key_rightshift, .pressed = true } });
+    n.cap.onEvent(3, .{ .key = .{ .code = evdev.key_rightalt, .pressed = true } });
     try testing.expectEqual(State.forwarding, n.cap.state);
 }
 
@@ -1818,13 +1827,13 @@ test "capture: a chord key pressed before the crossing does not count" {
     try r.arm(.{});
     try r.crossRight(1, 1);
     // RShift was held before the activation: its press was never seen; RAlt alone returns not.
-    r.cap.onEvent(2, .{ .key = .{ .code = 100, .pressed = true } });
+    r.cap.onEvent(2, .{ .key = .{ .code = evdev.key_rightalt, .pressed = true } });
     try testing.expectEqual(State.forwarding, r.cap.state);
     // Released and pressed again: counts only once both are down in this activation.
-    r.cap.onEvent(3, .{ .key = .{ .code = 100, .pressed = false } });
-    r.cap.onEvent(4, .{ .key = .{ .code = 54, .pressed = true } });
+    r.cap.onEvent(3, .{ .key = .{ .code = evdev.key_rightalt, .pressed = false } });
+    r.cap.onEvent(4, .{ .key = .{ .code = evdev.key_rightshift, .pressed = true } });
     try testing.expectEqual(State.forwarding, r.cap.state);
-    r.cap.onEvent(5, .{ .key = .{ .code = 100, .pressed = true } });
+    r.cap.onEvent(5, .{ .key = .{ .code = evdev.key_rightalt, .pressed = true } });
     try testing.expectEqual(State.armed, r.cap.state);
 }
 
@@ -1832,8 +1841,8 @@ test "capture: another return hotkey from the config replaces the default" {
     var r = Rig{};
     try r.arm(.{ .hotkey = Chord.parse("RCtrl+RShift").? });
     try r.crossRight(1, 1);
-    r.cap.onEvent(2, .{ .key = .{ .code = 97, .pressed = true } });
-    r.cap.onEvent(3, .{ .key = .{ .code = 54, .pressed = true } });
+    r.cap.onEvent(2, .{ .key = .{ .code = evdev.key_rightctrl, .pressed = true } });
+    r.cap.onEvent(3, .{ .key = .{ .code = evdev.key_rightshift, .pressed = true } });
     try testing.expectEqual(State.armed, r.cap.state);
     try testing.expectEqual(Reason.hotkey, r.cap.last_return);
 }
@@ -1958,7 +1967,7 @@ test "capture: watchdog when nothing drains, idle release, queue overflow" {
     try r.arm(.{});
     try r.crossRight(1, 1);
     r.fs.drain();
-    r.cap.onEvent(2, .{ .key = .{ .code = 30, .pressed = true } });
+    r.cap.onEvent(2, .{ .key = .{ .code = evdev.key_a, .pressed = true } });
     _ = r.cap.tick(500); // the drain above counts: the watchdog starts over here
     _ = r.cap.tick(1400);
     try testing.expectEqual(State.forwarding, r.cap.state);
@@ -2052,7 +2061,7 @@ test "capture: no device to forward to: the cursor comes back" {
 test "capture: input outside forwarding is ignored; reports only while forwarding" {
     var r = Rig{};
     try r.arm(.{});
-    r.cap.onEvent(1, .{ .key = .{ .code = 30, .pressed = true } });
+    r.cap.onEvent(1, .{ .key = .{ .code = evdev.key_a, .pressed = true } });
     r.cap.onEvent(1, .{ .motion = .{ .dx = 30, .dy = 0 } });
     try testing.expect(!r.cap.out.pending());
     try r.crossRight(5, 1);
@@ -2066,10 +2075,10 @@ test "capture: a fast double letter while forwarding stays two letters (repeat f
     try r.crossRight(1, 1);
     r.fs.drain();
     const before = r.fs.n_sent;
-    r.cap.onEvent(1000, .{ .key = .{ .code = 38, .pressed = true } });
-    r.cap.onEvent(1030, .{ .key = .{ .code = 38, .pressed = false } });
-    r.cap.onEvent(1060, .{ .key = .{ .code = 38, .pressed = true } });
-    r.cap.onEvent(1090, .{ .key = .{ .code = 38, .pressed = false } });
+    r.cap.onEvent(1000, .{ .key = .{ .code = evdev.key_l, .pressed = true } });
+    r.cap.onEvent(1030, .{ .key = .{ .code = evdev.key_l, .pressed = false } });
+    r.cap.onEvent(1060, .{ .key = .{ .code = evdev.key_l, .pressed = true } });
+    r.cap.onEvent(1090, .{ .key = .{ .code = evdev.key_l, .pressed = false } });
     r.fs.drain();
     try testing.expectEqual(before + 4, r.fs.n_sent);
 }
@@ -2091,7 +2100,7 @@ test "capture: a session closed while forwarding detaches the stream (releases) 
     var r = Rig{};
     try r.arm(.{});
     try r.crossRight(1, 1);
-    r.cap.onEvent(2, .{ .key = .{ .code = 30, .pressed = true } });
+    r.cap.onEvent(2, .{ .key = .{ .code = evdev.key_a, .pressed = true } });
     r.cap.onEvent(3, .{ .closed = .io_error });
     try testing.expectEqual(@as(usize, 1), r.fs.detaches);
     try testing.expectEqual(State.off, r.cap.state);
@@ -2126,8 +2135,8 @@ test "capture: input that keeps arriving after a release closes the session; sho
     var r = Rig{};
     try r.arm(.{});
     try r.crossRight(1, 1);
-    r.cap.onEvent(2, .{ .key = .{ .code = 54, .pressed = true } });
-    r.cap.onEvent(3, .{ .key = .{ .code = 100, .pressed = true } });
+    r.cap.onEvent(2, .{ .key = .{ .code = evdev.key_rightshift, .pressed = true } });
+    r.cap.onEvent(3, .{ .key = .{ .code = evdev.key_rightalt, .pressed = true } });
     try testing.expectEqual(State.armed, r.cap.state);
     // A few events in flight: fine.
     for (0..5) |i| r.cap.onEvent(4 + i, .{ .motion = .{ .dx = 1, .dy = 0 } });
@@ -2189,7 +2198,7 @@ test "capture (M4): linked, the push sends 0x50 with the entry point first; forw
     try testing.expectEqual(@as(u16, 1896), r.fs.cross_y); // 500 * 4096 / 1080
     try testing.expectEqual(@as(usize, 0), r.fs.attaches);
     // Input while the 0x50 is on its way goes nowhere.
-    r.cap.onEvent(12, .{ .key = .{ .code = 30, .pressed = true } });
+    r.cap.onEvent(12, .{ .key = .{ .code = evdev.key_a, .pressed = true } });
     try testing.expect(!r.cap.out.pending());
     r.cap.crossResult(20, true);
     try testing.expectEqual(State.forwarding, r.cap.state);
@@ -2261,7 +2270,7 @@ test "capture (M4): input in the first 50 ms after our 0x50 is dropped (the peer
     r.cap.onEvent(11, .{ .motion = .{ .dx = 40, .dy = 0 } });
     r.cap.crossResult(100, true);
     r.cap.onEvent(120, .{ .motion = .{ .dx = 5, .dy = 0 } });
-    r.cap.onEvent(140, .{ .key = .{ .code = 30, .pressed = true } });
+    r.cap.onEvent(140, .{ .key = .{ .code = evdev.key_a, .pressed = true } });
     try testing.expect(!r.cap.out.pending());
     r.cap.onEvent(151, .{ .motion = .{ .dx = 5, .dy = 0 } });
     try testing.expect(r.cap.out.pending());
@@ -2271,7 +2280,7 @@ test "capture (M4): the peer's 0x50 ends our forwarding and puts the cursor at t
     var r = Rig{};
     try r.arm(.{});
     try r.crossRight(1, 1);
-    r.cap.onEvent(2, .{ .key = .{ .code = 30, .pressed = true } });
+    r.cap.onEvent(2, .{ .key = .{ .code = evdev.key_a, .pressed = true } });
     r.cap.onPeerCross(3, 0xFFC, 2048);
     try testing.expectEqual(State.armed, r.cap.state);
     try testing.expectEqual(Reason.peer_took, r.cap.last_return);
@@ -2423,8 +2432,8 @@ test "capture: an activation inside the cooldown or the quiet time keeps the cap
     try r.arm(.{});
     try r.crossRight(10, 1);
     // Return with the hotkey, then hit the edge again 100 ms later.
-    r.cap.onEvent(20, .{ .key = .{ .code = 54, .pressed = true } });
-    r.cap.onEvent(21, .{ .key = .{ .code = 100, .pressed = true } });
+    r.cap.onEvent(20, .{ .key = .{ .code = evdev.key_rightshift, .pressed = true } });
+    r.cap.onEvent(21, .{ .key = .{ .code = evdev.key_rightalt, .pressed = true } });
     try testing.expectEqual(State.armed, r.cap.state);
     const releases = r.fb.count(.release);
     r.cap.onEvent(120, .{ .activated = .{ .activation_id = 2, .cursor = null, .barrier_id = 1 } });
@@ -2441,8 +2450,8 @@ test "capture: an activation inside the cooldown or the quiet time keeps the cap
     _ = r.cap.tick(1010);
     try testing.expectEqual(State.forwarding, r.cap.state);
     // Moving back during the hold gives the cursor back as usual.
-    r.cap.onEvent(1011, .{ .key = .{ .code = 54, .pressed = true } });
-    r.cap.onEvent(1012, .{ .key = .{ .code = 100, .pressed = true } });
+    r.cap.onEvent(1011, .{ .key = .{ .code = evdev.key_rightshift, .pressed = true } });
+    r.cap.onEvent(1012, .{ .key = .{ .code = evdev.key_rightalt, .pressed = true } });
     r.cap.onEvent(1100, .{ .activated = .{ .activation_id = 3, .cursor = null, .barrier_id = 1 } });
     r.cap.onEvent(1101, .{ .motion = .{ .dx = -5, .dy = 0 } });
     try testing.expectEqual(State.armed, r.cap.state);
@@ -2483,8 +2492,8 @@ test "capture (gate X1): an edge change while forwarding moves the barriers once
     try r.crossRight(1, 1);
     r.cap.setEdge(2, .top);
     try testing.expectEqual(@as(i32, 1920), r.fb.last_barriers[0].x1); // not yet
-    r.cap.onEvent(3, .{ .key = .{ .code = 54, .pressed = true } });
-    r.cap.onEvent(4, .{ .key = .{ .code = 100, .pressed = true } });
+    r.cap.onEvent(3, .{ .key = .{ .code = evdev.key_rightshift, .pressed = true } });
+    r.cap.onEvent(4, .{ .key = .{ .code = evdev.key_rightalt, .pressed = true } });
     try testing.expectEqual(State.armed, r.cap.state);
     _ = r.cap.tick(5);
     try testing.expect(r.cap.barriers_pending);
@@ -2517,8 +2526,8 @@ test "capture (gate X2, X3, X4, X6): Deactivated, a zone change or the hotkey du
     r.cap.onEvent(4000, .{ .activated = .{ .activation_id = 3, .cursor = null, .barrier_id = 1 } });
     r.cap.onEvent(4001, .{ .motion = .{ .dx = 50, .dy = 0 } });
     try testing.expectEqual(State.crossing, r.cap.state);
-    r.cap.onEvent(4002, .{ .key = .{ .code = 54, .pressed = true } });
-    r.cap.onEvent(4003, .{ .key = .{ .code = 100, .pressed = true } });
+    r.cap.onEvent(4002, .{ .key = .{ .code = evdev.key_rightshift, .pressed = true } });
+    r.cap.onEvent(4003, .{ .key = .{ .code = evdev.key_rightalt, .pressed = true } });
     try testing.expectEqual(State.armed, r.cap.state);
     try testing.expectEqual(Reason.hotkey, r.cap.last_return);
     try testing.expectEqual(@as(usize, 3), r.fs.cancels);
@@ -2994,8 +3003,8 @@ test "capture (M7 on 60b5523): inputs taken while forwarding are counted; 10 s f
     try r.crossRight(1, 1);
     const n0 = r.cap.counters.inputs;
     r.cap.onEvent(100, .{ .motion = .{ .dx = 1, .dy = 0 } });
-    r.cap.onEvent(200, .{ .key = .{ .code = 30, .pressed = true } });
-    r.cap.onEvent(300, .{ .key = .{ .code = 30, .pressed = false } });
+    r.cap.onEvent(200, .{ .key = .{ .code = evdev.key_a, .pressed = true } });
+    r.cap.onEvent(300, .{ .key = .{ .code = evdev.key_a, .pressed = false } });
     try testing.expectEqual(n0 + 3, r.cap.counters.inputs);
     r.fs.drain();
     // Quiet: nothing logged before 10 s after the last input, once after.
@@ -3252,22 +3261,22 @@ test "capture (switch-twice-2): a key or button press under a hidden capture rel
     try r.arm(.{});
     const before = r.fb.count(.release);
     // One key-up, one scroll (single runs, far apart): nothing.
-    r.cap.onEvent(1000, .{ .key = .{ .code = 30, .pressed = false } });
+    r.cap.onEvent(1000, .{ .key = .{ .code = evdev.key_a, .pressed = false } });
     r.cap.onEvent(5000, .{ .scroll_discrete = .{ .dx = 0, .dy = 120 } });
     try testing.expectEqual(before, r.fb.count(.release));
     // The first stray key press (its own first run): released at once.
     var k = Rig{};
     try k.arm(.{});
     const k0 = k.fb.count(.release);
-    k.cap.onEvent(1000, .{ .key = .{ .code = 30, .pressed = true } });
+    k.cap.onEvent(1000, .{ .key = .{ .code = evdev.key_a, .pressed = true } });
     try testing.expectEqual(k0 + 1, k.fb.count(.release));
     // Rate-limited: a second press within 50 ms does not release again.
-    k.cap.onEvent(1020, .{ .key = .{ .code = 31, .pressed = true } });
+    k.cap.onEvent(1020, .{ .key = .{ .code = evdev.key_s, .pressed = true } });
     try testing.expectEqual(k0 + 1, k.fb.count(.release));
     var b = Rig{};
     try b.arm(.{});
     const b0 = b.fb.count(.release);
-    b.cap.onEvent(1000, .{ .button = .{ .code = 0x110, .pressed = true } });
+    b.cap.onEvent(1000, .{ .button = .{ .code = evdev.btn_left, .pressed = true } });
     try testing.expectEqual(b0 + 1, b.fb.count(.release));
 }
 

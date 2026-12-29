@@ -36,6 +36,7 @@ pub const logging = @import("logging.zig");
 pub const limits = @import("limits.zig");
 pub const timing = @import("timing.zig");
 pub const exit = @import("exit.zig");
+pub const evdev = @import("evdev.zig");
 
 test {
     @import("std").testing.refAllDeclsRecursive(@This());

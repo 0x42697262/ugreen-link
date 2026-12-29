@@ -34,6 +34,7 @@ const image = @import("image.zig");
 const wayland_clip = @import("wayland_clip.zig");
 const logging = @import("logging.zig");
 const limits = @import("limits.zig");
+const evdev = @import("evdev.zig");
 const Inq = protocol.InquiryInfo;
 const timing = @import("timing.zig");
 
@@ -3852,15 +3853,15 @@ test "mouse: crossing forwards motion and keys as type-2 reports; RShift+RAlt br
     const s = &r.bridge.sides[0];
     const before = s.n_hid;
     try crossMouse(r, &fb, m, 1);
-    fb.push(.{ .key = .{ .code = 30, .pressed = true } });
-    fb.push(.{ .key = .{ .code = 30, .pressed = false } });
+    fb.push(.{ .key = .{ .code = evdev.key_a, .pressed = true } });
+    fb.push(.{ .key = .{ .code = evdev.key_a, .pressed = false } });
     r.runUntil(r.bridge.now + 60);
     try testing.expectEqual(before + 3, s.n_hid);
     try testing.expectEqualSlices(u8, &.{ 1, 0, 0, 10, 0, 0, 0, 0 }, &s.hid_reports[before]);
     try testing.expectEqualSlices(u8, &.{ 2, 0, 4, 0, 0, 0, 0, 0 }, &s.hid_reports[before + 1]);
     try testing.expectEqualSlices(u8, &.{ 2, 0, 0, 0, 0, 0, 0, 0 }, &s.hid_reports[before + 2]);
-    fb.push(.{ .key = .{ .code = 54, .pressed = true } });
-    fb.push(.{ .key = .{ .code = 100, .pressed = true } });
+    fb.push(.{ .key = .{ .code = evdev.key_rightshift, .pressed = true } });
+    fb.push(.{ .key = .{ .code = evdev.key_rightalt, .pressed = true } });
     r.runUntil(r.bridge.now + 60);
     try testing.expectEqual(capture.State.armed, m.state);
     try testing.expectEqual(capture.Reason.hotkey, m.last_return);
@@ -3876,7 +3877,7 @@ test "mouse: the bridge re-enumerates while forwarding: capture released at once
     const m = withMouse(r, 0, &fb, .{});
     try armMouse(r, &fb, m);
     try crossMouse(r, &fb, m, 1);
-    fb.push(.{ .key = .{ .code = 30, .pressed = true } });
+    fb.push(.{ .key = .{ .code = evdev.key_a, .pressed = true } });
     const s = &r.bridge.sides[0];
     const before = s.n_hid;
     while (s.n_hid < before + 1) r.runUntil(r.bridge.now + 1);
@@ -3904,7 +3905,7 @@ test "mouse: a stop while forwarding gives local input back first and releases b
     const m = withMouse(r, 0, &fb, .{});
     try armMouse(r, &fb, m);
     try crossMouse(r, &fb, m, 1);
-    fb.push(.{ .button = .{ .code = 0x110, .pressed = true } });
+    fb.push(.{ .button = .{ .code = evdev.btn_left, .pressed = true } });
     const s = &r.bridge.sides[0];
     const before = s.n_hid;
     while (s.n_hid < before + 1) r.runUntil(r.bridge.now + 1);
@@ -6120,7 +6121,7 @@ test "KeyRollover (6KRO): reaches the session gate and the report builder; a rel
     m.out = .{};
     applyMouseOut(&m, c);
     try testing.expectEqual(@as(u8, 6), m.out.rollover);
-    m.out.keyEvent(30, true);
+    m.out.keyEvent(evdev.key_a, true);
     applyMouseOut(&m, one);
     try testing.expectEqual(@as(u8, 6), m.out.rollover); // a key is held
     m.out.reset();
@@ -6169,8 +6170,8 @@ test "mouse + HoverGuard=1: the overlay maps and locks on crossing; on return th
     // Return with the hotkey: the capture releases; the Release waits for the guard's sync.
     fake.hold_sync = true;
     const rel0 = fb.count(.release);
-    fb.push(.{ .key = .{ .code = 54, .pressed = true } });
-    fb.push(.{ .key = .{ .code = 100, .pressed = true } });
+    fb.push(.{ .key = .{ .code = evdev.key_rightshift, .pressed = true } });
+    fb.push(.{ .key = .{ .code = evdev.key_rightalt, .pressed = true } });
     for (0..10) |_| {
         try fake.serve();
         r.runUntil(r.bridge.now + 1);
@@ -6242,7 +6243,7 @@ test "mouse + HoverGuard=1 (G6-H1): a button press on the overlay while forwardi
     try armMouse(r, &fb, m);
     try crossMouse(r, &fb, m, 1);
     // A key held on the other PC.
-    fb.push(.{ .key = .{ .code = 30, .pressed = true } });
+    fb.push(.{ .key = .{ .code = evdev.key_a, .pressed = true } });
     for (0..20) |_| {
         try fake.serve();
         r.runUntil(r.bridge.now + 1);
@@ -6253,7 +6254,7 @@ test "mouse + HoverGuard=1 (G6-H1): a button press on the overlay while forwardi
     try testing.expectEqualSlices(u8, &.{ 2, 0, 4, 0, 0, 0, 0, 0 }, &s.hid_reports[s.n_hid - 1]);
     const rel0 = fb.count(.release);
     // The portal dropped the capture with no signal: KWin gives the next click to our overlay.
-    try fake.pointerButton(0x110, true);
+    try fake.pointerButton(evdev.btn_left, true);
     for (0..10) |_| {
         try fake.serve();
         r.runUntil(r.bridge.now + 1);
@@ -6477,7 +6478,7 @@ test "KeyRollover (gate P3 r5 G5-K4): a reload 6 -> 1 while crossed with a key h
     applyMouseOut(m, r.d[0].cfg); // KeyRollover=6 (default)
     try armMouse(r, &fb, m);
     try crossMouse(r, &fb, m, 1);
-    fb.push(.{ .key = .{ .code = 30, .pressed = true } });
+    fb.push(.{ .key = .{ .code = evdev.key_a, .pressed = true } });
     r.runUntil(r.bridge.now + 30);
     // Reload with KeyRollover=1 while A is held.
     r.d[0].cfg.key_rollover = 1;
@@ -6486,14 +6487,14 @@ test "KeyRollover (gate P3 r5 G5-K4): a reload 6 -> 1 while crossed with a key h
     r.runUntil(r.bridge.now + 5);
     try testing.expectEqual(@as(u8, 6), r.d[0].sess.settings.key_rollover);
     // An overlapping key still goes out (A+W), the crossing goes on.
-    fb.push(.{ .key = .{ .code = 17, .pressed = true } });
+    fb.push(.{ .key = .{ .code = evdev.key_w, .pressed = true } });
     r.runUntil(r.bridge.now + 30);
     try testing.expectEqual(capture.State.forwarding, m.state);
     const s = &r.bridge.sides[0];
     try testing.expectEqualSlices(u8, &protocol.keyReportMulti(0, &.{ 0x04, 0x1a }), &s.hid_reports[s.n_hid - 1]);
     // Return: the builder resets to 1 and the gate follows.
-    fb.push(.{ .key = .{ .code = 54, .pressed = true } });
-    fb.push(.{ .key = .{ .code = 100, .pressed = true } });
+    fb.push(.{ .key = .{ .code = evdev.key_rightshift, .pressed = true } });
+    fb.push(.{ .key = .{ .code = evdev.key_rightalt, .pressed = true } });
     r.runUntil(r.bridge.now + 60);
     try testing.expectEqual(capture.State.armed, m.state);
     try testing.expectEqual(@as(u8, 1), m.out.rollover);
