@@ -1312,7 +1312,7 @@ pub const Capture = struct {
                     const due = self.last_input + silent_forwarding_ms;
                     if (now >= due) {
                         self.silence_logged = true;
-                        self.log(.warn, "forwarding for {d} s without any input from the compositor (moved on the other PC's own mouse, or the capture gets nothing; {d} inputs since the start)", .{ (now - self.last_input) / 1000, self.counters.inputs });
+                        self.log(.info, "forwarding for {d} s without any input from the compositor (moved on the other PC's own mouse, or the capture gets nothing; {d} inputs since the start)", .{ (now - self.last_input) / 1000, self.counters.inputs });
                     } else wake = @min(wake, due);
                 }
                 if (self.cfg.idle_release_ms > 0) {
