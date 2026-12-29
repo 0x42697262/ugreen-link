@@ -90,7 +90,28 @@ comptime {
 
 /// Bulk-Only Mass Storage Reset setup packet: bmRequestType 0x21 (class, interface),
 /// bRequest 0xFF, wValue 0, wIndex = interface 0, wLength 0.
-pub const mass_storage_reset_setup = [8]u8{ 0x21, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+pub const mass_storage_reset_setup = [setup_len]u8{ 0x21, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+/// Control setup packet (USB 2.0 9.3): bmRequestType, bRequest, then u16 wValue, wIndex, wLength.
+pub const setup_len = 8;
+pub const setup_request_type_offset = 0;
+pub const setup_request_offset = 1;
+pub const setup_value_offset = 2;
+pub const setup_index_offset = 4;
+pub const setup_length_offset = 6;
+/// The Mass Storage Reset's control timeout.
+pub const mass_storage_reset_timeout_ms: u32 = 5000;
+/// bEndpointAddress bit 7: an IN endpoint.
+pub const endpoint_dir_in: u8 = 0x80;
+/// The largest errno a negative URB status may carry (MAX_ERRNO in <linux/err.h>).
+pub const max_errno = 4095;
+
+fn readSetupU16(s: *const [setup_len]u8, offset: usize) u16 {
+    return std.mem.readInt(u16, s[offset..][0..@sizeOf(u16)], .little);
+}
+
+fn writeSetupU16(s: *[setup_len]u8, offset: usize, v: u16) void {
+    std.mem.writeInt(u16, s[offset..][0..@sizeOf(u16)], v, .little);
+}
 
 pub const Error = error{
     /// ENODEV / ESHUTDOWN: the device went away (re-enumeration after a switch, unplug).
@@ -178,8 +199,11 @@ pub const Port = struct {
     sys: *const Sys = &real_sys,
     /// Set after a URB could not be reaped and the fd was closed. All I/O then fails.
     poisoned: bool = false,
-    path_buf: [32]u8 = [_]u8{0} ** 32,
+    path_buf: [path_buf_len]u8 = [_]u8{0} ** path_buf_len,
     path_len: u8 = 0,
+
+    /// The device node path, NUL-terminated ("/dev/bus/usb/BBB/DDD").
+    pub const path_buf_len = 32;
 
     pub fn init(fd: posix.fd_t, node: []const u8, sys: *const Sys) Port {
         var p = Port{ .fd = fd, .sys = sys };
@@ -260,12 +284,12 @@ pub const Port = struct {
     pub fn massStorageReset(self: *Port) Error!void {
         const s = mass_storage_reset_setup;
         var ct = CtrlTransfer{
-            .bRequestType = s[0],
-            .bRequest = s[1],
-            .wValue = std.mem.readInt(u16, s[2..4], .little),
-            .wIndex = std.mem.readInt(u16, s[4..6], .little),
-            .wLength = std.mem.readInt(u16, s[6..8], .little),
-            .timeout = 5000,
+            .bRequestType = s[setup_request_type_offset],
+            .bRequest = s[setup_request_offset],
+            .wValue = readSetupU16(&s, setup_value_offset),
+            .wIndex = readSetupU16(&s, setup_index_offset),
+            .wLength = readSetupU16(&s, setup_length_offset),
+            .timeout = mass_storage_reset_timeout_ms,
             .data = null,
         };
         _ = try self.ioctl(CONTROL, @intFromPtr(&ct));
@@ -361,7 +385,7 @@ pub const Port = struct {
 fn finish(urb: *const Urb) Error!BulkResult {
     const actual: usize = @intCast(@max(urb.actual_length, 0));
     if (urb.status == 0) return .{ .actual = actual, .stalled = false };
-    if (urb.status > 0 or urb.status < -4095) return error.Unexpected;
+    if (urb.status > 0 or urb.status < -max_errno) return error.Unexpected;
     const e: linux.E = @enumFromInt(@as(u16, @intCast(-urb.status)));
     return switch (e) {
         .PIPE => .{ .actual = actual, .stalled = true },
@@ -385,9 +409,9 @@ pub const FakeSys = struct {
         /// Endpoint for clear_halt/submit.
         ep: u8 = 0,
         /// Control setup packet.
-        setup: [8]u8 = [_]u8{0} ** 8,
+        setup: [setup_len]u8 = [_]u8{0} ** setup_len,
         /// First bytes of a submitted OUT buffer (CBWs are 31 bytes).
-        data: [32]u8 = [_]u8{0} ** 32,
+        data: [data_prefix_len]u8 = [_]u8{0} ** data_prefix_len,
         len: usize = 0,
         /// Signals blocked when the event happened (sigprocmask snapshot).
         blocked: linux.sigset_t = std.mem.zeroes(linux.sigset_t),
@@ -406,7 +430,14 @@ pub const FakeSys = struct {
         stale: bool = false,
     };
 
-    events: [64]Event = undefined,
+    /// The events recorded, the OUT bytes kept per event, the fd `open` hands out, and the
+    /// longest sleep of a poll that sees nothing complete.
+    pub const max_events = 64;
+    pub const data_prefix_len = 32;
+    pub const fake_fd: isize = 42;
+    const poll_sleep_max_ms = 2;
+
+    events: [max_events]Event = undefined,
     n: usize = 0,
     replies: []const UrbReply = &.{},
     reply_pos: usize = 0,
@@ -425,7 +456,7 @@ pub const FakeSys = struct {
     control_err: linux.E = .SUCCESS,
     reap_block_err: linux.E = .SUCCESS,
     reap_err: linux.E = .SUCCESS,
-    open_result: isize = 42,
+    open_result: isize = fake_fd,
 
     pub fn sys(self: *FakeSys) Sys {
         return .{ .ctx = self, .ioctl = fakeIoctl, .poll = fakePoll, .open = fakeOpen, .close = fakeClose };
@@ -456,7 +487,7 @@ pub const FakeSys = struct {
     }
 
     fn complete(self: *FakeSys, urb: *Urb, r: UrbReply) void {
-        if (urb.endpoint & 0x80 != 0) {
+        if (urb.endpoint & endpoint_dir_in != 0) {
             const n = @min(r.data.len, @as(usize, @intCast(urb.buffer_length)));
             if (n > 0) @memcpy(@as([*]u8, @ptrCast(urb.buffer.?))[0..n], r.data[0..n]);
             urb.actual_length = @intCast(r.actual orelse n);
@@ -517,19 +548,19 @@ pub const FakeSys = struct {
             },
             CONTROL => {
                 const c: *const CtrlTransfer = @ptrFromInt(arg);
-                var s: [8]u8 = undefined;
-                s[0] = c.bRequestType;
-                s[1] = c.bRequest;
-                std.mem.writeInt(u16, s[2..4], c.wValue, .little);
-                std.mem.writeInt(u16, s[4..6], c.wIndex, .little);
-                std.mem.writeInt(u16, s[6..8], c.wLength, .little);
+                var s: [setup_len]u8 = undefined;
+                s[setup_request_type_offset] = c.bRequestType;
+                s[setup_request_offset] = c.bRequest;
+                writeSetupU16(&s, setup_value_offset, c.wValue);
+                writeSetupU16(&s, setup_index_offset, c.wIndex);
+                writeSetupU16(&s, setup_length_offset, c.wLength);
                 self.record(.{ .kind = .control, .fd = fd, .setup = s });
                 return if (self.control_err == .SUCCESS) 0 else errno(self.control_err);
             },
             SUBMITURB => {
                 const urb: *Urb = @ptrFromInt(arg);
                 var ev = Event{ .kind = .submit, .fd = fd, .ep = urb.endpoint, .len = @intCast(urb.buffer_length) };
-                if (urb.endpoint & 0x80 == 0 and urb.buffer != null) {
+                if (urb.endpoint & endpoint_dir_in == 0 and urb.buffer != null) {
                     const n = @min(ev.len, ev.data.len);
                     @memcpy(ev.data[0..n], @as([*]const u8, @ptrCast(urb.buffer.?))[0..n]);
                 }
@@ -587,7 +618,7 @@ pub const FakeSys = struct {
         const self: *FakeSys = @ptrCast(@alignCast(ctx.?));
         if (self.pending != null and self.pending_reply.when == .now) return posix.POLL.OUT;
         // Nothing will complete: sleep a little so timeout tests use real (monotonic) time.
-        std.Thread.sleep(@as(u64, @intCast(@min(timeout_ms, 2))) * std.time.ns_per_ms);
+        std.Thread.sleep(@as(u64, @intCast(@min(timeout_ms, poll_sleep_max_ms))) * std.time.ns_per_ms);
         return 0;
     }
 
