@@ -340,7 +340,7 @@ test "the literal-comparison lint: what it catches and what it lets through" {
 
 test "no string-literal comparisons in the application logic (guidelines 4.2; parse into an enum or name the value)" {
     const files = @import("lint_files").src_files;
-    inline for (app_files) |name| {
+    inline for (app_files ++ wayland_files) |name| {
         // A file gone from src/ fails @embedFile; this also keeps the list in step with build.zig's.
         var found = false;
         for (files) |f| found = found or std.mem.eql(u8, f, name);
