@@ -304,92 +304,89 @@ test "a picked level is one of its event's levels, checked at compile time in ev
     try testing.expect(!@hasField(Choice(.command_failed), "info") and !@hasField(Choice(.command_failed), "debug"));
 }
 
-// ---- lint: every log line of the application logic is an event of the catalog -------------
+// ---- lint: every log line is an event of the catalog ----------------------------------------
 
-/// `log`, `logAt` and `logFail` (the hover guard's: log, then off) name an event; `logLine`
-/// writes a finished line. None takes a string literal.
-const log_calls = [_][]const u8{ ".log(", ".logAt(", ".logFail(", ".logLine(" };
+/// The log calls that name an event: `log`, `logAt` and `logFail` (the hover guard's: log, then
+/// off). Each takes the event first, and no string literal.
+const event_calls = [_][]const u8{ ".log(", ".logAt(", ".logFail(" };
 
-/// The call whose `(` is at `open` has a string literal among its direct arguments (on this line);
-/// a literal inside an argument tuple `.{ ... }` or a nested call is an argument of the text.
-fn literalArgument(line: []const u8, open: usize) bool {
-    var depth: usize = 0;
-    var i = open;
-    while (i < line.len) : (i += 1) {
-        switch (line[i]) {
-            '(', '{', '[' => depth += 1,
-            ')', '}', ']' => {
-                depth -= 1;
-                if (depth == 0) return false;
-            },
-            '"' => {
-                if (depth == 1) return true;
-                i = keys.literalEnd(line, i);
-            },
-            '\'' => i = keys.literalEnd(line, i),
-            else => {},
-        }
+/// The raw writers: a finished line (`logLine`, `sessLog`), an event at any level (`logEvent`),
+/// and the log callbacks (`log_fn`, `logger`). Only `log_helpers` use them.
+const raw_writers = [_][]const u8{
+    ".logLine(",     "sessLog(",  ".logEvent(",     ".log_fn orelse", ".log_fn.?",
+    ".log_fn)",      ".logger.?", ".logger orelse", ".logger)",
+};
+
+/// std's own log (`std.log`): its lines are no events.
+const std_log = [_][]const u8{ "std.log", "@import(\"std\").log" };
+
+/// A function that may use the raw writers, and why.
+const Helper = struct { file: []const u8, func: []const u8, why: []const u8 };
+
+const log_helpers = [_]Helper{
+    .{ .file = "daemon.zig", .func = "log", .why = "logs an event at its one level (events.level)" },
+    .{ .file = "daemon.zig", .func = "logAt", .why = "logs an event at a level it allows (events.Choice)" },
+    .{ .file = "daemon.zig", .func = "logEvent", .why = "formats the event's text and writes the line (logLine)" },
+    .{ .file = "daemon.zig", .func = "sessLog", .why = "the log callback of the session, the capture and the hover guard: their lines are events already" },
+    .{ .file = "session.zig", .func = "log", .why = "logs an event at its one level (events.level)" },
+    .{ .file = "session.zig", .func = "logAt", .why = "logs an event at a level it allows (events.Choice)" },
+    .{ .file = "session.zig", .func = "logEvent", .why = "formats the event's text and hands the line to the logger" },
+    .{ .file = "capture.zig", .func = "log", .why = "logs an event at its one level (events.level)" },
+    .{ .file = "capture.zig", .func = "logAt", .why = "logs an event at a level it allows (events.Choice)" },
+    .{ .file = "capture.zig", .func = "logEvent", .why = "formats the event's text and hands the line to log_fn" },
+    .{ .file = "hoverguard.zig", .func = "log", .why = "logs an event at its one level" },
+    .{ .file = "hoverguard.zig", .func = "logFail", .why = "logs an event at its one level, then turns the guard off" },
+    .{ .file = "hoverguard.zig", .func = "logEvent", .why = "formats the event's text and hands the line, at the event's level, to log_fn" },
+};
+
+fn isHelper(file: []const u8, func: []const u8) bool {
+    for (log_helpers) |h| {
+        if (std.mem.eql(u8, h.file, file) and std.mem.eql(u8, h.func, func)) return true;
     }
     return false;
 }
 
-/// The event named by the call argument at `start` (after `skip` arguments), or null.
-fn eventArgument(line: []const u8, start: usize, skip: bool) ?Event {
-    var i = start;
-    if (skip) {
-        var depth: usize = 0;
-        while (i < line.len) : (i += 1) {
-            switch (line[i]) {
-                '(', '{', '[' => depth += 1,
-                ')', '}', ']' => if (depth == 0) return null else {
-                    depth -= 1;
-                },
-                ',' => if (depth == 0) break,
-                '"', '\'' => i = keys.literalEnd(line, i),
-                else => {},
-            }
-        } else return null;
-        i += 1;
-    }
-    while (i < line.len and line[i] == ' ') i += 1;
-    if (i == line.len or line[i] != '.') return null;
-    const name_start = i + 1;
-    var end = name_start;
-    while (end < line.len and (std.ascii.isAlphanumeric(line[end]) or line[end] == '_')) end += 1;
-    return std.meta.stringToEnum(Event, line[name_start..end]);
+/// The event named by the call argument at `start` of `Code.text`, or null.
+fn eventArgument(text: []const u8, start: usize) ?Event {
+    if (start >= text.len or text[start] != '.') return null;
+    var end = start + 1;
+    while (end < text.len and (std.ascii.isAlphanumeric(text[end]) or text[end] == '_')) end += 1;
+    return std.meta.stringToEnum(Event, text[start + 1 .. end]);
 }
 
-/// Every log call on `line` names an event (each goes into `used`) and passes no string literal.
-/// Text inside string and character literals and after `//` is not code.
-fn logCallsCataloged(line: []const u8, used: *std.EnumSet(Event)) bool {
-    const t = std.mem.trimLeft(u8, line, " \t");
-    if (std.mem.startsWith(u8, t, "\\\\")) return true;
-    var i: usize = 0;
-    while (i < line.len) : (i += 1) {
-        switch (line[i]) {
-            '"', '\'' => i = keys.literalEnd(line, i),
-            '/' => if (i + 1 < line.len and line[i + 1] == '/') return true,
-            else => for (log_calls) |c| {
-                if (!std.mem.startsWith(u8, line[i..], c)) continue;
-                const open = i + c.len - 1;
-                if (literalArgument(line, open)) return false;
-                if (std.mem.eql(u8, c, ".logLine(")) continue;
-                const ev = eventArgument(line, open + 1, false) orelse return false;
-                used.insert(ev);
-            },
+/// The first place in `code` (of `file`) where a log line goes around the catalog: a log call
+/// that names no event of the catalog first or passes a string literal, a raw writer outside
+/// `log_helpers`, or std.log; null if none. Each event named goes into `used`.
+fn uncatalogedLog(file: []const u8, code: keys.Code, used: *std.EnumSet(Event)) ?keys.Finding {
+    const t = code.text;
+    for (0..t.len) |i| {
+        switch (t[i]) {
+            '.', 's', '@' => {},
+            else => continue,
+        }
+        for (std_log) |l| if (keys.wordAt(t, i, l)) return code.finding(i);
+        for (raw_writers) |w| {
+            if (!keys.wordAt(t, i, w) or std.mem.endsWith(u8, t[0..i], "fn ")) continue;
+            if (!isHelper(file, code.fnAt(i))) return code.finding(i);
+        }
+        for (event_calls) |c| {
+            if (!std.mem.startsWith(u8, t[i..], c)) continue;
+            const open = i + c.len - 1;
+            if (keys.literalArgument(t, open, "([{")) return code.finding(i);
+            used.insert(eventArgument(t, open + 1) orelse return code.finding(i));
         }
     }
-    return true;
+    return null;
 }
 
-/// The first production line of `src` (`keys.ProductionLines`) with a log call that is not
-/// cataloged, or null.
-fn uncatalogedLog(src: []const u8, used: *std.EnumSet(Event)) ?keys.Finding {
-    var lines = keys.ProductionLines.init(src);
-    while (lines.next()) |line| {
-        if (!logCallsCataloged(line, used)) return .{ .line_no = lines.line_no, .text = std.mem.trim(u8, line, " \t") };
+fn expectLog(want: ?usize, file: []const u8, src: []const u8, used: *std.EnumSet(Event)) !void {
+    const code = try keys.Code.init(testing.allocator, src);
+    defer code.deinit(testing.allocator);
+    const f = uncatalogedLog(file, code, used);
+    if ((want == null) != (f == null) or (f != null and f.?.line_no != want.?)) {
+        std.debug.print("want {?d}, got {?d} for:\n{s}\n", .{ want, if (f) |x| x.line_no else null, src });
+        return error.TestUnexpectedResult;
     }
-    return null;
 }
 
 test "the log-event lint: what it catches and what it lets through" {
@@ -398,26 +395,54 @@ test "the log-event lint: what it catches and what it lets through" {
         "    self.log(.info, \"device: gone\", .{});",
         "    self.log(level, \"files: {s}\", .{m});",
         "    self.logAt(.warn, \"{s}: {s}\", .{ what, name });",
-        "    self.logAt(level, .no_such_event, .{});",
-        "    d.logLine(.err, \"line\");",
+        "    self.logAt(level, .command_failed, .{});",
+        "    self.log(.no_such_event, .{});",
         "    if (x) self.log(.device_gone, .{}) else self.log(.debug, \"y\", .{});",
         "    self.logFail(\"cannot read\", .{});",
         "    return self.logFail(.no_such_event, .{});",
+        // A literal on a later line of the call.
+        "    self.log(\n        .device_gone,\n        \"device: gone\",\n    );",
+        "    self.logAt(.command_failed, .warn, .{\n        what,\n    }, \"x\");",
+        // A raw writer outside the helpers: a finished line, an event at any level, a callback.
+        "    d.logLine(.err, \"line\");",
+        "    d.logLine(.err, msg);",
+        "    self.logEvent(.err, .device_gone, .{});",
+        "    const f = self.log_fn orelse return;",
+        "    if (self.logger) |l| l.func(l.ctx, .err, msg);",
+        "    D.sessLog(ctx, .err, msg);",
+        // std's log.
+        "    std.log.info(\"x\", .{});",
+        "const log = std.log;",
+        "    @import(\"std\").log.err(\"x\", .{});",
     };
-    for (caught) |l| try testing.expect(!logCallsCataloged(l, &used));
+    for (caught) |l| expectLog(1, "daemon.zig", l, &used) catch |e| return e;
     used = .initEmpty();
     const fine = [_][]const u8{
         "    self.log(.device_gone, .{});",
         "    self.logAt(.files_transfer_ended, if (e == error.Timeout) .warn else .err, .{m});",
         "    self.log(.device_released, .{if (r) \", re-attached\" else \" (left)\"});",
-        "    self.logLine(level, msg);",
         "    .eof => return self.logFail(.hover_guard_off_closed, .{}),",
         "    // self.log(.info, \"in a comment\", .{});",
         "    const s = \"self.log(.info, \\\"x\\\", .{})\";",
         "    \\\\ self.log(.info, \"in a multiline string\", .{});",
+        "    fresh.log_fn = self.log_fn;",
+        "    self.mouse.?.log_fn = sessLog;",
+        "pub fn logLine(self: *Self, level: Level, msg: []const u8) void {}",
+        "const stdlog = x.std.logx;",
     };
-    for (fine) |l| try testing.expect(logCallsCataloged(l, &used));
+    for (fine) |l| expectLog(null, "daemon.zig", l, &used) catch |e| return e;
     try testing.expectEqual(@as(usize, 4), used.count());
+    // A raw writer inside a helper of its file only.
+    const helper_src =
+        \\fn sessLog(ctx: ?*anyopaque, level: Level, msg: []const u8) void {
+        \\    self.logLine(level, msg);
+        \\}
+        \\fn other() void {
+        \\    self.logLine(.err, msg);
+        \\}
+    ;
+    try expectLog(5, "daemon.zig", helper_src, &used);
+    try expectLog(2, "capture.zig", helper_src, &used);
     const src =
         \\fn f() void {
         \\    self.log(.device_gone, .{});
@@ -429,14 +454,16 @@ test "the log-event lint: what it catches and what it lets through" {
         \\    self.log(.err, "line", .{});
         \\}
     ;
-    try testing.expectEqual(@as(usize, 8), uncatalogedLog(src, &used).?.line_no);
+    try expectLog(8, "daemon.zig", src, &used);
 }
 
-test "every log call of the application logic names an event, and every event is logged somewhere" {
+test "every log call of a linted file names an event, and every event is logged somewhere" {
     var used: std.EnumSet(Event) = .initEmpty();
     inline for (keys.linted_files) |name| {
-        if (uncatalogedLog(@embedFile(name), &used)) |f| {
-            std.debug.print("{s}:{d}: a log call without an event of events.zig: {s}\n", .{ name, f.line_no, f.text });
+        const code = try keys.Code.init(testing.allocator, @embedFile(name));
+        defer code.deinit(testing.allocator);
+        if (uncatalogedLog(name, code, &used)) |f| {
+            std.debug.print("{s}:{d}: a log line without an event of events.zig (or a raw writer outside the log helpers): {s}\n", .{ name, f.line_no, f.text });
             return error.TestUnexpectedResult;
         }
     }
@@ -444,4 +471,15 @@ test "every log call of the application logic names an event, and every event is
     var n_unused: usize = 0;
     while (unused.next()) |ev| : (n_unused += 1) std.debug.print("events.zig: .{s} is never logged\n", .{@tagName(ev)});
     try testing.expectEqual(@as(usize, 0), n_unused);
+    // Every helper is a function of its file (a stale entry would allow nothing and mislead).
+    inline for (log_helpers) |h| {
+        const code = try keys.Code.init(testing.allocator, @embedFile(h.file));
+        defer code.deinit(testing.allocator);
+        for (code.fn_of) |f| {
+            if (std.mem.eql(u8, f, h.func)) break;
+        } else {
+            std.debug.print("events.zig: log_helpers names {s} in {s}, which has no such function\n", .{ h.func, h.file });
+            return error.TestUnexpectedResult;
+        }
+    }
 }
