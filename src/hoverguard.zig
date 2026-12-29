@@ -68,6 +68,41 @@ const closeFd = wl.closeFd;
 
 pub const namespace = "ugreen-link-hover-guard";
 const max_objs = 32;
+/// The longest log line (longer lines are cut).
+const log_line_max = 320;
+/// The largest overlay side accepted from a configure (16384 x 16384 x 4 bytes fits a u32).
+const max_overlay_side = 16384;
+
+/// The interfaces the guard binds.
+pub const iface = struct {
+    pub const compositor = "wl_compositor";
+    pub const shm = "wl_shm";
+    pub const layer_shell = "zwlr_layer_shell_v1";
+    pub const seat = "wl_seat";
+    pub const constraints = "zwp_pointer_constraints_v1";
+};
+
+/// The interface versions the guard binds (at most `max_*`), and the versions features need.
+pub const version = struct {
+    pub const max_compositor = 4;
+    pub const shm = 1;
+    pub const max_layer_shell = 4;
+    pub const max_seat = 5;
+    pub const constraints = 1;
+    /// wl_surface.damage_buffer.
+    pub const compositor_damage_buffer = 4;
+    /// zwlr_layer_surface_v1 keyboard_interactivity on_demand.
+    pub const layer_shell_on_demand = 4;
+};
+
+/// wl_fixed: a signed 24.8 fixed-point number.
+const fixed = struct {
+    const frac_bits = 8;
+    const frac_mask = (1 << frac_bits) - 1;
+    const one = 1 << frac_bits;
+    /// Printed with two decimals.
+    const hundredths = 100;
+};
 
 pub const op = struct {
     pub const display = struct {
@@ -90,6 +125,7 @@ pub const op = struct {
     pub const shm = struct {
         pub const req_create_pool = 0;
         pub const format_argb8888 = 0;
+        pub const argb8888_bytes_per_pixel = 4;
     };
     pub const pool = struct {
         pub const req_create_buffer = 0;
@@ -122,6 +158,7 @@ pub const op = struct {
         pub const ev_keymap = 0;
         pub const ev_key = 3;
         pub const state_pressed = 1;
+        pub const keymap_format_xkb_v1 = 1;
     };
     pub const layer_shell = struct {
         pub const req_get_layer_surface = 0;
@@ -136,7 +173,15 @@ pub const op = struct {
         pub const req_destroy = 7;
         pub const ev_configure = 0;
         pub const ev_closed = 1;
-        pub const anchor_all = 1 | 2 | 4 | 8;
+        pub const anchor_top = 1;
+        pub const anchor_bottom = 2;
+        pub const anchor_left = 4;
+        pub const anchor_right = 8;
+        pub const anchor_all = anchor_top | anchor_bottom | anchor_left | anchor_right;
+        /// set_size 0: the compositor picks the size (here: the anchored output's).
+        pub const size_from_anchors = 0;
+        /// set_exclusive_zone -1: the surface ignores the other surfaces' exclusive zones.
+        pub const exclusive_zone_ignore: i32 = -1;
         pub const keyboard_none = 0;
         pub const keyboard_on_demand = 2;
     };
@@ -177,6 +222,8 @@ pub const Counters = struct {
     uncaptured_input: u64 = 0,
 };
 
+const StartupPhase = enum { none, globals, binds };
+
 const Kind = enum { registry, callback, compositor, shm, pool, buffer, surface, layer_shell, layer_surface, seat, pointer, keyboard, constraints, locked_pointer };
 
 const Obj = struct {
@@ -192,7 +239,7 @@ const Fixed = struct {
     v: i32,
     pub fn format(self: Fixed, w: *std.Io.Writer) std.Io.Writer.Error!void {
         const a: u32 = @abs(self.v);
-        try w.print("{s}{d}.{d:0>2}", .{ if (self.v < 0) "-" else "", a >> 8, (a & 0xff) * 100 / 256 });
+        try w.print("{s}{d}.{d:0>2}", .{ if (self.v < 0) "-" else "", a >> fixed.frac_bits, (a & fixed.frac_mask) * fixed.hundredths / fixed.one });
     }
 };
 
@@ -208,14 +255,14 @@ pub const HoverGuard = struct {
     objs: [max_objs]Obj = @splat(.{}),
     /// The next never-used client id; freed ids (after delete_id) are reused first, as
     /// libwayland does, so the compositor's object map does not grow with every crossing.
-    next_id: u32 = 2,
+    next_id: u32 = wl.first_client_id,
     free_ids: [max_objs]u32 = undefined,
     n_free: usize = 0,
 
     registry: u32 = 0,
-    /// The startup round trips: 1 = globals listed, 2 = binds answered (seat capabilities).
+    /// The startup round trips: globals listed, then binds answered (seat capabilities).
     startup_cb: u32 = 0,
-    startup_phase: u8 = 0,
+    startup_phase: StartupPhase = .none,
     compositor: u32 = 0,
     compositor_version: u32 = 0,
     shm: u32 = 0,
@@ -255,12 +302,12 @@ pub const HoverGuard = struct {
     /// protocol.
     pub fn connect(self: *HoverGuard, env: Env) !void {
         if (self.state != .off) return error.AlreadyConnected;
-        var path_buf: [108]u8 = undefined;
+        var path_buf: [wl.socket_path_len]u8 = undefined;
         _ = wl.socketPath(&path_buf, env.wayland_display, env.xdg_runtime_dir) catch {
             self.fail("no Wayland display (WAYLAND_DISPLAY / XDG_RUNTIME_DIR)", .{});
             return error.NoCompositor;
         };
-        const rc = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0);
+        const rc = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, wl.socket_protocol);
         if (sysErr(rc) != .SUCCESS) {
             self.fail("cannot create a socket", .{});
             return error.NoCompositor;
@@ -290,7 +337,7 @@ pub const HoverGuard = struct {
         wl.setNonBlockCloexec(fd) catch return self.fail("cannot set up the Wayland socket", .{});
         self.registry = self.newObj(.registry);
         self.reqArgs(wl.display_id, op.display.req_get_registry, &.{self.registry});
-        self.startSync(1);
+        self.startSync(.globals);
         self.flush();
     }
 
@@ -329,17 +376,17 @@ pub const HoverGuard = struct {
         var m = Msg.init(self.layer_shell, op.layer_shell.req_get_layer_surface);
         m.putU32(self.layer_surface);
         m.putU32(self.surface);
-        m.putU32(0); // output: the compositor's active output (follows the pointer in KWin)
+        m.putU32(wl.null_id); // output: the compositor's active output (follows the pointer in KWin)
         m.putU32(op.layer_shell.layer_overlay);
         m.putString(namespace);
         self.send(&m, null);
-        self.reqArgs(self.layer_surface, ls.req_set_size, &.{ 0, 0 });
+        self.reqArgs(self.layer_surface, ls.req_set_size, &.{ ls.size_from_anchors, ls.size_from_anchors });
         self.reqArgs(self.layer_surface, ls.req_set_anchor, &.{ls.anchor_all});
         // -1: over panels too (their exclusive zones are ignored).
-        self.reqArgs(self.layer_surface, ls.req_set_exclusive_zone, &.{@as(u32, @bitCast(@as(i32, -1)))});
+        self.reqArgs(self.layer_surface, ls.req_set_exclusive_zone, &.{@as(u32, @bitCast(ls.exclusive_zone_ignore))});
         // KWin activates a layer surface that accepts focus; only an active (focused) surface
         // can hold a lock (pointer_input.cpp:711-715). on_demand needs layer shell v4.
-        const kb: u32 = if (self.layer_shell_version >= 4) ls.keyboard_on_demand else ls.keyboard_none;
+        const kb: u32 = if (self.layer_shell_version >= version.layer_shell_on_demand) ls.keyboard_on_demand else ls.keyboard_none;
         self.reqArgs(self.layer_surface, ls.req_set_keyboard_interactivity, &.{kb});
         // The default input region is the whole surface.
         self.reqArgs(self.surface, op.surface.req_commit, &.{});
@@ -348,7 +395,7 @@ pub const HoverGuard = struct {
         if (self.canLock()) {
             self.locked_pointer = self.newObj(.locked_pointer);
             // null region: the whole surface; oneshot: an unlock (focus change) is final.
-            self.reqArgs(self.constraints, op.constraints.req_lock_pointer, &.{ self.locked_pointer, self.surface, self.pointer, 0, op.constraints.lifetime_oneshot });
+            self.reqArgs(self.constraints, op.constraints.req_lock_pointer, &.{ self.locked_pointer, self.surface, self.pointer, wl.null_id, op.constraints.lifetime_oneshot });
         }
         if (self.state == .failed) return;
         self.state = .mapping;
@@ -421,12 +468,12 @@ pub const HoverGuard = struct {
     // --- internals ---
 
     fn canLock(self: *const HoverGuard) bool {
-        return self.opts.lock and self.constraints != 0 and self.pointer != 0 and self.layer_shell_version >= 4;
+        return self.opts.lock and self.constraints != 0 and self.pointer != 0 and self.layer_shell_version >= version.layer_shell_on_demand;
     }
 
     fn log(self: *HoverGuard, level: logging.Level, comptime fmt: []const u8, args: anytype) void {
         const f = self.log_fn orelse return;
-        var buf: [320]u8 = undefined;
+        var buf: [log_line_max]u8 = undefined;
         var w = std.Io.Writer.fixed(&buf);
         w.print("hover guard: " ++ fmt, args) catch {};
         f(self.log_ctx, level, w.buffered());
@@ -513,18 +560,18 @@ pub const HoverGuard = struct {
         if (self.find(id)) |o| o.zombie = true;
     }
 
-    fn startSync(self: *HoverGuard, phase: u8) void {
+    fn startSync(self: *HoverGuard, phase: StartupPhase) void {
         self.startup_cb = self.newObj(.callback);
         self.startup_phase = phase;
         self.reqArgs(wl.display_id, op.display.req_sync, &.{self.startup_cb});
     }
 
-    fn bind(self: *HoverGuard, name: u32, iface: []const u8, version: u32, kind: Kind) u32 {
+    fn bind(self: *HoverGuard, name: u32, interface: []const u8, ver: u32, kind: Kind) u32 {
         const id = self.newObj(kind);
         var m = Msg.init(self.registry, op.registry.req_bind);
         m.putU32(name);
-        m.putString(iface);
-        m.putU32(version);
+        m.putString(interface);
+        m.putU32(ver);
         m.putU32(id);
         self.send(&m, null);
         return id;
@@ -537,7 +584,7 @@ pub const HoverGuard = struct {
             const h = (wl.peekHeader(self.wire.in_buf[pos..self.wire.in_len]) catch
                 return self.fail("malformed message from the compositor", .{})) orelse return;
             if (self.wire.in_len - pos < h.size) return;
-            var r = Reader{ .data = self.wire.in_buf[pos + 8 .. pos + h.size] };
+            var r = Reader{ .data = self.wire.in_buf[pos + wl.header_len .. pos + h.size] };
             pos += h.size;
             self.handle(h.id, h.opcode, &r) catch
                 return self.fail("truncated event {d}.{d} from the compositor", .{ h.id, h.opcode });
@@ -552,9 +599,9 @@ pub const HoverGuard = struct {
         switch (o.kind) {
             .registry => if (opcode == op.registry.ev_global) {
                 const name = try r.getU32();
-                const iface = (try r.getString()) orelse "";
-                const version = try r.getU32();
-                self.onGlobal(name, iface, version);
+                const interface = (try r.getString()) orelse "";
+                const ver = try r.getU32();
+                self.onGlobal(name, interface, ver);
             },
             .callback => if (opcode == op.callback.ev_done) {
                 o.zombie = true;
@@ -652,30 +699,30 @@ pub const HoverGuard = struct {
         }
     }
 
-    fn onGlobal(self: *HoverGuard, name: u32, iface: []const u8, version: u32) void {
-        if (std.mem.eql(u8, iface, "wl_compositor") and self.compositor == 0) {
-            self.compositor_version = @min(version, 4);
-            self.compositor = self.bind(name, iface, self.compositor_version, .compositor);
-        } else if (std.mem.eql(u8, iface, "wl_shm") and self.shm == 0) {
-            self.shm = self.bind(name, iface, 1, .shm);
-        } else if (std.mem.eql(u8, iface, "zwlr_layer_shell_v1") and self.layer_shell == 0) {
-            self.layer_shell_version = @min(version, 4);
-            self.layer_shell = self.bind(name, iface, self.layer_shell_version, .layer_shell);
-        } else if (std.mem.eql(u8, iface, "wl_seat") and self.seat == 0) {
-            self.seat = self.bind(name, iface, @min(version, 5), .seat);
-        } else if (std.mem.eql(u8, iface, "zwp_pointer_constraints_v1") and self.constraints == 0) {
-            self.constraints = self.bind(name, iface, 1, .constraints);
+    fn onGlobal(self: *HoverGuard, name: u32, interface: []const u8, ver: u32) void {
+        if (std.mem.eql(u8, interface, iface.compositor) and self.compositor == 0) {
+            self.compositor_version = @min(ver, version.max_compositor);
+            self.compositor = self.bind(name, interface, self.compositor_version, .compositor);
+        } else if (std.mem.eql(u8, interface, iface.shm) and self.shm == 0) {
+            self.shm = self.bind(name, interface, version.shm, .shm);
+        } else if (std.mem.eql(u8, interface, iface.layer_shell) and self.layer_shell == 0) {
+            self.layer_shell_version = @min(ver, version.max_layer_shell);
+            self.layer_shell = self.bind(name, interface, self.layer_shell_version, .layer_shell);
+        } else if (std.mem.eql(u8, interface, iface.seat) and self.seat == 0) {
+            self.seat = self.bind(name, interface, @min(ver, version.max_seat), .seat);
+        } else if (std.mem.eql(u8, interface, iface.constraints) and self.constraints == 0) {
+            self.constraints = self.bind(name, interface, version.constraints, .constraints);
         }
     }
 
     fn onStartupDone(self: *HoverGuard) void {
-        if (self.startup_phase == 1) {
+        if (self.startup_phase == .globals) {
             if (self.layer_shell == 0)
                 return self.fail("the compositor has no zwlr_layer_shell_v1 (layer shell)", .{});
             if (self.compositor == 0 or self.shm == 0)
                 return self.fail("the compositor lacks wl_compositor or wl_shm", .{});
             // A second round trip: the seat's capabilities (and so the pointer) answer the binds.
-            return self.startSync(2);
+            return self.startSync(.binds);
         }
         self.state = .ready;
         if (!self.opts.lock) {
@@ -686,7 +733,7 @@ pub const HoverGuard = struct {
             self.no_lock_logged = true;
             const why = if (self.constraints == 0)
                 "the compositor has no zwp_pointer_constraints_v1"
-            else if (self.layer_shell_version < 4)
+            else if (self.layer_shell_version < version.layer_shell_on_demand)
                 "layer shell below v4 has no on-demand keyboard focus, which a lock needs"
             else
                 "the seat has no pointer";
@@ -701,7 +748,7 @@ pub const HoverGuard = struct {
                 const w = try r.getU32();
                 const h = try r.getU32();
                 self.reqArgs(self.layer_surface, op.layer_surface.req_ack_configure, &.{serial});
-                if (w == 0 or h == 0 or w > 16384 or h > 16384) {
+                if (w == 0 or h == 0 or w > max_overlay_side or h > max_overlay_side) {
                     self.log(.warn, "overlay configured with size {d}x{d}; removed", .{ w, h });
                     return self.disengage();
                 }
@@ -715,7 +762,7 @@ pub const HoverGuard = struct {
                     if (self.state == .failed) return;
                 }
                 self.reqArgs(self.surface, op.surface.req_attach, &.{ self.buffer, 0, 0 });
-                const dmg: u16 = if (self.compositor_version >= 4) op.surface.req_damage_buffer else op.surface.req_damage;
+                const dmg: u16 = if (self.compositor_version >= version.compositor_damage_buffer) op.surface.req_damage_buffer else op.surface.req_damage;
                 self.reqArgs(self.surface, dmg, &.{ 0, 0, w, h });
                 self.reqArgs(self.surface, op.surface.req_commit, &.{});
                 if (self.state == .mapping) {
@@ -732,7 +779,7 @@ pub const HoverGuard = struct {
     }
 
     fn createBuffer(self: *HoverGuard, w: u32, h: u32) !void {
-        const stride = w * 4;
+        const stride = w * op.shm.argb8888_bytes_per_pixel;
         const size: u32 = stride * h;
         const rc = linux.memfd_create(namespace, linux.MFD.CLOEXEC);
         if (sysErr(rc) != .SUCCESS) return error.MemfdCreate;
@@ -763,7 +810,7 @@ pub const HoverGuard = struct {
 pub fn defaultMono(_: ?*anyopaque) u64 {
     var ts: linux.timespec = undefined;
     _ = linux.clock_gettime(.MONOTONIC, &ts);
-    return @as(u64, @intCast(ts.sec)) * 1000 + @as(u64, @intCast(ts.nsec)) / 1_000_000;
+    return @as(u64, @intCast(ts.sec)) * std.time.ms_per_s + @as(u64, @intCast(ts.nsec)) / std.time.ns_per_ms;
 }
 
 /// A CaptureBackend between `capture.Capture` and the real backend: maps the guard while a
@@ -954,20 +1001,46 @@ pub const TestCompositor = struct {
         .{ .kind = .locked_pointer, .opcode = 2, .name = "set_region", .sig = "u" },
     };
     const FObj = struct { live: bool = false, id: u32 = 0, kind: FKind = .registry, data: u32 = 0 };
+    /// The name of every destructor request in `sigs`.
+    const destroy_request = "destroy";
+    /// The most arguments of a request in `sigs`.
+    const max_args = 6;
+    const max_held = 8;
+    const max_fobjs = 64;
+    const recv_limit = 8192;
+    /// The globals' versions (see the struct's doc comment).
+    const global_version = struct {
+        const compositor = 6;
+        const shm = 2;
+        const seat = 7;
+        const constraints = 1;
+        const output = 4;
+    };
+    /// The objects a bind of the global with name `n` makes: `bindable[n - first_global]`
+    /// (wl_output is not bindable here).
+    const first_global = 1;
+    const bindable = [_]FKind{ .compositor, .shm, .layer_shell, .seat, .constraints };
+    /// The keymap fd sent to a new keyboard: its size.
+    const keymap_len = 64;
+    /// The time argument of the input events sent.
+    const event_time = 1234;
+    /// Where `pointerEnter` puts the pointer.
+    const enter_x = 10;
+    const enter_y = 20;
 
     gpa: Allocator,
     wire: Wire = .{},
-    layer_shell_version: u32 = 4,
+    layer_shell_version: u32 = version.max_layer_shell,
     constraints: bool = true,
     auto_lock: bool = true,
     hold_sync: bool = false,
-    held: [8]u32 = undefined,
+    held: [max_held]u32 = undefined,
     n_held: usize = 0,
     out_w: u32 = 1920,
     out_h: u32 = 1080,
-    objs: [64]FObj = @splat(.{}),
+    objs: [max_fobjs]FObj = @splat(.{}),
     /// libwayland's client id map size: a new id must be free and at most this.
-    id_count: u32 = 2,
+    id_count: u32 = wl.first_client_id,
     trace: std.ArrayList(u8) = .empty,
     serial: u32 = 1000,
     pointer: u32 = 0,
@@ -1032,7 +1105,7 @@ pub const TestCompositor = struct {
     /// Handles everything the client sent; never blocks.
     pub fn serve(self: *TestCompositor) !void {
         while (self.wire.fd >= 0) {
-            switch (self.wire.recv(8192)) {
+            switch (self.wire.recv(recv_limit)) {
                 .data => {},
                 .again => break,
                 .eof => {
@@ -1046,7 +1119,7 @@ pub const TestCompositor = struct {
             while (true) {
                 const h = (wl.peekHeader(self.wire.in_buf[pos..self.wire.in_len]) catch return self.violate("bad header")) orelse break;
                 if (self.wire.in_len - pos < h.size) break;
-                var r = Reader{ .data = self.wire.in_buf[pos + 8 .. pos + h.size] };
+                var r = Reader{ .data = self.wire.in_buf[pos + wl.header_len .. pos + h.size] };
                 pos += h.size;
                 self.handle(h.id, h.opcode, &r) catch |e| switch (e) {
                     error.Truncated => return self.violate("truncated request"),
@@ -1083,14 +1156,14 @@ pub const TestCompositor = struct {
             } else {
                 try self.add(new_id, .registry);
                 const globals = [_]struct { []const u8, u32, bool }{
-                    .{ "wl_compositor", 6, true },
-                    .{ "wl_shm", 2, true },
-                    .{ "zwlr_layer_shell_v1", self.layer_shell_version, self.layer_shell_version > 0 },
-                    .{ "wl_seat", 7, true },
-                    .{ "zwp_pointer_constraints_v1", 1, self.constraints },
-                    .{ "wl_output", 4, true },
+                    .{ iface.compositor, global_version.compositor, true },
+                    .{ iface.shm, global_version.shm, true },
+                    .{ iface.layer_shell, self.layer_shell_version, self.layer_shell_version > 0 },
+                    .{ iface.seat, global_version.seat, true },
+                    .{ iface.constraints, global_version.constraints, self.constraints },
+                    .{ "wl_output", global_version.output, true },
                 };
-                for (globals, 1..) |g, gname| if (g[2]) {
+                for (globals, first_global..) |g, gname| if (g[2]) {
                     var m = Msg.init(new_id, op.registry.ev_global);
                     m.putU32(@intCast(gname));
                     m.putString(g[0]);
@@ -1104,7 +1177,7 @@ pub const TestCompositor = struct {
         const sig = for (sigs) |s| {
             if (s.kind == kind and s.opcode == opcode) break s;
         } else return self.violate("unknown request");
-        var u: [6]u32 = undefined;
+        var u: [max_args]u32 = undefined;
         var nu: usize = 0;
         var fd: posix.fd_t = -1;
         defer closeFd(fd);
@@ -1125,7 +1198,7 @@ pub const TestCompositor = struct {
             },
         };
         try self.trace.append(self.gpa, '\n');
-        if (std.mem.eql(u8, sig.name, "destroy")) {
+        if (std.mem.eql(u8, sig.name, destroy_request)) {
             try self.remove(id);
             if (id == self.layer_surface) {
                 self.layer_surface = 0;
@@ -1140,18 +1213,12 @@ pub const TestCompositor = struct {
         }
         switch (kind) {
             .registry => {
-                const k: FKind = switch (u[0]) {
-                    1 => .compositor,
-                    2 => .shm,
-                    3 => .layer_shell,
-                    4 => .seat,
-                    5 => .constraints,
-                    else => return self.violate("bind of an unknown global"),
-                };
+                if (u[0] < first_global or u[0] - first_global >= bindable.len) return self.violate("bind of an unknown global");
+                const k = bindable[u[0] - first_global];
                 try self.add(u[2], k);
-                if (k == .seat) try self.ev(u[2], op.seat.ev_capabilities, &.{3});
+                if (k == .seat) try self.ev(u[2], op.seat.ev_capabilities, &.{op.seat.cap_pointer | op.seat.cap_keyboard});
             },
-            .compositor => try self.add(u[0], if (opcode == 0) .surface else .region),
+            .compositor => try self.add(u[0], if (opcode == op.compositor.req_create_surface) .surface else .region),
             .shm => {
                 try self.add(u[0], .pool);
                 var st: linux.Stat = undefined;
@@ -1167,10 +1234,10 @@ pub const TestCompositor = struct {
                 const rc = linux.memfd_create("test-keymap", linux.MFD.CLOEXEC);
                 if (sysErr(rc) != .SUCCESS) return error.Io;
                 const kfd: posix.fd_t = @intCast(rc);
-                _ = linux.ftruncate(kfd, 64);
+                _ = linux.ftruncate(kfd, keymap_len);
                 var m = Msg.init(u[0], op.keyboard.ev_keymap);
-                m.putU32(1);
-                m.putU32(64);
+                m.putU32(op.keyboard.keymap_format_xkb_v1);
+                m.putU32(keymap_len);
                 try self.wire.queue(m.bytes() orelse return error.Io, kfd);
             } else {
                 try self.add(u[0], .pointer);
@@ -1185,7 +1252,7 @@ pub const TestCompositor = struct {
                 self.attached = false;
                 self.lock_sent = false;
             },
-            .layer_surface => if (opcode == op.layer_surface.req_set_keyboard_interactivity and u[0] == 2 and self.layer_shell_version < 4)
+            .layer_surface => if (opcode == op.layer_surface.req_set_keyboard_interactivity and u[0] == op.layer_surface.keyboard_on_demand and self.layer_shell_version < version.layer_shell_on_demand)
                 return self.violate("on_demand keyboard interactivity needs layer shell v4"),
             .surface => if (id == self.surface) {
                 if (opcode == op.surface.req_attach) self.attached = u[0] != 0;
@@ -1217,7 +1284,7 @@ pub const TestCompositor = struct {
 
     pub fn pointerEnter(self: *TestCompositor, surface: u32) !void {
         self.serial += 1;
-        try self.ev(self.pointer, op.pointer.ev_enter, &.{ self.serial, surface, 10 << 8, 20 << 8 });
+        try self.ev(self.pointer, op.pointer.ev_enter, &.{ self.serial, surface, enter_x << fixed.frac_bits, enter_y << fixed.frac_bits });
     }
 
     pub fn pointerLeave(self: *TestCompositor, surface: u32) !void {
@@ -1229,13 +1296,13 @@ pub const TestCompositor = struct {
     /// pointer focus gets it; the client's only surface is its overlay).
     pub fn pointerButton(self: *TestCompositor, button: u32, pressed: bool) !void {
         self.serial += 1;
-        try self.ev(self.pointer, op.pointer.ev_button, &.{ self.serial, 1234, button, @intFromBool(pressed) });
+        try self.ev(self.pointer, op.pointer.ev_button, &.{ self.serial, event_time, button, @intFromBool(pressed) });
     }
 
     /// wl_keyboard.key(serial, time, key, state) to the client's keyboard.
     pub fn keyboardKey(self: *TestCompositor, key: u32, pressed: bool) !void {
         self.serial += 1;
-        try self.ev(self.keyboard, op.keyboard.ev_key, &.{ self.serial, 1234, key, @intFromBool(pressed) });
+        try self.ev(self.keyboard, op.keyboard.ev_key, &.{ self.serial, event_time, key, @intFromBool(pressed) });
     }
 
     pub fn traceHas(self: *const TestCompositor, needle: []const u8) bool {
