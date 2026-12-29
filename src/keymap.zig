@@ -23,42 +23,55 @@ pub const Key = union(enum) {
     modifier: u8,
 };
 
-/// evdev code -> HID usage, for codes below 256 (0 = no mapping). Built from the USB HID Usage
-/// Tables (keyboard page 0x07) and linux/input-event-codes.h.
+/// One evdev key and its HID usage: the kernel's name (linux/input-event-codes.h, without
+/// `KEY_`), the evdev code and the usage on the keyboard page 0x07.
+const Row = struct { name: []const u8, code: u16, usage: u8 };
+
+fn r(name: []const u8, code: u16, usage: u8) Row {
+    return .{ .name = name, .code = code, .usage = usage };
+}
+
+/// The evdev codes `usage_by_code` covers (0..255).
+const table_codes = 256;
+
+/// evdev key -> HID usage. Built from the USB HID Usage Tables (keyboard page 0x07) and
+/// linux/input-event-codes.h.
+const rows = [_]Row{
+    r("esc", 1, 0x29),
+    r("1", 2, 0x1E), r("2", 3, 0x1F), r("3", 4, 0x20), r("4", 5, 0x21), r("5", 6, 0x22),
+    r("6", 7, 0x23), r("7", 8, 0x24), r("8", 9, 0x25), r("9", 10, 0x26), r("0", 11, 0x27),
+    r("minus", 12, 0x2D), r("equal", 13, 0x2E), r("backspace", 14, 0x2A), r("tab", 15, 0x2B),
+    r("q", 16, 0x14), r("w", 17, 0x1A), r("e", 18, 0x08), r("r", 19, 0x15), r("t", 20, 0x17),
+    r("y", 21, 0x1C), r("u", 22, 0x18), r("i", 23, 0x0C), r("o", 24, 0x12), r("p", 25, 0x13),
+    r("leftbrace", 26, 0x2F), r("rightbrace", 27, 0x30), r("enter", 28, 0x28),
+    r("a", 30, 0x04), r("s", 31, 0x16), r("d", 32, 0x07), r("f", 33, 0x09), r("g", 34, 0x0A),
+    r("h", 35, 0x0B), r("j", 36, 0x0D), r("k", 37, 0x0E), r("l", 38, 0x0F),
+    r("semicolon", 39, 0x33), r("apostrophe", 40, 0x34), r("grave", 41, 0x35), r("backslash", 43, 0x31),
+    r("z", 44, 0x1D), r("x", 45, 0x1B), r("c", 46, 0x06), r("v", 47, 0x19), r("b", 48, 0x05),
+    r("n", 49, 0x11), r("m", 50, 0x10), r("comma", 51, 0x36), r("dot", 52, 0x37), r("slash", 53, 0x38),
+    r("kpasterisk", 55, 0x55), r("space", 57, 0x2C), r("capslock", 58, 0x39),
+    r("f1", 59, 0x3A), r("f2", 60, 0x3B), r("f3", 61, 0x3C), r("f4", 62, 0x3D), r("f5", 63, 0x3E),
+    r("f6", 64, 0x3F), r("f7", 65, 0x40), r("f8", 66, 0x41), r("f9", 67, 0x42), r("f10", 68, 0x43),
+    r("numlock", 69, 0x53), r("scrolllock", 70, 0x47),
+    r("kp7", 71, 0x5F), r("kp8", 72, 0x60), r("kp9", 73, 0x61), r("kpminus", 74, 0x56),
+    r("kp4", 75, 0x5C), r("kp5", 76, 0x5D), r("kp6", 77, 0x5E), r("kpplus", 78, 0x57),
+    r("kp1", 79, 0x59), r("kp2", 80, 0x5A), r("kp3", 81, 0x5B), r("kp0", 82, 0x62), r("kpdot", 83, 0x63),
+    r("102nd", 86, 0x64), // ISO key; not in the app's table, so dropped below
+    r("f11", 87, 0x44), r("f12", 88, 0x45),
+    r("kpenter", 96, 0x58), r("kpslash", 98, 0x54), r("sysrq", 99, 0x46),
+    r("home", 102, 0x4A), r("up", 103, 0x52), r("pageup", 104, 0x4B), r("left", 105, 0x50),
+    r("right", 106, 0x4F), r("end", 107, 0x4D), r("down", 108, 0x51), r("pagedown", 109, 0x4E),
+    r("insert", 110, 0x49), r("delete", 111, 0x4C),
+    r("power", 116, 0x66), r("kpequal", 117, 0x67), r("pause", 119, 0x48),
+    r("compose", 127, 0x65), // Application / Menu key
+    r("f13", 183, 0x68), r("f14", 184, 0x69), r("f15", 185, 0x6A), r("f16", 186, 0x6B),
+    r("f17", 187, 0x6C), r("f18", 188, 0x6D), r("f19", 189, 0x6E),
+};
+
+/// evdev code -> HID usage, for codes below 256 (0 = no mapping).
 const usage_by_code = blk: {
-    var t = [_]u8{0} ** 256;
-    const pairs = [_][2]u16{
-        .{ 1, 0x29 }, // ESC
-        .{ 2, 0x1E }, .{ 3, 0x1F }, .{ 4, 0x20 }, .{ 5, 0x21 }, .{ 6, 0x22 }, // 1..5
-        .{ 7, 0x23 }, .{ 8, 0x24 }, .{ 9, 0x25 }, .{ 10, 0x26 }, .{ 11, 0x27 }, // 6..0
-        .{ 12, 0x2D }, .{ 13, 0x2E }, .{ 14, 0x2A }, .{ 15, 0x2B }, // - = BACKSPACE TAB
-        .{ 16, 0x14 }, .{ 17, 0x1A }, .{ 18, 0x08 }, .{ 19, 0x15 }, .{ 20, 0x17 }, // Q W E R T
-        .{ 21, 0x1C }, .{ 22, 0x18 }, .{ 23, 0x0C }, .{ 24, 0x12 }, .{ 25, 0x13 }, // Y U I O P
-        .{ 26, 0x2F }, .{ 27, 0x30 }, .{ 28, 0x28 }, // [ ] ENTER
-        .{ 30, 0x04 }, .{ 31, 0x16 }, .{ 32, 0x07 }, .{ 33, 0x09 }, .{ 34, 0x0A }, // A S D F G
-        .{ 35, 0x0B }, .{ 36, 0x0D }, .{ 37, 0x0E }, .{ 38, 0x0F }, // H J K L
-        .{ 39, 0x33 }, .{ 40, 0x34 }, .{ 41, 0x35 }, .{ 43, 0x31 }, // ; ' ` backslash
-        .{ 44, 0x1D }, .{ 45, 0x1B }, .{ 46, 0x06 }, .{ 47, 0x19 }, .{ 48, 0x05 }, // Z X C V B
-        .{ 49, 0x11 }, .{ 50, 0x10 }, .{ 51, 0x36 }, .{ 52, 0x37 }, .{ 53, 0x38 }, // N M , . /
-        .{ 55, 0x55 }, .{ 57, 0x2C }, .{ 58, 0x39 }, // KP* SPACE CAPSLOCK
-        .{ 59, 0x3A }, .{ 60, 0x3B }, .{ 61, 0x3C }, .{ 62, 0x3D }, .{ 63, 0x3E }, // F1..F5
-        .{ 64, 0x3F }, .{ 65, 0x40 }, .{ 66, 0x41 }, .{ 67, 0x42 }, .{ 68, 0x43 }, // F6..F10
-        .{ 69, 0x53 }, .{ 70, 0x47 }, // NUMLOCK SCROLLLOCK
-        .{ 71, 0x5F }, .{ 72, 0x60 }, .{ 73, 0x61 }, .{ 74, 0x56 }, // KP7 KP8 KP9 KP-
-        .{ 75, 0x5C }, .{ 76, 0x5D }, .{ 77, 0x5E }, .{ 78, 0x57 }, // KP4 KP5 KP6 KP+
-        .{ 79, 0x59 }, .{ 80, 0x5A }, .{ 81, 0x5B }, .{ 82, 0x62 }, .{ 83, 0x63 }, // KP1 KP2 KP3 KP0 KP.
-        .{ 86, 0x64 }, // 102ND (ISO key; not in the app's table, so dropped below)
-        .{ 87, 0x44 }, .{ 88, 0x45 }, // F11 F12
-        .{ 96, 0x58 }, .{ 98, 0x54 }, .{ 99, 0x46 }, // KPENTER KP/ SYSRQ
-        .{ 102, 0x4A }, .{ 103, 0x52 }, .{ 104, 0x4B }, .{ 105, 0x50 }, // HOME UP PGUP LEFT
-        .{ 106, 0x4F }, .{ 107, 0x4D }, .{ 108, 0x51 }, .{ 109, 0x4E }, // RIGHT END DOWN PGDN
-        .{ 110, 0x49 }, .{ 111, 0x4C }, // INSERT DELETE
-        .{ 116, 0x66 }, .{ 117, 0x67 }, .{ 119, 0x48 }, // POWER KP= PAUSE
-        .{ 127, 0x65 }, // COMPOSE (Application / Menu key)
-        .{ 183, 0x68 }, .{ 184, 0x69 }, .{ 185, 0x6A }, .{ 186, 0x6B }, // F13..F16
-        .{ 187, 0x6C }, .{ 188, 0x6D }, .{ 189, 0x6E }, // F17..F19
-    };
-    for (pairs) |p| t[p[0]] = p[1];
+    var t = [_]u8{0} ** table_codes;
+    for (rows) |row| t[row.code] = row.usage;
     break :blk t;
 };
 
@@ -114,6 +127,30 @@ test "keymap: every mapped key is a usage the app can send, and the gate accepts
     // All 100 non-modifier usages of the app's 106 have a Linux key (0x6B..0x6E are F16..F19);
     // the other six (E0..E3, E5, E7) are modifier bits here.
     try testing.expectEqual(@as(usize, 100), mapped);
+}
+
+test "keymap: the rows agree with the evdev names" {
+    var named: usize = 0;
+    inline for (rows) |row| {
+        if (@hasDecl(evdev, "key_" ++ row.name)) {
+            try testing.expectEqual(@field(evdev, "key_" ++ row.name), row.code);
+            named += 1;
+        }
+    }
+    for (evdev.function_keys, 0..) |code, i| {
+        var buf: [4]u8 = undefined;
+        const name = try std.fmt.bufPrint(&buf, "f{d}", .{i + 1});
+        var found = false;
+        for (rows) |row| if (std.mem.eql(u8, row.name, name)) {
+            try testing.expectEqual(code, row.code);
+            found = true;
+        };
+        try testing.expect(found);
+    }
+    // esc, w, a, s, l, scrolllock, pause
+    try testing.expectEqual(@as(usize, 7), named);
+    // No code twice.
+    for (rows, 0..) |row, i| for (rows[i + 1 ..]) |other| try testing.expect(row.code != other.code);
 }
 
 test "keymap: letters, digits, navigation and keypad" {
