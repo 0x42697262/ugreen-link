@@ -2632,7 +2632,7 @@ pub fn mouseConfig(cfg: config.Config, edge: capture.Edge) capture.Config {
         .rearm_after_ms = @as(u64, cfg.rearm_after_escape_s) * std.time.ms_per_s,
         .peer_w = cfg.peer_w,
         .peer_h = cfg.peer_h,
-        .peer_gain = @as(f64, @floatFromInt(cfg.peer_gain_pct)) / 100.0,
+        .peer_gain = @as(f64, @floatFromInt(cfg.peer_gain_pct)) / config.hundredths,
     };
 }
 
@@ -2640,7 +2640,7 @@ fn applyMouseOut(m: *capture.Capture, cfg: config.Config) void {
     // A changed rollover applies at once only when no key is held; else at the next release.
     if (m.out.slot == 0 and m.out.n_keys == 0) m.out.rollover = cfg.key_rollover;
     m.out.rollover_next = cfg.key_rollover;
-    m.out.pointer_scale = @as(f64, @floatFromInt(cfg.pointer_scale_pct)) / 100.0;
+    m.out.pointer_scale = @as(f64, @floatFromInt(cfg.pointer_scale_pct)) / config.hundredths;
     m.out.scroll_step = @floatFromInt(cfg.scroll_step);
 }
 

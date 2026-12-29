@@ -23,75 +23,75 @@ pub const version_key = "ConfigVersion";
 
 pub const Config = struct {
     /// BoundaryMode: 0 Left, 1 Right, 2 Top, 3 Down (app default 0).
-    boundary_mode: u32 = 0,
+    boundary_mode: u32 = defaultNumber(.BoundaryMode),
     /// ClipboardMode (app default 1).
-    clipboard_mode: bool = true,
+    clipboard_mode: bool = defaultFlag(.ClipboardMode),
     /// FileMode: 0 Ignore, 1 Overwrite, 2 Rename (app default 1).
-    file_mode: u32 = 1,
+    file_mode: u32 = defaultNumber(.FileMode),
     /// KmKey: GlSetKmKey index (app default 1 = L_SHIFT); null = 8 ("none", nothing is sent).
-    km_key: ?protocol.KmKey = .L_SHIFT,
+    km_key: ?protocol.KmKey = protocol.KmKey.default,
     /// Allow all 27 KM hotkeys, not only the 6 the macOS UI offers. Default off.
-    allow_extended_km_keys: bool = false,
+    allow_extended_km_keys: bool = defaultFlag(.AllowExtendedKmKeys),
     /// Allow the daemon's `hid` socket command (keyboard / mouse reports into the other PC).
     /// Default off: any process of this user could otherwise type on the other PC through a
     /// running daemon. Direct `debug hid` (no daemon) does not need it.
-    allow_socket_hid: bool = false,
+    allow_socket_hid: bool = defaultFlag(.AllowSocketHid),
     /// Type Ctrl+Alt+Delete to the other PC when it sends 0x52 (the app's Windows build does).
     /// Default off (gate P3 W-3): a Linux peer never needs it.
-    allow_peer_cad: bool = false,
+    allow_peer_cad: bool = defaultFlag(.AllowPeerCtrlAltDel),
     /// ClipboardBackend: auto | wayland | none. (No X11 backend is built: `x11` is refused with
     /// that hint instead of quietly meaning none; guidelines 4.5.)
-    clipboard_backend: enum { auto, wayland, none } = .auto,
+    clipboard_backend: ClipboardBackend = defaultEnum(ClipboardBackend, .ClipboardBackend),
     /// Mouse crossing (docs/mouse-crossing.md). Default off (D3): `ugreen-link mouse enable`.
-    mouse_crossing: bool = false,
+    mouse_crossing: bool = defaultFlag(.MouseCrossing),
     /// Cross into a peer that is not linked (no ugreen-link there). Default off (D4).
-    mouse_crossing_unlinked: bool = false,
+    mouse_crossing_unlinked: bool = defaultFlag(.MouseCrossingUnlinked),
     /// The return chord (default RSHIFT+RALT); null = "none".
-    return_hotkey: ?capture.Chord = capture.default_hotkey,
+    return_hotkey: ?capture.Chord = capture.Chord.parse(spec(.ReturnHotkey).default).?,
     /// Also accept the app's LSHIFT+LALT. Default off: Left Shift is the switch's KM hotkey.
-    app_return_hotkey: bool = false,
+    app_return_hotkey: bool = defaultFlag(.AppReturnHotkey),
     /// Pixels pushed past the edge before crossing.
-    edge_resistance: u32 = 40,
+    edge_resistance: u32 = defaultNumber(.EdgeResistance),
     /// Multiplier on captured pointer motion, in hundredths (100 = 1.0).
-    pointer_scale_pct: u32 = 100,
+    pointer_scale_pct: u32 = defaultPct(.PointerScale),
     /// Smooth-scroll pixels per wheel click.
-    scroll_step: u32 = 15,
+    scroll_step: u32 = defaultNumber(.ScrollStep),
     /// Return after this many seconds without input while forwarding (0 = never).
-    idle_release_s: u32 = 0,
+    idle_release_s: u32 = defaultNumber(.IdleReleaseS),
     /// After the compositor's escape (or another off that is not the user's), crossing comes back
     /// on by itself this many seconds after the off, or earlier at a device reopen or relink
     /// (0 = never: off until `mouse enable`).
-    rearm_after_escape_s: u32 = 60,
+    rearm_after_escape_s: u32 = defaultNumber(.RearmAfterEscapeS),
     /// Crossing: one mouse/keyboard report per this many ms (the app's pace is the poll interval,
     /// about 10 ms; 4..20 allowed). Lower = smoother remote cursor, more USB commands.
-    mouse_report_ms: u32 = 10,
+    mouse_report_ms: u32 = defaultNumber(.MouseReportMs),
     /// Keys per keyboard report while crossed: 6 (default, user decision; the descriptor's six slots,
     /// OBSERVED forwarded by the CM691) or 1 (the app's one slot). Not app-evidenced; docs/safety.md
     /// "6-key rollover".
-    key_rollover: u8 = 6,
+    key_rollover: u8 = defaultNumber(.KeyRollover),
     /// KDE: while the cursor is on the other PC, a transparent overlay with the pointer locked keeps
     /// the hidden local pointer from hovering windows (docs/kwin-hover-re.md option d). On by default
     /// (user decision; OBSERVED working on KWin 6.8.2); used only in a KDE session, 0 = off.
-    hover_guard: bool = true,
+    hover_guard: bool = defaultFlag(.HoverGuard),
     /// HidPiggyback: while crossed, each mouse/keyboard report rides in the CDB of the next transmit,
     /// receive or GetState command when one goes out at its slot, as the app does
     /// (`GlIssueScsiCommand` @0x8d22; docs/safety.md "HID piggyback on types 0, 1 and 4"), else it
     /// goes as type 2. Default on (the app's behavior); 0 = type 2 only.
-    hid_piggyback: bool = true,
+    hid_piggyback: bool = defaultFlag(.HidPiggyback),
     /// Receiver pacing (user decision R5 (a)): pause the sender of a file job we receive about every
     /// 0.4 s with type 5 + 0x85 code 0, as the app does. Default on; 0 turns it off if it misbehaves.
-    receiver_pacing: bool = true,
+    receiver_pacing: bool = defaultFlag(.ReceiverPacing),
     /// FileIoPriority: the disk I/O priority of the receiving side's writer thread while a job is
     /// received (idle | low | normal; docs/files.md "Throttling"). Default idle.
-    file_io_priority: throttle.IoLevel = .idle,
+    file_io_priority: throttle.IoLevel = defaultEnum(throttle.IoLevel, .FileIoPriority),
     /// FileRateLimit: file jobs at most this many MB (10^6 bytes) per second, both directions
     /// (0 = unlimited; 10..10000). Default 50. The receive side needs ReceiverPacing.
-    file_rate_limit: u32 = default_rate_limit,
+    file_rate_limit: u32 = defaultNumber(.FileRateLimit),
     /// Unlinked edge return: the other PC's screen size (0 x 0 = off).
     peer_w: u32 = 0,
     peer_h: u32 = 0,
     /// Peer pixels per forwarded pixel, in hundredths (100 = 1.0; a flat profile on the peer).
-    peer_gain_pct: u32 = 100,
+    peer_gain_pct: u32 = defaultPct(.PeerPointerGain),
     /// AutoPasteDir: when the other PC offers files, paste them into this directory at once
     /// (empty = off; then `ugreen-link files paste DIR`).
     auto_paste_buf: [limits.config_value_bytes]u8 = undefined,
@@ -102,7 +102,7 @@ pub const Config = struct {
     paste_dir_buf: [limits.config_value_bytes]u8 = undefined,
     paste_dir_len: usize = 0,
     /// AllowVolatilePasteDir: accept a PasteDir under /tmp, /run or /dev/shm (RAM, lost at reboot).
-    allow_volatile_paste_dir: bool = false,
+    allow_volatile_paste_dir: bool = defaultFlag(.AllowVolatilePasteDir),
     /// LogLevel: the daemon writes log lines at this level and below to stderr (error, warn, info,
     /// debug; default warn). `daemon --log-level` overrides it; the trace gets every line.
     log_level: logging.Level = logging.Level.default,
@@ -118,7 +118,7 @@ pub const Config = struct {
     }
 
     pub fn filePolicy(self: *const Config) u8 {
-        return @intCast(@min(self.file_mode, 2));
+        return @intCast(@min(self.file_mode, file_names.len - 1));
     }
 };
 
@@ -225,20 +225,20 @@ pub fn allowed(key: Key) []const u8 {
         .BoundaryMode => "allowed left, right, top, down (or 0..3)",
         .ClipboardMode => "allowed off, on (or 0, 1)",
         .FileMode => "allowed ignore, overwrite, rename (or 0..2)",
-        .KmKey => "allowed a KM hotkey (L_CTRL, L_SHIFT, L_ALT, R_CTRL, R_SHIFT, R_ALT; the others of `debug keys` with AllowExtendedKmKeys=1), its number, or none (8)",
+        .KmKey => "allowed a KM hotkey (L_CTRL, L_SHIFT, L_ALT, R_CTRL, R_SHIFT, R_ALT; the others of `debug keys` with AllowExtendedKmKeys=1), its number, or none (" ++ km_none_text ++ ")",
         .AllowExtendedKmKeys, .AllowSocketHid, .AllowPeerCtrlAltDel, .AllowVolatilePasteDir, .MouseCrossing, .MouseCrossingUnlinked, .AppReturnHotkey, .HoverGuard, .HidPiggyback, .ReceiverPacing => "allowed 0 or 1 (also off/on, no/yes, false/true)",
         .ClipboardBackend => "allowed auto, wayland, none (no X11 backend is built; X11 sessions: none)",
         .AutoPasteDir, .PasteDir => "allowed an absolute path (starting with /), or empty",
         .ReturnHotkey => "allowed none, or 2 to 4 different keys joined by + (LCTRL, LSHIFT, LALT, LMETA, RCTRL, RSHIFT, RALT, RMETA, ESC, F1..F12, SCROLLLOCK, PAUSE)",
-        .EdgeResistance => "allowed 0..2000 (pixels)",
-        .PointerScale, .PeerPointerGain => "allowed 0.10..10.00 (at most two decimals)",
-        .ScrollStep => "allowed 1..1000 (pixels per wheel click)",
-        .IdleReleaseS, .RearmAfterEscapeS => "allowed 0..86400 (seconds; 0 = never)",
-        .MouseReportMs => "allowed 4..20 (milliseconds)",
-        .KeyRollover => "allowed 1 or 6",
+        .EdgeResistance => rangeText(.EdgeResistance, " (pixels)"),
+        .PointerScale, .PeerPointerGain => scale_text,
+        .ScrollStep => rangeText(.ScrollStep, " (pixels per wheel click)"),
+        .IdleReleaseS, .RearmAfterEscapeS => rangeText(.IdleReleaseS, " (seconds; 0 = never)"),
+        .MouseReportMs => rangeText(.MouseReportMs, " (milliseconds)"),
+        .KeyRollover => "allowed " ++ rollover_single_text ++ " or " ++ rollover_full_text,
         .FileIoPriority => "allowed idle, low, normal",
-        .FileRateLimit => "allowed off (0) or 10..10000 (MB/s)",
-        .PeerScreen => "allowed off, or WIDTHxHEIGHT with each side 16..65535",
+        .FileRateLimit => comptime "allowed off (0) or " ++ rangeDigits(.FileRateLimit) ++ " (MB/s)",
+        .PeerScreen => comptime "allowed off, or WIDTHxHEIGHT with each side " ++ rangeDigits(.PeerScreen),
         .LogLevel => "allowed error, warn, info, debug",
     };
 }
@@ -325,52 +325,117 @@ pub const Key = enum {
 
     /// Default value as written in the file.
     pub fn default(self: Key) []const u8 {
-        return switch (self) {
-            .BoundaryMode => "0",
-            .ClipboardMode => "1",
-            .FileMode => "1",
-            .KmKey => "1",
-            .AllowExtendedKmKeys => "0",
-            .AllowSocketHid => "0",
-            .AllowPeerCtrlAltDel => "0",
-            .ClipboardBackend => "auto",
-            .AutoPasteDir => "",
-            .PasteDir => "",
-            .AllowVolatilePasteDir => "0",
-            .MouseCrossing => "0",
-            .MouseCrossingUnlinked => "0",
-            .ReturnHotkey => "RSHIFT+RALT",
-            .AppReturnHotkey => "0",
-            .EdgeResistance => "40",
-            .PointerScale => "1.0",
-            .ScrollStep => "15",
-            .IdleReleaseS => "0",
-            .RearmAfterEscapeS => "60",
-            .MouseReportMs => "10",
-            .KeyRollover => "6",
-            .HoverGuard => "1",
-            .HidPiggyback => "1",
-            .ReceiverPacing => "1",
-            .FileIoPriority => "idle",
-            .FileRateLimit => "50",
-            .PeerScreen => "",
-            .PeerPointerGain => "1.0",
-            .LogLevel => "warn",
-        };
+        return spec(self).default;
     }
 };
 
-const boundary_names = [_][]const u8{ "left", "right", "top", "down" };
+/// A key's default, as written in the file, and for a number its range (inclusive; hundredths
+/// for PointerScale and PeerPointerGain, each side for PeerScreen). The one place for both:
+/// `Config{}`, `Key.default`, `normalize`, `allowed` and `parse` derive from it.
+pub const Spec = struct {
+    default: []const u8,
+    min: u32 = 0,
+    max: u32 = 0,
+};
+
+pub fn spec(key: Key) Spec {
+    return switch (key) {
+        .BoundaryMode => .{ .default = "0" },
+        .ClipboardMode => .{ .default = "1" },
+        .FileMode => .{ .default = "1" },
+        .KmKey => .{ .default = decimal(protocol.KmKey.default.index()) },
+        .AllowExtendedKmKeys => .{ .default = "0" },
+        .AllowSocketHid => .{ .default = "0" },
+        .AllowPeerCtrlAltDel => .{ .default = "0" },
+        .ClipboardBackend => .{ .default = "auto" },
+        .AutoPasteDir => .{ .default = "" },
+        .PasteDir => .{ .default = "" },
+        .AllowVolatilePasteDir => .{ .default = "0" },
+        .MouseCrossing => .{ .default = "0" },
+        .MouseCrossingUnlinked => .{ .default = "0" },
+        .ReturnHotkey => .{ .default = "RSHIFT+RALT" },
+        .AppReturnHotkey => .{ .default = "0" },
+        .EdgeResistance => .{ .default = "40", .min = 0, .max = 2000 },
+        .PointerScale => .{ .default = "1.0", .min = 10, .max = 1000 },
+        .ScrollStep => .{ .default = "15", .min = 1, .max = 1000 },
+        .IdleReleaseS => .{ .default = "0", .min = 0, .max = 86400 },
+        .RearmAfterEscapeS => .{ .default = "60", .min = 0, .max = 86400 },
+        .MouseReportMs => .{ .default = "10", .min = 4, .max = 20 },
+        .KeyRollover => .{ .default = rollover_full_text },
+        .HoverGuard => .{ .default = "1" },
+        .HidPiggyback => .{ .default = "1" },
+        .ReceiverPacing => .{ .default = "1" },
+        .FileIoPriority => .{ .default = "idle" },
+        .FileRateLimit => .{ .default = "50", .min = 10, .max = 10000 },
+        .PeerScreen => .{ .default = "", .min = 16, .max = 65535 },
+        .PeerPointerGain => .{ .default = "1.0", .min = 10, .max = 1000 },
+        .LogLevel => .{ .default = @tagName(logging.Level.default) },
+    };
+}
+
+fn decimal(comptime n: anytype) []const u8 {
+    return std.fmt.comptimePrint("{d}", .{n});
+}
+
+/// "MIN..MAX" of a number key.
+fn rangeDigits(comptime key: Key) []const u8 {
+    const r = comptime spec(key);
+    return std.fmt.comptimePrint("{d}..{d}", .{ r.min, r.max });
+}
+
+/// "allowed MIN..MAX" and a unit.
+fn rangeText(comptime key: Key, comptime unit: []const u8) []const u8 {
+    return comptime "allowed " ++ rangeDigits(key) ++ unit;
+}
+
+/// "allowed 0.10..10.00 (at most two decimals)", from PointerScale's range in hundredths.
+const scale_text = blk: {
+    const r = spec(.PointerScale);
+    break :blk std.fmt.comptimePrint("allowed {d}.{d:0>2}..{d}.{d:0>2} (at most two decimals)", .{ r.min / hundredths, r.min % hundredths, r.max / hundredths, r.max % hundredths });
+};
+
+/// PointerScale and PeerPointerGain are kept in hundredths (100 = 1.0).
+pub const hundredths = 100;
+/// Their digits: at most this many before and after the point.
+const scale_max_digits = 2;
+
+/// KeyRollover: the app's one slot, or every slot of the descriptor.
+pub const rollover_single: u8 = 1;
+const rollover_single_text = decimal(rollover_single);
+const rollover_full_text = decimal(protocol.key_slots);
+const km_none_text = decimal(protocol.KmKey.none_index);
+
+fn defaultNumber(comptime key: Key) comptime_int {
+    return comptime std.fmt.parseInt(u32, spec(key).default, 10) catch unreachable;
+}
+
+fn defaultFlag(comptime key: Key) bool {
+    return comptime parseBool(spec(key).default).?;
+}
+
+fn defaultPct(comptime key: Key) u32 {
+    return comptime parseScalePct(spec(key).default).?;
+}
+
+fn defaultEnum(comptime E: type, comptime key: Key) E {
+    return comptime std.meta.stringToEnum(E, spec(key).default).?;
+}
+
+pub const ClipboardBackend = enum { auto, wayland, none };
+
+/// The defaults, for a value that cannot be read (`parse`).
+const defaults = Config{};
+
+pub const boundary_names = [_][]const u8{ "left", "right", "top", "down" };
 const clipboard_names = [_][]const u8{ "off", "on" };
-const file_names = [_][]const u8{ "ignore", "overwrite", "rename" };
+pub const file_names = [_][]const u8{ "ignore", "overwrite", "rename" };
 const backend_names = [_][]const u8{ "auto", "wayland", "none" };
 const io_names = [_][]const u8{ "idle", "low", "normal" };
-/// FileRateLimit default (MB/s) and its largest value.
-pub const default_rate_limit: u32 = 50;
-pub const max_rate_limit: u32 = 10000;
+/// FileRateLimit's largest value (MB/s).
+pub const max_rate_limit: u32 = spec(.FileRateLimit).max;
 /// Below this the sender's wait between two 512 KiB packets of one stream (52 ms at 10 MB/s)
 /// holds up the receiver's chained read, and with it the HID it forwards (gate P3 r8 G8-P3).
-pub const min_rate_limit: u32 = 10;
+pub const min_rate_limit: u32 = spec(.FileRateLimit).min;
 
 fn indexOfName(names: []const []const u8, v: []const u8) ?usize {
     for (names, 0..) |n, i| if (std.ascii.eqlIgnoreCase(n, v)) return i;
@@ -423,8 +488,8 @@ pub fn normalize(key: Key, v: []const u8) ?Value {
             out.set(digits[i .. i + 1], names[i]);
         },
         .KmKey => {
-            if (std.mem.eql(u8, t, "8") or std.ascii.eqlIgnoreCase(t, "none")) {
-                out.set("8", "none");
+            if (std.mem.eql(u8, t, km_none_text) or std.ascii.eqlIgnoreCase(t, "none")) {
+                out.set(km_none_text, "none");
                 return out;
             }
             const k = protocol.KmKey.parse(t) orelse return null;
@@ -470,20 +535,15 @@ pub fn normalize(key: Key, v: []const u8) ?Value {
             out.name_is_file = true;
         },
         .EdgeResistance, .ScrollStep, .IdleReleaseS, .RearmAfterEscapeS, .MouseReportMs => {
-            const lim: struct { u32, u32 } = switch (key) {
-                .EdgeResistance => .{ 0, 2000 },
-                .MouseReportMs => .{ 4, 20 },
-                .ScrollStep => .{ 1, 1000 },
-                else => .{ 0, 86400 },
-            };
+            const lim = spec(key);
             const n = std.fmt.parseInt(u32, t, 10) catch return null;
-            if (n < lim[0] or n > lim[1]) return null;
+            if (n < lim.min or n > lim.max) return null;
             const s = std.fmt.bufPrint(&out.buf, "{d}", .{n}) catch return null;
             out.len = s.len;
             out.name_is_file = true;
         },
         .KeyRollover => {
-            if (!std.mem.eql(u8, t, "1") and !std.mem.eql(u8, t, "6")) return null;
+            if (!std.mem.eql(u8, t, rollover_single_text) and !std.mem.eql(u8, t, rollover_full_text)) return null;
             out.set(t, "");
             out.name_is_file = true;
         },
@@ -499,7 +559,7 @@ pub fn normalize(key: Key, v: []const u8) ?Value {
         },
         .PointerScale, .PeerPointerGain => {
             const pct = parseScalePct(t) orelse return null;
-            const s = std.fmt.bufPrint(&out.buf, "{d}.{d:0>2}", .{ pct / 100, pct % 100 }) catch return null;
+            const s = std.fmt.bufPrint(&out.buf, "{d}.{d:0>2}", .{ pct / hundredths, pct % hundredths }) catch return null;
             out.len = s.len;
             out.name_is_file = true;
         },
@@ -515,12 +575,13 @@ pub fn normalize(key: Key, v: []const u8) ?Value {
     return out;
 }
 
-/// "1920x1080" -> {1920, 1080}; each side 16..65535.
+/// "1920x1080" -> {1920, 1080}; each side in PeerScreen's range (16..65535).
 fn parseScreen(v: []const u8) ?[2]u32 {
     const x = std.mem.indexOfAny(u8, v, "xX") orelse return null;
     const w = std.fmt.parseInt(u32, std.mem.trim(u8, v[0..x], " "), 10) catch return null;
     const h = std.fmt.parseInt(u32, std.mem.trim(u8, v[x + 1 ..], " "), 10) catch return null;
-    if (w < 16 or h < 16 or w > 65535 or h > 65535) return null;
+    const r = spec(.PeerScreen);
+    if (w < r.min or h < r.min or w > r.max or h > r.max) return null;
     return .{ w, h };
 }
 
@@ -529,14 +590,15 @@ fn parseScalePct(v: []const u8) ?u32 {
     const dot = std.mem.indexOfScalar(u8, v, '.');
     const whole_s = if (dot) |d| v[0..d] else v;
     const frac_s = if (dot) |d| v[d + 1 ..] else "";
-    if (whole_s.len == 0 or whole_s.len > 2 or frac_s.len > 2) return null;
+    if (whole_s.len == 0 or whole_s.len > scale_max_digits or frac_s.len > scale_max_digits) return null;
     for (whole_s) |c| if (!std.ascii.isDigit(c)) return null;
     for (frac_s) |c| if (!std.ascii.isDigit(c)) return null;
     const whole = std.fmt.parseInt(u32, whole_s, 10) catch return null;
     var frac: u32 = 0;
-    if (frac_s.len > 0) frac = (std.fmt.parseInt(u32, frac_s, 10) catch return null) * (if (frac_s.len == 1) @as(u32, 10) else 1);
-    const pct = whole * 100 + frac;
-    if (pct < 10 or pct > 1000) return null;
+    if (frac_s.len > 0) frac = (std.fmt.parseInt(u32, frac_s, 10) catch return null) * (if (frac_s.len == 1) @as(u32, hundredths / 10) else 1);
+    const pct = whole * hundredths + frac;
+    const r = spec(.PointerScale);
+    if (pct < r.min or pct > r.max) return null;
     return pct;
 }
 
@@ -656,28 +718,28 @@ pub fn parse(text: []const u8) Parsed {
             .BoundaryMode => out.config.boundary_mode = f[0] - '0',
             .ClipboardMode => out.config.clipboard_mode = f[0] == '1',
             .FileMode => out.config.file_mode = f[0] - '0',
-            .KmKey => out.config.km_key = if (std.mem.eql(u8, f, "8")) null else protocol.KmKey.parse(f),
+            .KmKey => out.config.km_key = if (std.mem.eql(u8, f, km_none_text)) null else protocol.KmKey.parse(f),
             .AllowExtendedKmKeys => out.config.allow_extended_km_keys = f[0] == '1',
             .AllowSocketHid => out.config.allow_socket_hid = f[0] == '1',
             .AllowPeerCtrlAltDel => out.config.allow_peer_cad = f[0] == '1',
-            .ClipboardBackend => out.config.clipboard_backend = std.meta.stringToEnum(@TypeOf(out.config.clipboard_backend), f) orelse .auto,
+            .ClipboardBackend => out.config.clipboard_backend = std.meta.stringToEnum(ClipboardBackend, f) orelse defaults.clipboard_backend,
             .MouseCrossing => out.config.mouse_crossing = f[0] == '1',
             .MouseCrossingUnlinked => out.config.mouse_crossing_unlinked = f[0] == '1',
             .ReturnHotkey => out.config.return_hotkey = if (f.len == 0) null else capture.Chord.parse(f),
             .AppReturnHotkey => out.config.app_return_hotkey = f[0] == '1',
-            .EdgeResistance => out.config.edge_resistance = std.fmt.parseInt(u32, f, 10) catch 40,
-            .ScrollStep => out.config.scroll_step = std.fmt.parseInt(u32, f, 10) catch 15,
-            .IdleReleaseS => out.config.idle_release_s = std.fmt.parseInt(u32, f, 10) catch 0,
-            .RearmAfterEscapeS => out.config.rearm_after_escape_s = std.fmt.parseInt(u32, f, 10) catch 60,
-            .MouseReportMs => out.config.mouse_report_ms = std.fmt.parseInt(u32, f, 10) catch 10,
-            .KeyRollover => out.config.key_rollover = if (std.mem.eql(u8, f, "1")) 1 else 6,
+            .EdgeResistance => out.config.edge_resistance = std.fmt.parseInt(u32, f, 10) catch defaults.edge_resistance,
+            .ScrollStep => out.config.scroll_step = std.fmt.parseInt(u32, f, 10) catch defaults.scroll_step,
+            .IdleReleaseS => out.config.idle_release_s = std.fmt.parseInt(u32, f, 10) catch defaults.idle_release_s,
+            .RearmAfterEscapeS => out.config.rearm_after_escape_s = std.fmt.parseInt(u32, f, 10) catch defaults.rearm_after_escape_s,
+            .MouseReportMs => out.config.mouse_report_ms = std.fmt.parseInt(u32, f, 10) catch defaults.mouse_report_ms,
+            .KeyRollover => out.config.key_rollover = if (std.mem.eql(u8, f, rollover_single_text)) rollover_single else protocol.key_slots,
             .HoverGuard => out.config.hover_guard = f[0] != '0',
             .HidPiggyback => out.config.hid_piggyback = f[0] != '0',
             .ReceiverPacing => out.config.receiver_pacing = f[0] == '1',
-            .FileIoPriority => out.config.file_io_priority = std.meta.stringToEnum(throttle.IoLevel, f) orelse .idle,
-            .FileRateLimit => out.config.file_rate_limit = std.fmt.parseInt(u32, f, 10) catch default_rate_limit,
-            .PointerScale => out.config.pointer_scale_pct = parseScalePct(f) orelse 100,
-            .PeerPointerGain => out.config.peer_gain_pct = parseScalePct(f) orelse 100,
+            .FileIoPriority => out.config.file_io_priority = std.meta.stringToEnum(throttle.IoLevel, f) orelse defaults.file_io_priority,
+            .FileRateLimit => out.config.file_rate_limit = std.fmt.parseInt(u32, f, 10) catch defaults.file_rate_limit,
+            .PointerScale => out.config.pointer_scale_pct = parseScalePct(f) orelse defaults.pointer_scale_pct,
+            .PeerPointerGain => out.config.peer_gain_pct = parseScalePct(f) orelse defaults.peer_gain_pct,
             .PeerScreen => {
                 const wh = parseScreen(f) orelse [2]u32{ 0, 0 };
                 out.config.peer_w = wh[0];
@@ -694,7 +756,7 @@ pub fn parse(text: []const u8) Parsed {
                 out.config.paste_dir_len = n;
             },
             .AllowVolatilePasteDir => out.config.allow_volatile_paste_dir = f[0] == '1',
-            .LogLevel => out.config.log_level = logging.Level.parse(f) orelse logging.Level.default,
+            .LogLevel => out.config.log_level = logging.Level.parse(f) orelse defaults.log_level,
         }
     }
     out.config = migrate(out.version, out.config);
@@ -875,6 +937,25 @@ pub fn save(p_opt: ?[]const u8, key: Key, value: []const u8) SaveError!void {
 }
 
 const testing = std.testing;
+
+test "spec: a file with every key at its default reads as Config{}; the hotkey is capture's default" {
+    var buf: [2048]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    for ([_]Section{ .top, .ugreen_link }) |sec| {
+        if (sec == .ugreen_link) try w.writeAll("[ugreen-link]\n");
+        inline for (@typeInfo(Key).@"enum".fields) |f| {
+            const k: Key = @enumFromInt(f.value);
+            if (k.section() == sec) try w.print("{s}={s}\n", .{ f.name, k.default() });
+        }
+    }
+    const p = parse(w.buffered());
+    try testing.expect(p.ok());
+    const d = Config{};
+    inline for (@typeInfo(Config).@"struct".fields) |f| {
+        if (@typeInfo(f.type) != .array) try testing.expectEqual(@field(d, f.name), @field(p.config, f.name));
+    }
+    try testing.expectEqual(capture.default_hotkey, d.return_hotkey.?);
+}
 
 test "fail fast (4.3): every problem is collected with its line, key, value and what is allowed; unknown keys in [ugreen-link] too" {
     const p = parse("BoundaryMode=9\nSomethingMacOS=1\n[ugreen-link]\nEdgeResistance=5000\nMousCrossing=1\nKmKey=2\nPointerScale=0.5\n[bad\n");

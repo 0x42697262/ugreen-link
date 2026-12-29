@@ -315,6 +315,8 @@ pub const KmKey = enum(u8) {
 
     /// App default when the ini has no KmKey= (mKmkey initial value 1).
     pub const default: KmKey = .L_SHIFT;
+    /// The index that sends nothing ("none").
+    pub const none_index: u8 = 8;
 
     /// The six keys the macOS settings UI offers (`mKmKeyGroup`).
     pub const ui_choices = [_]KmKey{ .L_CTRL, .L_SHIFT, .L_ALT, .R_CTRL, .R_SHIFT, .R_ALT };
