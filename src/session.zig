@@ -2651,8 +2651,7 @@ pub fn Session(comptime Bus: type) type {
                     self.alive_time = now;
                     const o = packet.parseChgOrien(buf) orelse return false;
                     self.counters.orien_in += 1;
-                    const mirror = [_]u32{ 1, 0, 3, 2 };
-                    if (o.arrangement_byte >= 1 and o.arrangement_byte <= 4) self.arrangement = mirror[o.arrangement_byte - 1];
+                    if (packet.mirroredArrangement(o.arrangement_byte)) |a| self.arrangement = a;
                     self.clipboard = o.clipboard;
                     self.log(.peer_arrangement_changed, .{ self.arrangement, if (self.clipboard) "on" else "off" });
                     self.push(.{ .chg_orien = .{ .arrangement = self.arrangement, .clipboard = self.clipboard } });
