@@ -958,6 +958,57 @@ pub fn save(p_opt: ?[]const u8, key: Key, value: []const u8) SaveError!void {
     std.fs.cwd().rename(tmp, p) catch return error.WriteFailed;
 }
 
+/// The roots of RAM-backed or per-boot storage (lost at reboot).
+const volatile_roots = [_][]const u8{ "/tmp", "/run", "/dev/shm" };
+
+/// A path in RAM-backed or per-boot storage (lost at reboot): /tmp, /run, /dev/shm.
+pub fn isVolatilePath(p: []const u8) bool {
+    for (volatile_roots) |v| {
+        if (std.mem.startsWith(u8, p, v) and (p.len == v.len or p[v.len] == '/')) return true;
+    }
+    return false;
+}
+
+/// Where the default PasteDir lives: $XDG_DOWNLOAD_DIR (environment, else the user-dirs.dirs
+/// file), fallback $HOME/Downloads; plus "/ugreen-link". Null without a usable home.
+pub const DownloadEnv = struct {
+    xdg_download_dir: ?[]const u8 = null,
+    home: ?[]const u8 = null,
+    /// The contents of $XDG_CONFIG_HOME/user-dirs.dirs (or ~/.config/user-dirs.dirs).
+    user_dirs: ?[]const u8 = null,
+};
+
+/// The folder of the default PasteDir inside the download folder.
+const paste_folder = "ugreen-link";
+/// The download folder under $HOME without an XDG setting.
+const download_fallback = "Downloads";
+/// The line of user-dirs.dirs that names the download folder.
+const user_dirs_download_key = "XDG_DOWNLOAD_DIR=";
+/// How user-dirs.dirs writes a folder under the home ("$HOME/Downloads"); alone it means disabled.
+const user_dirs_home_prefix = "$HOME/";
+
+pub fn defaultPasteBase(buf: []u8, env: DownloadEnv) ?[]const u8 {
+    const home = env.home orelse return null;
+    if (home.len == 0 or home[0] != '/') return null;
+    if (env.xdg_download_dir) |d| if (d.len > 0 and d[0] == '/') return std.fmt.bufPrint(buf, "{s}/" ++ paste_folder, .{std.mem.trimRight(u8, d, "/")}) catch null;
+    if (env.user_dirs) |text| {
+        var it = std.mem.splitScalar(u8, text, '\n');
+        while (it.next()) |raw| {
+            const line = std.mem.trim(u8, raw, " \t\r");
+            if (!std.mem.startsWith(u8, line, user_dirs_download_key)) continue;
+            var v = std.mem.trim(u8, line[user_dirs_download_key.len..], " \t");
+            if (v.len >= 2 and v[0] == '"' and v[v.len - 1] == '"') v = v[1 .. v.len - 1];
+            // xdg-user-dirs: "$HOME/..." or an absolute path; "$HOME/" alone means disabled.
+            if (std.mem.startsWith(u8, v, user_dirs_home_prefix) and v.len > user_dirs_home_prefix.len) {
+                return std.fmt.bufPrint(buf, "{s}/{s}/" ++ paste_folder, .{ std.mem.trimRight(u8, home, "/"), std.mem.trimRight(u8, v[user_dirs_home_prefix.len..], "/") }) catch null;
+            }
+            if (v.len > 1 and v[0] == '/') return std.fmt.bufPrint(buf, "{s}/" ++ paste_folder, .{std.mem.trimRight(u8, v, "/")}) catch null;
+            break;
+        }
+    }
+    return std.fmt.bufPrint(buf, "{s}/" ++ download_fallback ++ "/" ++ paste_folder, .{std.mem.trimRight(u8, home, "/")}) catch null;
+}
+
 const testing = std.testing;
 
 test "spec: a file with every key at its default reads as Config{}; the hotkey is capture's default" {
@@ -1664,46 +1715,6 @@ test "HoverGuard: on by default (user decision, hardware-proven on KDE); 0 is th
     try testing.expect(!parse("[ugreen-link]\nHoverGuard=0\n").config.hover_guard);
     try testing.expect(parse("HoverGuard=0\n").config.hover_guard); // wrong section: default
     try testing.expectEqualStrings("1", Key.HoverGuard.default());
-}
-
-/// A path in RAM-backed or per-boot storage (lost at reboot): /tmp, /run, /dev/shm.
-pub fn isVolatilePath(p: []const u8) bool {
-    for ([_][]const u8{ "/tmp", "/run", "/dev/shm" }) |v| {
-        if (std.mem.startsWith(u8, p, v) and (p.len == v.len or p[v.len] == '/')) return true;
-    }
-    return false;
-}
-
-/// Where the default PasteDir lives: $XDG_DOWNLOAD_DIR (environment, else the user-dirs.dirs
-/// file), fallback $HOME/Downloads; plus "/ugreen-link". Null without a usable home.
-pub const DownloadEnv = struct {
-    xdg_download_dir: ?[]const u8 = null,
-    home: ?[]const u8 = null,
-    /// The contents of $XDG_CONFIG_HOME/user-dirs.dirs (or ~/.config/user-dirs.dirs).
-    user_dirs: ?[]const u8 = null,
-};
-
-pub fn defaultPasteBase(buf: []u8, env: DownloadEnv) ?[]const u8 {
-    const home = env.home orelse return null;
-    if (home.len == 0 or home[0] != '/') return null;
-    if (env.xdg_download_dir) |d| if (d.len > 0 and d[0] == '/') return std.fmt.bufPrint(buf, "{s}/ugreen-link", .{std.mem.trimRight(u8, d, "/")}) catch null;
-    if (env.user_dirs) |text| {
-        var it = std.mem.splitScalar(u8, text, '\n');
-        while (it.next()) |raw| {
-            const line = std.mem.trim(u8, raw, " \t\r");
-            const key = "XDG_DOWNLOAD_DIR=";
-            if (!std.mem.startsWith(u8, line, key)) continue;
-            var v = std.mem.trim(u8, line[key.len..], " \t");
-            if (v.len >= 2 and v[0] == '"' and v[v.len - 1] == '"') v = v[1 .. v.len - 1];
-            // xdg-user-dirs: "$HOME/..." or an absolute path; "$HOME/" alone means disabled.
-            if (std.mem.startsWith(u8, v, "$HOME/") and v.len > "$HOME/".len) {
-                return std.fmt.bufPrint(buf, "{s}/{s}/ugreen-link", .{ std.mem.trimRight(u8, home, "/"), std.mem.trimRight(u8, v["$HOME/".len..], "/") }) catch null;
-            }
-            if (v.len > 1 and v[0] == '/') return std.fmt.bufPrint(buf, "{s}/ugreen-link", .{std.mem.trimRight(u8, v, "/")}) catch null;
-            break;
-        }
-    }
-    return std.fmt.bufPrint(buf, "{s}/Downloads/ugreen-link", .{std.mem.trimRight(u8, home, "/")}) catch null;
 }
 
 test "PasteDir: absolute only; volatile paths; the XDG download default" {
