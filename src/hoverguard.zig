@@ -1008,6 +1008,12 @@ pub const TestCompositor = struct {
         .{ .kind = .locked_pointer, .opcode = 2, .name = "set_region", .sig = "u" },
     };
     const FObj = struct { live: bool = false, id: u32 = 0, kind: FKind = .registry, data: u32 = 0 };
+    /// The argument types in a `sigs` signature (wayland.xml's): any other is an fd (`h`).
+    const arg = struct {
+        const uint = 'u';
+        const new_id = 'n';
+        const string = 's';
+    };
     /// The name of every destructor request in `sigs`.
     const destroy_request = "destroy";
     /// The most arguments of a request in `sigs`.
@@ -1190,12 +1196,12 @@ pub const TestCompositor = struct {
         defer closeFd(fd);
         try self.trace.print(self.gpa, "{s}.{s}", .{ @tagName(kind), sig.name });
         for (sig.sig) |c| switch (c) {
-            'u', 'n' => {
+            arg.uint, arg.new_id => {
                 u[nu] = try r.getU32();
                 try self.trace.print(self.gpa, " {d}", .{u[nu]});
                 nu += 1;
             },
-            's' => {
+            arg.string => {
                 const s = (try r.getString()) orelse return self.violate("null string");
                 try self.trace.print(self.gpa, " {s}", .{s});
             },
