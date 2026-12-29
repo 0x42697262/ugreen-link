@@ -137,9 +137,27 @@ pub const ConnError = Error || error{
 
 pub const AddressError = error{ NoUnixAddress, NameTooLong, InvalidAddress };
 
+/// Syntax of a D-Bus server address list (specification, "Server Addresses").
+const address_syntax = struct {
+    const entry_sep = ';';
+    const unix_prefix = "unix:";
+    const pair_sep = ',';
+    const key_sep = '=';
+    const key_path = "path";
+    const key_abstract = "abstract";
+    /// `%` and two hex digits stand for one byte.
+    const escape = '%';
+    const escape_len = 3;
+    const escape_base = 16;
+};
+/// The session bus socket inside $XDG_RUNTIME_DIR.
+const runtime_bus_socket = "bus";
+/// Length of `sockaddr_un.sun_path`.
+const sun_path_len = @typeInfo(@FieldType(posix.sockaddr.un, "path")).array.len;
+
 /// A unix socket address. `abstract` sockets have a leading NUL in `path`.
 pub const Address = struct {
-    path: [108]u8 = [_]u8{0} ** 108,
+    path: [sun_path_len]u8 = [_]u8{0} ** sun_path_len,
     /// Bytes used in `path`, including the leading NUL of an abstract name.
     len: usize = 0,
     abstract: bool = false,
@@ -163,24 +181,24 @@ pub const Address = struct {
 /// First `unix:path=` or `unix:abstract=` entry of a `;`-separated D-Bus address list.
 /// Values may be %-escaped. Other transports and unix entries without either key are skipped.
 pub fn parseAddress(s: []const u8) AddressError!Address {
-    var entries = std.mem.splitScalar(u8, s, ';');
+    var entries = std.mem.splitScalar(u8, s, address_syntax.entry_sep);
     while (entries.next()) |entry| {
-        if (!std.mem.startsWith(u8, entry, "unix:")) continue;
-        var kvs = std.mem.splitScalar(u8, entry["unix:".len..], ',');
+        if (!std.mem.startsWith(u8, entry, address_syntax.unix_prefix)) continue;
+        var kvs = std.mem.splitScalar(u8, entry[address_syntax.unix_prefix.len..], address_syntax.pair_sep);
         while (kvs.next()) |kv| {
-            const eq = std.mem.indexOfScalar(u8, kv, '=') orelse continue;
+            const eq = std.mem.indexOfScalar(u8, kv, address_syntax.key_sep) orelse continue;
             const key = kv[0..eq];
-            const abstract = std.mem.eql(u8, key, "abstract");
-            if (!abstract and !std.mem.eql(u8, key, "path")) continue;
+            const abstract = std.mem.eql(u8, key, address_syntax.key_abstract);
+            if (!abstract and !std.mem.eql(u8, key, address_syntax.key_path)) continue;
             var a = Address{ .abstract = abstract };
             var n: usize = @intFromBool(abstract);
             var i: usize = eq + 1;
             while (i < kv.len) : (n += 1) {
                 if (n >= a.path.len - @intFromBool(!abstract)) return error.NameTooLong;
-                if (kv[i] == '%') {
-                    if (kv.len - i < 3) return error.InvalidAddress;
-                    a.path[n] = std.fmt.parseInt(u8, kv[i + 1 .. i + 3], 16) catch return error.InvalidAddress;
-                    i += 3;
+                if (kv[i] == address_syntax.escape) {
+                    if (kv.len - i < address_syntax.escape_len) return error.InvalidAddress;
+                    a.path[n] = std.fmt.parseInt(u8, kv[i + 1 .. i + address_syntax.escape_len], address_syntax.escape_base) catch return error.InvalidAddress;
+                    i += address_syntax.escape_len;
                 } else {
                     a.path[n] = kv[i];
                     i += 1;
@@ -201,7 +219,7 @@ pub fn sessionAddress(bus_address: ?[]const u8, runtime_dir: ?[]const u8) Addres
     const dir = runtime_dir orelse return error.NoUnixAddress;
     if (dir.len == 0) return error.NoUnixAddress;
     var a = Address{};
-    const p = std.fmt.bufPrint(a.path[0 .. a.path.len - 1], "{s}/bus", .{dir}) catch return error.NameTooLong;
+    const p = std.fmt.bufPrint(a.path[0 .. a.path.len - 1], "{s}/" ++ runtime_bus_socket, .{dir}) catch return error.NameTooLong;
     a.len = p.len;
     return a;
 }
@@ -338,14 +356,18 @@ fn validateSingle(sig: []const u8, dict_ok: bool) Error!void {
     if (try parseType(sig, 0, 0, 0, dict_ok) != sig.len) return error.InvalidSignature;
 }
 
+/// Object paths are `/`-separated elements of `[A-Za-z0-9_]` (specification, "Valid Object Paths").
+const object_path_sep = '/';
+const object_path_extra_char = '_';
+
 pub fn validObjectPath(p: []const u8) bool {
-    if (p.len == 0 or p[0] != '/') return false;
+    if (p.len == 0 or p[0] != object_path_sep) return false;
     if (p.len == 1) return true;
-    if (p[p.len - 1] == '/') return false;
-    var prev: u8 = '/';
+    if (p[p.len - 1] == object_path_sep) return false;
+    var prev: u8 = object_path_sep;
     for (p[1..]) |c| {
-        const ok = std.ascii.isAlphanumeric(c) or c == '_' or c == '/';
-        if (!ok or (c == '/' and prev == '/')) return false;
+        const ok = std.ascii.isAlphanumeric(c) or c == object_path_extra_char or c == object_path_sep;
+        if (!ok or (c == object_path_sep and prev == object_path_sep)) return false;
         prev = c;
     }
     return true;
