@@ -44,7 +44,8 @@ toward the other PC and your mouse, keyboard and touchpad drive that PC. Design 
 
 ## 2. Arrangement
 
-Say where the other PC is, from this PC's point of view, consistently on both PCs. Example:
+Say which side **this** PC is on (the app's "Monitor Arrangement", `BoundaryMode`), consistently on
+both PCs: the cursor leaves at the opposite edge. Example:
 NixOS on the left, CachyOS on the right:
 ```sh
 ugreen-link arrangement left      # on NixOS  (exit edge: right)
