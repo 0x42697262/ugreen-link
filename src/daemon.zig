@@ -84,6 +84,23 @@ pub fn monoMs(_: ?*anyopaque) u64 {
 /// The control socket's commands (docs/cli-spec.md, the socket protocol).
 pub const Command = enum { status, version, hotkey_get, @"switch", hotkey_set, hid, mouse, clipboard, files, config_reload, watch, stop };
 
+/// The `action` argument of the `files`, `clipboard` and `mouse` commands (cli-spec 3.9, 3.10, 3.12).
+pub const FilesAction = enum { status, auto, cancel, send, paste };
+pub const ClipboardAction = enum { status, send, recv };
+pub const MouseAction = enum { status, enable, disable };
+
+/// The `kind` argument of the `hid` command: the `protocol.HidRequest` it asks for.
+pub const HidKind = std.meta.Tag(protocol.HidRequest);
+
+/// A command's `action` argument: `status` without arguments or without an `action`; null when it
+/// is not a string or not one of `A`'s names.
+fn actionArg(comptime A: type, args: ?std.json.ObjectMap) ?A {
+    const a = args orelse return .status;
+    const v = a.get("action") orelse return .status;
+    if (v != .string) return null;
+    return std.meta.stringToEnum(A, v.string);
+}
+
 /// What must be on before a command runs, besides the client being this user (`acceptClients`).
 pub const Gate = enum {
     none,
@@ -1898,9 +1915,9 @@ pub fn Daemon(comptime Provider: type) type {
         /// {"action":"send","paths":[..]} | {"action":"paste","dir":..,"policy":..} | cancel | status
         fn cmdFiles(self: *Self, cl: *Client, id: i64, args: ?std.json.ObjectMap) void {
             const a = args orelse return self.replyJson(cl, id, writeFilesFields);
-            const action: []const u8 = if (a.get("action")) |v| (if (v == .string) v.string else "") else "status";
-            if (std.mem.eql(u8, action, "status")) return self.replyJson(cl, id, writeFilesFields);
-            if (std.mem.eql(u8, action, "auto")) {
+            const action = actionArg(FilesAction, args);
+            if (action == .status) return self.replyJson(cl, id, writeFilesFields);
+            if (action == .auto) {
                 const on = argBool(args, "on");
                 if (on and self.cfg.autoPasteDir() == null) return self.replyErr(cl, id, .usage, "set [ugreen-link] AutoPasteDir first (an absolute folder)");
                 if (on and self.sess.status() != .connected) return self.replyErr(cl, id, .not_linked, "the link is not Connected (auto paste lasts while one link does)");
@@ -1910,7 +1927,7 @@ pub fn Daemon(comptime Provider: type) type {
                 self.log(.info, "files: automatic paste {s}", .{if (on) "on for this link" else "off"});
                 return self.replyOk(cl, id, if (on) "{\"auto\":true}" else "{\"auto\":false}");
             }
-            if (std.mem.eql(u8, action, "cancel")) {
+            if (action == .cancel) {
                 if (self.writer.state == .closing) {
                     return self.replyErr(cl, id, .busy, "the received job is over; its last data is being written");
                 } else if (self.receiving()) {
@@ -1925,7 +1942,7 @@ pub fn Daemon(comptime Provider: type) type {
                 return self.replyOk(cl, id, "{\"canceled\":true}");
             }
             if (self.sess.status() != .connected) return self.replyErr(cl, id, .not_linked, "the link is not Connected");
-            if (std.mem.eql(u8, action, "send")) {
+            if (action == .send) {
                 const pv = a.get("paths") orelse return self.replyErr(cl, id, .usage, "files send: no paths");
                 if (pv != .array or pv.array.items.len == 0) return self.replyErr(cl, id, .usage, "files send: no paths");
                 if (self.sender != null) return self.replyErr(cl, id, .busy, "a file send is running");
@@ -1952,7 +1969,7 @@ pub fn Daemon(comptime Provider: type) type {
                 self.log(.info, "files: offering {d} file(s), {d} bytes ({d} skipped)", .{ o.files, o.total, o.skipped });
                 return self.replyOk(cl, id, std.fmt.bufPrint(&b, "{{\"files\":{d},\"bytes\":{d},\"skipped\":{d},\"announced\":true}}", .{ o.files, o.total, o.skipped }) catch "{}");
             }
-            if (std.mem.eql(u8, action, "paste")) {
+            if (action == .paste) {
                 const dv = a.get("dir") orelse return self.pasteFresh(cl, id, a);
                 if (dv != .string) return self.replyErr(cl, id, .usage, "files paste: no directory");
                 var policy: files.Policy = @enumFromInt(self.cfg.filePolicy());
@@ -1982,7 +1999,7 @@ pub fn Daemon(comptime Provider: type) type {
         /// `files paste` without DIR (user decision G3-F4): a new private folder per paste under
         /// PasteDir (default $XDG_DOWNLOAD_DIR/ugreen-link), `rename` forced, the reserve applies.
         fn pasteFresh(self: *Self, cl: *Client, id: i64, a: std.json.ObjectMap) void {
-            if (a.get("policy")) |pv| if (pv != .string or !std.mem.eql(u8, pv.string, "rename"))
+            if (a.get("policy")) |pv| if (pv != .string or std.meta.stringToEnum(files.Policy, pv.string) != .rename)
                 return self.replyErr(cl, id, .usage, "files paste without a directory always uses the rename policy (a new folder per paste)");
             if (self.receiving() or self.sender != null or self.xfer.state == .waiting) return self.replyErr(cl, id, .busy, "a file transfer is running");
             var bb: [std.fs.max_path_bytes]u8 = undefined;
@@ -2304,13 +2321,9 @@ pub fn Daemon(comptime Provider: type) type {
 
         /// {"action":"status"|"send"|"recv", "text":..., "force":bool} (cli-spec 3.9).
         fn cmdClipboard(self: *Self, cl: *Client, id: i64, args: ?std.json.ObjectMap) void {
-            const action: []const u8 = blk: {
-                const a = args orelse break :blk "status";
-                const v = a.get("action") orelse break :blk "status";
-                break :blk if (v == .string) v.string else "";
-            };
-            if (std.mem.eql(u8, action, "status")) return self.replyJson(cl, id, writeClipFields);
-            if (std.mem.eql(u8, action, "recv")) {
+            const action = actionArg(ClipboardAction, args);
+            if (action == .status) return self.replyJson(cl, id, writeClipFields);
+            if (action == .recv) {
                 if (ipc.jsonStringLen(self.clip.applied) > ipc.max_text_json) return self.replyErr(cl, id, .usage, "the received text is larger than the command socket carries (12 KiB as JSON); paste it from the desktop clipboard");
                 var b: std.Io.Writer.Allocating = .init(self.alloc);
                 defer b.deinit();
@@ -2323,7 +2336,7 @@ pub fn Daemon(comptime Provider: type) type {
                 s.endObject() catch return;
                 return self.replyOk(cl, id, b.written());
             }
-            if (!std.mem.eql(u8, action, "send")) return self.replyErr(cl, id, .usage, "clipboard: action status, send or recv");
+            if (action != .send) return self.replyErr(cl, id, .usage, "clipboard: action status, send or recv");
             const text: []const u8 = blk: {
                 const a = args orelse break :blk "";
                 const v = a.get("text") orelse break :blk "";
@@ -2410,19 +2423,15 @@ pub fn Daemon(comptime Provider: type) type {
 
         /// {"action":"status"|"enable"|"disable"}
         fn cmdMouse(self: *Self, cl: *Client, id: i64, args: ?std.json.ObjectMap) void {
-            const action: []const u8 = blk: {
-                const a = args orelse break :blk "status";
-                const v = a.get("action") orelse break :blk "status";
-                break :blk if (v == .string) v.string else "";
-            };
+            const action = actionArg(MouseAction, args);
             const m = if (self.mouse) |*x| x else return self.replyErr(cl, id, .refused, "mouse crossing is not available in this daemon (no input-capture backend)");
             const now = self.clock.now();
-            if (std.mem.eql(u8, action, "enable")) {
+            if (action == .enable) {
                 if (self.stopping) return self.replyErr(cl, id, .busy, "the daemon is stopping");
                 m.enable(now);
-            } else if (std.mem.eql(u8, action, "disable")) {
+            } else if (action == .disable) {
                 m.disable(now, .disabled);
-            } else if (!std.mem.eql(u8, action, "status")) {
+            } else if (action != .status) {
                 return self.replyErr(cl, id, .usage, "mouse: action status, enable or disable");
             }
             self.replyJson(cl, id, writeMouse);
@@ -2671,7 +2680,8 @@ pub fn hidRequestFromArgs(args: ?std.json.ObjectMap) ?protocol.HidRequest {
     const a = args orelse return null;
     const k = a.get("kind") orelse return null;
     if (k != .string) return null;
-    if (std.mem.eql(u8, k.string, "mouse")) {
+    const kind = std.meta.stringToEnum(HidKind, k.string) orelse return null;
+    if (kind == .mouse) {
         return .{ .mouse = .{
             .dx = @intCast(argInt(args, "dx", -protocol.max_request_move, protocol.max_request_move, 0) orelse return null),
             .dy = @intCast(argInt(args, "dy", -protocol.max_request_move, protocol.max_request_move, 0) orelse return null),
@@ -2679,7 +2689,7 @@ pub fn hidRequestFromArgs(args: ?std.json.ObjectMap) ?protocol.HidRequest {
             .wheel = @intCast(argInt(args, "wheel", -protocol.max_request_wheel, protocol.max_request_wheel, 0) orelse return null),
         } };
     }
-    if (std.mem.eql(u8, k.string, "key")) {
+    if (kind == .key) {
         var r: protocol.HidRequest = .{ .key = .{
             .usage = @intCast(argInt(args, "usage", 0, std.math.maxInt(u8), null) orelse return null),
             .modifiers = @intCast(argInt(args, "mod", 0, std.math.maxInt(u8), 0) orelse return null),
