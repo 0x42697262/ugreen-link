@@ -31,6 +31,7 @@
 const std = @import("std");
 const protocol = @import("protocol.zig");
 const keymap = @import("keymap.zig");
+const evdev = @import("evdev.zig");
 
 const HidReport = protocol.HidReport;
 
@@ -413,21 +414,21 @@ test "hidout: pointer scale" {
 test "hidout: a click carries the motion before it first; drag motion carries the button" {
     var h = HidOut{};
     h.motion(5, 0);
-    h.buttonEvent(keymap.btn_left, true);
+    h.buttonEvent(evdev.btn_left, true);
     h.motion(3, 3);
-    h.buttonEvent(keymap.btn_left, false);
+    h.buttonEvent(evdev.btn_left, false);
     try expectReports(&h, &.{ mr(0, 0, 5, 0), mr(1, 0, 0, 0), mr(1, 0, 3, 3), mr(0, 0, 0, 0) });
 }
 
 test "hidout: one button value; releasing a button that is not reported sends nothing" {
     var h = HidOut{};
-    h.buttonEvent(keymap.btn_left, true);
-    h.buttonEvent(keymap.btn_right, true); // the peer sees left released, right down
-    h.buttonEvent(keymap.btn_left, false); // not reported: nothing
-    h.buttonEvent(keymap.btn_right, false);
+    h.buttonEvent(evdev.btn_left, true);
+    h.buttonEvent(evdev.btn_right, true); // the peer sees left released, right down
+    h.buttonEvent(evdev.btn_left, false); // not reported: nothing
+    h.buttonEvent(evdev.btn_right, false);
     try expectReports(&h, &.{ mr(1, 0, 0, 0), mr(2, 0, 0, 0), mr(0, 0, 0, 0) });
     // A release of a button pressed before the capture started.
-    h.buttonEvent(keymap.btn_middle, false);
+    h.buttonEvent(evdev.btn_middle, false);
     try testing.expect(h.next() == null);
     // Side buttons are dropped.
     h.buttonEvent(0x113, true);
@@ -495,8 +496,8 @@ test "hidout: a modifier chord with nothing between sends nothing until released
 test "hidout: Ctrl+click and Ctrl+wheel send the modifier first" {
     var h = HidOut{};
     h.keyEvent(29, true);
-    h.buttonEvent(keymap.btn_left, true);
-    h.buttonEvent(keymap.btn_left, false);
+    h.buttonEvent(evdev.btn_left, true);
+    h.buttonEvent(evdev.btn_left, false);
     h.scrollDiscrete(-120);
     h.keyEvent(29, false);
     try expectReports(&h, &.{ kr(0x01, 0), mr(1, 0, 0, 0), mr(0, 0, 0, 0), mr(0, 1, 0, 0), kr(0, 0) });

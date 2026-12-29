@@ -61,7 +61,10 @@ pub const hid_second_slot_offset = hid_slot_offset + 1;
 
 /// Mouse button byte: one value at a time, never ORed (`SlaveMouseButtonCommand`
 /// @0x107ac..0x10831 stores 1, 2 or 4 in `monitorStruct`, 0 on release).
-pub const mouse_buttons = [_]u8{ 0x00, 0x01, 0x02, 0x04 };
+pub const mouse_button_left: u8 = 0x01;
+pub const mouse_button_right: u8 = 0x02;
+pub const mouse_button_middle: u8 = 0x04;
+pub const mouse_buttons = [_]u8{ 0x00, mouse_button_left, mouse_button_right, mouse_button_middle };
 
 /// Every HID usage in the app's `KeyCodeTable` @0x1b6e0 (108 entries of {macOS keycode,
 /// usage}, byte 4 of each; 106 distinct values). The only usages the app can put in a keyboard
@@ -141,7 +144,13 @@ pub fn mouseReport(buttons: u8, wheel: i8, dx: i8, dy: i8) HidReport {
 
 /// Keyboard report modifier bits and a usage (USB HID Usage Tables, Keyboard page).
 pub const hid_mod_left_ctrl: u8 = 0x01;
+pub const hid_mod_left_shift: u8 = 0x02;
 pub const hid_mod_left_alt: u8 = 0x04;
+pub const hid_mod_left_gui: u8 = 0x08;
+pub const hid_mod_right_ctrl: u8 = 0x10;
+pub const hid_mod_right_shift: u8 = 0x20;
+pub const hid_mod_right_alt: u8 = 0x40;
+pub const hid_mod_right_gui: u8 = 0x80;
 pub const hid_usage_delete: u8 = 0x4C;
 pub const hid_usage_caps_lock: u8 = 0x39;
 pub const hid_usage_f1: u8 = 0x3A;

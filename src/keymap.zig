@@ -14,6 +14,7 @@
 
 const std = @import("std");
 const protocol = @import("protocol.zig");
+const evdev = @import("evdev.zig");
 
 pub const Key = union(enum) {
     /// A usage for key slot 1 (one of `protocol.key_usages`).
@@ -64,14 +65,14 @@ const usage_by_code = blk: {
 /// evdev code -> modifier bit.
 pub fn modifierBit(code: u32) ?u8 {
     return switch (code) {
-        29 => 0x01, // LEFTCTRL
-        42 => 0x02, // LEFTSHIFT
-        56 => 0x04, // LEFTALT
-        125 => 0x08, // LEFTMETA
-        97 => 0x10, // RIGHTCTRL
-        54 => 0x20, // RIGHTSHIFT
-        100 => 0x40, // RIGHTALT
-        126 => 0x80, // RIGHTMETA
+        evdev.key_leftctrl => protocol.hid_mod_left_ctrl,
+        evdev.key_leftshift => protocol.hid_mod_left_shift,
+        evdev.key_leftalt => protocol.hid_mod_left_alt,
+        evdev.key_leftmeta => protocol.hid_mod_left_gui,
+        evdev.key_rightctrl => protocol.hid_mod_right_ctrl,
+        evdev.key_rightshift => protocol.hid_mod_right_shift,
+        evdev.key_rightalt => protocol.hid_mod_right_alt,
+        evdev.key_rightmeta => protocol.hid_mod_right_gui,
         else => null,
     };
 }
@@ -85,16 +86,12 @@ pub fn key(code: u32) ?Key {
     return .{ .usage = u };
 }
 
-pub const btn_left: u32 = 0x110;
-pub const btn_right: u32 = 0x111;
-pub const btn_middle: u32 = 0x112;
-
 /// The app's button value for an evdev button code (`SlaveMouseButtonCommand` @0x10760).
 pub fn button(code: u32) ?u8 {
     return switch (code) {
-        btn_left => 0x01,
-        btn_right => 0x02,
-        btn_middle => 0x04,
+        evdev.btn_left => protocol.mouse_button_left,
+        evdev.btn_right => protocol.mouse_button_right,
+        evdev.btn_middle => protocol.mouse_button_middle,
         else => null,
     };
 }
