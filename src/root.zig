@@ -33,6 +33,7 @@ pub const image = @import("image.zig");
 pub const env = @import("env.zig");
 pub const paths = @import("paths.zig");
 pub const logging = @import("logging.zig");
+pub const limits = @import("limits.zig");
 
 test {
     @import("std").testing.refAllDeclsRecursive(@This());

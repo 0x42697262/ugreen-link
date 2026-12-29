@@ -43,6 +43,23 @@ const max_zone_offset: u32 = 1 << 20;
 
 /// The token file's first line: this, then `constants.token_version`.
 const token_magic = "ugreen-link-token ";
+/// The token file's first line, formatted.
+const token_header_bytes = 32;
+
+/// Calls awaiting their reply.
+const max_pending = 16;
+/// An object path we keep (the session handle, a Request path).
+const object_path_bytes = 256;
+/// Why the session failed, for the log.
+const detail_bytes = 320;
+/// The portal's unique bus name.
+const bus_name_bytes = 64;
+/// The restore token.
+const restore_token_bytes = 512;
+/// Events queued for the daemon.
+const max_events = 256;
+/// A handle token we make (`newToken`).
+const handle_token_bytes = 32;
 
 pub const Options = struct {
     app_id: []const u8 = default_app_id,
@@ -67,29 +84,29 @@ pub const PortalBackend = struct {
     receiver: ?eis.Receiver = null,
     phase: Phase = .idle,
 
-    pending: [16]Pending = undefined,
+    pending: [max_pending]Pending = undefined,
     n_pending: usize = 0,
     token_n: u32 = 0,
 
-    session_buf: [256]u8 = undefined,
+    session_buf: [object_path_bytes]u8 = undefined,
     session_len: usize = 0,
     /// The portal's impl is version 1: the session came from the legacy CreateSession.
     legacy: bool = false,
     /// Why the session failed (or how it runs), for the log.
-    detail_buf: [320]u8 = undefined,
+    detail_buf: [detail_bytes]u8 = undefined,
     detail_len: usize = 0,
     /// The detail is a note from `start` (the restore token), not a reason for a close.
     detail_is_note: bool = false,
     /// Request paths we wait a Response on.
-    start_req: [256]u8 = undefined,
+    start_req: [object_path_bytes]u8 = undefined,
     start_req_len: usize = 0,
-    zones_req: [256]u8 = undefined,
+    zones_req: [object_path_bytes]u8 = undefined,
     zones_req_len: usize = 0,
-    barriers_req: [256]u8 = undefined,
+    barriers_req: [object_path_bytes]u8 = undefined,
     barriers_req_len: usize = 0,
 
     /// The portal's unique bus name: only its signals are trusted.
-    owner_buf: [64]u8 = undefined,
+    owner_buf: [bus_name_bytes]u8 = undefined,
     owner_len: usize = 0,
     /// Signals dropped: another sender, a wrong path, or malformed.
     bad_signals: u64 = 0,
@@ -106,13 +123,13 @@ pub const PortalBackend = struct {
     remembered: bool = false,
     /// The new restore token could not be saved (the error only; never the token).
     token_error: ?anyerror = null,
-    token_buf: [512]u8 = undefined,
+    token_buf: [restore_token_bytes]u8 = undefined,
     token_len: usize = 0,
 
     /// EIS devices currently emulating (KWin starts two: pointer and keyboard).
     emulating: u32 = 0,
 
-    events: [256]cb.Event = undefined,
+    events: [max_events]cb.Event = undefined,
     ev_head: usize = 0,
     ev_len: usize = 0,
     /// Events dropped because the queue was full (input only; control events are never dropped
@@ -277,7 +294,7 @@ pub const PortalBackend = struct {
         defer b.deinit();
         try b.objectPath(self.session());
         try b.beginVardict();
-        var tok: [32]u8 = undefined;
+        var tok: [handle_token_bytes]u8 = undefined;
         const t = self.newToken(&tok);
         try b.entry("handle_token", t);
         try b.endVardict();
@@ -589,7 +606,7 @@ pub const PortalBackend = struct {
                 // may use another path than the one we predicted (old frontends): follow it.
                 var r = m.body();
                 const p = try r.readObjectPath();
-                const slot: struct { *[256]u8, *usize } = switch (op) {
+                const slot: struct { *[object_path_bytes]u8, *usize } = switch (op) {
                     .start, .create_session_v1 => .{ &self.start_req, &self.start_req_len },
                     .get_zones => .{ &self.zones_req, &self.zones_req_len },
                     else => .{ &self.barriers_req, &self.barriers_req_len },
@@ -623,7 +640,7 @@ pub const PortalBackend = struct {
         self.phase = .creating;
         var b = dbus.Builder.init(self.gpa);
         defer b.deinit();
-        var tok: [32]u8 = undefined;
+        var tok: [handle_token_bytes]u8 = undefined;
         try b.beginVardict();
         try b.entry("session_handle_token", self.newToken(&tok));
         try b.endVardict();
@@ -647,8 +664,8 @@ pub const PortalBackend = struct {
         var b = dbus.Builder.init(self.gpa);
         defer b.deinit();
         try b.string("");
-        var tok: [32]u8 = undefined;
-        var stok: [32]u8 = undefined;
+        var tok: [handle_token_bytes]u8 = undefined;
+        var stok: [handle_token_bytes]u8 = undefined;
         const t = self.newToken(&tok);
         try b.beginVardict();
         try b.entry("handle_token", t);
@@ -666,7 +683,7 @@ pub const PortalBackend = struct {
         defer b.deinit();
         try b.objectPath(self.session());
         try b.string("");
-        var tok: [32]u8 = undefined;
+        var tok: [handle_token_bytes]u8 = undefined;
         const t = self.newToken(&tok);
         try b.beginVardict();
         try b.entry("handle_token", t);
@@ -683,7 +700,7 @@ pub const PortalBackend = struct {
         var b = dbus.Builder.init(self.gpa);
         defer b.deinit();
         try b.objectPath(self.session());
-        var tok: [32]u8 = undefined;
+        var tok: [handle_token_bytes]u8 = undefined;
         const t = self.newToken(&tok);
         try b.beginVardict();
         try b.entry("handle_token", t);
@@ -911,7 +928,7 @@ pub const PortalBackend = struct {
         // An existing file keeps its mode on open: make it 0600.
         try posix.fchmod(fd, 0o600);
         const f = std.fs.File{ .handle = fd };
-        var hb: [32]u8 = undefined;
+        var hb: [token_header_bytes]u8 = undefined;
         try f.writeAll(try std.fmt.bufPrint(&hb, "{s}{d}\n", .{ token_magic, constants.token_version }));
         try f.writeAll(t);
         try f.writeAll("\n");

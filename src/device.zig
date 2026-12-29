@@ -26,6 +26,9 @@ pub const Location = struct {
         return self.name_buf[0..self.name_len];
     }
 
+    /// A buffer for `devPath`.
+    pub const dev_path_bytes = 32;
+
     /// "/dev/bus/usb/BBB/DDD"
     pub fn devPath(self: *const Location, buf: []u8) ![:0]u8 {
         return std.fmt.bufPrintZ(buf, "/dev/bus/usb/{d:0>3}/{d:0>3}", .{ self.busnum, self.devnum });

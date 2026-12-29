@@ -17,6 +17,7 @@ const bot = @import("bot.zig");
 const usbfs = @import("usbfs.zig");
 const device = @import("device.zig");
 const gate = @import("gate.zig");
+const limits = @import("limits.zig");
 
 pub const Error = usbfs.Error || gate.Error || protocol.EncodeError || error{
     /// A data buffer is missing or too small for the command.
@@ -498,7 +499,7 @@ pub const Device = struct {
     /// driver from interface 0 only, and claim interface 0. Interface 1 (HID) is never touched.
     pub fn open() OpenError!Device {
         const loc = try device.find(device.vendor_id, device.product_id);
-        var pbuf: [32]u8 = undefined;
+        var pbuf: [device.Location.dev_path_bytes]u8 = undefined;
         const path = loc.devPath(&pbuf) catch return error.OpenFailed;
         const fd = posix.openZ(path, .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0) catch |e| return switch (e) {
             error.AccessDenied, error.PermissionDenied => error.PermissionDenied,
@@ -510,7 +511,7 @@ pub const Device = struct {
         errdefer p.close();
 
         // usbfs read() returns the device descriptor plus all configuration descriptors.
-        var blob: [4096]u8 = undefined;
+        var blob: [limits.usb_descriptors_max_bytes]u8 = undefined;
         var n: usize = 0;
         while (n < blob.len) {
             const rc = std.os.linux.read(fd, blob[n..].ptr, blob.len - n);

@@ -173,6 +173,9 @@ pub const HidHeld = struct {
     }
 };
 
+/// The reports one `HidRequest` may expand to (the session's HID queue).
+pub const max_request_reports = 32;
+
 /// What `debug hid` asks for.
 pub const HidRequest = union(enum) {
     mouse: struct { dx: i32, dy: i32, buttons: u8 = 0, wheel: i8 = 0 },

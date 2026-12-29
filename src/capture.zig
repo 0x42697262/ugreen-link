@@ -24,6 +24,7 @@ const backend_mod = @import("capture_backend.zig");
 const hidout = @import("hidout.zig");
 const protocol = @import("protocol.zig");
 const logging = @import("logging.zig");
+const limits = @import("limits.zig");
 
 const CaptureBackend = backend_mod.CaptureBackend;
 pub const Edge = backend_mod.Edge;
@@ -409,7 +410,7 @@ pub const Capture = struct {
 
     fn log(self: *Capture, level: logging.Level, comptime fmt: []const u8, args: anytype) void {
         const f = self.log_fn orelse return;
-        var buf: [512]u8 = undefined;
+        var buf: [limits.log_line_bytes]u8 = undefined;
         const msg = std.fmt.bufPrint(&buf, "mouse: " ++ fmt, args) catch return;
         f(self.log_ctx, level, msg);
     }

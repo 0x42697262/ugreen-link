@@ -13,6 +13,7 @@ const cli = @import("cli.zig");
 const ipc = ugreen.ipc;
 const daemon_mod = ugreen.daemon;
 const portal = ugreen.portal;
+const limits = ugreen.limits;
 
 const top_usage =
     \\usage: ugreen-link [--json] [--socket PATH] [--config PATH] [-q] <command> [ARGS]
@@ -103,10 +104,10 @@ pub fn main() !u8 {
     defer arena.deinit();
     const args = try std.process.argsAlloc(arena.allocator());
 
-    var out_buf: [4096]u8 = undefined;
+    var out_buf: [limits.stdout_buf_bytes]u8 = undefined;
     var out_w = std.fs.File.stdout().writer(&out_buf);
     const out = &out_w.interface;
-    var err_buf: [1024]u8 = undefined;
+    var err_buf: [limits.stderr_buf_bytes]u8 = undefined;
     var err_w = std.fs.File.stderr().writer(&err_buf);
     const err = &err_w.interface;
     defer out.flush() catch {};
@@ -394,7 +395,7 @@ fn run(args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer, env: 
             error.WriteFailed => error.WriteFailed,
             error.Usage => .usage,
         };
-        var rb: [32]protocol.HidReport = undefined;
+        var rb: [protocol.max_request_reports]protocol.HidReport = undefined;
         _ = req.reports(&rb) catch |e| {
             switch (e) {
                 error.UsageNotAllowed => try err.writeAll("hid: that usage is not in the app's KeyCodeTable; the allowlist refuses it\n"),
@@ -511,7 +512,7 @@ fn hidViaDaemon(req: protocol.HidRequest, out: *std.Io.Writer, err: *std.Io.Writ
         },
     };
     defer std.posix.close(fd);
-    var rb: [256]u8 = undefined;
+    var rb: [limits.hid_request_bytes]u8 = undefined;
     const line = switch (req) {
         .mouse => |m| std.fmt.bufPrint(&rb, "{{\"id\":1,\"cmd\":\"hid\",\"args\":{{\"kind\":\"mouse\",\"dx\":{d},\"dy\":{d},\"buttons\":{d},\"wheel\":{d}}}}}\n", .{ m.dx, m.dy, m.buttons, m.wheel }),
         .key => |k| if (k.n_more == 0)
@@ -594,7 +595,7 @@ fn cmdFind(out: *std.Io.Writer, err: *std.Io.Writer) error{WriteFailed}!ExitCode
         try reportError(err, e, null);
         return exitCodeFor(e);
     };
-    var pbuf: [32]u8 = undefined;
+    var pbuf: [device.Location.dev_path_bytes]u8 = undefined;
     const path = loc.devPath(&pbuf) catch unreachable;
     try out.print("device: {s} bus {d:0>3} dev {d:0>3} -> {s}\n", .{ loc.name(), loc.busnum, loc.devnum, path });
     try printAccess(out, nodeAccess(path));
@@ -617,7 +618,7 @@ const NodeAccess = struct {
     in_group: bool = false,
     /// The node has a POSIX ACL (uaccess grants one).
     has_acl: bool = false,
-    name_buf: [64]u8 = undefined,
+    name_buf: [limits.group_name_bytes]u8 = undefined,
 };
 
 fn nodeAccess(path: [:0]const u8) NodeAccess {
@@ -626,7 +627,7 @@ fn nodeAccess(path: [:0]const u8) NodeAccess {
     if (linux.E.init(linux.stat(path, &st)) != .SUCCESS) return a;
     a.mode = st.mode;
     a.gid = st.gid;
-    var groups: [256]linux.gid_t = undefined;
+    var groups: [limits.max_groups]linux.gid_t = undefined;
     const rc = linux.getgroups(groups.len, &groups[0]);
     if (linux.E.init(rc) == .SUCCESS) {
         for (groups[0..rc]) |g| if (g == st.gid) {
@@ -636,7 +637,7 @@ fn nodeAccess(path: [:0]const u8) NodeAccess {
     if (linux.getegid() == st.gid) a.in_group = true;
     var xbuf: [1]u8 = undefined;
     a.has_acl = linux.E.init(linux.getxattr(path, "system.posix_acl_access", &xbuf, 0)) == .SUCCESS;
-    var gbuf: [64 * 1024]u8 = undefined;
+    var gbuf: [limits.group_file_max_bytes]u8 = undefined;
     if (std.fs.cwd().readFile("/etc/group", &gbuf)) |text| {
         if (groupName(text, st.gid)) |n| {
             const len = @min(n.len, a.name_buf.len);
@@ -904,7 +905,7 @@ fn withDevice(action: Action, out: *std.Io.Writer, err: *std.Io.Writer, env: Env
     // Close on every path out of this scope, including output errors (closed stdout, full disk).
     defer closeDevice(&dev, err);
 
-    var pbuf: [32]u8 = undefined;
+    var pbuf: [device.Location.dev_path_bytes]u8 = undefined;
     const path = dev.location.devPath(&pbuf) catch unreachable;
     try out.print("device: {s} ({s}), interface 0 bulk-in 0x{x:0>2} bulk-out 0x{x:0>2}, detached driver: {s}\n", .{
         dev.location.name(), path, dev.endpoints.bulk_in, dev.endpoints.bulk_out, dev.detachedDriver() orelse "none",
@@ -980,7 +981,7 @@ fn perform(dev: *transport.Device, action: Action, out: *std.Io.Writer) (transpo
             const inq = try t.inquiry();
             const info = inq.info();
             if (!(info.matchesApp() and info.gene_offset.? == 0x28)) return error.InquiryCheckFailed;
-            var rb: [32]protocol.HidReport = undefined;
+            var rb: [protocol.max_request_reports]protocol.HidReport = undefined;
             const reports = req.reports(&rb) catch unreachable; // checked before the open
             // `--multi-key`: this batch may hold several keys (descriptor-evidenced only).
             if (req == .key and req.key.n_more > 0) t.policy.key_rollover = protocol.key_slots;

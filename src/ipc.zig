@@ -9,8 +9,10 @@ const Env = @import("env.zig").Env;
 const paths = @import("paths.zig");
 const posix = std.posix;
 const linux = std.os.linux;
+const limits = @import("limits.zig");
 
-pub const max_line = 16 * 1024;
+/// The size of `sockaddr_un.sun_path`.
+const sun_path_bytes = @typeInfo(@FieldType(posix.sockaddr.un, "path")).array.len;
 
 /// Error codes in replies, with the CLI exit code each maps to (cli-spec.md "Exit codes").
 pub const ErrorCode = enum(u8) {
@@ -48,7 +50,7 @@ pub fn socketPath(buf: []u8, override: ?[]const u8, e: Env) ![]const u8 {
 }
 
 fn sockaddr(path: []const u8) error{NameTooLong}!posix.sockaddr.un {
-    var a = posix.sockaddr.un{ .family = posix.AF.UNIX, .path = [_]u8{0} ** 108 };
+    var a = posix.sockaddr.un{ .family = posix.AF.UNIX, .path = [_]u8{0} ** sun_path_bytes };
     if (path.len >= a.path.len) return error.NameTooLong;
     @memcpy(a.path[0..path.len], path);
     return a;
@@ -139,13 +141,13 @@ pub fn listen(path: []const u8) ListenError!posix.fd_t {
     _ = try sockaddr(path);
     const dir = std.fs.path.dirname(path) orelse ".";
     const name = std.fs.path.basename(path);
-    if (name.len == 0 or name.len > 64) return error.NameTooLong;
+    if (name.len == 0 or name.len > limits.socket_name_max) return error.NameTooLong;
     const dfd = try openPrivateDir(dir);
     defer posix.close(dfd);
-    var pbuf: [108]u8 = undefined;
+    var pbuf: [sun_path_bytes]u8 = undefined;
     const via = std.fmt.bufPrint(&pbuf, "/proc/self/fd/{d}/{s}", .{ dfd, name }) catch return error.NameTooLong;
     const addr = try sockaddr(via);
-    var nbuf: [65]u8 = undefined;
+    var nbuf: [limits.socket_name_max + 1]u8 = undefined;
     const zname = std.fmt.bufPrintZ(&nbuf, "{s}", .{name}) catch return error.NameTooLong;
 
     // An existing entry must be a socket (stale or live), never a file or a symlink.
@@ -172,7 +174,7 @@ pub fn listen(path: []const u8) ListenError!posix.fd_t {
     const bound = posix.bind(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.un));
     _ = linux.syscall1(.umask, old_umask);
     bound catch return error.Unexpected; // the node is 0600 from the first instant
-    posix.listen(fd, 8) catch return error.Unexpected;
+    posix.listen(fd, limits.socket_backlog) catch return error.Unexpected;
     return fd;
 }
 
@@ -189,7 +191,7 @@ pub fn writeAll(fd: posix.fd_t, data: []const u8) !void {
 /// Line reader over a blocking fd (client side).
 pub const LineReader = struct {
     fd: posix.fd_t,
-    buf: [max_line]u8 = undefined,
+    buf: [limits.socket_line_max]u8 = undefined,
     start: usize = 0,
     end: usize = 0,
 
@@ -337,7 +339,7 @@ pub fn jsonStringLen(s: []const u8) usize {
     return n;
 }
 
-/// The largest JSON-escaped text a request or reply may carry (lines are `max_line`).
+/// The largest JSON-escaped text a request or reply may carry (lines are `limits.socket_line_max`).
 pub const max_text_json: usize = 12 * 1024;
 
 test "jsonStringLen matches std.json's escaping" {

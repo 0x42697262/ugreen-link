@@ -33,6 +33,7 @@ const file_reader = @import("file_reader.zig");
 const image = @import("image.zig");
 const wayland_clip = @import("wayland_clip.zig");
 const logging = @import("logging.zig");
+const limits = @import("limits.zig");
 
 pub const version = "0.1.0";
 pub const app_version = "1.0.001 (\"1.0.005\")";
@@ -190,7 +191,7 @@ pub const UsbProvider = struct {
 
 pub const Tracer = struct {
     file: std.fs.File,
-    buf: [64 * 1024]u8 = undefined,
+    buf: [limits.trace_buf_bytes]u8 = undefined,
     fw: std.fs.File.Writer = undefined,
     clock: Clock,
     side_note: ?*const fn (ctx: ?*anyopaque, msg: []const u8) void = null,
@@ -324,7 +325,6 @@ pub const Tracer = struct {
 // Daemon
 // ---------------------------------------------------------------------------------------------
 
-pub const max_clients = 16;
 /// Ends every control-socket reply (guidelines 4.4; `constants.socket_protocol`).
 pub const protocol_field = std.fmt.comptimePrint(",\"socket_protocol\":{d}", .{constants.socket_protocol});
 /// Reopen delay after the device vanished (udev applies the ACL on the new node first).
@@ -367,7 +367,7 @@ const Pending = struct {
 
 const Client = struct {
     fd: posix.fd_t,
-    in: [ipc.max_line]u8 = undefined,
+    in: [limits.socket_line_max]u8 = undefined,
     in_len: usize = 0,
     out: std.ArrayList(u8) = .empty,
     watch: u16 = 0,
@@ -395,7 +395,7 @@ pub fn Daemon(comptime Provider: type) type {
         refused_logged: bool = false,
         signal_fd: ?posix.fd_t = null,
         uevent_fd: ?posix.fd_t = null,
-        clients: [max_clients]?*Client = [_]?*Client{null} ** max_clients,
+        clients: [limits.max_clients]?*Client = [_]?*Client{null} ** limits.max_clients,
         next_open: u64 = 0,
         open_err: ?anyerror = null,
         stopping: bool = false,
@@ -431,7 +431,7 @@ pub fn Daemon(comptime Provider: type) type {
         writer: file_writer.FileWriter = undefined,
         /// The error the received job ended with (its result comes from the writer later).
         rx_end_err: ?anyerror = null,
-        paste_dir: [4096]u8 = undefined,
+        paste_dir: [limits.path_bytes]u8 = undefined,
         paste_dir_len: usize = 0,
         paste_policy: files.Policy = .overwrite,
         peer_offers: bool = false,
@@ -690,8 +690,8 @@ pub fn Daemon(comptime Provider: type) type {
         }
 
         fn pollIo(self: *Self, timeout: i32) void {
-            var fds: [max_clients + 5 + max_mouse_fds + max_clip_fds]posix.pollfd = undefined;
-            var who: [max_clients + 5 + max_mouse_fds + max_clip_fds]isize = undefined; // -1 listen, -2 signal, -3 uevent, -4 capture backend, -6 file writer, -7 file reader, else client index
+            var fds: [limits.max_clients + 5 + max_mouse_fds + max_clip_fds]posix.pollfd = undefined;
+            var who: [limits.max_clients + 5 + max_mouse_fds + max_clip_fds]isize = undefined; // -1 listen, -2 signal, -3 uevent, -4 capture backend, -6 file writer, -7 file reader, else client index
             var n: usize = 0;
             if (self.listen_fd >= 0 and !self.stopping) {
                 fds[n] = .{ .fd = self.listen_fd, .events = posix.POLL.IN, .revents = 0 };
@@ -829,7 +829,7 @@ pub fn Daemon(comptime Provider: type) type {
         }
 
         fn readUevents(self: *Self) void {
-            var buf: [8192]u8 = undefined;
+            var buf: [limits.uevent_buf_bytes]u8 = undefined;
             while (true) {
                 const n = posix.read(self.uevent_fd.?, &buf) catch return;
                 if (n == 0) return;
@@ -927,7 +927,7 @@ pub fn Daemon(comptime Provider: type) type {
         }
 
         fn send(self: *Self, cl: *Client, line: []const u8) void {
-            if (cl.out.items.len + line.len > 1 << 20) {
+            if (cl.out.items.len + line.len > limits.client_out_max_bytes) {
                 cl.closing = true; // a watcher that does not read
                 return;
             }
@@ -1070,7 +1070,7 @@ pub fn Daemon(comptime Provider: type) type {
         /// or {"kind":"key","usage","mod"}.
         fn cmdHid(self: *Self, cl: *Client, id: i64, args: ?std.json.ObjectMap) void {
             const req = hidRequestFromArgs(args) orelse return self.replyErr(cl, id, .usage, "hid: kind mouse (dx, dy, buttons 0|1|2|4, wheel -127..127) or key (usage 0..255, mod 0..255)");
-            var buf: [32]protocol.HidReport = undefined;
+            var buf: [protocol.max_request_reports]protocol.HidReport = undefined;
             const reports = req.reports(&buf) catch |e| return switch (e) {
                 error.UsageNotAllowed => self.replyErr(cl, id, .refused, "usage not in the app's KeyCodeTable (refused by the allowlist)"),
                 error.ButtonsNotAllowed => self.replyErr(cl, id, .usage, "buttons must be 0, 1, 2 or 4"),
@@ -1092,7 +1092,7 @@ pub fn Daemon(comptime Provider: type) type {
             const p = config.loadFrom(self.opts.config_path, &buf);
             if (!p.ok()) {
                 // Fail fast: the running settings stay; the reply lists every problem.
-                var mb: [4096]u8 = undefined;
+                var mb: [limits.config_reply_bytes]u8 = undefined;
                 var mw = std.Io.Writer.fixed(&mb);
                 mw.writeAll("the config file has problems; the running settings stay. ") catch {};
                 for (p.list(), 0..) |pr, i| mw.print("{s}{f}", .{ if (i > 0) "; " else "", pr }) catch break;
@@ -1145,7 +1145,7 @@ pub fn Daemon(comptime Provider: type) type {
                             if (p.sent_at == null) p.sent_at = now;
                             const moved = !self.sess.hasDevice();
                             if (p.wait_ms == 0 or moved or now >= p.sent_at.? +| p.wait_ms) {
-                                var b: [160]u8 = undefined;
+                                var b: [limits.json_bytes]u8 = undefined;
                                 const moved_s = if (p.wait_ms == 0) "null" else if (moved) "true" else "false";
                                 const r = std.fmt.bufPrint(&b, "{{\"sent\":true,\"link\":\"{s}\",\"moved\":{s}}}", .{ p.link_at_request.name(), moved_s }) catch continue;
                                 self.replyOk(cl, p.id, r);
@@ -1163,7 +1163,7 @@ pub fn Daemon(comptime Provider: type) type {
                             self.sess.km_req = .idle;
                         },
                         .sent, .idle => {
-                            var b: [96]u8 = undefined;
+                            var b: [limits.json_short_bytes]u8 = undefined;
                             const r = std.fmt.bufPrint(&b, "{{\"KmKey\":{d},\"name\":\"{s}\",\"sent\":true}}", .{ p.key.index(), @tagName(p.key) }) catch continue;
                             self.replyOk(cl, p.id, r);
                             cl.pending = null;
@@ -1179,7 +1179,7 @@ pub fn Daemon(comptime Provider: type) type {
                             self.sess.hid_req = .idle;
                         },
                         .sent, .idle => {
-                            var b: [512]u8 = undefined;
+                            var b: [limits.json_long_bytes]u8 = undefined;
                             var w = std.Io.Writer.fixed(&b);
                             w.print("{{\"sent\":{d},\"link\":\"{s}\",\"reports\":[", .{ self.sess.hid_len, p.link_at_request.name() }) catch continue;
                             for (self.sess.hid_queue[0..self.sess.hid_len], 0..) |r, i| {
@@ -1214,7 +1214,7 @@ pub fn Daemon(comptime Provider: type) type {
         }
 
         fn eventJson(self: *Self, out: *std.Io.Writer, e: session.Event) std.Io.Writer.Error!void {
-            var tb: [32]u8 = undefined;
+            var tb: [limits.timestamp_bytes]u8 = undefined;
             var s: std.json.Stringify = .{ .writer = out };
             try s.beginObject();
             try s.objectField("t");
@@ -1332,7 +1332,7 @@ pub fn Daemon(comptime Provider: type) type {
         fn broadcastConfig(self: *Self) void {
             var b: std.Io.Writer.Allocating = .init(self.alloc);
             defer b.deinit();
-            var tb: [32]u8 = undefined;
+            var tb: [limits.timestamp_bytes]u8 = undefined;
             var s: std.json.Stringify = .{ .writer = &b.writer };
             s.beginObject() catch return;
             s.objectField("t") catch return;
@@ -1640,12 +1640,12 @@ pub fn Daemon(comptime Provider: type) type {
                 return;
             }
             // A running total per armed link (gate P3 r2 F2-3): then off until `files auto on`.
-            if (self.auto_count >= auto_max_pastes or self.auto_bytes >= auto_max_bytes) {
+            if (self.auto_count >= limits.auto_max_pastes or self.auto_bytes >= limits.auto_max_bytes) {
                 self.auto_armed = false;
                 self.log(.warn, "files: automatic paste took {d} offers / {d} MiB on this link; off until `ugreen-link files auto on`", .{ self.auto_count, self.auto_bytes >> 20 });
                 return;
             }
-            var pb: [4096]u8 = undefined;
+            var pb: [limits.path_bytes]u8 = undefined;
             const dir = freshFolder(base, &pb, self.opts.env.tz) catch |e| {
                 self.log(.err, "files: AutoPasteDir: cannot make a new folder in {s}: {s}", .{ base, @errorName(e) });
                 return;
@@ -1693,8 +1693,8 @@ pub fn Daemon(comptime Provider: type) type {
 
         /// The limits of an automatic paste's receiver.
         fn autoLimits(r: *files.Receiver) void {
-            r.min_free = auto_min_free;
-            r.limit = auto_max_entries;
+            r.min_free = limits.auto_min_free;
+            r.limit = limits.auto_max_entries;
             r.inode_reserve_pct = 5;
         }
 
@@ -1712,9 +1712,9 @@ pub fn Daemon(comptime Provider: type) type {
             // (r3 G3-F2).
             if (self.xfer.auto) {
                 autoLimits(&r);
-                if (info.total > auto_max_bytes -| self.auto_bytes) {
+                if (info.total > limits.auto_max_bytes -| self.auto_bytes) {
                     r.deinit();
-                    self.xferEnd(.failed, "the automatic paste budget of this link ({d} GiB) is used up", .{auto_max_bytes >> 30});
+                    self.xferEnd(.failed, "the automatic paste budget of this link ({d} GiB) is used up", .{limits.auto_max_bytes >> 30});
                     return false;
                 }
                 self.auto_bytes +|= info.total;
@@ -1928,7 +1928,7 @@ pub fn Daemon(comptime Provider: type) type {
                     paths.append(self.alloc, p.string) catch return self.replyErr(cl, id, .@"error", "out of memory");
                 }
                 var o = files.Offer.init(self.alloc, paths.items) catch |e| {
-                    var mb: [160]u8 = undefined;
+                    var mb: [limits.json_bytes]u8 = undefined;
                     return self.replyErr(cl, id, .@"error", std.fmt.bufPrint(&mb, "File(s) not found or not readable: {s}", .{@errorName(e)}) catch "File(s) not found");
                 };
                 if (o.files == 0 and o.entries.items.len == 0) {
@@ -1938,7 +1938,7 @@ pub fn Daemon(comptime Provider: type) type {
                 if (self.offer) |*old| old.deinit();
                 self.offer = o;
                 self.sess.requestAnnounce() catch {};
-                var b: [160]u8 = undefined;
+                var b: [limits.json_bytes]u8 = undefined;
                 self.log(.info, "files: offering {d} file(s), {d} bytes ({d} skipped)", .{ o.files, o.total, o.skipped });
                 return self.replyOk(cl, id, std.fmt.bufPrint(&b, "{{\"files\":{d},\"bytes\":{d},\"skipped\":{d},\"announced\":true}}", .{ o.files, o.total, o.skipped }) catch "{}");
             }
@@ -2004,7 +2004,7 @@ pub fn Daemon(comptime Provider: type) type {
         /// refused unless AllowVolatilePasteDir=1 (then a warning is logged).
         fn pasteBase(self: *Self, buf: []u8) error{ NoHome, Volatile, Create }![]const u8 {
             const base = if (self.cfg.pasteDir()) |p| (std.fmt.bufPrint(buf, "{s}", .{std.mem.trimRight(u8, p, "/")}) catch return error.NoHome) else blk: {
-                var ub: [4096]u8 = undefined;
+                var ub: [limits.user_dirs_max_bytes]u8 = undefined;
                 const env = self.download_env orelse readDownloadEnv(self.opts.env, &ub);
                 break :blk config.defaultPasteBase(buf, env) orelse return error.NoHome;
             };
@@ -2329,7 +2329,7 @@ pub fn Daemon(comptime Provider: type) type {
                 self.clip.sendDone();
                 return self.replyErr(cl, id, errorCodeFor(e), @errorName(e));
             };
-            var b: [96]u8 = undefined;
+            var b: [limits.json_short_bytes]u8 = undefined;
             self.replyOk(cl, id, std.fmt.bufPrint(&b, "{{\"kind\":\"text\",\"bytes\":{d},\"queued\":true}}", .{text.len}) catch "{}");
         }
 
@@ -2497,13 +2497,13 @@ pub fn Daemon(comptime Provider: type) type {
 
         /// One log line: always into the trace, to stderr only at the effective level or below.
         pub fn log(self: *Self, level: logging.Level, comptime fmt: []const u8, args: anytype) void {
-            var buf: [512]u8 = undefined;
+            var buf: [limits.log_line_bytes]u8 = undefined;
             const msg = std.fmt.bufPrint(&buf, fmt, args) catch buf[0..];
             if (self.tracer) |tr| tr.note(level, msg);
             if (self.opts.quiet or !level.enabled(self.logLevel())) return;
             const out = self.log_out orelse return;
             if (self.opts.json_log) {
-                var tb: [32]u8 = undefined;
+                var tb: [limits.timestamp_bytes]u8 = undefined;
                 var s: std.json.Stringify = .{ .writer = out };
                 s.beginObject() catch return;
                 s.objectField("t") catch return;
@@ -2517,7 +2517,7 @@ pub fn Daemon(comptime Provider: type) type {
                 s.endObject() catch return;
                 out.writeByte('\n') catch return;
             } else {
-                var tb: [32]u8 = undefined;
+                var tb: [limits.timestamp_bytes]u8 = undefined;
                 out.print("{s} {s}: {s}\n", .{ isoNow(&tb), level.name(), msg }) catch return;
             }
         }
@@ -2538,12 +2538,6 @@ pub fn Daemon(comptime Provider: type) type {
 pub const job_idle_ms: u64 = 15_000;
 /// Automatic pastes (AutoPasteDir): at most one per this many ms.
 pub const auto_paste_gap_ms: u64 = 2_000;
-/// Per armed link: at most this many automatic pastes and bytes; each keeps 1 GiB free.
-pub const auto_max_pastes: u32 = 50;
-pub const auto_max_bytes: u64 = 20 * 1024 * 1024 * 1024;
-pub const auto_min_free: u64 = 1024 * 1024 * 1024;
-/// Files and folders per automatic paste.
-pub const auto_max_entries: usize = 100_000;
 
 /// `files paste`: how long our 0x42 waits for the peer's job.
 pub const paste_timeout_ms: u64 = 10_000;
@@ -2570,7 +2564,7 @@ const Xfer = struct {
     auto: bool = false,
     /// A paste into a new folder under PasteDir (`files paste` without DIR): the reserve applies.
     fresh: bool = false,
-    msg_buf: [200]u8 = undefined,
+    msg_buf: [limits.job_msg_bytes]u8 = undefined,
     msg_len: usize = 0,
     /// The process's storage reads and writes (/proc/self/io) at the job's start (2gb-run2: the
     /// sender's disk read more than the cap). null: not readable.
@@ -2598,7 +2592,7 @@ pub const ProcIo = struct {
     }
 
     pub fn now() ?ProcIo {
-        var buf: [1024]u8 = undefined;
+        var buf: [limits.proc_io_max_bytes]u8 = undefined;
         const text = std.fs.cwd().readFile("/proc/self/io", &buf) catch return null;
         return parse(text);
     }
@@ -2930,11 +2924,11 @@ test "control socket (HR-4): a client past the limit gets the busy reply, with t
     const r = try TestRig.create();
     defer r.destroy();
     r.runUntil(600);
-    var fds: [max_clients]posix.fd_t = undefined;
+    var fds: [limits.max_clients]posix.fd_t = undefined;
     var n: usize = 0;
     defer for (fds[0..n]) |f| posix.close(f);
     // One at a time: the listen backlog is short, and the daemon accepts each.
-    while (n < max_clients) : (n += 1) {
+    while (n < limits.max_clients) : (n += 1) {
         fds[n] = try ipc.connect(r.path(0));
         r.runUntil(r.bridge.now + 1);
     }
@@ -4780,7 +4774,7 @@ test "files (gate P3 r2 F2-3, F2-4, F2-8, F2-13): auto paste arming, busy, caps,
         try testing.expectEqual(@as(u32, 0o700), @as(u32, @intCast(st.mode & 0o777)));
     }
     // The running total: past the cap the next offer disarms.
-    r.d[0].auto_count = auto_max_pastes;
+    r.d[0].auto_count = limits.auto_max_pastes;
     r.d[0].last_auto = null;
     D.autoPaste(r.d[0]);
     try testing.expect(!r.d[0].auto_armed);
@@ -5939,8 +5933,8 @@ test "files (gate P3 r3 G3-F2, F5): automatic pastes count their declared totals
         rcv.limit = files.max_entries;
         rcv.inode_reserve_pct = 0;
         Daemon(SimProvider).autoLimits(&rcv);
-        try testing.expectEqual(auto_min_free, rcv.min_free);
-        try testing.expectEqual(auto_max_entries, rcv.limit);
+        try testing.expectEqual(limits.auto_min_free, rcv.min_free);
+        try testing.expectEqual(limits.auto_max_entries, rcv.limit);
         try testing.expectEqual(@as(u8, 5), rcv.inode_reserve_pct);
     }
     const r = try TestRig.create();
@@ -5966,13 +5960,13 @@ test "files (gate P3 r3 G3-F2, F5): automatic pastes count their declared totals
     try testing.expectEqual(@as(u32, 1), r.d[0].auto_count);
     try testing.expectEqual(@as(u64, 10), r.d[0].auto_bytes);
     // 5 bytes of budget left: the next 10-byte paste is refused at its 0x44, nothing written.
-    r.d[0].auto_bytes = auto_max_bytes - 5;
+    r.d[0].auto_bytes = limits.auto_max_bytes - 5;
     r.d[0].last_auto = null;
     _ = try r.request(1, try std.fmt.bufPrint(&req, "{{\"id\":3,\"cmd\":\"files\",\"args\":{{\"action\":\"send\",\"paths\":[\"{s}\"]}}}}", .{p}), 100, &buf);
     r.runUntil(r.bridge.now + 3_000);
     const a = try r.request(0, "{\"id\":4,\"cmd\":\"files\"}", 100, &buf);
     try testing.expect(has(a, "budget"));
-    try testing.expectEqual(auto_max_bytes - 5, r.d[0].auto_bytes);
+    try testing.expectEqual(limits.auto_max_bytes - 5, r.d[0].auto_bytes);
 }
 
 test "clipboard images (gate P3 r4 G4-I1): a BMP with a color table count at 24/32 bpp is not taken" {
@@ -6101,8 +6095,8 @@ test "files (gate P3 r4 G4-T1, G3-F2/F3): an automatic paste's receiver has the 
     var steps: usize = 0;
     while (!r.d[0].receiving() and steps < 5_000) : (steps += 1) r.runUntil(r.bridge.now + 1);
     const rcv = &(r.d[0].writer.receiver orelse return error.TestNoReceiver);
-    try testing.expectEqual(auto_min_free, rcv.min_free);
-    try testing.expectEqual(auto_max_entries, rcv.limit);
+    try testing.expectEqual(limits.auto_min_free, rcv.min_free);
+    try testing.expectEqual(limits.auto_max_entries, rcv.limit);
     try testing.expectEqual(@as(u8, 5), rcv.inode_reserve_pct);
     // The declared total is charged at the start; canceling keeps it.
     try testing.expectEqual(@as(u64, big.len), r.d[0].auto_bytes);
@@ -6312,7 +6306,7 @@ test "files paste without DIR (user decision G3-F4): a new 0700 folder per paste
     var steps: usize = 0;
     while (!r.d[0].receiving() and steps < 5_000) : (steps += 1) r.runUntil(r.bridge.now + 1);
     const rcv = &(r.d[0].writer.receiver orelse return error.TestNoReceiver);
-    try testing.expectEqual(auto_min_free, rcv.min_free);
+    try testing.expectEqual(limits.auto_min_free, rcv.min_free);
     r.runUntil(r.bridge.now + 20_000);
     if (r.d[0].xfer.state != .done) std.debug.print("xfer {s}: {s}\n", .{ @tagName(r.d[0].xfer.state), r.d[0].xfer.msg_buf[0..r.d[0].xfer.msg_len] });
     // Base and paste folder are 0700; the file is inside the new folder.
@@ -6463,7 +6457,7 @@ test "files paste without DIR (G3-F4): the user-dirs.dirs file is read from XDG_
     const h = try tmp.dir.realpath(".", &hp);
     var cp: [std.fs.max_path_bytes]u8 = undefined;
     const cfgdir = try std.fmt.bufPrint(&cp, "{s}/cfg", .{h});
-    var ub: [4096]u8 = undefined;
+    var ub: [limits.user_dirs_max_bytes]u8 = undefined;
     var b: [512]u8 = undefined;
     var want: [512]u8 = undefined;
     try testing.expectEqualStrings(try std.fmt.bufPrint(&want, "{s}/A/ugreen-link", .{h}), config.defaultPasteBase(&b, D.readDownloadEnv(.{ .home = h }, &ub)).?);

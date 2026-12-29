@@ -32,6 +32,7 @@ const fd_t = posix.fd_t;
 const builtin = @import("builtin");
 const file_reader = @import("file_reader.zig");
 const throttle = @import("throttle.zig");
+const limits = @import("limits.zig");
 
 /// The duplicate policy, ini `FileMode` (`s_cfg+8`, used by `MAC_CreateFileFunc` @0x13b1a).
 pub const Policy = enum(u8) { ignore = 0, overwrite = 1, rename = 2 };
@@ -572,7 +573,7 @@ pub const Offer = struct {
     /// Directories and regular files of `fd` (readdir d_type 4/8 only, @0x646a..0x65f1; we lstat
     /// each name), without `.`, `..`, `.DS_Store`.
     noinline fn listDir(self: *Offer, fd: fd_t, kids: *std.ArrayList(Child)) error{ OutOfMemory, ReadDir }!void {
-        const buf = try self.gpa.alignedAlloc(u8, .@"8", 16 * 1024);
+        const buf = try self.gpa.alignedAlloc(u8, .@"8", limits.dir_read_bytes);
         defer self.gpa.free(buf);
         while (true) {
             const rc = linux.getdents64(fd, buf.ptr, buf.len);

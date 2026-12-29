@@ -17,6 +17,7 @@ const packet = @import("packet.zig");
 const transport = @import("transport.zig");
 const throttle = @import("throttle.zig");
 const logging = @import("logging.zig");
+const limits = @import("limits.zig");
 
 /// The app's timing, in milliseconds.
 pub const Timing = struct {
@@ -544,7 +545,7 @@ pub fn Session(comptime Bus: type) type {
         km_req_extended: bool = false,
         km_err: ?anyerror = null,
         /// `debug hid`: reports sent one per type-2 command, `hid_gap` apart.
-        hid_queue: [32]protocol.HidReport = undefined,
+        hid_queue: [protocol.max_request_reports]protocol.HidReport = undefined,
         hid_len: usize = 0,
         hid_pos: usize = 0,
         hid_next_at: u64 = 0,
@@ -2937,7 +2938,7 @@ pub fn Session(comptime Bus: type) type {
 
         fn log(self: *Self, level: logging.Level, comptime fmt: []const u8, args: anytype) void {
             const l = self.logger orelse return;
-            var buf: [256]u8 = undefined;
+            var buf: [limits.session_log_line_bytes]u8 = undefined;
             const msg = std.fmt.bufPrint(&buf, fmt, args) catch buf[0..];
             l.func(l.ctx, level, msg);
         }

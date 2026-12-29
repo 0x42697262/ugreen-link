@@ -16,6 +16,7 @@ const capture = @import("capture.zig");
 const throttle = @import("throttle.zig");
 const constants = @import("constants.zig");
 const logging = @import("logging.zig");
+const limits = @import("limits.zig");
 
 /// The version key in `[ugreen-link]` (managed by ugreen-link; not a `config set` key).
 pub const version_key = "ConfigVersion";
@@ -93,12 +94,12 @@ pub const Config = struct {
     peer_gain_pct: u32 = 100,
     /// AutoPasteDir: when the other PC offers files, paste them into this directory at once
     /// (empty = off; then `ugreen-link files paste DIR`).
-    auto_paste_buf: [256]u8 = undefined,
+    auto_paste_buf: [limits.config_value_bytes]u8 = undefined,
     auto_paste_len: usize = 0,
 
     /// PasteDir: where `files paste` without DIR makes a new folder per paste (absolute; empty =
     /// $XDG_DOWNLOAD_DIR/ugreen-link, fallback ~/Downloads/ugreen-link).
-    paste_dir_buf: [256]u8 = undefined,
+    paste_dir_buf: [limits.config_value_bytes]u8 = undefined,
     paste_dir_len: usize = 0,
     /// AllowVolatilePasteDir: accept a PasteDir under /tmp, /run or /dev/shm (RAM, lost at reboot).
     allow_volatile_paste_dir: bool = false,
@@ -380,7 +381,7 @@ fn indexOfName(names: []const []const u8, v: []const u8) ?usize {
 /// The value is returned by copy, so it must never hold a slice into its own buffer: a name that
 /// is the value itself is `name_is_file`, resolved by `name()` on the copy the caller holds.
 pub const Value = struct {
-    buf: [256]u8 = undefined,
+    buf: [limits.config_value_bytes]u8 = undefined,
     len: usize = 0,
     /// A name from static memory ("left", "R_SHIFT", ...), or "" for none.
     static_name: []const u8 = "",

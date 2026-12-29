@@ -11,6 +11,7 @@ const constants = ugreen.constants;
 const protocol = ugreen.protocol;
 const daemon = ugreen.daemon;
 const posix = std.posix;
+const limits = ugreen.limits;
 
 pub const Global = struct {
     json: bool = false,
@@ -329,7 +330,7 @@ fn cmdSwitch(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out:
         try err.print("switch: unexpected argument '{s}'\n", .{args[i]});
         return Exit.usage;
     }
-    var rb: [160]u8 = undefined;
+    var rb: [limits.json_bytes]u8 = undefined;
     const req = try std.fmt.bufPrint(&rb, "{{\"id\":1,\"cmd\":\"switch\",\"args\":{{\"require_link\":{},\"wait\":{d}}}}}", .{ hasFlag(args, "--require-link"), wait });
     var r = call(alloc, g, req, err) catch |e| return callExitJson(g, out, e);
     defer r.deinit();
@@ -387,7 +388,7 @@ fn cmdHotkey(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out:
         try err.print("hotkey: unexpected argument '{s}'\n", .{a});
         return Exit.usage;
     };
-    var rb: [160]u8 = undefined;
+    var rb: [limits.json_bytes]u8 = undefined;
     const req = try std.fmt.bufPrint(&rb, "{{\"id\":1,\"cmd\":\"hotkey_set\",\"args\":{{\"key\":\"{s}\",\"extended\":{},\"require_link\":{}}}}}", .{
         @tagName(key), hasFlag(args, "--extended"), hasFlag(args, "--require-link"),
     });
@@ -407,7 +408,7 @@ fn notifyReload(alloc: std.mem.Allocator, g: Global) void {
     var pb: [std.fs.max_path_bytes]u8 = undefined;
     const fd = ipc.connect(sockPath(&pb, g)) catch return;
     posix.close(fd);
-    var dummy: [256]u8 = undefined;
+    var dummy: [limits.discard_reply_bytes]u8 = undefined;
     var w = std.Io.Writer.fixed(&dummy);
     var r = call(alloc, g, "{\"id\":1,\"cmd\":\"config_reload\"}", &w) catch return;
     r.deinit();
@@ -750,7 +751,7 @@ fn cmdClipboard(alloc: std.mem.Allocator, g: Global, args: []const []const u8, o
         // The command socket carries lines of at most 16 KiB (gate P3 C-5): larger texts go
         // through the desktop clipboard.
         const text: []const u8 = if (flagValue(args, "--text")) |t| t else if (hasFlag(args, "--stdin")) blk: {
-            var rb: [4096]u8 = undefined;
+            var rb: [limits.stdin_buf_bytes]u8 = undefined;
             var fr = std.fs.File.stdin().reader(&rb);
             fr.interface.appendRemaining(alloc, &stdin_buf, .limited(ipc.max_text_json + 1)) catch {};
             break :blk stdin_buf.items;
@@ -822,7 +823,7 @@ fn cmdMouse(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out: 
     }
     if (!std.mem.eql(u8, action, "status")) {
         // Persist first (quietly): the daemon reloads and applies it.
-        var dummy: [512]u8 = undefined;
+        var dummy: [limits.discard_config_out_bytes]u8 = undefined;
         var w = std.Io.Writer.fixed(&dummy);
         var q = g;
         q.quiet = true;
@@ -830,7 +831,7 @@ fn cmdMouse(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out: 
         const rc = try cmdConfig(alloc, q, &.{ "set", "MouseCrossing", if (std.mem.eql(u8, action, "enable")) "1" else "0" }, &w, err);
         if (rc != Exit.ok) return rc;
     }
-    var req: [96]u8 = undefined;
+    var req: [limits.json_short_bytes]u8 = undefined;
     const line = std.fmt.bufPrint(&req, "{{\"id\":1,\"cmd\":\"mouse\",\"args\":{{\"action\":\"{s}\"}}}}", .{action}) catch unreachable;
     var r = call(alloc, g, line, err) catch |e| {
         if (e == error.NoDaemon and !std.mem.eql(u8, action, "status") and !g.json)
@@ -945,7 +946,7 @@ fn cmdVersion(alloc: std.mem.Allocator, g: Global, out: *std.Io.Writer, err: *st
     defer if (r_opt) |*r| r.deinit();
     if (ipc.connect(sockPath(&pb, g))) |fd| {
         posix.close(fd);
-        var dummy: [256]u8 = undefined;
+        var dummy: [limits.discard_reply_bytes]u8 = undefined;
         var w = std.Io.Writer.fixed(&dummy);
         r_opt = call(alloc, g, "{\"id\":1,\"cmd\":\"version\"}", &w) catch null;
     } else |_| {}
