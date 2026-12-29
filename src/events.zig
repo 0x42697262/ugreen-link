@@ -99,6 +99,70 @@ const Catalog = struct {
     clipboard_text_sending: Spec = debug("clipboard: sending a text to the other PC"),
     clipboard_no_compositor: Spec = warn("clipboard: no Wayland compositor ({s}); clipboard sharing is off for now"),
     clipboard_send_failed: Spec = err("clipboard: send failed: {s}"),
+
+    // ---- session: HID (session.zig) ----
+    hid_sequence_cut: Spec = warn("hid: sequence cut short ({s}); sending the release report(s)"),
+    hid_released_after_open: Spec = debug("hid: all keys and buttons up after the device open (mouse crossing is enabled)"),
+
+    // ---- session: device (session.zig) ----
+    device_needs_replug: Spec = warn("device: the bridge has not answered INQUIRY for {d} s (Bulk-Only resets did not help); it needs a replug: unplug the bridge's cable from this PC for 5 s and plug it in again (docs/known-issues.md \"Bridge does not answer\")"),
+    device_inquiry: Spec = info("device: INQUIRY {d} bytes, role {c}, check {s}"),
+    device_inquiry_failed: Spec = err("device: INQUIRY check failed (\"GENE\" at 0x28 and byte 0x2f == 2 required): no further commands; released until it re-enumerates"),
+
+    // ---- session: link (session.zig) ----
+    link_silent: Spec = warn("link: no traffic for {d} ms, disconnected"),
+    link_status: Spec = info("link: {s} ({d})"),
+
+    // ---- session: the peer's packets (session.zig) ----
+    peer_packet_too_large: Spec = warn("peer stream packet of {d} bytes is larger than the receive buffer; dropped"),
+    receive_short_read: Spec = warn("ReceiveData: short read ({d} bytes)"),
+    peer_connect_unlinked: Spec = info("received 0xC3 while not linked: answering 0xC2"),
+    ack_queue_full: Spec = warn("end-of-stream acks: queue full, stream {d} not acknowledged"),
+    peer_disconnected: Spec = info("peer sent 0xC2: disconnected"),
+    peer_offers_files: Spec = debug("the other PC offers files (0x41 format 1)"),
+    peer_arrangement_changed: Spec = info("peer changed the arrangement / clipboard (0x53): arrangement {d}, clipboard {s}"),
+    peer_response: Spec = debug("peer response code {d} for stream {d}"),
+    peer_cad_ignored: Spec = warn("peer asked for Ctrl+Alt+Delete (0x52): ignored ({s})"),
+    peer_cad_typed: Spec = info("peer asked for Ctrl+Alt+Delete (0x52): typing it to the peer through the bridge"),
+    peer_asks_files: Spec = debug("the other PC asks for our files (0x42)"),
+    peer_packet_unhandled: Spec = debug("dropped peer packet type 0x{x:0>2} ({d} bytes): not handled in phase 2"),
+    peer_version_mismatch: Spec = err("peer DpConnect version 0x{x:0>4}/0x{x:0>4}: MisMatch"),
+
+    // ---- session: transmit requests (session.zig) ----
+    tx_grant_timeout: Spec = warn("transmit request for 0x{x:0>2}: no grant within {d} ms"),
+    tx_paste_canceled: Spec = info("transmit request for 0x42 closed: the paste was canceled"),
+    tx_sent: Spec = debug("sent 0x{x:0>2} (stream {d})"),
+    tx_dropped_unlinked: Spec = warn("transmit request dropped: data from the peer while not linked"),
+
+    // ---- session: file jobs (session.zig) ----
+    job_cancel_dropped: Spec = warn("file job: the cancel of stream {d} dropped (two others wait)"),
+    job_pause_failed: Spec = err("file job: the pause of stream {d} failed; job ended"),
+    job_peer_silent: Spec = err("file job: no answer from the other PC for {d} ms; job ended"),
+    job_read_ahead_late: Spec = warn("file job: the data to send was not read ahead within {d} ms; the stream starts anyway"),
+    job_disk_stalled: Spec = err("file job: the disk did not deliver the next packet for {d} ms; ending the job (0x07 status 2) before the other PC's read fails"),
+    job_packet_refused: Spec = err("file job: packet {d} not taken {d} times; job ended"),
+    job_packet_not_taken: Spec = debug("file job: packet {d} not taken; waiting for the other PC (0x85)"),
+    job_packet_resent: Spec = debug("file job: packet {d} sent again (the other PC asked for it)"),
+    job_resend_before_first: Spec = debug("file job: the other PC asks for a resend (code {d}); no packet went out yet"),
+    job_resend_requested: Spec = debug("file job: the other PC asks for a resend (code {d}): the last packet it got first"),
+    job_peer_canceled: Spec = warn("file job: the other PC canceled it (code {d})"),
+    job_canceling_received: Spec = warn("file job: canceling the received stream {d}"),
+    job_second_start: Spec = warn("file job: a second 0x44 on stream {d}; canceling the job"),
+    job_receiving: Spec = info("file job: receiving stream {d}"),
+    job_stream_refused: Spec = warn("file job: refused stream {d} (no paste of ours is waiting for it)"),
+    job_duplicate_dropped: Spec = debug("file job: packet with TxSeq {d} dropped (sent again; {d} expected)"),
+    job_packets_missing: Spec = err("file job: TxSeq {d} where {d} was expected: packets are missing; canceling the job"),
+
+    // ---- session: Bulk-Only reset recovery (session.zig) ----
+    recovery_sent_owed: Spec = warn("Bulk-Only reset recovery sent to the bridge (owed{s}; {d} so far)"),
+    recovery_waiting: Spec = warn("{s}: waiting for the owed Bulk-Only reset recovery (at most one per 10 s); nothing is sent meanwhile"),
+    recovery_sent: Spec = warn("{s}: Bulk-Only reset recovery sent to the bridge (after {s}; {d} so far)"),
+    recovery_skipped: Spec = warn("{s}: no Bulk-Only reset recovery ({s}; {d} skipped so far)"),
+
+    // ---- session: bridge commands (session.zig) ----
+    command_device_gone: Spec = info("{s}: device gone ({s})"),
+    command_refused: Spec = err("{s}: REFUSED by the allowlist ({s})"),
+    command_failed: Spec = picked(&.{ .warn, .err }, "{s}: {s}"),
 };
 
 const catalog: Catalog = .{};
@@ -273,7 +337,7 @@ test "the log-event lint: what it catches and what it lets through" {
 }
 
 /// Files whose log lines move into the catalog in the next commits.
-const not_yet_cataloged = [_][]const u8{ "capture.zig", "session.zig" };
+const not_yet_cataloged = [_][]const u8{"capture.zig"};
 
 test "every log call of the application logic names an event, and every event is logged somewhere" {
     var used: std.EnumSet(Event) = .initEmpty();

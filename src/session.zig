@@ -17,6 +17,7 @@ const packet = @import("packet.zig");
 const transport = @import("transport.zig");
 const throttle = @import("throttle.zig");
 const logging = @import("logging.zig");
+const events = @import("events.zig");
 const limits = @import("limits.zig");
 const timing = @import("timing.zig");
 
@@ -874,7 +875,7 @@ pub fn Session(comptime Bus: type) type {
             self.hid_aborting = true;
             self.hid_abort_err = why;
             self.hid_retried = false;
-            self.log(.warn, "hid: sequence cut short ({s}); sending the release report(s)", .{@errorName(why)});
+            self.log(.hid_sequence_cut, .{@errorName(why)});
         }
 
         /// IssueHidCmd does not wait for the transmit lock (@0x8e07): HID reports go out
@@ -1079,7 +1080,7 @@ pub fn Session(comptime Bus: type) type {
             self.hid_retried = false;
             // Both count as held until they are out (the ledger may not know what the peer holds).
             self.hid_held = .{ .key = true, .button = true };
-            self.log(.debug, "hid: all keys and buttons up after the device open (mouse crossing is enabled)", .{});
+            self.log(.hid_released_after_open, .{});
         }
 
         /// Send a 0x50 MouseCross with the entry point (0..4095 each). Linked only: the app sends it
@@ -1290,7 +1291,7 @@ pub fn Session(comptime Bus: type) type {
         fn holdCancel(self: *Self, s: u32) *HeldCancel {
             if (self.cancelFor(s)) |c| return c;
             if (self.n_cancels == self.cancels.len) {
-                self.log(.warn, "file job: the cancel of stream {d} dropped (two others wait)", .{self.cancels[0].stream});
+                self.log(.job_cancel_dropped, .{self.cancels[0].stream});
                 self.dropCancel(self.cancels[0].stream);
             }
             self.cancels[self.n_cancels] = .{ .stream = s };
@@ -1410,7 +1411,7 @@ pub fn Session(comptime Bus: type) type {
             self.t.?.abortTransfer() catch |e| {
                 self.cmdError("AbortTransfer (pause)", e);
                 if (self.lost) return true;
-                self.log(.err, "file job: the pause of stream {d} failed; job ended", .{s});
+                self.log(.job_pause_failed, .{s});
                 self.job_in = null;
                 self.addRefused(s);
                 self.clearPace();
@@ -1438,7 +1439,7 @@ pub fn Session(comptime Bus: type) type {
                 // A packet was not taken: no resend of our own (S1, `GlTransmitPacketEnd`
                 // @0x18ca8..0x18d61); only the peer's 0x85 goes on, else the job ends.
                 if (now -| p >= self.timing.job_retry * self.timing.job_tries) {
-                    self.log(.err, "file job: no answer from the other PC for {d} ms; job ended", .{now -| p});
+                    self.log(.job_peer_silent, .{now -| p});
                     self.finishJob(error.Timeout);
                     self.cmdFlush() catch {};
                 }
@@ -1500,7 +1501,7 @@ pub fn Session(comptime Bus: type) type {
             const limit = if (j.stream == 0) self.timing.job_gate_start_ms else self.timing.job_gate_resume_ms;
             if (now -| since >= limit) {
                 self.counters.gate_timeouts += 1;
-                self.log(.warn, "file job: the data to send was not read ahead within {d} ms; the stream starts anyway", .{limit});
+                self.log(.job_read_ahead_late, .{limit});
                 j.gate_since = null;
                 j.waiting = false;
                 return true;
@@ -1584,7 +1585,7 @@ pub fn Session(comptime Bus: type) type {
             if (j.gave_up) return;
             j.gave_up = true;
             self.counters.job_stalls += 1;
-            self.log(.err, "file job: the disk did not deliver the next packet for {d} ms; ending the job (0x07 status 2) before the other PC's read fails", .{now -| since});
+            self.log(.job_disk_stalled, .{now -| since});
             give_up(j.src.ctx);
             self.job_next_at = now;
         }
@@ -1642,13 +1643,13 @@ pub fn Session(comptime Bus: type) type {
             j.active = false;
             j.fails += 1;
             if (j.fails >= job_rounds) {
-                self.log(.err, "file job: packet {d} not taken {d} times; job ended", .{ j.seq, j.fails });
+                self.log(.job_packet_refused, .{ j.seq, j.fails });
                 self.finishJob(error.Timeout);
                 self.cmdFlush() catch {};
                 return;
             }
             j.paused_since = now;
-            self.log(.debug, "file job: packet {d} not taken; waiting for the other PC (0x85)", .{j.seq});
+            self.log(.job_packet_not_taken, .{j.seq});
         }
 
         /// Resend the backup after an 0x85 code 0 (`GlTransmitPacket(backup, retrans=1)`
@@ -1676,7 +1677,7 @@ pub fn Session(comptime Bus: type) type {
             self.counters.packets_out += 1;
             self.counters.job_resends += 1;
             self.alive_time = now;
-            self.log(.debug, "file job: packet {d} sent again (the other PC asked for it)", .{h.tx_seq});
+            self.log(.job_packet_resent, .{h.tx_seq});
             j.resend_backup = 0;
             j.active = h.next_size != 0 and !h.last();
             self.job_next_at = now + 1;
@@ -1704,10 +1705,10 @@ pub fn Session(comptime Bus: type) type {
             j.paused_since = null;
             j.active = false;
             if (j.backup_len == 0) {
-                self.log(.debug, "file job: the other PC asks for a resend (code {d}); no packet went out yet", .{code});
+                self.log(.job_resend_before_first, .{code});
                 return;
             }
-            self.log(.debug, "file job: the other PC asks for a resend (code {d}): the last packet it got first", .{code});
+            self.log(.job_resend_requested, .{code});
             j.resend_backup = backup_tries;
         }
 
@@ -1736,7 +1737,7 @@ pub fn Session(comptime Bus: type) type {
                     }
                 },
                 else => {
-                    self.log(.warn, "file job: the other PC canceled it (code {d})", .{code});
+                    self.log(.job_peer_canceled, .{code});
                     self.finishJob(if (code == packet.resp_cancel) error.PeerCanceled else error.PeerError);
                 },
             }
@@ -1886,7 +1887,7 @@ pub fn Session(comptime Bus: type) type {
             // Transmit timeout (`SendCmd` @0x18802: "The other side disconnected.").
             if (self.tx) |tx| if (now >= tx.deadline) {
                 self.counters.timeouts += 1;
-                self.log(.warn, "transmit request for 0x{x:0>2}: no grant within {d} ms", .{ @intFromEnum(tx.kind.ty()), self.timing.grant_timeout });
+                self.log(.tx_grant_timeout, .{ @intFromEnum(tx.kind.ty()), self.timing.grant_timeout });
                 self.txFailed(now);
                 if (self.lost) return;
             };
@@ -1944,7 +1945,7 @@ pub fn Session(comptime Bus: type) type {
                 return;
             };
             c.aborted = true;
-            self.log(.warn, "file job: canceling the received stream {d}", .{s});
+            self.log(.job_canceling_received, .{s});
         }
 
         /// A peer stream ended (last packet, [0x04] == 0, a failed read, or our abort): traffic
@@ -2039,7 +2040,7 @@ pub fn Session(comptime Bus: type) type {
                 self.inquiry_failing_since = since;
                 if (!self.unresponsive and now -| since >= self.timing.inquiry_stuck_ms) {
                     self.unresponsive = true;
-                    self.log(.warn, "device: the bridge has not answered INQUIRY for {d} s (Bulk-Only resets did not help); it needs a replug: unplug the bridge's cable from this PC for 5 s and plug it in again (docs/known-issues.md \"Bridge does not answer\")", .{(now - since) / std.time.ms_per_s});
+                    self.log(.device_needs_replug, .{(now - since) / std.time.ms_per_s});
                 }
                 return;
             };
@@ -2053,14 +2054,14 @@ pub fn Session(comptime Bus: type) type {
             // A new INQUIRY starts a new device session: the peer-version bit is cleared too.
             self.connect_error = if (info.matchesApp() and info.gene_offset.? == protocol.InquiryInfo.vendor_tag_offset) 0 else protocol.connect_error_device;
             self.push(.{ .device_opened = .{ .role = self.role } });
-            self.log(.info, "device: INQUIRY {d} bytes, role {c}, check {s}", .{
+            self.log(.device_inquiry, .{
                 r.len, if (self.role) |ro| ro.letter() else '?', if (self.connect_error == 0) "ok" else "FAILED (MisMatch)",
             });
             if (self.connect_error & protocol.connect_error_device != 0) {
                 self.rejected = true;
                 self.release = true;
                 self.phase = .idle;
-                self.log(.err, "device: INQUIRY check failed (\"GENE\" at 0x28 and byte 0x2f == 2 required): no further commands; released until it re-enumerates", .{});
+                self.log(.device_inquiry_failed, .{});
                 return;
             }
             if (!self.started_once) {
@@ -2085,7 +2086,7 @@ pub fn Session(comptime Bus: type) type {
             if (self.phase != .running or self.lost) return;
             // Connected: 13 s without traffic -> disconnected (@0x47e9).
             if (self.connected and now -| self.alive_time >= self.timing.alive_timeout) {
-                self.log(.warn, "link: no traffic for {d} ms, disconnected", .{now -| self.alive_time});
+                self.log(.link_silent, .{now -| self.alive_time});
                 self.linkDown();
             }
             if (self.tx != null) return;
@@ -2210,7 +2211,7 @@ pub fn Session(comptime Bus: type) type {
                             return;
                         };
                         c.aborted = true;
-                        self.log(.warn, "file job: canceling the received stream {d}", .{c.stream});
+                        self.log(.job_canceling_received, .{c.stream});
                     }
                     self.startTx(.job_cancel, now);
                     return;
@@ -2363,7 +2364,7 @@ pub fn Session(comptime Bus: type) type {
                 // waited for the grant: close the request instead of sending (gate P3 r6 I2).
                 self.tx = null;
                 self.last_tx_end = now;
-                self.log(.info, "transmit request for 0x42 closed: the paste was canceled", .{});
+                self.log(.tx_paste_canceled, .{});
                 self.cmdFlush() catch {};
                 return;
             }
@@ -2403,7 +2404,7 @@ pub fn Session(comptime Bus: type) type {
             self.counters.packets_out += 1;
             self.tx = null;
             self.last_tx_end = now;
-            self.log(.debug, "sent 0x{x:0>2} (stream {d})", .{ @intFromEnum(tx.kind.ty()), id });
+            self.log(.tx_sent, .{ @intFromEnum(tx.kind.ty()), id });
             switch (tx.kind) {
                 // A successful 0xC1/0xC3 resets the alive timer (@0x18e9a..0x18eab).
                 .connect => {
@@ -2496,7 +2497,7 @@ pub fn Session(comptime Bus: type) type {
         fn wokenByData(self: *Self, now: u64, got: bool) void {
             const tx = self.tx orelse return;
             if (!self.connected and got) {
-                self.log(.warn, "transmit request dropped: data from the peer while not linked", .{});
+                self.log(.tx_dropped_unlinked, .{});
                 self.txFailed(now);
             } else if (tx.send_cmds < self.timing.max_send_cmds) {
                 self.issueSendCmd(now);
@@ -2519,7 +2520,7 @@ pub fn Session(comptime Bus: type) type {
             var data_received = false;
             while (rounds < self.timing.rx_rounds) : (rounds += 1) {
                 if (len > self.rx_buf.len) {
-                    self.log(.warn, "peer stream packet of {d} bytes is larger than the receive buffer; dropped", .{len});
+                    self.log(.peer_packet_too_large, .{len});
                     self.counters.dropped += 1;
                     if (chained) self.chainEnded(now);
                     return data_received;
@@ -2534,7 +2535,7 @@ pub fn Session(comptime Bus: type) type {
                 };
                 if (n < packet.header_len) {
                     self.counters.errors += 1;
-                    self.log(.warn, "ReceiveData: short read ({d} bytes)", .{n});
+                    self.log(.receive_short_read, .{n});
                     if (chained) self.chainEnded(now);
                     return data_received;
                 }
@@ -2585,7 +2586,7 @@ pub fn Session(comptime Bus: type) type {
             if (!self.connected) {
                 // @0x19081..0x190af: 0xC3 while disconnected -> answer 0xC2; drop all but 0xC1.
                 if (h.ty == .dp_alive) {
-                    self.log(.info, "received 0xC3 while not linked: answering 0xC2", .{});
+                    self.log(.peer_connect_unlinked, .{});
                     self.answer_disconnect = true;
                 }
                 if (h.ty != .dp_connect) {
@@ -2603,7 +2604,7 @@ pub fn Session(comptime Bus: type) type {
                 if (self.n_acks < self.acks.len) {
                     self.acks[self.n_acks] = h.stream_id;
                     self.n_acks += 1;
-                } else self.log(.warn, "end-of-stream acks: queue full, stream {d} not acknowledged", .{h.stream_id});
+                } else self.log(.ack_queue_full, .{h.stream_id});
             }
             switch (h.ty) {
                 .dp_alive => {
@@ -2618,7 +2619,7 @@ pub fn Session(comptime Bus: type) type {
                     return true;
                 },
                 .dp_disconnect => {
-                    self.log(.info, "peer sent 0xC2: disconnected", .{});
+                    self.log(.peer_disconnected, .{});
                     self.linkDown();
                     return true;
                 },
@@ -2630,7 +2631,7 @@ pub fn Session(comptime Bus: type) type {
                     // Format 1: the peer has files to paste (`CopyFileUrlToPasteboard` @0x79b4,
                     // not gated by clipboard sharing).
                     if (ch.format == packet.clip_format_files) {
-                        self.log(.debug, "the other PC offers files (0x41 format 1)", .{});
+                        self.log(.peer_offers_files, .{});
                         self.push(.files_offered);
                         return true;
                     }
@@ -2653,7 +2654,7 @@ pub fn Session(comptime Bus: type) type {
                     const mirror = [_]u32{ 1, 0, 3, 2 };
                     if (o.arrangement_byte >= 1 and o.arrangement_byte <= 4) self.arrangement = mirror[o.arrangement_byte - 1];
                     self.clipboard = o.clipboard;
-                    self.log(.info, "peer changed the arrangement / clipboard (0x53): arrangement {d}, clipboard {s}", .{ self.arrangement, if (self.clipboard) "on" else "off" });
+                    self.log(.peer_arrangement_changed, .{ self.arrangement, if (self.clipboard) "on" else "off" });
                     self.push(.{ .chg_orien = .{ .arrangement = self.arrangement, .clipboard = self.clipboard } });
                     return false;
                 },
@@ -2661,7 +2662,7 @@ pub fn Session(comptime Bus: type) type {
                     self.alive_time = now;
                     self.counters.acks_in += 1;
                     if (packet.parseResponse(buf)) |r| if (r.code != packet.resp_end_of_stream)
-                        self.log(.debug, "peer response code {d} for stream {d}", .{ r.code, r.target });
+                        self.log(.peer_response, .{ r.code, r.target });
                     if (packet.parseResponse(buf)) |r| if (r.code != packet.resp_end_of_stream) {
                         if (self.job_out) |j| if (j.stream != 0 and j.stream == r.target) self.jobResponse(r.code, now);
                     };
@@ -2679,7 +2680,7 @@ pub fn Session(comptime Bus: type) type {
                         // One log line per `cad_gap_ms` (gate P3 r2 D2-2).
                         if (self.cad_log_at == null or now -| self.cad_log_at.? >= cad_gap_ms) {
                             self.cad_log_at = now;
-                            self.log(.warn, "peer asked for Ctrl+Alt+Delete (0x52): ignored ({s})", .{if (self.stopping) "stopping" else "AllowPeerCtrlAltDel=0"});
+                            self.log(.peer_cad_ignored, .{if (self.stopping) "stopping" else "AllowPeerCtrlAltDel=0"});
                         }
                         return false;
                     }
@@ -2687,7 +2688,7 @@ pub fn Session(comptime Bus: type) type {
                     if (self.cad_pos == null) {
                         self.cad_last = now;
                         self.cad_pos = 0;
-                        self.log(.info, "peer asked for Ctrl+Alt+Delete (0x52): typing it to the peer through the bridge", .{});
+                        self.log(.peer_cad_typed, .{});
                         self.push(.ctrl_alt_del);
                     }
                     return false;
@@ -2696,7 +2697,7 @@ pub fn Session(comptime Bus: type) type {
                 .paste_files => {
                     self.alive_time = now;
                     self.counters.paste_in += 1;
-                    self.log(.debug, "the other PC asks for our files (0x42)", .{});
+                    self.log(.peer_asks_files, .{});
                     self.push(.paste_requested);
                     return false;
                 },
@@ -2712,7 +2713,7 @@ pub fn Session(comptime Bus: type) type {
                     // duplicate, R4); anything else on that stream ends the job.
                     if (self.job_in) |s| if (s == h.stream_id) {
                         if (self.jobSeqOk(h)) {
-                            self.log(.warn, "file job: a second 0x44 on stream {d}; canceling the job", .{s});
+                            self.log(.job_second_start, .{s});
                             self.cancelIncomingWith(error.PeerError);
                         }
                         return true;
@@ -2730,10 +2731,10 @@ pub fn Session(comptime Bus: type) type {
                         self.rx_bucket = self.newRxBucket();
                         self.paste_req = .idle;
                         self.counters.jobs_in += 1;
-                        self.log(.info, "file job: receiving stream {d}", .{h.stream_id});
+                        self.log(.job_receiving, .{h.stream_id});
                     } else {
                         self.counters.jobs_refused += 1;
-                        self.log(.warn, "file job: refused stream {d} (no paste of ours is waiting for it)", .{h.stream_id});
+                        self.log(.job_stream_refused, .{h.stream_id});
                         self.refuseJob(h.stream_id);
                     }
                     return true;
@@ -2758,7 +2759,7 @@ pub fn Session(comptime Bus: type) type {
                 },
                 else => {
                     self.counters.dropped += 1;
-                    self.log(.debug, "dropped peer packet type 0x{x:0>2} ({d} bytes): not handled in phase 2", .{ @intFromEnum(h.ty), buf.len });
+                    self.log(.peer_packet_unhandled, .{ @intFromEnum(h.ty), buf.len });
                     return true;
                 },
             }
@@ -2813,11 +2814,11 @@ pub fn Session(comptime Bus: type) type {
             const d: i8 = @bitCast(h.tx_seq -% self.job_rx_seq);
             if (d < 0) {
                 self.counters.job_dups += 1;
-                self.log(.debug, "file job: packet with TxSeq {d} dropped (sent again; {d} expected)", .{ h.tx_seq, self.job_rx_seq });
+                self.log(.job_duplicate_dropped, .{ h.tx_seq, self.job_rx_seq });
                 return false;
             }
             if (d > 0) {
-                self.log(.err, "file job: TxSeq {d} where {d} was expected: packets are missing; canceling the job", .{ h.tx_seq, self.job_rx_seq });
+                self.log(.job_packets_missing, .{ h.tx_seq, self.job_rx_seq });
                 self.cancelIncomingWith(error.PacketsMissing);
                 return false;
             }
@@ -2831,7 +2832,7 @@ pub fn Session(comptime Bus: type) type {
             self.peer = .{ .clipboard = c.clipboard, .arrangement_byte = c.arrangement_byte, .connect_type = c.connect_type, .max_transfer = c.max_transfer };
             const slave = self.role == .slave;
             if (!c.versionsOk()) {
-                self.log(.err, "peer DpConnect version 0x{x:0>4}/0x{x:0>4}: MisMatch", .{ c.version_a, c.version_b });
+                self.log(.peer_version_mismatch, .{ c.version_a, c.version_b });
                 self.connect_error |= protocol.connect_error_peer;
                 if (slave) self.answer_connect = true;
                 self.linkDown();
@@ -2853,7 +2854,7 @@ pub fn Session(comptime Bus: type) type {
             if (code == self.status_seen) return;
             self.status_seen = code;
             self.push(.{ .link = .{ .status = self.status(), .code = code } });
-            self.log(.info, "link: {s} ({d})", .{ self.status().name(), code });
+            self.log(.link_status, .{ self.status().name(), code });
             // No SwitchKmKey to a device that failed the INQUIRY check (the app never uses it).
             if (self.rejected) return;
             const key = self.settings.km_key orelse return; // index 8: nothing is sent
@@ -2906,7 +2907,7 @@ pub fn Session(comptime Bus: type) type {
             self.counters.owed_resets = t.owed_resets_run;
             self.counters.bot_resets = t.recoveries;
             self.recovery_wait_logged = false;
-            self.log(.warn, "Bulk-Only reset recovery sent to the bridge (owed{s}; {d} so far)", .{ if (t.early_resets > self.counters.early_resets) " early, for a key release" else "", t.recoveries });
+            self.log(.recovery_sent_owed, .{ if (t.early_resets > self.counters.early_resets) " early, for a key release" else "", t.recoveries });
             self.counters.early_resets = t.early_resets;
         }
 
@@ -2915,7 +2916,7 @@ pub fn Session(comptime Bus: type) type {
             self.counters.recovery_waits += 1;
             if (self.recovery_wait_logged) return;
             self.recovery_wait_logged = true;
-            self.log(.warn, "{s}: waiting for the owed Bulk-Only reset recovery (at most one per 10 s); nothing is sent meanwhile", .{what});
+            self.log(.recovery_waiting, .{what});
         }
 
         fn cmdError(self: *Self, what: []const u8, e: anyerror) void {
@@ -2925,24 +2926,24 @@ pub fn Session(comptime Bus: type) type {
             // docs/known-issues "bridge vanishes after a switch").
             if (@hasField(T, "recoveries")) if (self.t) |t| if (t.recoveries != self.counters.bot_resets) {
                 self.counters.bot_resets = t.recoveries;
-                self.log(.warn, "{s}: Bulk-Only reset recovery sent to the bridge (after {s}; {d} so far)", .{ what, if (t.recovery_cause) |c| @errorName(c) else "a protocol error", t.recoveries });
+                self.log(.recovery_sent, .{ what, if (t.recovery_cause) |c| @errorName(c) else "a protocol error", t.recoveries });
             };
             if (@hasField(T, "resets_skipped")) if (self.t) |t| if (t.resets_skipped != self.counters.resets_skipped) {
                 self.counters.resets_skipped = t.resets_skipped;
-                self.log(.warn, "{s}: no Bulk-Only reset recovery ({s}; {d} skipped so far)", .{ what, if (t.owed_reset) "owed: nothing is sent until it has run, at most one per 10 s" else "at most one per 10 s", t.resets_skipped });
+                self.log(.recovery_skipped, .{ what, if (t.owed_reset) "owed: nothing is sent until it has run, at most one per 10 s" else "at most one per 10 s", t.resets_skipped });
             };
             switch (e) {
                 error.DeviceLost, error.Poisoned => {
-                    if (!self.lost) self.log(.info, "{s}: device gone ({s})", .{ what, @errorName(e) });
+                    if (!self.lost) self.log(.command_device_gone, .{ what, @errorName(e) });
                     self.lost = true;
                 },
                 else => {
                     if (isRefusal(e)) {
                         self.counters.refused += 1;
-                        self.log(.err, "{s}: REFUSED by the allowlist ({s})", .{ what, @errorName(e) });
+                        self.log(.command_refused, .{ what, @errorName(e) });
                     } else {
                         self.counters.errors += 1;
-                        self.log(if (e == error.Timeout) .warn else .err, "{s}: {s}", .{ what, @errorName(e) });
+                        self.logAt(if (e == error.Timeout) .warn else .err, .command_failed, .{ what, @errorName(e) });
                     }
                 },
             }
@@ -2957,10 +2958,20 @@ pub fn Session(comptime Bus: type) type {
             self.ev_len += 1;
         }
 
-        fn log(self: *Self, level: logging.Level, comptime fmt: []const u8, args: anytype) void {
+        /// One line of the event `ev` (`events.zig`), at its level.
+        fn log(self: *Self, comptime ev: events.Event, args: anytype) void {
+            self.logEvent(events.level(ev), ev, args);
+        }
+
+        /// One line of the event `ev`, at `level`, one of the levels the event allows.
+        fn logAt(self: *Self, level: logging.Level, comptime ev: events.Event, args: anytype) void {
+            self.logEvent(events.pickedLevel(ev, level), ev, args);
+        }
+
+        fn logEvent(self: *Self, level: logging.Level, comptime ev: events.Event, args: anytype) void {
             const l = self.logger orelse return;
             var buf: [limits.session_log_line_bytes]u8 = undefined;
-            const msg = std.fmt.bufPrint(&buf, fmt, args) catch buf[0..];
+            const msg = std.fmt.bufPrint(&buf, events.spec(ev).fmt, args) catch buf[0..];
             l.func(l.ctx, level, msg);
         }
     };
