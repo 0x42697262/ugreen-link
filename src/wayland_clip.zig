@@ -104,14 +104,42 @@ const event_reserve = 2;
 const read_chunk = 64 * 1024;
 
 pub const display_id: u32 = 1;
+/// The first id a client creates an object with (the smallest after wl_display).
+pub const first_client_id: u32 = display_id + 1;
 pub const server_id_start: u32 = 0xff00_0000;
+/// An object argument that names no object (a null `object`/`new_id`, or "none").
+pub const null_id: u32 = 0;
+
+/// Every argument is a whole number of 32-bit words.
+pub const word_len = @sizeOf(u32);
+/// The header: the object id, then the word `size << header_size_shift | opcode`.
+pub const header_len = 2 * word_len;
+const header_size_shift = 16;
+/// The length word of a null string.
+const null_string_len: u32 = 0;
+/// The version of wl_seat and of the data-control manager we bind.
+pub const bind_version: u32 = 1;
+/// The socket protocol of an AF_UNIX stream socket (the default one).
+pub const socket_protocol = 0;
+/// The path of a `sockaddr_un`, NUL included.
+pub const socket_path_len = @typeInfo(@FieldType(linux.sockaddr.un, "path")).array.len;
+/// The socket name when WAYLAND_DISPLAY is unset or empty.
+pub const default_display = "wayland-0";
+/// The base of the fd number in WAYLAND_SOCKET.
+const wayland_socket_radix = 10;
+/// The raw syscall return values in (-errno_limit, 0) are -errno.
+const errno_limit = 4096;
+
+pub const seat_iface = "wl_seat";
 
 /// Text mimes in reading preference order.
 pub const text_mimes = [_][]const u8{ "text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "STRING", "TEXT" };
 /// Text mimes offered by `setText`, in this order (then the marker mime).
 pub const offer_mimes = [_][]const u8{ "text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "STRING", "TEXT" };
 /// Image mimes read from other apps, in order of preference (phase 3b images).
-pub const image_mimes = [_][]const u8{ "image/png", "image/bmp" };
+pub const image_mimes = [_][]const u8{ png_mime, "image/bmp" };
+/// The image mime `setImage` offers.
+pub const png_mime = "image/png";
 /// Longest image read or set: the PNG cap of image.zig, which holds our own worst-case PNG at
 /// the pixel limit (gate P3 r3 G3-I5).
 pub const max_image = image.max_png_bytes;
@@ -195,7 +223,7 @@ pub const Event = union(enum) {
 
 pub fn sysErr(rc: usize) linux.E {
     const signed: isize = @bitCast(rc);
-    return if (signed > -4096 and signed < 0) @enumFromInt(-signed) else .SUCCESS;
+    return if (signed > -errno_limit and signed < 0) @enumFromInt(-signed) else .SUCCESS;
 }
 
 pub fn closeFd(fd: posix.fd_t) void {
@@ -213,13 +241,13 @@ pub fn setNonBlockCloexec(fd: posix.fd_t) error{Fcntl}!void {
 /// Encodes one message.
 pub const Msg = struct {
     buf: [max_message_len]u8 = undefined,
-    len: usize = 8,
+    len: usize = header_len,
     opcode: u16 = 0,
     overflow: bool = false,
 
     pub fn init(id: u32, opcode: u16) Msg {
         var m = Msg{ .opcode = opcode };
-        @memcpy(m.buf[0..4], &std.mem.toBytes(id));
+        @memcpy(m.buf[0..word_len], &std.mem.toBytes(id));
         return m;
     }
     fn putBytes(m: *Msg, b: []const u8) void {
@@ -236,22 +264,22 @@ pub const Msg = struct {
     /// Length incl. NUL, bytes, NUL, zero padding to 4; null -> length 0. A string with an
     /// embedded NUL cannot be encoded (overflow).
     pub fn putString(m: *Msg, s: ?[]const u8) void {
-        const str = s orelse return m.putU32(0);
+        const str = s orelse return m.putU32(null_string_len);
         if (str.len >= max_message_len or std.mem.indexOfScalar(u8, str, 0) != null) {
             m.overflow = true;
             return;
         }
         m.putU32(@intCast(str.len + 1));
         m.putBytes(str);
-        const zeros = [_]u8{0} ** 4;
-        const padded = (str.len + 1 + 3) / 4 * 4;
+        const zeros = [_]u8{0} ** word_len;
+        const padded = std.mem.alignForward(usize, str.len + 1, word_len);
         m.putBytes(zeros[0 .. padded - str.len]);
     }
     /// The finished message, or null if it did not fit.
     pub fn bytes(m: *Msg) ?[]const u8 {
         if (m.overflow) return null;
-        const word: u32 = (@as(u32, @intCast(m.len)) << 16) | m.opcode;
-        @memcpy(m.buf[4..8], &std.mem.toBytes(word));
+        const word: u32 = (@as(u32, @intCast(m.len)) << header_size_shift) | m.opcode;
+        @memcpy(m.buf[word_len..header_len], &std.mem.toBytes(word));
         return m.buf[0..m.len];
     }
 };
@@ -262,16 +290,16 @@ pub const Reader = struct {
     pos: usize = 0,
 
     pub fn getU32(r: *Reader) error{Truncated}!u32 {
-        if (r.data.len - r.pos < 4) return error.Truncated;
-        const v = std.mem.bytesToValue(u32, r.data[r.pos..][0..4]);
-        r.pos += 4;
+        if (r.data.len - r.pos < word_len) return error.Truncated;
+        const v = std.mem.bytesToValue(u32, r.data[r.pos..][0..word_len]);
+        r.pos += word_len;
         return v;
     }
     /// The string up to its first NUL, or null for the null string.
     pub fn getString(r: *Reader) error{Truncated}!?[]const u8 {
         const slen: usize = try r.getU32();
-        if (slen == 0) return null;
-        const padded = (slen + 3) / 4 * 4;
+        if (slen == null_string_len) return null;
+        const padded = std.mem.alignForward(usize, slen, word_len);
         if (r.data.len - r.pos < padded) return error.Truncated;
         const s = r.data[r.pos..][0..slen];
         if (s[slen - 1] != 0) return error.Truncated;
@@ -284,26 +312,31 @@ pub const Header = struct { id: u32, opcode: u16, size: usize };
 
 /// The header at the start of `buf`, null if fewer than 8 bytes, or error.Malformed.
 pub fn peekHeader(buf: []const u8) error{Malformed}!?Header {
-    if (buf.len < 8) return null;
-    const id = std.mem.bytesToValue(u32, buf[0..4]);
-    const word = std.mem.bytesToValue(u32, buf[4..8]);
-    const size: usize = word >> 16;
-    if (size < 8 or size % 4 != 0 or size > max_message_len) return error.Malformed;
+    if (buf.len < header_len) return null;
+    const id = std.mem.bytesToValue(u32, buf[0..word_len]);
+    const word = std.mem.bytesToValue(u32, buf[word_len..header_len]);
+    const size: usize = word >> header_size_shift;
+    if (size < header_len or size % word_len != 0 or size > max_message_len) return error.Malformed;
     return .{ .id = id, .opcode = @truncate(word), .size = size };
 }
 
-const cmsg_hdr_len = std.mem.alignForward(usize, @sizeOf(usize) + 8, @sizeOf(usize));
+/// `struct cmsghdr`: cmsg_len (size_t), cmsg_level (int), cmsg_type (int), then the data.
+const cmsg_level_off = @sizeOf(usize);
+const cmsg_type_off = cmsg_level_off + @sizeOf(i32);
+const cmsg_hdr_len = std.mem.alignForward(usize, cmsg_type_off + @sizeOf(i32), @sizeOf(usize));
 const scm_rights: i32 = 1;
+/// One fd in the data of an SCM_RIGHTS message.
+const fd_len = @sizeOf(i32);
 
 /// Writes an SCM_RIGHTS control message for `fds` into `cbuf`; returns the control length.
 fn buildRights(cbuf: []u8, fds: []const posix.fd_t) usize {
-    const len = cmsg_hdr_len + 4 * fds.len;
+    const len = cmsg_hdr_len + fd_len * fds.len;
     const space = std.mem.alignForward(usize, len, @sizeOf(usize));
     @memset(cbuf[0..space], 0);
-    @memcpy(cbuf[0..@sizeOf(usize)], &std.mem.toBytes(len));
-    @memcpy(cbuf[@sizeOf(usize)..][0..4], &std.mem.toBytes(@as(i32, linux.SOL.SOCKET)));
-    @memcpy(cbuf[@sizeOf(usize) + 4 ..][0..4], &std.mem.toBytes(scm_rights));
-    for (fds, 0..) |f, i| @memcpy(cbuf[cmsg_hdr_len + 4 * i ..][0..4], &std.mem.toBytes(@as(i32, f)));
+    @memcpy(cbuf[0..cmsg_level_off], &std.mem.toBytes(len));
+    @memcpy(cbuf[cmsg_level_off..][0..@sizeOf(i32)], &std.mem.toBytes(@as(i32, linux.SOL.SOCKET)));
+    @memcpy(cbuf[cmsg_type_off..][0..@sizeOf(i32)], &std.mem.toBytes(scm_rights));
+    for (fds, 0..) |f, i| @memcpy(cbuf[cmsg_hdr_len + fd_len * i ..][0..fd_len], &std.mem.toBytes(@as(i32, f)));
     return space;
 }
 
@@ -341,7 +374,7 @@ pub const Wire = struct {
     pub fn flush(w: *Wire) error{Io}!void {
         while (w.out_len > 0) {
             const iov = [1]posix.iovec_const{.{ .base = &w.out_buf, .len = w.out_len }};
-            var cbuf: [cmsg_hdr_len + 4 * max_fds]u8 align(@alignOf(usize)) = undefined;
+            var cbuf: [cmsg_hdr_len + fd_len * max_fds]u8 align(@alignOf(usize)) = undefined;
             const clen = if (w.out_fd_count > 0) buildRights(&cbuf, w.out_fds[0..w.out_fd_count]) else 0;
             const msg = linux.msghdr_const{
                 .name = null,
@@ -373,7 +406,7 @@ pub const Wire = struct {
         const room = @min(w.in_buf.len - w.in_len, limit);
         if (room == 0) return .err;
         var iov = [1]posix.iovec{.{ .base = w.in_buf[w.in_len..].ptr, .len = room }};
-        var cbuf: [cmsg_hdr_len + 4 * max_fds]u8 align(@alignOf(usize)) = undefined;
+        var cbuf: [cmsg_hdr_len + fd_len * max_fds]u8 align(@alignOf(usize)) = undefined;
         var msg = linux.msghdr{
             .name = null,
             .namelen = 0,
@@ -398,13 +431,13 @@ pub const Wire = struct {
         const clen = @min(msg.controllen, cbuf.len);
         while (clen - pos >= cmsg_hdr_len) {
             const len = std.mem.bytesToValue(usize, cbuf[pos..][0..@sizeOf(usize)]);
-            const level = std.mem.bytesToValue(i32, cbuf[pos + @sizeOf(usize) ..][0..4]);
-            const kind = std.mem.bytesToValue(i32, cbuf[pos + @sizeOf(usize) + 4 ..][0..4]);
+            const level = std.mem.bytesToValue(i32, cbuf[pos + cmsg_level_off ..][0..@sizeOf(i32)]);
+            const kind = std.mem.bytesToValue(i32, cbuf[pos + cmsg_type_off ..][0..@sizeOf(i32)]);
             if (len < cmsg_hdr_len or len > clen - pos) break;
             if (level == linux.SOL.SOCKET and kind == scm_rights) {
                 var p = pos + cmsg_hdr_len;
-                while (pos + len - p >= 4) : (p += 4) {
-                    const new_fd = std.mem.bytesToValue(i32, cbuf[p..][0..4]);
+                while (pos + len - p >= fd_len) : (p += fd_len) {
+                    const new_fd = std.mem.bytesToValue(i32, cbuf[p..][0..fd_len]);
                     if (w.in_fd_count < max_fds) {
                         w.in_fds[w.in_fd_count] = new_fd;
                         w.in_fd_count += 1;
@@ -453,10 +486,10 @@ pub const Wire = struct {
 
 /// Builds the socket path from WAYLAND_DISPLAY (default "wayland-0"; absolute paths are used
 /// as is) and XDG_RUNTIME_DIR into `buf` (NUL-terminated, as sockaddr_un.path).
-pub fn socketPath(buf: *[108]u8, display: ?[]const u8, runtime_dir: ?[]const u8) error{ NoRuntimeDir, NameTooLong }![]const u8 {
-    const name = if (display) |d| (if (d.len == 0) "wayland-0" else d) else "wayland-0";
+pub fn socketPath(buf: *[socket_path_len]u8, display: ?[]const u8, runtime_dir: ?[]const u8) error{ NoRuntimeDir, NameTooLong }![]const u8 {
+    const name = if (display) |d| (if (d.len == 0) default_display else d) else default_display;
     @memset(buf, 0);
-    const path = if (name[0] == '/')
+    const path = if (std.fs.path.isAbsolutePosix(name))
         std.fmt.bufPrint(buf[0 .. buf.len - 1], "{s}", .{name}) catch return error.NameTooLong
     else blk: {
         const dir = runtime_dir orelse return error.NoRuntimeDir;
@@ -563,7 +596,7 @@ pub const Client = struct {
     echo_pending: bool = false,
     nonce: u64,
     marker_counter: u32 = 0,
-    marker_buf: [64]u8 = undefined,
+    marker_buf: [marker_max_len]u8 = undefined,
     marker_len: usize = 0,
     jobs: [max_pipes]Job = [_]Job{.{}} ** max_pipes,
     /// Tests set the clock (monotonic ms); else CLOCK_MONOTONIC.
@@ -577,16 +610,23 @@ pub const Client = struct {
     /// From wl_display.error.
     error_object: u32 = 0,
     error_code: u32 = 0,
-    error_msg_buf: [128]u8 = undefined,
+    error_msg_buf: [error_message_max]u8 = undefined,
     error_msg_len: usize = 0,
+
+    /// The longest marker mime (`marker_prefix`, 16 hex digits, `-`, a u32).
+    const marker_max_len = 64;
+    /// The longest `wl_display.error` message kept.
+    const error_message_max = 128;
+    /// How far the fallback nonce shifts the seconds before mixing them in.
+    const nonce_sec_shift = 30;
 
     pub fn init(gpa: Allocator) Client {
         var nonce: u64 = 0;
         const grnd_nonblock = 1;
-        if (linux.getrandom(@ptrCast(&nonce), 8, grnd_nonblock) != 8) {
+        if (linux.getrandom(@ptrCast(&nonce), @sizeOf(u64), grnd_nonblock) != @sizeOf(u64)) {
             var ts: linux.timespec = undefined;
             _ = linux.clock_gettime(.MONOTONIC, &ts);
-            nonce = @as(u64, @bitCast(@as(i64, ts.nsec))) ^ (@as(u64, @bitCast(@as(i64, ts.sec))) << 30) ^ @as(u64, @intCast(linux.getpid()));
+            nonce = @as(u64, @bitCast(@as(i64, ts.nsec))) ^ (@as(u64, @bitCast(@as(i64, ts.sec))) << nonce_sec_shift) ^ @as(u64, @intCast(linux.getpid()));
         }
         return .{ .gpa = gpa, .nonce = nonce };
     }
@@ -597,12 +637,12 @@ pub const Client = struct {
     pub fn connect(self: *Client, e: Env) !void {
         if (self.started or self.dead) return error.AlreadyConnected;
         if (e.wayland_socket) |s| {
-            const fd = std.fmt.parseInt(i32, s, 10) catch return self.connectFailed();
+            const fd = std.fmt.parseInt(i32, s, wayland_socket_radix) catch return self.connectFailed();
             return self.connectFd(fd);
         }
-        var path_buf: [108]u8 = undefined;
+        var path_buf: [socket_path_len]u8 = undefined;
         _ = socketPath(&path_buf, e.wayland_display, e.xdg_runtime_dir) catch return self.connectFailed();
-        const rc = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0);
+        const rc = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, socket_protocol);
         if (sysErr(rc) != .SUCCESS) return self.connectFailed();
         const fd: posix.fd_t = @intCast(rc);
         var addr = linux.sockaddr.un{ .path = path_buf };
@@ -846,7 +886,7 @@ pub const Client = struct {
         var m = Msg.init(self.manager, op.manager.req_create_data_source);
         m.putU32(id);
         try self.send(&m, null);
-        const mimes: []const []const u8 = if (self.pending_image) &.{"image/png"} else &offer_mimes;
+        const mimes: []const []const u8 = if (self.pending_image) &.{png_mime} else &offer_mimes;
         for (mimes) |mime| {
             m = Msg.init(id, op.source.req_offer);
             m.putString(mime);
@@ -909,7 +949,7 @@ pub const Client = struct {
         if (self.fake_now) |n| return n;
         var ts: linux.timespec = undefined;
         _ = linux.clock_gettime(.MONOTONIC, &ts);
-        return @as(u64, @intCast(ts.sec)) * 1000 + @as(u64, @intCast(ts.nsec)) / 1_000_000;
+        return @as(u64, @intCast(ts.sec)) * std.time.ms_per_s + @as(u64, @intCast(ts.nsec)) / std.time.ns_per_ms;
     }
 
     /// Abandon reads and writes past their deadline (a source or paste target that never closes
@@ -960,7 +1000,7 @@ pub const Client = struct {
             break;
         };
         const s = slot orelse return error.Full;
-        var id: u32 = 2;
+        var id: u32 = first_client_id;
         while (self.find(id) != null) id += 1;
         self.objects[s] = .{ .live = true, .id = id, .kind = kind };
         return id;
@@ -1008,7 +1048,7 @@ pub const Client = struct {
         while (!self.dead and self.room() >= event_reserve) {
             const h = (peekHeader(self.wire.in_buf[pos..self.wire.in_len]) catch return self.fail(.protocol_error)) orelse return;
             if (self.wire.in_len - pos < h.size) return;
-            const payload = self.wire.in_buf[pos + 8 .. pos + h.size];
+            const payload = self.wire.in_buf[pos + header_len .. pos + h.size];
             pos += h.size;
             self.handle(h.id, h.opcode, payload) catch |err| return self.fail(switch (err) {
                 error.Protocol => .protocol_error,
@@ -1089,7 +1129,7 @@ pub const Client = struct {
                 const iface = (try r.getString()) orelse return error.Protocol;
                 const version = try r.getU32();
                 if (version == 0) return;
-                if (std.mem.eql(u8, iface, "wl_seat")) {
+                if (std.mem.eql(u8, iface, seat_iface)) {
                     if (self.seat_name == null) self.seat_name = name;
                 } else if (std.mem.eql(u8, iface, ext_manager_iface)) {
                     if (self.ext_name == null) self.ext_name = name;
@@ -1116,7 +1156,7 @@ pub const Client = struct {
             iface = wlr_manager_iface;
         } else return error.NoDataControl;
         self.seat = self.newObject(.seat) catch return error.Protocol;
-        try self.bind(seat_name, "wl_seat", self.seat);
+        try self.bind(seat_name, seat_iface, self.seat);
         self.manager = self.newObject(.manager) catch return error.Protocol;
         try self.bind(mgr_name, iface, self.manager);
         self.bound = if (self.ext_name != null) .ext else .wlr;
@@ -1133,7 +1173,7 @@ pub const Client = struct {
         var m = Msg.init(self.registry, op.registry.req_bind);
         m.putU32(name);
         m.putString(iface);
-        m.putU32(1);
+        m.putU32(bind_version);
         m.putU32(id);
         try self.send(&m, null);
     }
@@ -1208,7 +1248,7 @@ pub const Client = struct {
                     closeFd(fd);
                     return;
                 };
-                const is_text = if (self.source_image) std.mem.eql(u8, mime, "image/png") else for (offer_mimes) |t| {
+                const is_text = if (self.source_image) std.mem.eql(u8, mime, png_mime) else for (offer_mimes) |t| {
                     if (std.mem.eql(u8, mime, t)) break true;
                 } else false;
                 const j = self.freeSlot() orelse {
@@ -1310,7 +1350,7 @@ pub const Client = struct {
 /// A non-blocking stream socket pair (CLOEXEC); [0] for the client, [1] for the fake.
 fn newSocketPair() ![2]posix.fd_t {
     var fds: [2]i32 = undefined;
-    const rc = linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0, &fds);
+    const rc = linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, socket_protocol, &fds);
     if (sysErr(rc) != .SUCCESS) return error.SocketPair;
     return fds;
 }
@@ -1333,11 +1373,11 @@ pub const FakeCompositor = struct {
     client_source: u32 = 0,
     foreign_mimes: []const []const u8 = &.{},
     foreign_contents: []const []const u8 = &.{},
-    writers: [8]FWriter = [_]FWriter{.{}} ** 8,
+    writers: [max_writers]FWriter = [_]FWriter{.{}} ** max_writers,
     /// Manager interface the client bound.
     bound_manager: ?[]const u8 = null,
     /// Mime of the last `receive` request.
-    received_mime: [128]u8 = undefined,
+    received_mime: [max_mime_len]u8 = undefined,
     received_len: usize = 0,
     receives: u32 = 0,
     offer_destroys: u32 = 0,
@@ -1346,10 +1386,26 @@ pub const FakeCompositor = struct {
     violation: ?[]const u8 = null,
     /// Foreign sources hang: they keep the pipe write ends open and write nothing.
     hang: bool = false,
-    hung: [16]posix.fd_t = undefined,
+    hung: [max_hung]posix.fd_t = undefined,
     n_hung: usize = 0,
 
     pub const Options = struct { ext: bool = true, wlr: bool = false };
+
+    const max_writers = 8;
+    const max_mime_len = 128;
+    const max_hung = 16;
+    /// The globals: their names and versions.
+    const global = struct {
+        const seat = 1;
+        const wlr = 2;
+        const ext = 3;
+        const seat_version = 7;
+        const wlr_version = 2;
+        const ext_version = 1;
+    };
+    /// The code and message `protocolError` sends.
+    const error_code = 1;
+    const error_message = "fake protocol error";
 
     const FObj = struct {
         live: bool = false,
@@ -1433,7 +1489,7 @@ pub const FakeCompositor = struct {
             while (true) {
                 const h = (peekHeader(self.wire.in_buf[pos..self.wire.in_len]) catch return self.violate("bad header")) orelse break;
                 if (self.wire.in_len - pos < h.size) break;
-                var r = Reader{ .data = self.wire.in_buf[pos + 8 .. pos + h.size] };
+                var r = Reader{ .data = self.wire.in_buf[pos + header_len .. pos + h.size] };
                 pos += h.size;
                 self.handle(h.id, h.opcode, &r) catch |err| switch (err) {
                     error.Truncated => return self.violate("truncated request"),
@@ -1478,9 +1534,9 @@ pub const FakeCompositor = struct {
                 },
                 op.display.req_get_registry => {
                     _ = try self.add(new_id, .registry);
-                    try self.global(new_id, 1, "wl_seat", 7);
-                    if (self.opts.wlr) try self.global(new_id, 2, wlr_manager_iface, 2);
-                    if (self.opts.ext) try self.global(new_id, 3, ext_manager_iface, 1);
+                    try self.announceGlobal(new_id, global.seat, seat_iface, global.seat_version);
+                    if (self.opts.wlr) try self.announceGlobal(new_id, global.wlr, wlr_manager_iface, global.wlr_version);
+                    if (self.opts.ext) try self.announceGlobal(new_id, global.ext, ext_manager_iface, global.ext_version);
                 },
                 else => return self.violate("display opcode"),
             }
@@ -1494,13 +1550,13 @@ pub const FakeCompositor = struct {
                 const iface = (try r.getString()) orelse return self.violate("null interface");
                 const version = try r.getU32();
                 const new_id = try r.getU32();
-                if (version != 1) return self.violate("bind version");
-                if (name == 1 and std.mem.eql(u8, iface, "wl_seat")) {
+                if (version != bind_version) return self.violate("bind version");
+                if (name == global.seat and std.mem.eql(u8, iface, seat_iface)) {
                     _ = try self.add(new_id, .seat);
-                } else if ((name == 2 and self.opts.wlr and std.mem.eql(u8, iface, wlr_manager_iface)) or
-                    (name == 3 and self.opts.ext and std.mem.eql(u8, iface, ext_manager_iface)))
+                } else if ((name == global.wlr and self.opts.wlr and std.mem.eql(u8, iface, wlr_manager_iface)) or
+                    (name == global.ext and self.opts.ext and std.mem.eql(u8, iface, ext_manager_iface)))
                 {
-                    self.bound_manager = if (name == 2) wlr_manager_iface else ext_manager_iface;
+                    self.bound_manager = if (name == global.wlr) wlr_manager_iface else ext_manager_iface;
                     _ = try self.add(new_id, .manager);
                 } else return self.violate("bad bind");
             },
@@ -1601,7 +1657,7 @@ pub const FakeCompositor = struct {
         try self.deleteId(id);
     }
 
-    fn global(self: *FakeCompositor, registry: u32, name: u32, iface: []const u8, version: u32) !void {
+    fn announceGlobal(self: *FakeCompositor, registry: u32, name: u32, iface: []const u8, version: u32) !void {
         var m = Msg.init(registry, op.registry.ev_global);
         m.putU32(name);
         m.putString(iface);
@@ -1704,8 +1760,8 @@ pub const FakeCompositor = struct {
     pub fn protocolError(self: *FakeCompositor) !void {
         var m = Msg.init(display_id, op.display.ev_error);
         m.putU32(display_id);
-        m.putU32(1);
-        m.putString("fake protocol error");
+        m.putU32(error_code);
+        m.putString(error_message);
         try self.emit(&m, null);
         self.wire.flush() catch return error.Io;
         self.disconnect();
