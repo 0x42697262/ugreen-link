@@ -137,9 +137,9 @@ pub const text_mimes = [_][]const u8{ "text/plain;charset=utf-8", "UTF8_STRING",
 /// Text mimes offered by `setText`, in this order (then the marker mime).
 pub const offer_mimes = [_][]const u8{ "text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "STRING", "TEXT" };
 /// Image mimes read from other apps, in order of preference (phase 3b images).
-pub const image_mimes = [_][]const u8{ png_mime, "image/bmp" };
+pub const image_mimes = [_][]const u8{ png_mime, image.mime.bmp };
 /// The image mime `setImage` offers.
-pub const png_mime = "image/png";
+pub const png_mime = image.mime.png;
 /// Longest image read or set: the PNG cap of image.zig, which holds our own worst-case PNG at
 /// the pixel limit (gate P3 r3 G3-I5).
 pub const max_image = image.max_png_bytes;

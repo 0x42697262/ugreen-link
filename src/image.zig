@@ -977,7 +977,7 @@ pub const mime = struct {
     const gif = "image/gif";
     const tiff = "image/tiff";
     const webp = "image/webp";
-    const bmp = "image/bmp";
+    pub const bmp = "image/bmp";
 };
 
 /// MIME type of image file bytes, by magic; null if not a known image type.
