@@ -79,6 +79,9 @@ or the environment themselves.
 - **4.2 comparisons:** application logic compares no string literals. Parse the text into an enum
   once (`keys.zig` for the command line) or name the value. A test in `keys.zig` enforces it; its
   allowlist gives the reason for each exception.
+- **4.2 log lines:** every log line of the application logic is an event in `events.zig`, with
+  its level and its text. A call site names the event (`self.log(.device_gone, .{})`). A test in
+  `events.zig` fails on a log call without an event and on an event that is never logged.
 
 **Scheduled for v0.2 (not yet applied; do not mass-convert in unrelated changes):**
 
