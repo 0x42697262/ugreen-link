@@ -465,10 +465,6 @@ fn cmdConfig(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out:
             try err.print("config: unknown key '{s}'\n", .{args[1]});
             return Exit.usage;
         };
-        if (config.notBuilt(k)) |m| {
-            try err.print("config: {s}: {s}; not written\n", .{ @tagName(k), m });
-            return Exit.usage;
-        }
         const v = config.normalize(k, args[2]) orelse {
             try err.print("config: invalid value '{s}' for {s}\n", .{ args[2], @tagName(k) });
             return Exit.usage;
@@ -1049,7 +1045,7 @@ test "--json: errors on stdout too, and config get as JSON" {
     try testing.expectEqualStrings("{\"BoundaryMode\":{\"value\":0,\"name\":\"left\"}}\n", o2.buffered());
     var o3 = std.Io.Writer.fixed(&ob);
     try testing.expectEqual(Exit.ok, try run(testing.allocator, g, "config", &.{}, &o3, &e));
-    try testing.expect(std.mem.indexOf(u8, o3.buffered(), "\"LogLevel\":{\"value\":\"info\",\"name\":\"info\"}") != null);
+    try testing.expect(std.mem.indexOf(u8, o3.buffered(), "\"LogLevel\":{\"value\":\"warn\",\"name\":\"warn\"}") != null);
 }
 
 test "I2: status shows keys or buttons still held on the other PC" {
@@ -1376,7 +1372,7 @@ test "G9-C1: config get shows FileRateLimit 1..9 from the file as 10 with the wa
     try testing.expectEqualStrings("", e.buffered());
 }
 
-test "HR-11: config set LogLevel is refused (exit 2, nothing written); a LogLevel line in the file is a warning" {
+test "config set LogLevel debug writes it (exit 0, no warning); a bad value is a usage error, nothing written" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var pb: [std.fs.max_path_bytes]u8 = undefined;
@@ -1388,13 +1384,20 @@ test "HR-11: config set LogLevel is refused (exit 2, nothing written); a LogLeve
     var o = std.Io.Writer.fixed(&ob);
     var eb: [1024]u8 = undefined;
     var e = std.Io.Writer.fixed(&eb);
-    try testing.expectEqual(Exit.usage, try run(testing.allocator, g, "config", &.{ "set", "LogLevel", "debug" }, &o, &e));
-    try testing.expect(std.mem.indexOf(u8, e.buffered(), "config: LogLevel: not implemented yet") != null);
+    try testing.expectEqual(Exit.usage, try run(testing.allocator, g, "config", &.{ "set", "LogLevel", "loud" }, &o, &e));
     try testing.expectError(error.FileNotFound, tmp.dir.statFile("config.ini"));
-    try tmp.dir.writeFile(.{ .sub_path = "config.ini", .data = "[ugreen-link]\nLogLevel=warn\n" });
     e.end = 0;
+    try testing.expectEqual(Exit.ok, try run(testing.allocator, g, "config", &.{ "set", "LogLevel", "DEBUG" }, &o, &e));
+    try testing.expectEqualStrings("", e.buffered());
+    try testing.expectEqualStrings("LogLevel=debug\n", o.buffered());
+    var fb: [256]u8 = undefined;
+    const text = try tmp.dir.readFile("config.ini", &fb);
+    try testing.expectEqualStrings("debug", config.rawValue(text, .LogLevel).?);
+    try testing.expectEqual(ugreen.logging.Level.debug, config.parse(text).config.log_level);
+    o.end = 0;
     try testing.expectEqual(Exit.ok, try run(testing.allocator, g, "config", &.{ "get", "LogLevel" }, &o, &e));
-    try testing.expect(std.mem.indexOf(u8, e.buffered(), "config warning: line 2: LogLevel=warn: not implemented yet") != null);
+    try testing.expectEqualStrings("", e.buffered());
+    try testing.expect(std.mem.indexOf(u8, o.buffered(), "debug") != null);
 }
 
 test "config set and mouse hotkey print the value cleanly (no garbage after it)" {

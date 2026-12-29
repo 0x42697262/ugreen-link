@@ -15,6 +15,7 @@ const protocol = @import("protocol.zig");
 const capture = @import("capture.zig");
 const throttle = @import("throttle.zig");
 const constants = @import("constants.zig");
+const logging = @import("logging.zig");
 
 /// The version key in `[ugreen-link]` (managed by ugreen-link; not a `config set` key).
 pub const version_key = "ConfigVersion";
@@ -101,6 +102,9 @@ pub const Config = struct {
     paste_dir_len: usize = 0,
     /// AllowVolatilePasteDir: accept a PasteDir under /tmp, /run or /dev/shm (RAM, lost at reboot).
     allow_volatile_paste_dir: bool = false,
+    /// LogLevel: the daemon writes log lines at this level and below to stderr (error, warn, info,
+    /// debug; default warn). `daemon --log-level` overrides it; the trace gets every line.
+    log_level: logging.Level = logging.Level.default,
 
     pub fn pasteDir(self: *const Config) ?[]const u8 {
         if (self.paste_dir_len == 0) return null;
@@ -269,16 +273,6 @@ pub fn migrateValue(key: Key, raw: []const u8) ?Migration {
     }
 }
 
-/// A key that is parsed but has no effect in this build (guidelines 4.5: it must not pretend to
-/// work): a line with it is a warning, not a problem (an existing file keeps working), and
-/// `config set` refuses it. LogLevel: the daemon has no log levels (docs/flags.md "Not built").
-pub fn notBuilt(key: Key) ?[]const u8 {
-    return switch (key) {
-        .LogLevel => "not implemented yet: the daemon logs every message, so this line has no effect (remove it)",
-        else => null,
-    };
-}
-
 pub const Section = enum { top, ugreen_link };
 
 /// Every key `config get/set` knows, with its section.
@@ -360,7 +354,7 @@ pub const Key = enum {
             .FileRateLimit => "50",
             .PeerScreen => "",
             .PeerPointerGain => "1.0",
-            .LogLevel => "info",
+            .LogLevel => "warn",
         };
     }
 };
@@ -369,7 +363,6 @@ const boundary_names = [_][]const u8{ "left", "right", "top", "down" };
 const clipboard_names = [_][]const u8{ "off", "on" };
 const file_names = [_][]const u8{ "ignore", "overwrite", "rename" };
 const backend_names = [_][]const u8{ "auto", "wayland", "none" };
-const level_names = [_][]const u8{ "error", "warn", "info", "debug" };
 const io_names = [_][]const u8{ "idle", "low", "normal" };
 /// FileRateLimit default (MB/s) and its largest value.
 pub const default_rate_limit: u32 = 50;
@@ -447,8 +440,8 @@ pub fn normalize(key: Key, v: []const u8) ?Value {
             out.set(backend_names[i], backend_names[i]);
         },
         .LogLevel => {
-            const i = indexOfName(&level_names, t) orelse return null;
-            out.set(level_names[i], level_names[i]);
+            const n = (logging.Level.parse(t) orelse return null).name();
+            out.set(n, n);
         },
         .FileIoPriority => {
             const i = indexOfName(&io_names, t) orelse return null;
@@ -657,7 +650,6 @@ pub fn parse(text: []const u8) Parsed {
             out.add(.{ .line = e.line, .key = e.key, .value = e.value, .message = allowed(key) });
             continue;
         };
-        if (notBuilt(key)) |m| out.warn(.{ .line = e.line, .key = e.key, .value = e.value, .message = m });
         const f = v.file();
         switch (key) {
             .BoundaryMode => out.config.boundary_mode = f[0] - '0',
@@ -701,7 +693,7 @@ pub fn parse(text: []const u8) Parsed {
                 out.config.paste_dir_len = n;
             },
             .AllowVolatilePasteDir => out.config.allow_volatile_paste_dir = f[0] == '1',
-            else => {},
+            .LogLevel => out.config.log_level = logging.Level.parse(f) orelse logging.Level.default,
         }
     }
     out.config = migrate(out.version, out.config);
@@ -1461,19 +1453,25 @@ test "G9-C1: FileRateLimit 1..9 in a file is read as 10 with a warning naming th
     try testing.expect(migrateValue(.EdgeResistance, "5") == null);
 }
 
-test "HR-11: LogLevel is not built: a line with it is a warning (the file still works), a bad value still a problem" {
-    const p = parse("[ugreen-link]\nLogLevel=debug\nEdgeResistance=9\n");
+test "LogLevel: default warn; error, warn, info, debug (any case) are read, no warning; a bad value is a problem" {
+    try testing.expectEqual(logging.Level.warn, parse("").config.log_level);
+    try testing.expectEqualStrings("warn", Key.LogLevel.default());
+    const p = parse("[ugreen-link]\nLogLevel=DEBUG\nEdgeResistance=9\n");
     try testing.expect(p.ok());
+    try testing.expectEqual(@as(usize, 0), p.n_warnings);
+    try testing.expectEqual(logging.Level.debug, p.config.log_level);
     try testing.expectEqual(@as(u32, 9), p.config.edge_resistance);
-    try testing.expectEqual(@as(usize, 1), p.n_warnings);
+    try testing.expectEqual(logging.Level.err, parse("[ugreen-link]\nLogLevel=error\n").config.log_level);
+    try testing.expectEqual(logging.Level.info, parse("[ugreen-link]\nLogLevel=info\n").config.log_level);
+    try testing.expectEqual(logging.Level.warn, parse("[ugreen-link]\nLogLevel=warn\n").config.log_level);
+    const bad = parse("[ugreen-link]\nLogLevel=loud\n");
+    try testing.expect(!bad.ok());
     var b: [512]u8 = undefined;
     var w = std.Io.Writer.fixed(&b);
-    try p.reportWarnings(&w, "> ");
-    try testing.expectEqualStrings("> line 2: LogLevel=debug: not implemented yet: the daemon logs every message, so this line has no effect (remove it)\n", w.buffered());
-    try testing.expectEqual(@as(usize, 0), parse("").n_warnings);
-    try testing.expect(!parse("[ugreen-link]\nLogLevel=loud\n").ok());
-    try testing.expect(notBuilt(.LogLevel) != null);
-    try testing.expect(notBuilt(.EdgeResistance) == null);
+    try bad.report(&w, "> ");
+    try testing.expectEqualStrings("> line 2: LogLevel=loud: allowed error, warn, info, debug\n", w.buffered());
+    try testing.expect(normalize(.LogLevel, "warning") == null);
+    try testing.expectEqualStrings("error", normalize(.LogLevel, "Error").?.file());
 }
 
 test "HidPiggyback: on by default (the app's GlIssueScsiCommand @0x8d22); 0 turns it off" {

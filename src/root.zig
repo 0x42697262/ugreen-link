@@ -32,6 +32,7 @@ pub const file_reader = @import("file_reader.zig");
 pub const image = @import("image.zig");
 pub const env = @import("env.zig");
 pub const paths = @import("paths.zig");
+pub const logging = @import("logging.zig");
 
 test {
     @import("std").testing.refAllDeclsRecursive(@This());
