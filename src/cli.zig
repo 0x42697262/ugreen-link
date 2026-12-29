@@ -735,7 +735,7 @@ pub const large_job_warn_bytes: i64 = 64 << 20;
 
 /// Largest text `clipboard send` puts on the command socket, measured as JSON (`ipc.jsonStringLen`;
 /// lines are at most 16 KiB).
-pub const max_socket_text: usize = ipc.max_text_json;
+pub const max_socket_text: usize = limits.max_text_json;
 
 /// `clipboard [status] | share on|off | send --text TEXT | send --stdin | recv` (cli-spec 3.9).
 fn cmdClipboard(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
@@ -785,7 +785,7 @@ fn cmdClipboard(alloc: std.mem.Allocator, g: Global, args: []const []const u8, o
         const text: []const u8 = if (flagValue(args, .text)) |t| t else if (hasFlag(args, .stdin)) blk: {
             var rb: [limits.stdin_buf_bytes]u8 = undefined;
             var fr = std.fs.File.stdin().reader(&rb);
-            fr.interface.appendRemaining(alloc, &stdin_buf, .limited(ipc.max_text_json + 1)) catch {};
+            fr.interface.appendRemaining(alloc, &stdin_buf, .limited(limits.max_text_json + 1)) catch {};
             break :blk stdin_buf.items;
         } else "";
         // Text only (gate P3 r3 G3-C2: std.json writes other bytes as a number array).
@@ -794,8 +794,8 @@ fn cmdClipboard(alloc: std.mem.Allocator, g: Global, args: []const []const u8, o
             return Exit.usage;
         }
         // Counted as JSON: control bytes take 6 (gate P3 r2 C2-2).
-        if (ipc.jsonStringLen(text) > ipc.max_text_json) {
-            try err.print("clipboard send: at most {d} KiB (as JSON) through the command; copy larger texts on the desktop\n", .{ipc.max_text_json / 1024});
+        if (ipc.jsonStringLen(text) > limits.max_text_json) {
+            try err.print("clipboard send: at most {d} KiB (as JSON) through the command; copy larger texts on the desktop\n", .{limits.max_text_json / 1024});
             return Exit.usage;
         }
         if (flagValue(args, .text) != null or hasFlag(args, .stdin)) {

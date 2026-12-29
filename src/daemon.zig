@@ -2332,7 +2332,7 @@ pub fn Daemon(comptime Provider: type) type {
             const action = actionArg(ClipboardAction, args);
             if (action == .status) return self.replyJson(cl, id, writeClipFields);
             if (action == .recv) {
-                if (ipc.jsonStringLen(self.clip.applied) > ipc.max_text_json) return self.replyErr(cl, id, .usage, "the received text is larger than the command socket carries (12 KiB as JSON); paste it from the desktop clipboard");
+                if (ipc.jsonStringLen(self.clip.applied) > limits.max_text_json) return self.replyErr(cl, id, .usage, std.fmt.comptimePrint("the received text is larger than the command socket carries ({d} KiB as JSON); paste it from the desktop clipboard", .{limits.max_text_json / 1024}));
                 var b: std.Io.Writer.Allocating = .init(self.alloc);
                 defer b.deinit();
                 var s: std.json.Stringify = .{ .writer = &b.writer };

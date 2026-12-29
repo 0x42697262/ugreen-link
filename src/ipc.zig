@@ -230,6 +230,18 @@ pub const test_util = if (builtin.is_test) struct {
     }
 } else struct {};
 
+/// Bytes a string takes as a JSON string body (std.json's escaping: `\"`, `\\`, `\n`-style
+/// escapes for \b \f \n \r \t, `\u00XX` for other control bytes; UTF-8 as is).
+pub fn jsonStringLen(s: []const u8) usize {
+    var n: usize = 0;
+    for (s) |c| n += switch (c) {
+        '"', '\\', 0x08, 0x0C, '\n', '\r', '\t' => 2,
+        0...0x07, 0x0B, 0x0E...0x1F => 6,
+        else => 1,
+    };
+    return n;
+}
+
 const testing = std.testing;
 
 test "socket path precedence" {
@@ -327,21 +339,6 @@ test "G4: connect only talks to a daemon of the same user (SO_PEERCRED)" {
     // A listener running as another uid (simulated by expecting a different one) is refused.
     try testing.expectError(error.NotOurDaemon, connectAs(sock, linux.getuid() +% 1));
 }
-
-/// Bytes a string takes as a JSON string body (std.json's escaping: `\"`, `\\`, `\n`-style
-/// escapes for \b \f \n \r \t, `\u00XX` for other control bytes; UTF-8 as is).
-pub fn jsonStringLen(s: []const u8) usize {
-    var n: usize = 0;
-    for (s) |c| n += switch (c) {
-        '"', '\\', 0x08, 0x0C, '\n', '\r', '\t' => 2,
-        0...0x07, 0x0B, 0x0E...0x1F => 6,
-        else => 1,
-    };
-    return n;
-}
-
-/// The largest JSON-escaped text a request or reply may carry (lines are `limits.socket_line_max`).
-pub const max_text_json: usize = 12 * 1024;
 
 test "jsonStringLen matches std.json's escaping" {
     const samples = [_][]const u8{ "plain", "a\"b\\c", "\x01\x1f\x7f", "\n\t\r\x08\x0c", "héllo 😀", "\x0b\x0e" };

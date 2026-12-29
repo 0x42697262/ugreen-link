@@ -14,6 +14,8 @@ pub const path_bytes = std.fs.max_path_bytes;
 pub const max_clients = 16;
 /// The longest request or reply line on the control socket.
 pub const socket_line_max = 16 * 1024;
+/// The largest JSON-escaped text a request or reply may carry (lines are `socket_line_max`).
+pub const max_text_json: usize = 12 * 1024;
 /// A client's queued output; a client past it is closed (a watcher that does not read).
 pub const client_out_max_bytes = 1 << 20;
 /// Connections the control socket queues before `accept`.
