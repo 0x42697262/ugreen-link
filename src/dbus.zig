@@ -62,7 +62,33 @@ pub const max_pending_fds = 64;
 /// so the kernel never truncates the fds of one send.
 const max_fds_per_read = 253;
 const max_auth_line = 512;
+/// Room for the decimal text of a uid.
+const uid_text_len = 16;
+/// Room for the client's AUTH line: NUL, `AUTH EXTERNAL `, the uid text in hex, line end.
+const auth_line_len = 64;
+/// Hex digits that encode one byte.
+const hex_digits_per_byte = 2;
 const recv_chunk = 64 * 1024;
+
+/// Words of the SASL handshake (specification, "Authentication Protocol").
+const sasl = struct {
+    /// The client sends one NUL byte before its first line.
+    const initial_nul: u8 = 0;
+    const line_end = "\r\n";
+    const auth_external = "AUTH EXTERNAL ";
+    /// What the client sends first: the NUL byte and the start of its AUTH line.
+    const client_start = [_]u8{initial_nul} ++ auth_external;
+    const ok = "OK ";
+    const rejected_external = "REJECTED EXTERNAL";
+    const negotiate_unix_fd = "NEGOTIATE_UNIX_FD";
+    const agree_unix_fd = "AGREE_UNIX_FD";
+    const err = "ERROR";
+    const begin = "BEGIN";
+    /// Length of the server GUID (hex digits).
+    const guid_len = 32;
+    /// The server GUID `TestServer` sends.
+    const test_guid = "0123456789abcdef0123456789abcdef";
+};
 
 pub const bus_name = "org.freedesktop.DBus";
 pub const bus_path = "/org/freedesktop/DBus";
@@ -1464,7 +1490,7 @@ pub const Conn = struct {
     auth_step: AuthStep = .want_ok,
     /// Unix fd passing negotiated (AGREE_UNIX_FD).
     unix_fds: bool = false,
-    guid_buf: [32]u8 = undefined,
+    guid_buf: [sasl.guid_len]u8 = undefined,
     guid_len: u8 = 0,
     name_buf: [255]u8 = undefined,
     name_len: u8 = 0,
@@ -1514,21 +1540,21 @@ pub const Conn = struct {
     pub fn fromFd(gpa: Allocator, fd: posix.fd_t, opts: Options) ConnError!Conn {
         var c = try initFd(gpa, fd, opts, .client);
         errdefer c.out.deinit(gpa);
-        var dec: [16]u8 = undefined;
+        var dec: [uid_text_len]u8 = undefined;
         const uid = std.fmt.bufPrint(&dec, "{d}", .{linux.getuid()}) catch unreachable;
-        var line: [64]u8 = undefined;
+        var line: [auth_line_len]u8 = undefined;
         var n: usize = 0;
-        for ("\x00AUTH EXTERNAL ") |ch| {
+        for (sasl.client_start) |ch| {
             line[n] = ch;
             n += 1;
         }
         for (uid) |ch| {
-            line[n] = "0123456789abcdef"[ch >> 4];
-            line[n + 1] = "0123456789abcdef"[ch & 15];
-            n += 2;
+            const h = std.fmt.hex(ch);
+            @memcpy(line[n..][0..h.len], &h);
+            n += h.len;
         }
-        @memcpy(line[n..][0..2], "\r\n");
-        try c.queueRaw(line[0 .. n + 2]);
+        @memcpy(line[n..][0..sasl.line_end.len], sasl.line_end);
+        try c.queueRaw(line[0 .. n + sasl.line_end.len]);
         return c;
     }
 
@@ -1816,49 +1842,49 @@ pub const Conn = struct {
         const avail = self.in.items[self.in_head..];
         if (self.auth_step == .want_nul) {
             if (avail.len == 0) return false;
-            if (avail[0] != 0) return error.AuthFailed;
+            if (avail[0] != sasl.initial_nul) return error.AuthFailed;
             self.in_head += 1;
             self.auth_step = .want_auth;
             return true;
         }
-        const nl = std.mem.indexOf(u8, avail, "\r\n") orelse {
+        const nl = std.mem.indexOf(u8, avail, sasl.line_end) orelse {
             if (avail.len > max_auth_line) return error.AuthFailed;
             return false;
         };
         if (nl > max_auth_line) return error.AuthFailed;
         const line = avail[0..nl];
-        self.in_head += nl + 2;
+        self.in_head += nl + sasl.line_end.len;
         switch (self.auth_step) {
             .want_ok => {
-                if (!std.mem.startsWith(u8, line, "OK ")) return error.AuthFailed;
-                const g = line[3..];
+                if (!std.mem.startsWith(u8, line, sasl.ok)) return error.AuthFailed;
+                const g = line[sasl.ok.len..];
                 if (g.len == 0 or g.len > self.guid_buf.len) return error.AuthFailed;
                 @memcpy(self.guid_buf[0..g.len], g);
                 self.guid_len = @intCast(g.len);
-                try self.queueRaw("NEGOTIATE_UNIX_FD\r\n");
+                try self.queueRaw(sasl.negotiate_unix_fd ++ sasl.line_end);
                 self.auth_step = .want_agree;
             },
             .want_agree => {
-                if (std.mem.eql(u8, line, "AGREE_UNIX_FD")) {
+                if (std.mem.eql(u8, line, sasl.agree_unix_fd)) {
                     self.unix_fds = true;
-                } else if (!std.mem.startsWith(u8, line, "ERROR")) return error.AuthFailed;
-                try self.queueRaw("BEGIN\r\n");
+                } else if (!std.mem.startsWith(u8, line, sasl.err)) return error.AuthFailed;
+                try self.queueRaw(sasl.begin ++ sasl.line_end);
                 self.state = .hello;
                 self.hello_serial = try self.call(bus_name, bus_path, bus_interface, "Hello", null);
             },
             .want_auth => {
-                if (std.mem.startsWith(u8, line, "AUTH EXTERNAL ") and hexIsUid(line["AUTH EXTERNAL ".len..])) {
-                    try self.queueRaw("OK 0123456789abcdef0123456789abcdef\r\n");
+                if (std.mem.startsWith(u8, line, sasl.auth_external) and hexIsUid(line[sasl.auth_external.len..])) {
+                    try self.queueRaw(sasl.ok ++ sasl.test_guid ++ sasl.line_end);
                     self.auth_step = .want_begin;
-                } else try self.queueRaw("REJECTED EXTERNAL\r\n");
+                } else try self.queueRaw(sasl.rejected_external ++ sasl.line_end);
             },
             .want_begin => {
-                if (std.mem.eql(u8, line, "NEGOTIATE_UNIX_FD")) {
+                if (std.mem.eql(u8, line, sasl.negotiate_unix_fd)) {
                     self.unix_fds = true;
-                    try self.queueRaw("AGREE_UNIX_FD\r\n");
-                } else if (std.mem.eql(u8, line, "BEGIN")) {
+                    try self.queueRaw(sasl.agree_unix_fd ++ sasl.line_end);
+                } else if (std.mem.eql(u8, line, sasl.begin)) {
                     self.state = .ready;
-                } else try self.queueRaw("ERROR\r\n");
+                } else try self.queueRaw(sasl.err ++ sasl.line_end);
             },
             .want_nul => return error.AuthFailed,
         }
@@ -1969,10 +1995,10 @@ pub const Conn = struct {
 };
 
 fn hexIsUid(hex: []const u8) bool {
-    var dec: [16]u8 = undefined;
+    var dec: [uid_text_len]u8 = undefined;
     const uid = std.fmt.bufPrint(&dec, "{d}", .{linux.getuid()}) catch return false;
-    if (hex.len != uid.len * 2) return false;
-    var got: [16]u8 = undefined;
+    if (hex.len != uid.len * hex_digits_per_byte) return false;
+    var got: [uid_text_len]u8 = undefined;
     const raw = std.fmt.hexToBytes(&got, hex) catch return false;
     return std.mem.eql(u8, raw, uid);
 }
