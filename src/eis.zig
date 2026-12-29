@@ -68,6 +68,18 @@ const posix = std.posix;
 
 /// Size of the message header.
 pub const header_len = 16;
+/// Byte offsets in the header: object id (u64), length incl. header (u32), opcode (u32).
+const header_off = struct {
+    const object_id = 0;
+    const length = object_id + @sizeOf(u64);
+    const opcode = length + @sizeOf(u32);
+};
+/// Message lengths and padded strings are multiples of this.
+const wire_align = 4;
+/// Length field of the null string.
+const null_string_len: u32 = 0;
+/// Raw system calls return -errno in (-errno_max, 0).
+const errno_max = 4096;
 /// Longest message accepted or produced. The largest real message is a seat or device name.
 pub const max_message_len: u32 = 4096;
 /// Live protocol objects (connection, callbacks, seats, devices, device sub-interfaces).
@@ -311,7 +323,7 @@ fn failureOf(err: ParseError) Failure {
 
 fn sysErr(rc: usize) linux.E {
     const signed: isize = @bitCast(rc);
-    return if (signed > -4096 and signed < 0) @enumFromInt(-signed) else .SUCCESS;
+    return if (signed > -errno_max and signed < 0) @enumFromInt(-signed) else .SUCCESS;
 }
 
 fn closeFd(fd: posix.fd_t) void {
@@ -326,8 +338,8 @@ pub const Msg = struct {
 
     pub fn init(id: u64, opcode: u32) Msg {
         var m = Msg{};
-        @memcpy(m.buf[0..8], &std.mem.toBytes(id));
-        @memcpy(m.buf[12..16], &std.mem.toBytes(opcode));
+        @memcpy(m.buf[header_off.object_id..][0..@sizeOf(u64)], &std.mem.toBytes(id));
+        @memcpy(m.buf[header_off.opcode..][0..@sizeOf(u32)], &std.mem.toBytes(opcode));
         return m;
     }
 
@@ -353,7 +365,7 @@ pub const Msg = struct {
     }
     /// Length incl. NUL, the bytes, NUL, zero padding to 4. null encodes as length 0.
     pub fn putString(m: *Msg, s: ?[]const u8) void {
-        const str = s orelse return m.putU32(0);
+        const str = s orelse return m.putU32(null_string_len);
         if (str.len >= max_message_len) {
             m.overflow = true;
             return;
@@ -361,14 +373,14 @@ pub const Msg = struct {
         const slen: u32 = @intCast(str.len + 1);
         m.putU32(slen);
         m.putBytes(str);
-        const zeros = [_]u8{0} ** 4;
-        const padded = (str.len + 1 + 3) / 4 * 4;
+        const zeros = [_]u8{0} ** wire_align;
+        const padded = std.mem.alignForward(usize, str.len + 1, wire_align);
         m.putBytes(zeros[0 .. padded - str.len]);
     }
     /// The finished message, or null if it did not fit.
     pub fn bytes(m: *Msg) ?[]const u8 {
         if (m.overflow) return null;
-        @memcpy(m.buf[8..12], &std.mem.toBytes(@as(u32, @intCast(m.len))));
+        @memcpy(m.buf[header_off.length..][0..@sizeOf(u32)], &std.mem.toBytes(@as(u32, @intCast(m.len))));
         return m.buf[0..m.len];
     }
 };
@@ -385,22 +397,22 @@ pub const Reader = struct {
         return s;
     }
     pub fn getU32(r: *Reader) error{Truncated}!u32 {
-        return std.mem.bytesToValue(u32, try r.take(4));
+        return std.mem.bytesToValue(u32, try r.take(@sizeOf(u32)));
     }
     pub fn getI32(r: *Reader) error{Truncated}!i32 {
-        return std.mem.bytesToValue(i32, try r.take(4));
+        return std.mem.bytesToValue(i32, try r.take(@sizeOf(i32)));
     }
     pub fn getU64(r: *Reader) error{Truncated}!u64 {
-        return std.mem.bytesToValue(u64, try r.take(8));
+        return std.mem.bytesToValue(u64, try r.take(@sizeOf(u64)));
     }
     pub fn getF32(r: *Reader) error{Truncated}!f32 {
-        return std.mem.bytesToValue(f32, try r.take(4));
+        return std.mem.bytesToValue(f32, try r.take(@sizeOf(f32)));
     }
     /// The string without its NUL, or null for the null string.
     pub fn getString(r: *Reader) error{Truncated}!?[]const u8 {
         const slen: u64 = try r.getU32();
-        if (slen == 0) return null;
-        const padded = (slen + 3) / 4 * 4;
+        if (slen == null_string_len) return null;
+        const padded = std.mem.alignForward(u64, slen, wire_align);
         if (r.data.len - r.pos < padded) return error.Truncated;
         const s = r.data[r.pos..][0..@intCast(slen)];
         if (s[s.len - 1] != 0) return error.Truncated;
@@ -428,7 +440,12 @@ const Object = struct {
     emulating: bool = false,
 };
 
-const cmsg_hdr_len = std.mem.alignForward(usize, @sizeOf(usize) + 8, @sizeOf(usize));
+/// struct cmsghdr { size_t cmsg_len; int cmsg_level; int cmsg_type; }, then the fds.
+const cmsg_level_off = @sizeOf(usize);
+const cmsg_type_off = cmsg_level_off + @sizeOf(i32);
+const cmsg_hdr_len = std.mem.alignForward(usize, cmsg_type_off + @sizeOf(i32), @sizeOf(usize));
+/// Bytes of one fd in an SCM_RIGHTS payload.
+const fd_size = @sizeOf(i32);
 const scm_rights: i32 = 1;
 
 pub const Receiver = struct {
@@ -570,7 +587,7 @@ pub const Receiver = struct {
 
     fn readSome(self: *Receiver, limit: usize) union(enum) { data: usize, again, eof, err, fds } {
         var iov = [1]posix.iovec{.{ .base = self.in_buf[self.in_len..].ptr, .len = @min(self.in_buf.len - self.in_len, limit) }};
-        var cbuf: [cmsg_hdr_len + 4 * max_fds]u8 align(@alignOf(usize)) = undefined;
+        var cbuf: [cmsg_hdr_len + fd_size * max_fds]u8 align(@alignOf(usize)) = undefined;
         var msg = linux.msghdr{
             .name = null,
             .namelen = 0,
@@ -597,13 +614,13 @@ pub const Receiver = struct {
         const clen = @min(msg.controllen, cbuf.len);
         while (clen - pos >= cmsg_hdr_len) {
             const len = std.mem.bytesToValue(usize, cbuf[pos..][0..@sizeOf(usize)]);
-            const level = std.mem.bytesToValue(i32, cbuf[pos + @sizeOf(usize) ..][0..4]);
-            const kind = std.mem.bytesToValue(i32, cbuf[pos + @sizeOf(usize) + 4 ..][0..4]);
+            const level = std.mem.bytesToValue(i32, cbuf[pos + cmsg_level_off ..][0..@sizeOf(i32)]);
+            const kind = std.mem.bytesToValue(i32, cbuf[pos + cmsg_type_off ..][0..@sizeOf(i32)]);
             if (len < cmsg_hdr_len or len > clen - pos) break;
             if (level == linux.SOL.SOCKET and kind == scm_rights) {
                 var p = pos + cmsg_hdr_len;
-                while (pos + len - p >= 4) : (p += 4) {
-                    const new_fd = std.mem.bytesToValue(i32, cbuf[p..][0..4]);
+                while (pos + len - p >= fd_size) : (p += fd_size) {
+                    const new_fd = std.mem.bytesToValue(i32, cbuf[p..][0..fd_size]);
                     if (self.fd_count < max_fds) {
                         self.fds[self.fd_count] = new_fd;
                         self.fd_end[self.fd_count] = self.in_base + self.in_len + rc;
@@ -639,10 +656,10 @@ pub const Receiver = struct {
         }
         while (!self.dead and self.in_len - pos >= header_len and self.eventRoom() >= event_reserve) {
             const head = self.in_buf[pos..][0..header_len];
-            const id = std.mem.bytesToValue(u64, head[0..8]);
-            const len = std.mem.bytesToValue(u32, head[8..12]);
-            const opcode = std.mem.bytesToValue(u32, head[12..16]);
-            if (len < header_len or len > max_message_len or len % 4 != 0) return self.fail(.bad_length);
+            const id = std.mem.bytesToValue(u64, head[header_off.object_id..][0..@sizeOf(u64)]);
+            const len = std.mem.bytesToValue(u32, head[header_off.length..][0..@sizeOf(u32)]);
+            const opcode = std.mem.bytesToValue(u32, head[header_off.opcode..][0..@sizeOf(u32)]);
+            if (len < header_len or len > max_message_len or len % wire_align != 0) return self.fail(.bad_length);
             if (self.in_len - pos < len) return;
             self.dispatch(id, opcode, self.in_buf[pos + header_len .. pos + len]) catch |err| {
                 return self.fail(failureOf(err));
@@ -1188,11 +1205,12 @@ pub const FakeEis = struct {
     /// Sends `bytes` with `fd_` attached via SCM_RIGHTS.
     pub fn sendWithFd(self: *FakeEis, bytes: []const u8, fd_: posix.fd_t) !void {
         var iov = [1]posix.iovec_const{.{ .base = bytes.ptr, .len = bytes.len }};
-        var cbuf: [cmsg_hdr_len + 8]u8 align(@alignOf(usize)) = [_]u8{0} ** (cmsg_hdr_len + 8);
-        @memcpy(cbuf[0..@sizeOf(usize)], &std.mem.toBytes(@as(usize, cmsg_hdr_len + 4)));
-        @memcpy(cbuf[@sizeOf(usize)..][0..4], &std.mem.toBytes(@as(i32, linux.SOL.SOCKET)));
-        @memcpy(cbuf[@sizeOf(usize) + 4 ..][0..4], &std.mem.toBytes(scm_rights));
-        @memcpy(cbuf[cmsg_hdr_len..][0..4], &std.mem.toBytes(@as(i32, fd_)));
+        const space = comptime cmsg_hdr_len + std.mem.alignForward(usize, fd_size, @sizeOf(usize));
+        var cbuf: [space]u8 align(@alignOf(usize)) = [_]u8{0} ** space;
+        @memcpy(cbuf[0..@sizeOf(usize)], &std.mem.toBytes(@as(usize, cmsg_hdr_len + fd_size)));
+        @memcpy(cbuf[cmsg_level_off..][0..@sizeOf(i32)], &std.mem.toBytes(@as(i32, linux.SOL.SOCKET)));
+        @memcpy(cbuf[cmsg_type_off..][0..@sizeOf(i32)], &std.mem.toBytes(scm_rights));
+        @memcpy(cbuf[cmsg_hdr_len..][0..fd_size], &std.mem.toBytes(@as(i32, fd_)));
         const msg = linux.msghdr_const{
             .name = null,
             .namelen = 0,
@@ -1231,10 +1249,10 @@ pub const FakeEis = struct {
         }
         var pos: usize = 0;
         while (self.in_len - pos >= header_len) {
-            const id = std.mem.bytesToValue(u64, self.in_buf[pos..][0..8]);
-            const len = std.mem.bytesToValue(u32, self.in_buf[pos + 8 ..][0..4]);
-            const opcode = std.mem.bytesToValue(u32, self.in_buf[pos + 12 ..][0..4]);
-            if (len < header_len or len > max_message_len or len % 4 != 0) return self.violate("bad length");
+            const id = std.mem.bytesToValue(u64, self.in_buf[pos + header_off.object_id ..][0..@sizeOf(u64)]);
+            const len = std.mem.bytesToValue(u32, self.in_buf[pos + header_off.length ..][0..@sizeOf(u32)]);
+            const opcode = std.mem.bytesToValue(u32, self.in_buf[pos + header_off.opcode ..][0..@sizeOf(u32)]);
+            if (len < header_len or len > max_message_len or len % wire_align != 0) return self.violate("bad length");
             if (self.in_len - pos < len) break;
             var r = Reader{ .data = self.in_buf[pos + header_len .. pos + len] };
             pos += len;
