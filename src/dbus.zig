@@ -95,6 +95,20 @@ pub const bus_path = "/org/freedesktop/DBus";
 pub const bus_interface = "org.freedesktop.DBus";
 pub const peer_interface = "org.freedesktop.DBus.Peer";
 pub const error_unknown_method = "org.freedesktop.DBus.Error.UnknownMethod";
+/// Methods of the bus that this module calls or `TestServer` answers.
+pub const bus_method = struct {
+    pub const hello = "Hello";
+    pub const add_match = "AddMatch";
+    pub const remove_match = "RemoveMatch";
+    pub const start_service_by_name = "StartServiceByName";
+    pub const get_name_owner = "GetNameOwner";
+};
+/// The method of `peer_interface` that gets an automatic reply.
+pub const peer_ping = "Ping";
+/// Text of the error reply to any other incoming method call.
+const unknown_method_text = "No such method";
+/// StartServiceByName result DBUS_START_REPLY_ALREADY_RUNNING.
+pub const start_reply_already_running: u32 = 2;
 
 /// Marshalling and parsing errors.
 pub const Error = error{
@@ -1494,6 +1508,9 @@ pub const Options = struct {
     max_inbox_bytes: usize = 16 * 1024 * 1024,
 };
 
+/// Automatic replies stop while the unsent output is at or above `max_out` divided by this.
+const auto_reply_out_divisor = 2;
+
 pub const State = enum { auth, hello, ready, failed };
 pub const Role = enum { client, server };
 
@@ -1710,7 +1727,7 @@ pub const Conn = struct {
         var b = Builder.init(self.gpa);
         defer b.deinit();
         try b.string(rule);
-        return self.call(bus_name, bus_path, bus_interface, "AddMatch", &b);
+        return self.call(bus_name, bus_path, bus_interface, bus_method.add_match, &b);
     }
 
     pub fn reply(self: *Conn, to: *const Message, body: ?*const Builder) ConnError!u32 {
@@ -1892,7 +1909,7 @@ pub const Conn = struct {
                 } else if (!std.mem.startsWith(u8, line, sasl.err)) return error.AuthFailed;
                 try self.queueRaw(sasl.begin ++ sasl.line_end);
                 self.state = .hello;
-                self.hello_serial = try self.call(bus_name, bus_path, bus_interface, "Hello", null);
+                self.hello_serial = try self.call(bus_name, bus_path, bus_interface, bus_method.hello, null);
             },
             .want_auth => {
                 if (std.mem.startsWith(u8, line, sasl.auth_external) and hexIsUid(line[sasl.auth_external.len..])) {
@@ -1983,13 +2000,13 @@ pub const Conn = struct {
                 // Fail-soft: a call flood must not fill the output (OutputFull here would fail
                 // the connection). Drop the reply while the unsent output is at or above the
                 // high-water mark (half of max_out), which keeps room for our own calls.
-                if (self.out.items.len - self.out_head >= self.opts.max_out / 2) {
+                if (self.out.items.len - self.out_head >= self.opts.max_out / auto_reply_out_divisor) {
                     self.dropped_replies += 1;
                     return;
                 }
-                const ping = std.mem.eql(u8, msg.member.?, "Ping") and
+                const ping = std.mem.eql(u8, msg.member.?, peer_ping) and
                     (msg.interface == null or std.mem.eql(u8, msg.interface.?, peer_interface));
-                const sent = if (ping) self.reply(msg, null) else self.replyError(msg, error_unknown_method, "No such method");
+                const sent = if (ping) self.reply(msg, null) else self.replyError(msg, error_unknown_method, unknown_method_text);
                 _ = sent catch |e| switch (e) {
                     error.OutputFull => self.dropped_replies += 1,
                     else => return e,
@@ -2080,26 +2097,26 @@ pub const TestServer = struct {
         if (to_bus) {
             defer msg.deinit();
             const m = msg.member.?;
-            if (std.mem.eql(u8, m, "Hello")) {
+            if (std.mem.eql(u8, m, bus_method.hello)) {
                 self.hello_count += 1;
                 var b = Builder.init(gpa);
                 defer b.deinit();
                 try b.string(self.unique_name);
                 _ = try self.conn.send(.{ .type = .method_return, .reply_serial = msg.serial, .destination = self.unique_name, .sender = bus_name }, &b);
-            } else if (std.mem.eql(u8, m, "StartServiceByName")) {
+            } else if (std.mem.eql(u8, m, bus_method.start_service_by_name)) {
                 self.service_starts += 1;
                 var b = Builder.init(gpa);
                 defer b.deinit();
-                try b.uint32(2); // DBUS_START_REPLY_ALREADY_RUNNING
+                try b.uint32(start_reply_already_running);
                 _ = try self.conn.send(.{ .type = .method_return, .reply_serial = msg.serial, .destination = self.unique_name, .sender = bus_name }, &b);
-            } else if (std.mem.eql(u8, m, "GetNameOwner")) {
+            } else if (std.mem.eql(u8, m, bus_method.get_name_owner)) {
                 // Every well-known name is owned by the fake service.
                 var b = Builder.init(gpa);
                 defer b.deinit();
                 try b.string(self.service_name);
                 _ = try self.conn.send(.{ .type = .method_return, .reply_serial = msg.serial, .destination = self.unique_name, .sender = bus_name }, &b);
-            } else if (std.mem.eql(u8, m, "AddMatch") or std.mem.eql(u8, m, "RemoveMatch")) {
-                if (std.mem.eql(u8, m, "AddMatch")) {
+            } else if (std.mem.eql(u8, m, bus_method.add_match) or std.mem.eql(u8, m, bus_method.remove_match)) {
+                if (std.mem.eql(u8, m, bus_method.add_match)) {
                     var r = msg.body();
                     const rule = try gpa.dupe(u8, try r.readString());
                     errdefer gpa.free(rule);
@@ -2156,9 +2173,12 @@ pub const TestServer = struct {
     }
 };
 
+/// Rounds of `pump`: enough for the handshake and a call with its reply.
+const pump_rounds = 8;
+
 /// Run client and server until both are idle (a fixed number of rounds; all I/O is non-blocking).
 pub fn pump(client: *Conn, server: *TestServer) ConnError!void {
-    for (0..8) |_| {
+    for (0..pump_rounds) |_| {
         try client.flush();
         try server.serve();
         try client.onReadable();
