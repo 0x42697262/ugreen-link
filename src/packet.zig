@@ -41,6 +41,16 @@ pub const Type = enum(u8) {
     _,
 };
 
+/// The type byte [0x0C] and the response code byte [0x0D] (`parseHeader`).
+pub const type_offset = 0x0C;
+pub const resp_offset = 0x0D;
+/// Type bit 0x40: a command packet (`CommandStartTime`, @0x19405).
+pub const type_bit_command: u8 = 0x40;
+/// 0x86 FileInfo: the file size, u64 at [0x10] (`fileInfo`).
+pub const file_info_size_offset = 0x10;
+/// 0x07 FileEnd: the status byte [0x10] (`fileEnd`).
+pub const file_end_status_offset = 0x10;
+
 /// Flags byte [0x0E].
 pub const flag_last: u8 = 0x01;
 pub const flag_sequenced: u8 = 0x02;

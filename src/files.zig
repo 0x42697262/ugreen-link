@@ -72,6 +72,13 @@ const sync_file_range_write: usize = 2; // SYNC_FILE_RANGE_WRITE (never the WAIT
 /// A received file's pages are dropped from the page cache (POSIX_FADV_DONTNEED) this many steps
 /// behind the writeback start: written back by then, so the drop frees them without waiting.
 const drop_behind_steps: u64 = 2;
+/// A temporary file renamed onto a name that appeared meanwhile: decided again this many times.
+const max_rename_tries = 3;
+/// UTF-8 bytes per UTF-16 code unit, at most (a BMP character takes 3; a surrogate pair, 4 for 2).
+const utf8_per_unit = 3;
+/// A UTF-8 continuation byte: 10xxxxxx.
+const utf8_continuation_mask: u8 = 0xC0;
+const utf8_continuation: u8 = 0x80;
 
 /// Tests: every writeback / page-cache call is reported here (it still runs).
 pub const FsCall = struct { op: enum { sync_range, fadvise }, fd: fd_t, off: u64, len: u64, flag: usize };
@@ -99,15 +106,29 @@ var test_inodes: ?[2]u64 = null;
 /// Characters a file name may not contain (both directions): C0 controls, DEL, C1 controls and
 /// the bidi embedding / override / isolate controls (they make a name look like another one).
 fn forbiddenChar(cp: u21) bool {
-    return cp < 0x20 or cp == 0x7F or (cp >= 0x80 and cp <= 0x9F) or
-        (cp >= 0x202A and cp <= 0x202E) or (cp >= 0x2066 and cp <= 0x2069);
+    return cp < c0_end or cp == del or (cp >= c1_first and cp <= c1_last) or
+        (cp >= bidi_embedding_first and cp <= bidi_embedding_last) or (cp >= bidi_isolate_first and cp <= bidi_isolate_last);
 }
+
+/// The code points `forbiddenChar` refuses (Unicode): C0 controls below 0x20, DEL, C1 controls,
+/// LRE..RLO (embedding and override) and LRI..PDI (isolates).
+const c0_end = 0x20;
+const del = 0x7F;
+const c1_first = 0x80;
+const c1_last = 0x9F;
+const bidi_embedding_first = 0x202A;
+const bidi_embedding_last = 0x202E;
+const bidi_isolate_first = 0x2066;
+const bidi_isolate_last = 0x2069;
 
 // ---- syscall helpers ---------------------------------------------------------------------------
 
+/// A raw syscall result in -4095..-1 is an error number (the kernel's MAX_ERRNO).
+const max_errno = 4096;
+
 fn errno(rc: usize) linux.E {
     const s: isize = @bitCast(rc);
-    return if (s > -4096 and s < 0) @enumFromInt(-s) else .SUCCESS;
+    return if (s > -max_errno and s < 0) @enumFromInt(-s) else .SUCCESS;
 }
 
 pub fn closeFd(fd: fd_t) void {
@@ -291,10 +312,12 @@ fn enoughInodes(st: *const Statfs) bool {
     return enoughInodesPct(st, 0);
 }
 
+const percent = 100;
+
 /// The same with a reserve of `pct` percent of all inodes (automatic pastes, gate P3 r3 G3-F3).
 fn enoughInodesPct(st: *const Statfs, pct: u8) bool {
     if (st.f_files == 0) return true;
-    return st.f_ffree > @max(inode_margin, st.f_files / 100 * pct);
+    return st.f_ffree > @max(inode_margin, st.f_files / percent * pct);
 }
 
 /// Free bytes for an unprivileged writer: f_bavail * f_frsize (`getFileSysInfo` @0x13741 uses
@@ -696,7 +719,7 @@ pub const Sender = struct {
         if (chunk == 0 or chunk > packet.max_len - packet.data_offset) return error.InvalidChunk;
         const last = try offer.gpa.alloc(u8, packet.roundUp(chunk + packet.data_offset));
         errdefer offer.gpa.free(last);
-        const name_buf = try offer.gpa.alloc(u8, 3 * packet.max_name_units);
+        const name_buf = try offer.gpa.alloc(u8, utf8_per_unit * packet.max_name_units);
         errdefer offer.gpa.free(name_buf);
         try reader.start(offer, chunk, level);
         return .{ .offer = offer, .chunk = chunk, .reader = reader, .last = last, .name_buf = name_buf };
@@ -1117,7 +1140,7 @@ pub const Receiver = struct {
         const fat = fstatfs(root, &sf) == .SUCCESS and sf.f_type == msdos_magic;
         const units = try gpa.alloc(u16, max_units);
         errdefer gpa.free(units);
-        const text = try gpa.alloc(u8, 3 * max_units);
+        const text = try gpa.alloc(u8, utf8_per_unit * max_units);
         errdefer gpa.free(text);
         const orig = try gpa.alloc(u8, path_max + 1);
         errdefer gpa.free(orig);
@@ -1321,7 +1344,7 @@ pub const Receiver = struct {
             }
             switch (renameNoReplace(f.dir, tmp, final)) {
                 .SUCCESS => return,
-                .EXIST => if (tries >= 3) return error.open_error, // appeared meanwhile: decide again
+                .EXIST => if (tries >= max_rename_tries) return error.open_error, // appeared meanwhile: decide again
                 else => |e| return renameError(e),
             }
         }
@@ -1373,12 +1396,12 @@ pub const Receiver = struct {
     /// Decode and check a received name into `orig` and (after the folder renames) `rel`.
     /// The app does none of this (files-re 4.2, `AppendFileName` @0x1520a).
     fn decodeName(self: *Receiver, name: []const u8) Fail!void {
-        if (name.len % 2 != 0) return error.bad_name;
-        const n = name.len / 2;
+        if (name.len % @sizeOf(u16) != 0) return error.bad_name;
+        const n = name.len / @sizeOf(u16);
         if (self.skip > n) return error.bad_name;
         const count = n - self.skip;
         if (count > max_units) return error.name_too_long;
-        for (0..count) |i| self.units[i] = std.mem.readInt(u16, name[2 * (self.skip + i) ..][0..2], .little);
+        for (0..count) |i| self.units[i] = std.mem.readInt(u16, name[@sizeOf(u16) * (self.skip + i) ..][0..2], .little);
         // Controls and bidi overrides (all in the BMP, outside the surrogates: a unit is a
         // character).
         for (self.units[0..count]) |u| if (forbiddenChar(u)) return error.bad_name;
@@ -1615,7 +1638,7 @@ pub const Receiver = struct {
     /// O_EXCL. Its name is left NUL-terminated in `out`, its length in `out_len`.
     fn createTemp(dir: fd_t, last: []const u8, out: *[name_max + 1]u8, out_len: *usize) Fail!fd_t {
         var keep = @min(last.len, part_keep);
-        while (keep > 0 and keep < last.len and (last[keep] & 0xC0) == 0x80) keep -= 1;
+        while (keep > 0 and keep < last.len and (last[keep] & utf8_continuation_mask) == utf8_continuation) keep -= 1;
         var n: u32 = 1;
         while (n <= max_copy) : (n += 1) {
             const nn = std.fmt.bufPrint(out[0..name_max], ".{s}" ++ part_suffix ++ "{d}", .{ last[0..keep], n }) catch return error.name_too_long;

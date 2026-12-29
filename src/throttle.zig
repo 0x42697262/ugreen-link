@@ -28,10 +28,13 @@ const class_shift: u5 = 13; // IOPRIO_CLASS_SHIFT
 pub const class_none: u16 = 0;
 pub const class_be: u16 = 2;
 pub const class_idle: u16 = 3;
+/// The level bits of a value (IOPRIO_PRIO_MASK) and the lowest best-effort level.
+const level_mask: u16 = (1 << class_shift) - 1;
+const be_level_lowest: u16 = 7;
 
 /// IOPRIO_PRIO_VALUE(class, level).
 pub fn prioValue(class: u16, level: u16) u16 {
-    return (class << class_shift) | (level & 0x1fff);
+    return (class << class_shift) | (level & level_mask);
 }
 
 pub fn prioClass(v: u16) u16 {
@@ -42,7 +45,7 @@ pub fn prioClass(v: u16) u16 {
 pub fn levelValue(level: IoLevel) ?u16 {
     return switch (level) {
         .idle => prioValue(class_idle, 0),
-        .low => prioValue(class_be, 7),
+        .low => prioValue(class_be, be_level_lowest),
         .normal => null,
     };
 }

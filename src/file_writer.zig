@@ -217,7 +217,7 @@ pub const FileWriter = struct {
     }
 
     fn isData(pkt: []const u8) bool {
-        return pkt.len > packet.header_len and pkt[0x0C] == @intFromEnum(packet.Type.data);
+        return pkt.len > packet.header_len and pkt[packet.type_offset] == @intFromEnum(packet.Type.data);
     }
 
     /// Under `mu`.
@@ -353,7 +353,7 @@ pub const FileWriter = struct {
         const a: files.Action = switch (h.ty) {
             .folder_info, .file_info => if (packet.parseEntry(pkt)) |e| r.entry(h.ty == .folder_info, e) else .{ .cancel = .bad_name },
             .data => if (packet.dataPayload(pkt)) |d| r.data(d) else .{ .cancel = .unexpected },
-            .file_end => r.end(if (pkt.len > 0x10) pkt[0x10] else 0),
+            .file_end => r.end(if (pkt.len > packet.file_end_status_offset) pkt[packet.file_end_status_offset] else 0),
             else => .ok,
         };
         if (h.last() and h.ty != .file_end) r.abort();

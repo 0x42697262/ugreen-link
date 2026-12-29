@@ -227,6 +227,11 @@ pub const Tracer = struct {
         self.w().print("{d}.{d:0>3} ", .{ ms / std.time.ms_per_s, ms % std.time.ms_per_s }) catch {};
     }
 
+    /// A keyboard report's key slots follow its report id and modifiers.
+    const report_keys_offset = 2;
+    /// Hex: a space after every this many bytes.
+    const hex_group_bytes = 4;
+
     /// Hex with the trailing zero bytes elided ("+N zero").
     fn hex(self: *Tracer, data: []const u8) void {
         var end = data.len;
@@ -234,7 +239,7 @@ pub const Tracer = struct {
         // Keep at least the 16-byte packet header visible.
         if (data.len >= packet.header_len) end = @max(end, @min(data.len, packet.header_len));
         for (data[0..end], 0..) |b, i| {
-            if (i > 0 and i % 4 == 0) self.w().writeByte(' ') catch {};
+            if (i > 0 and i % hex_group_bytes == 0) self.w().writeByte(' ') catch {};
             self.w().print("{x:0>2}", .{b}) catch {};
         }
         if (end < data.len) self.w().print(" (+{d} zero)", .{data.len - end}) catch {};
@@ -256,7 +261,7 @@ pub const Tracer = struct {
         if (!self.payloads) {
             if (self.last_ty == @intFromEnum(protocol.CommandType.hid_cmd) and d.len == protocol.hid_report_len and d[0] == protocol.hid_report_id_keyboard) {
                 var held: usize = 0;
-                for (d[2..]) |b| held += @intFromBool(b != 0);
+                for (d[report_keys_offset..]) |b| held += @intFromBool(b != 0);
                 self.w().print("{x:0>2}{x:0>2} (keys redacted: {d} held)", .{ d[0], d[1], held }) catch {};
                 return;
             }
@@ -273,15 +278,16 @@ pub const Tracer = struct {
     /// The CDB in hex; a keyboard report piggybacked in bytes 8..15 (types 0, 1, 4; protocol.md
     /// 3.4) keeps its report id and modifiers unless `payloads`, like a type-2 one.
     fn cdb(self: *Tracer, cb: []const u8) void {
-        const keys = cb.len == protocol.vendor_cdb_len and cb[0] == protocol.vendor_opcode and cb[3] == protocol.hid_report_len and
-            cb[8] == protocol.hid_report_id_keyboard;
+        const keys = cb.len == protocol.vendor_cdb_len and cb[0] == protocol.vendor_opcode and cb[protocol.cdb_arg_offset] == protocol.hid_report_len and
+            cb[protocol.cdb_report_offset] == protocol.hid_report_id_keyboard;
         if (self.payloads or !keys) {
             for (cb) |b| self.w().print("{x:0>2}", .{b}) catch {};
             return;
         }
-        for (cb[0..10]) |b| self.w().print("{x:0>2}", .{b}) catch {};
+        const shown = protocol.cdb_report_offset + report_keys_offset;
+        for (cb[0..shown]) |b| self.w().print("{x:0>2}", .{b}) catch {};
         var held: usize = 0;
-        for (cb[10..]) |b| held += @intFromBool(b != 0);
+        for (cb[shown..]) |b| held += @intFromBool(b != 0);
         self.w().print(" (keys redacted: {d} held)", .{held}) catch {};
     }
 
@@ -290,14 +296,15 @@ pub const Tracer = struct {
         self.stamp();
         switch (ev) {
             .cbw => |c| {
-                const cb_len = c[14];
-                self.last_ty = if (cb_len > 2) c[15 + 2] else 0;
+                const cb_len = c[bot.cbw_cb_len_offset];
+                self.last_ty = if (cb_len > protocol.cdb_type_offset) c[bot.cbw_cb_offset + protocol.cdb_type_offset] else 0;
+                const data_len = std.mem.readInt(u32, c[bot.cbw_data_len_offset..][0..4], .little);
                 self.w().print("CBW tag={x:0>8} len={d} dir={s} cdb=", .{
-                    std.mem.readInt(u32, c[4..8], .little),
-                    std.mem.readInt(u32, c[8..12], .little),
-                    if (c[12] & 0x80 != 0) "in" else if (std.mem.readInt(u32, c[8..12], .little) == 0) "none" else "out",
+                    std.mem.readInt(u32, c[bot.cbw_tag_offset..][0..4], .little),
+                    data_len,
+                    if (c[bot.cbw_flags_offset] & bot.flag_data_in != 0) "in" else if (data_len == 0) "none" else "out",
                 }) catch {};
-                self.cdb(c[15 .. 15 + cb_len]);
+                self.cdb(c[bot.cbw_cb_offset..][0..cb_len]);
             },
             .data_out => |d| {
                 self.w().print("OUT {d}: ", .{d.len}) catch {};
@@ -539,7 +546,7 @@ pub fn Daemon(comptime Provider: type) type {
 
         /// Kernel uevents (NETLINK_KOBJECT_UEVENT, group 1); best effort.
         pub fn openUevents(self: *Self) void {
-            const fd = posix.socket(linux.AF.NETLINK, posix.SOCK.DGRAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK, 15) catch return;
+            const fd = posix.socket(linux.AF.NETLINK, posix.SOCK.DGRAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK, linux.NETLINK.KOBJECT_UEVENT) catch return;
             var addr = linux.sockaddr.nl{ .pid = 0, .groups = 1 };
             posix.bind(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.nl)) catch {
                 posix.close(fd);
@@ -693,49 +700,49 @@ pub fn Daemon(comptime Provider: type) type {
         }
 
         fn pollIo(self: *Self, timeout: i32) void {
-            var fds: [limits.max_clients + 5 + max_mouse_fds + max_clip_fds]posix.pollfd = undefined;
-            var who: [limits.max_clients + 5 + max_mouse_fds + max_clip_fds]isize = undefined; // -1 listen, -2 signal, -3 uevent, -4 capture backend, -6 file writer, -7 file reader, else client index
+            var fds: [max_poll_fds]posix.pollfd = undefined;
+            var who: [max_poll_fds]PollSource = undefined;
             var n: usize = 0;
             if (self.listen_fd >= 0 and !self.stopping) {
                 fds[n] = .{ .fd = self.listen_fd, .events = posix.POLL.IN, .revents = 0 };
-                who[n] = -1;
+                who[n] = .listen;
                 n += 1;
             }
             if (self.signal_fd) |f| {
                 fds[n] = .{ .fd = f, .events = posix.POLL.IN, .revents = 0 };
-                who[n] = -2;
+                who[n] = .signal;
                 n += 1;
             }
             if (self.uevent_fd) |f| {
                 fds[n] = .{ .fd = f, .events = posix.POLL.IN, .revents = 0 };
-                who[n] = -3;
+                who[n] = .uevent;
                 n += 1;
             }
             if (self.writer.efd) |f| {
                 fds[n] = .{ .fd = f, .events = posix.POLL.IN, .revents = 0 };
-                who[n] = -6;
+                who[n] = .writer;
                 n += 1;
             }
             if (self.reader.efd) |f| {
                 fds[n] = .{ .fd = f, .events = posix.POLL.IN, .revents = 0 };
-                who[n] = -7;
+                who[n] = .reader;
                 n += 1;
             }
             for (self.clients, 0..) |c, i| if (c) |cl| {
                 var ev: i16 = posix.POLL.IN;
                 if (cl.out.items.len > 0) ev |= posix.POLL.OUT;
                 fds[n] = .{ .fd = cl.fd, .events = ev, .revents = 0 };
-                who[n] = @intCast(i);
+                who[n] = .{ .client = i };
                 n += 1;
             };
             if (self.mouse) |*m| {
                 const k = m.backend.pollFds(fds[n .. n + max_mouse_fds]);
-                for (who[n .. n + k]) |*x| x.* = -4;
+                for (who[n .. n + k]) |*x| x.* = .mouse;
                 n += k;
             }
             if (self.wl) |*w| {
                 const k = w.pollFds(fds[n .. n + max_clip_fds]);
-                for (who[n .. n + k]) |*x| x.* = -5;
+                for (who[n .. n + k]) |*x| x.* = .clip;
                 n += k;
             }
             const ready = posix.poll(fds[0..n], timeout) catch 0;
@@ -749,20 +756,19 @@ pub fn Daemon(comptime Provider: type) type {
             for (fds[0..n], who[0..n]) |p, w| {
                 if (p.revents == 0) continue;
                 switch (w) {
-                    -1 => self.acceptClients(),
-                    -2 => self.readSignal(),
-                    -3 => self.readUevents(),
-                    -4 => mouse_ready = true,
-                    -5 => clip_ready = true,
+                    .listen => self.acceptClients(),
+                    .signal => self.readSignal(),
+                    .uevent => self.readUevents(),
+                    .mouse => mouse_ready = true,
+                    .clip => clip_ready = true,
                     // The next work() takes the writer's news (fileWork; the session's pause).
-                    -6 => self.writer.clearWake(),
+                    .writer => self.writer.clearWake(),
                     // The reader has read more: a job packet that was not ready goes at the next work().
-                    -7 => {
+                    .reader => {
                         self.reader.clearWake();
                         self.sess.jobDataReady(self.clock.now());
                     },
-                    else => {
-                        const idx: usize = @intCast(w);
+                    .client => |idx| {
                         const cl = self.clients[idx] orelse continue;
                         if (p.revents & posix.POLL.OUT != 0) self.flushClient(cl);
                         if (p.revents & (posix.POLL.IN | posix.POLL.HUP | posix.POLL.ERR) != 0) self.readClient(&self.clients[idx], cl);
@@ -1379,7 +1385,7 @@ pub fn Daemon(comptime Provider: type) type {
             try s.beginObject();
             try s.objectField("KmKey");
             const k = self.sess.settings.km_key;
-            try s.write(if (k) |x| x.index() else 8);
+            try s.write(if (k) |x| x.index() else protocol.KmKey.none_index);
             try s.objectField("name");
             try s.write(if (k) |x| @tagName(x) else "none");
             try s.endObject();
@@ -1670,7 +1676,7 @@ pub fn Daemon(comptime Provider: type) type {
             var stamp_buf: [15]u8 = undefined;
             const stamp = localtime.nowStamp(&stamp_buf, tz);
             var n: u32 = 1;
-            while (n < 1000) : (n += 1) {
+            while (n < limits.max_fresh_folders) : (n += 1) {
                 const p = if (n == 1) try std.fmt.bufPrint(buf, "{s}/{s}", .{ base, stamp }) else try std.fmt.bufPrint(buf, "{s}/{s}-{d}", .{ base, stamp, n });
                 // 0700: other local users cannot read automatic pastes (gate P3 r2 F2-8).
                 posix.mkdir(p, env_paths.dir_private) catch |e| switch (e) {
@@ -1699,7 +1705,7 @@ pub fn Daemon(comptime Provider: type) type {
         fn autoLimits(r: *files.Receiver) void {
             r.min_free = limits.auto_min_free;
             r.limit = limits.auto_max_entries;
-            r.inode_reserve_pct = 5;
+            r.inode_reserve_pct = limits.auto_inode_reserve_pct;
         }
 
         fn sinkBegin(ctx: *anyopaque, _: u32, pkt: []const u8) bool {
@@ -2610,14 +2616,22 @@ pub const max_clip_fds = 6;
 /// Descriptors a capture backend may poll (D-Bus + EIS, with room to spare).
 pub const max_mouse_fds = 4;
 
+/// What one polled descriptor belongs to.
+const PollSource = union(enum) { listen, signal, uevent, writer, reader, mouse, clip, client: usize };
+/// The descriptors polled besides the clients, the capture backend and the clipboard: the
+/// socket, signals, uevents, the file writer and the file reader.
+const fixed_poll_fds = 5;
+const max_poll_fds = limits.max_clients + fixed_poll_fds + max_mouse_fds + max_clip_fds;
+
 /// BoundaryMode -> the edge where the cursor leaves this PC (`OutOfMonitorForDefault` @0xe6fb:
 /// 0 Left -> right edge, 1 Right -> left edge, 2 Top -> bottom edge, 3 Down -> top edge).
 pub fn edgeFor(boundary_mode: u32) capture.Edge {
-    return switch (boundary_mode) {
-        1 => .left,
-        2 => .bottom,
-        3 => .top,
-        else => .right,
+    const b = std.meta.intToEnum(config.Boundary, boundary_mode) catch return .right;
+    return switch (b) {
+        .left => .right,
+        .right => .left,
+        .top => .bottom,
+        .down => .top,
     };
 }
 
@@ -2659,22 +2673,22 @@ pub fn hidRequestFromArgs(args: ?std.json.ObjectMap) ?protocol.HidRequest {
     if (k != .string) return null;
     if (std.mem.eql(u8, k.string, "mouse")) {
         return .{ .mouse = .{
-            .dx = @intCast(argInt(args, "dx", -32767, 32767, 0) orelse return null),
-            .dy = @intCast(argInt(args, "dy", -32767, 32767, 0) orelse return null),
-            .buttons = @intCast(argInt(args, "buttons", 0, 255, 0) orelse return null),
-            .wheel = @intCast(argInt(args, "wheel", -127, 127, 0) orelse return null),
+            .dx = @intCast(argInt(args, "dx", -protocol.max_request_move, protocol.max_request_move, 0) orelse return null),
+            .dy = @intCast(argInt(args, "dy", -protocol.max_request_move, protocol.max_request_move, 0) orelse return null),
+            .buttons = @intCast(argInt(args, "buttons", 0, std.math.maxInt(u8), 0) orelse return null),
+            .wheel = @intCast(argInt(args, "wheel", -protocol.max_request_wheel, protocol.max_request_wheel, 0) orelse return null),
         } };
     }
     if (std.mem.eql(u8, k.string, "key")) {
         var r: protocol.HidRequest = .{ .key = .{
-            .usage = @intCast(argInt(args, "usage", 0, 255, null) orelse return null),
-            .modifiers = @intCast(argInt(args, "mod", 0, 255, 0) orelse return null),
+            .usage = @intCast(argInt(args, "usage", 0, std.math.maxInt(u8), null) orelse return null),
+            .modifiers = @intCast(argInt(args, "mod", 0, std.math.maxInt(u8), 0) orelse return null),
         } };
         // More usages held together (`debug hid key A B .. --multi-key`).
         if (args.?.get("more")) |mv| {
             if (mv != .array or mv.array.items.len > protocol.key_slots - 1) return null;
             for (mv.array.items, 0..) |v, i| {
-                if (v != .integer or v.integer < 0 or v.integer > 255) return null;
+                if (v != .integer or v.integer < 0 or v.integer > std.math.maxInt(u8)) return null;
                 r.key.more[i] = @intCast(v.integer);
             }
             r.key.n_more = @intCast(mv.array.items.len);
@@ -2706,11 +2720,11 @@ pub fn roleName(r: ?protocol.Role) ?[]const u8 {
 fn writeLedFields(s: *std.json.Stringify, b: u3) std.Io.Writer.Error!void {
     // HID LED output report bits: 0 Num Lock, 1 Caps Lock, 2 Scroll Lock.
     try s.objectField("num");
-    try s.write(b & 1 != 0);
+    try s.write(b & protocol.led_num != 0);
     try s.objectField("caps");
-    try s.write(b & 2 != 0);
+    try s.write(b & protocol.led_caps != 0);
     try s.objectField("scroll");
-    try s.write(b & 4 != 0);
+    try s.write(b & protocol.led_scroll != 0);
 }
 
 fn writeLeds(s: *std.json.Stringify, b: u3) std.Io.Writer.Error!void {
@@ -2725,7 +2739,7 @@ fn writeConfigFields(s: *std.json.Stringify, c: config.Config) std.Io.Writer.Err
     try s.objectField("FileMode");
     try s.write(c.file_mode);
     try s.objectField("KmKey");
-    try s.write(if (c.km_key) |k| k.index() else 8);
+    try s.write(if (c.km_key) |k| k.index() else protocol.KmKey.none_index);
 }
 
 pub fn errorCodeFor(e: anyerror) ipc.ErrorCode {

@@ -17,6 +17,13 @@ pub const flag_data_in: u8 = 0x80;
 pub const request_mass_storage_reset: u8 = 0xFF;
 pub const request_get_max_lun: u8 = 0xFE;
 
+/// CBW field offsets (USB Mass Storage Bulk-Only Transport 5.1).
+pub const cbw_tag_offset = 4;
+pub const cbw_data_len_offset = 8;
+pub const cbw_flags_offset = 12;
+pub const cbw_cb_len_offset = 14;
+pub const cbw_cb_offset = 15;
+
 pub const DataDirection = enum { none, in, out };
 
 pub const Cbw = struct {

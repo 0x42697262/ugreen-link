@@ -21,6 +21,9 @@ const packet = @import("packet.zig");
 /// never sends it; we accept it, and send format 2.
 pub const clip_format_image_file: u8 = 5;
 
+/// The seed of the text hash (echo detection).
+const text_hash_seed = 0x75676c;
+
 pub const Counters = struct {
     sent: u64 = 0,
     received: u64 = 0,
@@ -73,7 +76,7 @@ pub const Clipboard = struct {
     }
 
     fn hash(text: []const u8) u64 {
-        return std.hash.Wyhash.hash(0x75676c, text);
+        return std.hash.Wyhash.hash(text_hash_seed, text);
     }
 
     // ---- local -> peer -----------------------------------------------------------------------
@@ -100,7 +103,7 @@ pub const Clipboard = struct {
             self.counters.skipped_bad_text += 1;
             return null;
         };
-        const bytes = (units + 1) * 2;
+        const bytes = (units + 1) * unit_bytes;
         if (bytes > packet.max_clip_bytes) {
             self.counters.skipped_too_big += 1;
             return null;
@@ -109,14 +112,14 @@ pub const Clipboard = struct {
         var i: usize = 0;
         var it = std.unicode.Utf8View.initUnchecked(utf8).iterator();
         while (it.nextCodepoint()) |cp| {
-            if (cp >= 0x10000) {
-                const v = cp - 0x10000;
-                std.mem.writeInt(u16, buf[i..][0..2], @intCast(0xD800 + (v >> 10)), .little);
-                std.mem.writeInt(u16, buf[i + 2 ..][0..2], @intCast(0xDC00 + (v & 0x3FF)), .little);
-                i += 4;
+            if (cp >= supplementary_first) {
+                const v = cp - supplementary_first;
+                std.mem.writeInt(u16, buf[i..][0..2], @intCast(high_surrogate_first + (v >> surrogate_bits)), .little);
+                std.mem.writeInt(u16, buf[i + unit_bytes ..][0..2], @intCast(low_surrogate_first + (v & surrogate_mask)), .little);
+                i += 2 * unit_bytes;
             } else {
                 std.mem.writeInt(u16, buf[i..][0..2], @intCast(cp), .little);
-                i += 2;
+                i += unit_bytes;
             }
         }
         buf[i] = 0;
@@ -220,25 +223,36 @@ pub const Clipboard = struct {
     }
 };
 
+/// UTF-16 (the Unicode standard, 3.9): code units, surrogate ranges, the 10 bits each surrogate
+/// carries, and the first code point that needs a pair.
+const unit_bytes = @sizeOf(u16);
+const high_surrogate_first = 0xD800;
+const high_surrogate_last = 0xDBFF;
+const low_surrogate_first = 0xDC00;
+const low_surrogate_last = 0xDFFF;
+const surrogate_bits = 10;
+const surrogate_mask = (1 << surrogate_bits) - 1;
+const supplementary_first = 0x10000;
+
 /// UTF-16LE (an odd trailing byte and trailing NULs dropped) to UTF-8; unpaired surrogates become
 /// U+FFFD.
 pub fn utf16LeToUtf8(gpa: std.mem.Allocator, bytes: []const u8) ![]u8 {
-    var n = bytes.len / 2;
-    while (n > 0 and std.mem.readInt(u16, bytes[(n - 1) * 2 ..][0..2], .little) == 0) n -= 1;
+    var n = bytes.len / unit_bytes;
+    while (n > 0 and std.mem.readInt(u16, bytes[(n - 1) * unit_bytes ..][0..2], .little) == 0) n -= 1;
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
     var i: usize = 0;
     var tmp: [4]u8 = undefined;
     while (i < n) : (i += 1) {
-        const u = std.mem.readInt(u16, bytes[i * 2 ..][0..2], .little);
+        const u = std.mem.readInt(u16, bytes[i * unit_bytes ..][0..2], .little);
         var cp: u21 = u;
-        if (u >= 0xD800 and u <= 0xDBFF and i + 1 < n) {
-            const lo = std.mem.readInt(u16, bytes[(i + 1) * 2 ..][0..2], .little);
-            if (lo >= 0xDC00 and lo <= 0xDFFF) {
-                cp = 0x10000 + ((@as(u21, u) - 0xD800) << 10) + (lo - 0xDC00);
+        if (u >= high_surrogate_first and u <= high_surrogate_last and i + 1 < n) {
+            const lo = std.mem.readInt(u16, bytes[(i + 1) * unit_bytes ..][0..2], .little);
+            if (lo >= low_surrogate_first and lo <= low_surrogate_last) {
+                cp = supplementary_first + ((@as(u21, u) - high_surrogate_first) << surrogate_bits) + (lo - low_surrogate_first);
                 i += 1;
-            } else cp = 0xFFFD;
-        } else if (u >= 0xD800 and u <= 0xDFFF) cp = 0xFFFD;
+            } else cp = std.unicode.replacement_character;
+        } else if (u >= high_surrogate_first and u <= low_surrogate_last) cp = std.unicode.replacement_character;
         const k = std.unicode.utf8Encode(cp, &tmp) catch unreachable;
         try out.appendSlice(gpa, tmp[0..k]);
     }

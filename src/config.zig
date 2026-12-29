@@ -427,6 +427,8 @@ pub const ClipboardBackend = enum { auto, wayland, none };
 const defaults = Config{};
 
 pub const boundary_names = [_][]const u8{ "left", "right", "top", "down" };
+/// BoundaryMode: where the other PC is (the index of `boundary_names`).
+pub const Boundary = enum(u32) { left = 0, right = 1, top = 2, down = 3 };
 const clipboard_names = [_][]const u8{ "off", "on" };
 pub const file_names = [_][]const u8{ "ignore", "overwrite", "rename" };
 const backend_names = [_][]const u8{ "auto", "wayland", "none" };

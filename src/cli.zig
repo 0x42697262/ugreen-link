@@ -188,12 +188,12 @@ fn boolean(v: std.json.Value, path: []const []const u8) bool {
     return x == .bool and x.bool;
 }
 
-const boundary_names = [_][]const u8{ "left", "right", "top", "down" };
-const file_names = [_][]const u8{ "ignore", "overwrite", "rename" };
+const boundary_names = config.boundary_names;
+const file_names = config.file_names;
 
 fn kmName(idx: i64) []const u8 {
-    if (idx == 8) return "none";
-    const k = std.meta.intToEnum(protocol.KmKey, @as(u8, @intCast(@max(0, @min(idx, 255))))) catch return "?";
+    if (idx == protocol.KmKey.none_index) return "none";
+    const k = std.meta.intToEnum(protocol.KmKey, @as(u8, @intCast(@max(0, @min(idx, std.math.maxInt(u8)))))) catch return "?";
     return @tagName(k);
 }
 
@@ -235,7 +235,7 @@ pub fn printStatus(out: *std.Io.Writer, s: std.json.Value) !void {
         const ab = int(s, &.{ "peer", "arrangement_byte" }) orelse 0;
         try out.print("peer        : clipboard {s}, arrangement {s}, connect type {d}\n", .{
             if (boolean(s, &.{ "peer", "clipboard" })) "on" else "off",
-            if (ab >= 1 and ab <= 4) boundary_names[@intCast(ab - 1)] else "?",
+            if (ab >= 1 and ab <= boundary_names.len) boundary_names[@intCast(ab - 1)] else "?",
             int(s, &.{ "peer", "connect_type" }) orelse 0,
         });
     } else try out.writeAll("peer        : -\n");
@@ -245,13 +245,13 @@ pub fn printStatus(out: *std.Io.Writer, s: std.json.Value) !void {
     try out.writeAll("transfer    : idle\n");
     // A daemon that leaves a field out: the config default (config.Config).
     const def = config.Config{};
-    const def_km: i64 = if (def.km_key) |k| k.index() else 8;
+    const def_km: i64 = if (def.km_key) |k| k.index() else protocol.KmKey.none_index;
     const bm = int(s, &.{ "config", "BoundaryMode" }) orelse def.boundary_mode;
     const fm = int(s, &.{ "config", "FileMode" }) orelse def.file_mode;
     try out.print("config      : arrangement={s} clipboard={s} files={s} hotkey={s}\n", .{
-        if (bm >= 0 and bm < 4) boundary_names[@intCast(bm)] else "?",
+        if (bm >= 0 and bm < boundary_names.len) boundary_names[@intCast(bm)] else "?",
         if ((int(s, &.{ "config", "ClipboardMode" }) orelse @intFromBool(def.clipboard_mode)) != 0) "on" else "off",
-        if (fm >= 0 and fm < 3) file_names[@intCast(fm)] else "?",
+        if (fm >= 0 and fm < file_names.len) file_names[@intCast(fm)] else "?",
         kmName(int(s, &.{ "config", "KmKey" }) orelse def_km),
     });
     try out.print("session     : phase {s}, last GetState {s}, poll {d} ms", .{
@@ -324,7 +324,7 @@ fn cmdSwitch(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out:
         if (std.mem.eql(u8, args[i], "--wait") and i + 1 < args.len) {
             i += 1;
             wait = std.fmt.parseFloat(f64, args[i]) catch -1;
-            if (wait < 0 or wait > 3600) {
+            if (wait < 0 or wait > daemon.max_switch_wait_s) {
                 try err.print("switch: --wait takes seconds (0..3600), got '{s}'\n", .{args[i]});
                 return Exit.usage;
             }
@@ -375,7 +375,7 @@ fn cmdHotkey(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out:
         }
         const c = parsed.config;
         const name = if (c.km_key) |k| @tagName(k) else "none";
-        const idx: u8 = if (c.km_key) |k| k.index() else 8;
+        const idx: u8 = if (c.km_key) |k| k.index() else protocol.KmKey.none_index;
         if (g.json) try out.print("{{\"KmKey\":{d},\"name\":\"{s}\"}}\n", .{ idx, name }) else try out.print("hotkey: {s} (config file; daemon not running)\n", .{name});
         return Exit.ok;
     }
@@ -690,8 +690,9 @@ fn printProgress(body: std.json.Value, out: *std.Io.Writer) !void {
     const bd: f64 = @floatFromInt(int(body, &.{ "transfer", "bytes_done" }) orelse 0);
     const bt: f64 = @floatFromInt(int(body, &.{ "transfer", "bytes_total" }) orelse 0);
     const ms: f64 = @floatFromInt(@max(int(body, &.{ "transfer", "elapsed_ms" }) orelse 1, 1));
+    const mb: f64 = @floatFromInt(ugreen.throttle.mb);
     const pct: f64 = if (bt > 0) bd * 100 / bt else 100;
-    try out.print("{d} / {d} files copied, {d:.2} MB of {d:.2} MB size copied, {d:.1}%, {d:.1} MB/sec\n", .{ fd, ft, bd / 1e6, bt / 1e6, pct, bd / 1e6 / (ms / std.time.ms_per_s) });
+    try out.print("{d} / {d} files copied, {d:.2} MB of {d:.2} MB size copied, {d:.1}%, {d:.1} MB/sec\n", .{ fd, ft, bd / mb, bt / mb, pct, bd / mb / (ms / std.time.ms_per_s) });
 }
 
 fn printFilesStatus(body: std.json.Value, out: *std.Io.Writer) !void {

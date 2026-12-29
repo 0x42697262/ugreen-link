@@ -113,6 +113,8 @@ pub fn monotonicMs() u64 {
 pub const reset_min_gap_ms: u64 = 10_000;
 /// The owed reset before a key release (G7-T2): this long after the last reset, once per episode.
 pub const release_reset_gap_ms: u64 = 500;
+/// Reads of a CSW: a stalled first read clears the halt and reads once more.
+pub const csw_read_attempts: usize = 2;
 
 /// Bulk-Only state machine. `Bus` provides:
 ///   fn bulk(*Bus, ep: u8, buf: []u8, timeout_ms: u32) usbfs.Error!usbfs.BulkResult
@@ -244,11 +246,15 @@ pub fn Transport(comptime Bus: type) type {
             const chk = try gate.checkCbwWith(self.policy, &cbw, out);
             // The order on top of the shape: an 0x85 code 0 only right after our own type 5 that
             // passed, one per type 5; an 0x85 code 0 or 2 (the abort's answer) uses it up.
-            const cb = cbw[15..][0..cbw[14]];
-            const is_abort = cb[0] == 0xF2 and cb[2] == @intFromEnum(protocol.CommandType.abort_transfer);
-            if (out) |o| if (cb[0] == 0xF2 and cb[2] == @intFromEnum(protocol.CommandType.transmit_packet) and o.len >= 0x10 and o[0x0C] == 0x85) {
-                if (o[0x0D] == 0 and !self.resume_armed) return error.PacketNotAllowed;
-                if (o[0x0D] == 0 or o[0x0D] == 2) self.resume_armed = false;
+            const cb = cbw[bot.cbw_cb_offset..][0..cbw[bot.cbw_cb_len_offset]];
+            const ty = protocol.cdb_type_offset;
+            const is_abort = cb[0] == protocol.vendor_opcode and cb[ty] == @intFromEnum(protocol.CommandType.abort_transfer);
+            if (out) |o| if (cb[0] == protocol.vendor_opcode and cb[ty] == @intFromEnum(protocol.CommandType.transmit_packet) and o.len >= packet.header_len and
+                o[packet.type_offset] == @intFromEnum(packet.Type.response))
+            {
+                const code = o[packet.resp_offset];
+                if (code == packet.resp_resume and !self.resume_armed) return error.PacketNotAllowed;
+                if (code == packet.resp_resume or code == packet.resp_cancel) self.resume_armed = false;
             };
             if (is_abort) self.resume_armed = false;
             Trace.emit(self.trace, .{ .cbw = &cbw });
@@ -310,7 +316,7 @@ pub fn Transport(comptime Bus: type) type {
         fn readCsw(self: *Self, t: u32) Error!bot.Csw {
             var buf: [bot.csw_len]u8 = undefined;
             var attempt: usize = 0;
-            while (attempt < 2) : (attempt += 1) {
+            while (attempt < csw_read_attempts) : (attempt += 1) {
                 const r = self.bus.bulk(self.ep_in, &buf, t) catch |e| return self.recoverAfter(e);
                 if (r.stalled) {
                     try self.clearHaltOrRecover(self.ep_in);
@@ -446,7 +452,7 @@ pub fn Transport(comptime Bus: type) type {
         }
 
         /// Type 0: one 0x800-byte link packet (the gate checks it with `packet.checkOutbound`).
-        pub fn transmitPacket(self: *Self, pkt: *const [0x800]u8) Error!void {
+        pub fn transmitPacket(self: *Self, pkt: *const packet.Packet) Error!void {
             _ = try self.execute(.transmit_packet, .{ .out = pkt });
         }
 

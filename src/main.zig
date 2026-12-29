@@ -151,7 +151,7 @@ fn runAll(args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer, en
     if (std.mem.eql(u8, cmd, "daemon")) return cmdDaemon(g, rest[1..], err);
     if (cli.isClientCommand(cmd)) {
         // --json and -q are also accepted after the command.
-        var sub: [64][]const u8 = undefined;
+        var sub: [limits.max_command_args][]const u8 = undefined;
         var n: usize = 0;
         for (rest[1..]) |a| {
             if (std.mem.eql(u8, a, "--json")) {
@@ -450,7 +450,7 @@ fn parseHid(args: []const []const u8, err: *std.Io.Writer) error{ WriteFailed, U
             if (a[2] == 'b') buttons = parseInt(u8, v) orelse break;
             if (a[2] == 'w') wheel = parseInt(i8, v) orelse break;
             if (a[2] == 'm') mods = parseInt(u8, v) orelse break;
-            if (a[2] == 'w' and wheel == -128) break;
+            if (a[2] == 'w' and wheel < -protocol.max_request_wheel) break;
         } else if (npos < pos.len and (a.len == 0 or a[0] != '-' or (a.len > 1 and std.ascii.isDigit(a[1])))) {
             pos[npos] = a;
             npos += 1;
@@ -459,7 +459,7 @@ fn parseHid(args: []const []const u8, err: *std.Io.Writer) error{ WriteFailed, U
         if (std.mem.eql(u8, args[0], "mouse") and npos == 2 and mods == 0 and !multi) {
             const dx = parseInt(i32, pos[0]);
             const dy = parseInt(i32, pos[1]);
-            if (dx != null and dy != null and @abs(dx.?) <= 32767 and @abs(dy.?) <= 32767)
+            if (dx != null and dy != null and @abs(dx.?) <= protocol.max_request_move and @abs(dy.?) <= protocol.max_request_move)
                 return .{ .mouse = .{ .dx = dx.?, .dy = dy.?, .buttons = buttons, .wheel = wheel } };
         }
         if (std.mem.eql(u8, args[0], "key") and npos == 1 and buttons == 0 and wheel == 0 and !multi) {

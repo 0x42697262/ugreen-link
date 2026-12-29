@@ -45,6 +45,8 @@ pub const session_log_line_bytes = 256;
 pub const timestamp_bytes = 32;
 /// The buffer of the trace file writer.
 pub const trace_buf_bytes = 64 * 1024;
+/// Arguments of a client command kept (more are dropped).
+pub const max_command_args = 64;
 /// The buffer of the CLI's stdout writer.
 pub const stdout_buf_bytes = 4096;
 /// The buffer of the CLI's stderr writer.
@@ -73,6 +75,19 @@ pub const usb_descriptors_max_bytes = 4096;
 /// One getdents64 read while listing an offered directory.
 pub const dir_read_bytes = 16 * 1024;
 
+// --- Mouse capture --------------------------------------------------------------------------
+
+/// Keys tracked as held during one activation (for the hotkeys).
+pub const max_held_keys = 8;
+/// Activation loops within `timing.guard_window_ms` that turn crossing off.
+pub const max_activation_loops = 3;
+/// Hyprland: re-setups of a Disabled within `timing.guard_window_ms`; one more is the escape.
+pub const max_resetups = 3;
+/// Stray-input runs remembered.
+pub const stray_runs = 3;
+/// The re-arm delay doubles at most this many times.
+pub const max_rearm_backoff = 6;
+
 // --- Config values --------------------------------------------------------------------------
 
 /// A config value held in the config (AutoPasteDir, PasteDir, a normalized value).
@@ -88,3 +103,7 @@ pub const auto_max_bytes: u64 = 20 * 1024 * 1024 * 1024;
 pub const auto_min_free: u64 = 1024 * 1024 * 1024;
 /// Files and folders per automatic paste.
 pub const auto_max_entries: usize = 100_000;
+/// Each automatic paste keeps this percentage of the filesystem's inodes free.
+pub const auto_inode_reserve_pct: u8 = 5;
+/// A new paste folder per timestamp: `STAMP`, then `STAMP-2` .. below this number.
+pub const max_fresh_folders: u32 = 1000;

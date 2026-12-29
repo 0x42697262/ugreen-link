@@ -37,6 +37,8 @@ pub const default_app_id = "io.github.ugreen_link.UgreenLink";
 
 /// Capabilities we ask for: keyboard (1) | pointer (2).
 const capabilities: u32 = 3;
+/// `persist_mode` of Start: 2, the permission lasts until it is revoked (a restore token).
+const persist_until_revoked: u32 = 2;
 
 /// Bounds for a zone from the portal: larger values are dropped.
 const max_zone_size: u32 = 1 << 16;
@@ -689,7 +691,7 @@ pub const PortalBackend = struct {
         try b.beginVardict();
         try b.entry("handle_token", t);
         try b.entry("capabilities", capabilities);
-        try b.entry("persist_mode", @as(u32, 2));
+        try b.entry("persist_mode", persist_until_revoked);
         if (self.token_len > 0) try b.entry("restore_token", self.token_buf[0..self.token_len]);
         self.sent_token = self.token_len > 0;
         try b.endVardict();

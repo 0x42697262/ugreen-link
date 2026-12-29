@@ -15,6 +15,10 @@ const packet = @import("packet.zig");
 
 pub const vendor_opcode: u8 = 0xF2;
 pub const vendor_cdb_len = 16;
+/// Vendor CDB bytes: [0] opcode, [2] command type, [3] argument, [8..16] a piggybacked HID report.
+pub const cdb_type_offset = 2;
+pub const cdb_arg_offset = 3;
+pub const cdb_report_offset = 8;
 
 /// Standard-opcode vendor INQUIRY sent once by the app at device open (`createInterface`).
 pub const vendor_inquiry_cdb = [6]u8{ 0x12, 0x00, 0x00, 0x55, 0x48, 0x00 };
@@ -119,6 +123,11 @@ pub fn mouseReport(buttons: u8, wheel: i8, dx: i8, dy: i8) HidReport {
     return .{ hid_report_id_mouse, buttons, @bitCast(wheel), @bitCast(dx), @bitCast(dy), 0, 0, 0 };
 }
 
+/// Keyboard report modifier bits and a usage (USB HID Usage Tables, Keyboard page).
+pub const hid_mod_left_ctrl: u8 = 0x01;
+pub const hid_mod_left_alt: u8 = 0x04;
+pub const hid_usage_delete: u8 = 0x4C;
+
 pub fn keyReport(modifiers: u8, usage: u8) HidReport {
     return .{ hid_report_id_keyboard, modifiers, usage, 0, 0, 0, 0, 0 };
 }
@@ -175,6 +184,10 @@ pub const HidHeld = struct {
 
 /// The reports one `HidRequest` may expand to (the session's HID queue).
 pub const max_request_reports = 32;
+/// The largest |dx| and |dy| of a mouse `HidRequest` (the CLI and the socket refuse more).
+pub const max_request_move: i32 = std.math.maxInt(i16);
+/// The wheel step of a mouse `HidRequest` (an int8 in the report; -128 is refused).
+pub const max_request_wheel: i32 = std.math.maxInt(i8);
 
 /// What `debug hid` asks for.
 pub const HidRequest = union(enum) {
@@ -750,6 +763,11 @@ pub const State = struct {
         return @truncate(self.raw);
     }
 };
+
+/// The bits of `State.leds` (the HID LED output report's).
+pub const led_num: u3 = 1;
+pub const led_caps: u3 = 2;
+pub const led_scroll: u3 = 4;
 
 // ---------------------------------------------------------------------------------------------
 // Tests (golden vectors from files live in tests/golden_test.zig)

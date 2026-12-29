@@ -307,7 +307,7 @@ pub const TxKind = enum {
 /// TxSeq after `s`: 1..255, 0 skipped (`BackupPacketAndIncreaseTxSeqByStreamId` @0x573e,
 /// `UpdateRxSeqByStreamId` @0x585e).
 pub fn nextSeq(s: u8) u8 {
-    return if (s == 255) 1 else s + 1;
+    return if (s == std.math.maxInt(u8)) 1 else s + 1;
 }
 
 /// Backup resends after an 0x85 code 0 (`GlTransmitPacketEnd` @0x18dc3..0x18dde: 3 tries), and
@@ -326,6 +326,13 @@ pub const Tx = struct {
     retry_cmd_at: ?u64 = null,
     cmd_fails: u8 = 0,
 };
+
+/// End-of-stream acks waiting to be sent.
+pub const max_acks = 8;
+/// Events queued for the daemon.
+pub const max_events = 64;
+/// The end of the FileInfo size field.
+const file_size_end = packet.file_info_size_offset + @sizeOf(u64);
 
 /// SendCmd tries for one transmit request before it counts as failed, and the pause between.
 pub const send_cmd_tries: u8 = 3;
@@ -365,11 +372,13 @@ pub const hid_gap_ms: u64 = 10;
 /// At most one Ctrl+Alt+Delete sequence per this many ms (a peer cannot hammer it).
 pub const cad_gap_ms: u64 = 2000;
 
+const cad_ctrl = protocol.hid_mod_left_ctrl;
+const cad_ctrl_alt = protocol.hid_mod_left_ctrl | protocol.hid_mod_left_alt;
 pub const cad_reports = [_]protocol.HidReport{
-    protocol.keyReport(0x01, 0),
-    protocol.keyReport(0x05, 0),
-    protocol.keyReport(0x05, 0x4C),
-    protocol.keyReport(0x05, 0),
+    protocol.keyReport(cad_ctrl, 0),
+    protocol.keyReport(cad_ctrl_alt, 0),
+    protocol.keyReport(cad_ctrl_alt, protocol.hid_usage_delete),
+    protocol.keyReport(cad_ctrl_alt, 0),
     protocol.keyReport(0, 0),
 };
 
@@ -655,13 +664,13 @@ pub fn Session(comptime Bus: type) type {
         /// A 0x53 ChgOrien to send (local arrangement / clipboard change while linked).
         orien_pending: bool = false,
         /// End-of-stream acks (0x85 code 4) to send, by the StreamId they answer.
-        acks: [8]u32 = undefined,
+        acks: [max_acks]u32 = undefined,
         n_acks: usize = 0,
         stopping: bool = false,
         stop_done: bool = false,
 
         counters: Counters = .{},
-        events: [64]Event = undefined,
+        events: [max_events]Event = undefined,
         ev_head: usize = 0,
         ev_len: usize = 0,
 
@@ -1052,9 +1061,9 @@ pub fn Session(comptime Bus: type) type {
         /// sequence is already queued).
         fn queueAllUp(self: *Self) void {
             if (!self.settings.hid_all_up_on_open or self.hid_req == .pending) return;
-            self.hid_queue[0] = protocol.HidHeld.key_release;
-            self.hid_queue[1] = protocol.HidHeld.button_release;
-            self.hid_len = 2;
+            const all_up = [_]protocol.HidReport{ protocol.HidHeld.key_release, protocol.HidHeld.button_release };
+            @memcpy(self.hid_queue[0..all_up.len], &all_up);
+            self.hid_len = all_up.len;
             self.hid_pos = 0;
             self.hid_next_at = 0;
             self.hid_req = .pending;
@@ -1116,7 +1125,7 @@ pub fn Session(comptime Bus: type) type {
                 m = @min(m, p.max_transfer);
             };
             m = @min(m, @as(u32, @intCast(if (self.clip_buf) |b| b.len else packet.min_len)));
-            return (m - packet.data_offset) / 2 * 2; // whole UTF-16 code units
+            return (m - packet.data_offset) / @sizeOf(u16) * @sizeOf(u16); // whole UTF-16 code units
         }
 
         /// The data packets of the clipboard stream, after its header went out with a grant: the
@@ -1700,7 +1709,7 @@ pub fn Session(comptime Bus: type) type {
         fn jobResponse(self: *Self, code: u8, now: u64) void {
             _ = now;
             const j = &(self.job_out orelse return);
-            const backup_not_data = j.backup_len != 0 and self.job_backup.?[0x0C] != @intFromEnum(packet.Type.data);
+            const backup_not_data = j.backup_len != 0 and self.job_backup.?[packet.type_offset] != @intFromEnum(packet.Type.data);
             switch (code) {
                 0 => self.jobResend(code),
                 1 => if (j.paused_since != null and backup_not_data) {
@@ -1709,7 +1718,7 @@ pub fn Session(comptime Bus: type) type {
                 } else {
                     j.src.skip(j.src.ctx);
                     // A built data packet of the skipped file is not sent.
-                    if (j.pending) |p| if (p[0x0C] == @intFromEnum(packet.Type.data)) {
+                    if (j.pending) |p| if (p[packet.type_offset] == @intFromEnum(packet.Type.data)) {
                         j.pending = null;
                     };
                     if (j.paused_since != null and j.pending == null) {
@@ -2581,7 +2590,7 @@ pub fn Session(comptime Bus: type) type {
             // `CommandStartTime` (R5): every command packet sets it (@0x19405..0x19415; 0x50 and
             // 0xC3 are handled before, @0x190c8..0x1912c, and a duplicate is dropped before,
             // @0x1922f).
-            if (@intFromEnum(h.ty) & 0x40 != 0 and h.ty != .mouse_cross and h.ty != .dp_alive and !self.jobSeqBehind(h))
+            if (@intFromEnum(h.ty) & packet.type_bit_command != 0 and h.ty != .mouse_cross and h.ty != .dp_alive and !self.jobSeqBehind(h))
                 self.pace_start = self.freshNow(now);
             // End of a sequenced stream: acknowledge it with 0x85 code 4 (@0x19154..0x191d3).
             if (h.flags & (packet.flag_last | packet.flag_sequenced) == (packet.flag_last | packet.flag_sequenced) and h.stream_id != 0) {
@@ -2759,7 +2768,7 @@ pub fn Session(comptime Bus: type) type {
                 // what the job's next packet is (a 0x88 while the file has data left).
                 if (self.pace_start == null and h.ty != .file_end) self.pace_start = self.freshNow(now);
                 switch (h.ty) {
-                    .file_info => self.job_file_left = if (buf.len >= 0x18) std.mem.readInt(u64, buf[0x10..0x18], .little) else 0,
+                    .file_info => self.job_file_left = if (buf.len >= file_size_end) std.mem.readInt(u64, buf[packet.file_info_size_offset..file_size_end], .little) else 0,
                     .data => {
                         self.job_file_left -|= if (packet.dataPayload(buf)) |d| d.len else self.job_file_left;
                         // FileRateLimit: the bytes written count against the receive bucket.
@@ -2953,7 +2962,7 @@ pub fn Session(comptime Bus: type) type {
 
 /// The file bytes a job packet carries (a 0x88's payload), or null for any other packet.
 fn dataBytes(p: []const u8) ?u64 {
-    if (p.len < packet.data_offset or p[0x0C] != @intFromEnum(packet.Type.data)) return null;
+    if (p.len < packet.data_offset or p[packet.type_offset] != @intFromEnum(packet.Type.data)) return null;
     return (packet.dataPayload(p) orelse return null).len;
 }
 

@@ -27,6 +27,7 @@ const logging = @import("logging.zig");
 const limits = @import("limits.zig");
 const timing = @import("timing.zig");
 const evdev = @import("evdev.zig");
+const packet = @import("packet.zig");
 
 const CaptureBackend = backend_mod.CaptureBackend;
 pub const Edge = backend_mod.Edge;
@@ -98,8 +99,11 @@ pub const Reason = enum {
 
 /// A chord of up to 4 keys (evdev codes); all must be down, the last one pressed completes it.
 pub const Chord = struct {
-    codes: [4]u32 = .{ 0, 0, 0, 0 },
+    codes: [max_keys]u32 = .{0} ** max_keys,
     len: u8 = 0,
+
+    pub const max_keys = 4;
+    pub const min_keys = 2;
 
     pub fn slice(self: *const Chord) []const u32 {
         return self.codes[0..self.len];
@@ -118,7 +122,7 @@ pub const Chord = struct {
             c.codes[c.len] = code;
             c.len += 1;
         }
-        if (c.len < 2) return null;
+        if (c.len < min_keys) return null;
         return c;
     }
 
@@ -146,6 +150,20 @@ pub const Chord = struct {
         return null;
     }
 };
+
+/// Release points: this many px inside the exit edge; farther after a move back inside, a loop or
+/// stray input.
+const release_inset_px: f64 = 1;
+const release_inset_back_px: f64 = 2;
+/// The peer's entry point (0x50 coordinates, 0..`packet.max_cross_coord`): this far inside the
+/// crossing axis; the middle without screen bounds; the span a position along the edge scales to.
+const cross_entry_inset: u16 = 3;
+const cross_middle: u16 = (packet.max_cross_coord + 1) / 2;
+const cross_span: f64 = packet.max_cross_coord + 1;
+/// The peer's entry point lands this many px inside our exit edge.
+const peer_entry_inset_px: f64 = 5;
+/// Unlinked crossing: the peer cursor is pushed this many px beyond its screen size onto its edge.
+const slam_margin_px: f64 = 254;
 
 /// The app's fixed return hotkey: Left Shift + Left Option, here Left Shift + Left Alt
 /// (hotkey index 0 of the table @0x10d0c).
@@ -340,7 +358,7 @@ pub const Capture = struct {
     /// Retry a closed / broken backend session at this time.
     retry_at: ?u64 = null,
     /// Keys down in the current activation (for the hotkeys), as a small set.
-    down: [8]u32 = .{0} ** 8,
+    down: [limits.max_held_keys]u32 = .{0} ** limits.max_held_keys,
     n_down: usize = 0,
     /// Reports pulled by the session (watchdog).
     drained: u32 = 0,
@@ -350,10 +368,10 @@ pub const Capture = struct {
     /// last one. Gaps over `stray_gap_ms` start a new run.
     stray_since: ?u64 = null,
     /// Starts of the last stray-input runs (a run: events less than `stray_gap_ms` apart).
-    stray_runs: [3]u64 = .{ 0, 0, 0 },
+    stray_runs: [limits.stray_runs]u64 = .{0} ** limits.stray_runs,
     n_runs: usize = 0,
     /// Activation loops in the last minute (three: off until `mouse enable`).
-    loops: [3]u64 = .{ 0, 0, 0 },
+    loops: [limits.max_activation_loops]u64 = .{0} ** limits.max_activation_loops,
     n_loops: usize = 0,
     /// Activation loop guard: activations in the current one-second window.
     loop_window_start: ?u64 = null,
@@ -388,7 +406,7 @@ pub const Capture = struct {
     own_disabled: bool = false,
     /// Hyprland: the last times a Disabled while nothing was captured was set up again (more than
     /// three within a minute is taken as the escape).
-    resetups: [3]u64 = .{ 0, 0, 0 },
+    resetups: [limits.max_resetups]u64 = .{0} ** limits.max_resetups,
     n_resetups: usize = 0,
     /// The automatic re-arm waiting for its time, and the backoff of repeated ones.
     rearm: ?Rearm = null,
@@ -538,13 +556,14 @@ pub const Capture = struct {
     /// Hyprland: a Disabled while nothing was captured is set up again, at most three times a
     /// minute.
     fn noteResetup(self: *Capture, now: u64) bool {
-        if (self.n_resetups == 3 and now -| self.resetups[0] <= timing.guard_window_ms) {
+        const last = limits.max_resetups - 1;
+        if (self.n_resetups == limits.max_resetups and now -| self.resetups[0] <= timing.guard_window_ms) {
             self.n_resetups = 0;
             return false;
         }
-        std.mem.copyForwards(u64, self.resetups[0..2], self.resetups[1..3]);
-        self.resetups[2] = now;
-        self.n_resetups = @min(self.n_resetups + 1, 3);
+        std.mem.copyForwards(u64, self.resetups[0..last], self.resetups[1..]);
+        self.resetups[last] = now;
+        self.n_resetups = @min(self.n_resetups + 1, limits.max_resetups);
         return true;
     }
 
@@ -571,7 +590,7 @@ pub const Capture = struct {
         }
         // A re-armed session that went off again before it armed: wait longer next time.
         const short = self.rearmed and (if (self.armed_since) |a| now -| a < self.cfg.rearm_after_ms else true);
-        if (short) self.rearm_backoff = @intCast(@min(@as(u4, self.rearm_backoff) + 1, 6)) else self.rearm_backoff = 0;
+        if (short) self.rearm_backoff = @intCast(@min(@as(u4, self.rearm_backoff) + 1, limits.max_rearm_backoff)) else self.rearm_backoff = 0;
         self.rearmed = false;
         const timer = why == .escaped;
         self.rearm = .{ .why = why, .off_at = now, .since = @max(now, @max(self.last_input, @max(self.last_motion, self.last_stray))), .timer = timer };
@@ -759,14 +778,15 @@ pub const Capture = struct {
             self.log(.warn, "{d} activations within a second: stopping the capture session (retry in 5 s)", .{self.loop_count});
             self.loop_window_start = null;
             self.endForwarding(.compositor, true);
-            self.backend.release(id, self.releasePoint(2));
+            self.backend.release(id, self.releasePoint(release_inset_back_px));
             self.backend.stop();
             self.goOff(.activation_loop);
             // Three loops within a minute: stay off until `mouse enable` (gate P3 X-2).
-            std.mem.copyForwards(u64, self.loops[0..2], self.loops[1..3]);
-            self.loops[2] = now;
-            self.n_loops = @min(self.n_loops + 1, 3);
-            if (self.n_loops == 3 and now -| self.loops[0] <= timing.guard_window_ms) {
+            const last = limits.max_activation_loops - 1;
+            std.mem.copyForwards(u64, self.loops[0..last], self.loops[1..]);
+            self.loops[last] = now;
+            self.n_loops = @min(self.n_loops + 1, limits.max_activation_loops);
+            if (self.n_loops == limits.max_activation_loops and now -| self.loops[0] <= timing.guard_window_ms) {
                 self.log(.warn, "three activation loops within a minute: crossing stays off until `ugreen-link mouse enable` or the re-arm", .{});
                 self.wanted = false;
                 self.n_loops = 0;
@@ -830,9 +850,9 @@ pub const Capture = struct {
                 if (!std.math.isFinite(outward)) return;
                 self.pushed += outward;
                 self.last_motion = now;
-                if (self.pushed <= -2) {
+                if (self.pushed <= -release_inset_back_px) {
                     // Moved back inside: give the cursor back where it left.
-                    self.releaseTo(.moved_back, 2);
+                    self.releaseTo(.moved_back, release_inset_back_px);
                     return;
                 }
                 if (self.pushed >= self.cfg.edge_resistance and now >= self.cross_not_before) self.beginCross(now);
@@ -858,14 +878,14 @@ pub const Capture = struct {
                     .button => |b| b.pressed,
                     else => false,
                 };
-                if (is_press) self.releaseTo(.pending_input, 1);
+                if (is_press) self.releaseTo(.pending_input, release_inset_px);
             },
             .crossing => switch (in) {
                 // The return hotkey works while the 0x50 waits for its grant (gate X4).
                 .key => |k| if (k.pressed) {
                     self.noteDown(k.code);
                     const hit = (if (self.cfg.hotkey) |c| self.chordDone(c, k.code) else false) or (self.cfg.app_hotkey and self.chordDone(app_hotkey, k.code));
-                    if (hit) self.releaseTo(.hotkey, 1); // cancels the 0x50 too
+                    if (hit) self.releaseTo(.hotkey, release_inset_px); // cancels the 0x50 too
                 } else self.noteUp(k.code),
                 else => {},
             },
@@ -955,7 +975,7 @@ pub const Capture = struct {
             if (self.stray_release_at == null or self.stray_release_at.? < self.stray_since.?)
                 self.log(.debug, "{s} input arrives without an Activated from the portal ({s}); releasing", .{ kind, self.state.name() });
             self.stray_release_at = now;
-            self.backend.release(self.activation_id, self.releasePoint(2));
+            self.backend.release(self.activation_id, self.releasePoint(release_inset_back_px));
         }
         if (now -| self.stray_since.? < self.cfg.stuck_ms) return;
         self.log(.warn, "input still arrives {d} ms after the capture was released (last: {s}): closing the session", .{ now -| self.stray_since.?, kind });
@@ -998,7 +1018,7 @@ pub const Capture = struct {
     /// once, the ForceConnected way (`GlCursorJumpToOtherPC` @0x16d47).
     fn beginCross(self: *Capture, now: u64) void {
         // Never cross when policy forbids it (gate P3 r3 G3-X2: applyPolicy alone guarded this).
-        if (!self.allowed()) return self.releaseTo(.link_lost, 1);
+        if (!self.allowed()) return self.releaseTo(.link_lost, release_inset_px);
         if (!self.linked) return self.cross(now);
         const e = self.entryPoint();
         // State first: a sink may answer at once (crossResult).
@@ -1008,7 +1028,7 @@ pub const Capture = struct {
             // Never forward without the 0x50 while linked: the peer may be capturing too, and
             // both would echo each other's input (gate X5).
             self.log(.err, "cannot send the 0x50 MouseCross: {s}", .{@errorName(err)});
-            self.releaseTo(.cross_failed, 1);
+            self.releaseTo(.cross_failed, release_inset_px);
             return;
         };
     }
@@ -1019,7 +1039,7 @@ pub const Capture = struct {
         if (self.state != .crossing) return;
         if (!ok) {
             self.log(.warn, "the 0x50 MouseCross was not sent: the cursor stays here", .{});
-            self.releaseTo(.cross_failed, 1);
+            self.releaseTo(.cross_failed, release_inset_px);
             return;
         }
         self.cross(now);
@@ -1042,7 +1062,7 @@ pub const Capture = struct {
                 // Both crossed at once: both become owners (no loop).
                 self.sink.cancel_cross(self.sink.ctx);
                 self.release_override = p;
-                self.ownRelease(self.activation_id, self.nextReleasePoint(1));
+                self.ownRelease(self.activation_id, self.nextReleasePoint(release_inset_px));
                 self.noteReleased(now);
                 self.last_return = .peer_took;
                 self.state = if (self.enabled) .armed else .idle;
@@ -1056,42 +1076,42 @@ pub const Capture = struct {
     /// Our entry point on the peer (`SetPositonForOutOfMonitorForDefault` @0xe778): 3 or 0xFFC on
     /// the crossing axis, the position along the edge as value · 4096 / size.
     fn entryPoint(self: *const Capture) struct { x: u16, y: u16 } {
-        const b = self.unionBounds() orelse return .{ .x = 2048, .y = 2048 };
+        const b = self.unionBounds() orelse return .{ .x = cross_middle, .y = cross_middle };
         const p = self.activation_at orelse self.barrierMiddle() orelse Point{ .x = (b.x0 + b.x1) / 2, .y = (b.y0 + b.y1) / 2 };
         const along_y = norm(p.y - b.y0, b.y1 - b.y0);
         const along_x = norm(p.x - b.x0, b.x1 - b.x0);
         return switch (self.cfg.edge) {
-            .right => .{ .x = 3, .y = along_y },
-            .left => .{ .x = 0xFFC, .y = along_y },
-            .bottom => .{ .x = along_x, .y = 3 },
-            .top => .{ .x = along_x, .y = 0xFFC },
+            .right => .{ .x = cross_entry_inset, .y = along_y },
+            .left => .{ .x = packet.max_cross_coord - cross_entry_inset, .y = along_y },
+            .bottom => .{ .x = along_x, .y = cross_entry_inset },
+            .top => .{ .x = along_x, .y = packet.max_cross_coord - cross_entry_inset },
         };
     }
 
     fn norm(v: f64, size: f64) u16 {
-        if (!(size > 0)) return 2048;
-        const n = @trunc(v * 4096.0 / size);
-        return @intFromFloat(std.math.clamp(n, 0, 4095));
+        if (!(size > 0)) return cross_middle;
+        const n = @trunc(v * cross_span / size);
+        return @intFromFloat(std.math.clamp(n, 0, @as(f64, packet.max_cross_coord)));
     }
 
     /// Where the peer's entry point lands here: our exit edge (the peer is on that side), 5 px
     /// inside, along the edge at value · size / 4096.
     fn entryFromPeer(self: *const Capture, x: u16, y: u16) ?Point {
         const b = self.unionBounds() orelse return null;
-        const fx: f64 = @floatFromInt(@min(x, 4095));
-        const fy: f64 = @floatFromInt(@min(y, 4095));
+        const fx: f64 = @floatFromInt(@min(x, packet.max_cross_coord));
+        const fy: f64 = @floatFromInt(@min(y, packet.max_cross_coord));
         return self.onEdgeScreen(switch (self.cfg.edge) {
-            .right => .{ .x = b.x1 - 1 - 5, .y = b.y0 + fy * (b.y1 - b.y0) / 4096.0 },
-            .left => .{ .x = b.x0 + 5, .y = b.y0 + fy * (b.y1 - b.y0) / 4096.0 },
-            .bottom => .{ .x = b.x0 + fx * (b.x1 - b.x0) / 4096.0, .y = b.y1 - 1 - 5 },
-            .top => .{ .x = b.x0 + fx * (b.x1 - b.x0) / 4096.0, .y = b.y0 + 5 },
+            .right => .{ .x = b.x1 - 1 - peer_entry_inset_px, .y = b.y0 + fy * (b.y1 - b.y0) / cross_span },
+            .left => .{ .x = b.x0 + peer_entry_inset_px, .y = b.y0 + fy * (b.y1 - b.y0) / cross_span },
+            .bottom => .{ .x = b.x0 + fx * (b.x1 - b.x0) / cross_span, .y = b.y1 - 1 - peer_entry_inset_px },
+            .top => .{ .x = b.x0 + fx * (b.x1 - b.x0) / cross_span, .y = b.y0 + peer_entry_inset_px },
         });
     }
 
     fn cross(self: *Capture, now: u64) void {
         self.sink.attach(self.sink.ctx, .{ .cap = self }) catch |e| {
             self.log(.err, "cannot forward: {s}", .{@errorName(e)});
-            self.releaseTo(.no_device, 1);
+            self.releaseTo(.no_device, release_inset_px);
             return;
         };
         self.state = .forwarding;
@@ -1114,7 +1134,7 @@ pub const Capture = struct {
         if (!self.linked and size > 0) {
             // The peer moves `peer_gain` px per unit: enough units to cross its whole screen.
             const gain = if (self.cfg.peer_gain > 0) @min(self.cfg.peer_gain, 1.0) else 1.0;
-            const slam: f64 = -(@as(f64, @floatFromInt(size)) + 254) / gain;
+            const slam: f64 = -(@as(f64, @floatFromInt(size)) + slam_margin_px) / gain;
             switch (self.cfg.edge) {
                 .right => self.out.motionRaw(slam, 0),
                 .left => self.out.motionRaw(-slam, 0),
@@ -1211,7 +1231,7 @@ pub const Capture = struct {
         self.n_down = 0;
         self.last_return = why;
         self.quiet_until = self.now + self.cfg.quiet_ms;
-        if (release_capture) self.ownRelease(self.activation_id, self.nextReleasePoint(1));
+        if (release_capture) self.ownRelease(self.activation_id, self.nextReleasePoint(release_inset_px));
         self.release_override = null;
         self.state = if (self.enabled) .armed else .idle;
     }
@@ -1239,7 +1259,7 @@ pub const Capture = struct {
         self.n_down = 0;
         self.last_return = r;
         self.quiet_until = self.now + self.cfg.quiet_ms;
-        self.ownRelease(self.activation_id, self.releasePoint(1));
+        self.ownRelease(self.activation_id, self.releasePoint(release_inset_px));
         self.state = if (self.enabled) .armed else .idle;
         if (r == .device_lost) {
             self.has_device = false;
@@ -1293,7 +1313,7 @@ pub const Capture = struct {
             const due = self.crossing_since + self.cfg.cross_timeout_ms;
             if (now >= due) {
                 self.sink.cancel_cross(self.sink.ctx);
-                self.releaseTo(.cross_failed, 1);
+                self.releaseTo(.cross_failed, release_inset_px);
                 return now + timing.capture_tick_ms;
             }
             wake = @min(wake, due);
@@ -1307,7 +1327,7 @@ pub const Capture = struct {
                 }
                 if (now < self.cross_not_before) wake = @min(wake, self.cross_not_before);
                 const due = self.last_motion + self.cfg.pending_timeout_ms;
-                if (now >= due) self.releaseTo(.pending_timeout, 1) else wake = @min(wake, due);
+                if (now >= due) self.releaseTo(.pending_timeout, release_inset_px) else wake = @min(wake, due);
             },
             .forwarding => {
                 if (self.drained != self.watch_mark or !self.out.pending()) {
