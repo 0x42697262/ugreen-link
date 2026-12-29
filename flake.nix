@@ -18,7 +18,7 @@
         # Static x86_64-linux-musl binary: copy bin/ugreen-link to any x86_64 Linux machine.
         ugreen-link = pkgs.stdenvNoCC.mkDerivation {
           pname = "ugreen-link";
-          version = "0.2.0";
+          version = "0.1.0";
           src = pkgs.lib.fileset.toSource {
             root = ./.;
             fileset = pkgs.lib.fileset.unions [

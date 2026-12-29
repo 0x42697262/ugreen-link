@@ -32,7 +32,7 @@ const file_reader = @import("file_reader.zig");
 const image = @import("image.zig");
 const wayland_clip = @import("wayland_clip.zig");
 
-pub const version = "0.2.0";
+pub const version = "0.1.0";
 pub const app_version = "1.0.001 (\"1.0.005\")";
 
 pub const Options = struct {
