@@ -45,8 +45,7 @@ Version 0.1.0. Changes: [CHANGELOG.md](CHANGELOG.md).
   the switch, or mouse crossing.
 - **Not planned:** drag-and-drop of files across the screen edge, and a "send" entry in the file
   manager. The CLI is the file UI ([docs/file-drag.md](docs/file-drag.md)).
-- **Not built:** an X11 clipboard backend (`ClipboardBackend=x11` is refused) and log levels
-  (`LogLevel` has no effect).
+- **Not built:** an X11 clipboard backend (`ClipboardBackend=x11` is refused).
 - **Not supported:** macOS and Windows. Use UGREEN's app there.
 - **Other desktops:** mouse crossing needs the InputCapture portal. Only KDE Plasma and Hyprland
   are tested ([support table](docs/mouse-crossing.md#3a2-who-implements-the-inputcapture-portal-today)).
@@ -97,6 +96,8 @@ You need the switch connected to both PCs, and ugreen-link running on both.
    ./result/bin/ugreen-link debug find     # access: read/write (ok)
    ./result/bin/ugreen-link daemon --wait  # stays in the foreground; logs to stderr
    ```
+   It logs only problems (warn and error) by default. For a bug report, run it with
+   `--log-level debug` (or `ugreen-link config set LogLevel debug`) to get every line.
 5. In another terminal: `./result/bin/ugreen-link status`.
 
 With the flake as a system input (docs/udev.md, option B) `ugreen-link` is on your PATH.
@@ -179,7 +180,7 @@ Full reference: [docs/cli-spec.md](docs/cli-spec.md) section 4, flags and review
 | `FileRateLimit` | 50 | file jobs at most this many MB/s (0 = unlimited; 10..10000) |
 | `PeerScreen` | off | unlinked edge return: the other PC's screen, for example 1920x1080 |
 | `PeerPointerGain` | 1.0 | unlinked edge return: the other PC's pixels per forwarded pixel |
-| `LogLevel` | info | not built: a warning, no effect |
+| `LogLevel` | warn | daemon log lines on stderr: error, warn, info, debug (`daemon --log-level` overrides it) |
 
 ## Known issues
 

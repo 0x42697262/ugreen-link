@@ -142,7 +142,8 @@ Tests assert the interface number of every recorded ioctl.
 The trace hook in `Transport.run` is called only after the gate passed (CBW, data-out) or with
 bytes the device returned (data-in, CSW). It observes; it cannot change or add a transfer. The
 file holds every CDB and packet in hex (trailing zero bytes of a packet are elided as
-`(+N zero)`), with a monotonic millisecond timestamp, plus the session's log lines as `# ...`.
+`(+N zero)`), with a monotonic millisecond timestamp, plus every daemon log line as `# [LEVEL] ...` (all
+levels, whatever `LogLevel` or `--log-level` says).
 The first line names the format (guidelines 4.4): `# ugreen-link trace 1 (ugreen-link VERSION,
 payloads redacted)`. User data is redacted by default (guidelines 4.6): the payload of clipboard (0x41), offered file
 list (0x44), file and folder info (0x86, 0x87) and file data (0x88) packets is replaced by its size

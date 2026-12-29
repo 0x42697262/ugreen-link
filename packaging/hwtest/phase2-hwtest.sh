@@ -8,7 +8,7 @@
 #
 # What it does:
 #   1. checks that this user can open 05e3:0627 (debug find, no device I/O)
-#   2. starts `ugreen-link daemon --wait --trace` in the background
+#   2. starts `ugreen-link daemon --wait --log-level debug --trace` in the background
 #   3. prints the link status every second until it is Connected (or 90 s pass)
 #   4. menu: [s] send "Invoke Port-Switching" from this laptop (switch --wait 10),
 #      [t] print the status, [q] stop the daemon and pack the logs
@@ -64,7 +64,7 @@ if ! grep -q "read/write (ok)" "$DIR/find.txt"; then
   exit 5
 fi
 
-"${UL[@]}" daemon --wait --trace "$DIR/trace.log" > "$DIR/daemon.log" 2>&1 &
+"${UL[@]}" daemon --wait --log-level debug --trace "$DIR/trace.log" > "$DIR/daemon.log" 2>&1 &
 DPID=$!
 log "daemon started (pid $DPID), trace $DIR/trace.log"
 

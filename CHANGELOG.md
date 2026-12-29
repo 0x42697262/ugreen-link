@@ -36,3 +36,6 @@ First release, for the owner's two machines (NixOS and CachyOS).
 **Config**
 - The macOS app's four keys plus a validated `[ugreen-link]` section (`ConfigVersion`), fail
   fast with exit code 12.
+- Log levels: `LogLevel=error|warn|info|debug` (default warn: only problems), applied by a
+  running daemon on `config_reload`; `daemon --log-level LEVEL` overrides it for one run. The
+  trace file keeps every line at every level.

@@ -62,12 +62,15 @@ again; fine-tune with `PointerScale` only if needed.
 
 ## 1. Start (NixOS, KDE)
 
+The steps below read info and debug log lines (`mouse:` lines, `0x50`, `re-arming crossing`), so
+every daemon in this test runs with `--log-level debug` (the default, warn, logs only problems).
+
 Terminal 1 (built-in keyboard is fine):
 ```sh
 ./result/bin/ugreen-link arrangement left       # NixOS is left of CachyOS: exit edge = right
-./result/bin/ugreen-link daemon --trace ~/m3.trace --trace-payloads 2>&1 | tee ~/m3-daemon.log| tee /tmp/m3-daemon.log
+./result/bin/ugreen-link daemon --log-level debug --trace ~/m3.trace --trace-payloads 2>&1 | tee ~/m3-daemon.log| tee /tmp/m3-daemon.log
 ```
-CachyOS: run its daemon as in phase 2 (`./ugreen-link daemon`), crossing off (default). Wait for
+CachyOS: run its daemon as in phase 2 (`./ugreen-link daemon --log-level debug`), crossing off (default). Wait for
 `link: Connected` in `ugreen-link status` on NixOS.
 
 Terminal 2 on NixOS:
@@ -111,7 +114,7 @@ Run this only with crossing **off** on NixOS (`ugreen-link mouse disable` there)
    `ssh cachyos pkill -TERM -f 'ugreen-link daemon'` (then `-KILL`).
 2. Copy the desktop file: `mkdir -p ~/.local/share/applications && cp ugreen-link-m3/io.github.ugreen_link.UgreenLink.desktop ~/.local/share/applications/`.
 3. NixOS is left of CachyOS: `./ugreen-link arrangement right` (exit edge = left), then
-   `./ugreen-link daemon 2>&1 | tee ~/m3-cachy.log` and, in another terminal,
+   `./ugreen-link daemon --log-level debug 2>&1 | tee ~/m3-cachy.log` and, in another terminal,
    `./ugreen-link mouse enable`. Hyprland shows **no** dialog (unless `ecosystem:enforce_permissions`
    is on: then a Hyprland permission popup for the portal).
 4. Push the CachyOS cursor (built-in touchpad, or the external KM if it is on CachyOS) past the

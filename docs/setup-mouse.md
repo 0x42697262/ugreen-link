@@ -116,6 +116,10 @@ In this order:
 | `idle` | no device, or not linked and `MouseCrossingUnlinked=0` | check `ugreen-link status` |
 | `starting` for more than 30 s | the portal does not answer | `ugreen-link mouse disable`, send the log |
 
+"Send the log": the daemon logs only problems by default; the `mouse:` lines that explain a crossing
+are info and debug. Run `ugreen-link config set LogLevel debug` (a running daemon applies it at once)
+or start the daemon with `--log-level debug`, reproduce, and send that log.
+
 The bridge missing on both PCs after a switch press (`device: 05e3:0627 not present`): press the
 switch button twice more, or replug the switch; see docs/known-issues.md.
 | last return `cross_failed` | the 0x50 could not be sent (link trouble) | check `ugreen-link status` |

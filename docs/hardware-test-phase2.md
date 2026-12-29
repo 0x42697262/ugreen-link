@@ -4,7 +4,7 @@ Question this answers: once two PCs run the daemon and the Data Link session is 
 `ugreen-link switch` (SwitchUFP 0x80) move the keyboard and mouse?
 
 The script `packaging/hwtest/phase2-hwtest.sh` does the whole run on one laptop: access check,
-daemon with `--trace`, link status every second, a menu to send the switch, clean stop, and a
+daemon with `--trace` and `--log-level debug` (every log line in `daemon.log`), link status every second, a menu to send the switch, clean stop, and a
 tarball `~/ugreen-link-hwtest-<host>-<time>.tar.gz` (trace, daemon log, status snapshots).
 Use the laptops' built-in keyboards for its menu: the switch moves the external keyboard and
 mouse on the UGREEN switch.
@@ -78,7 +78,7 @@ packet was granted but not delivered.
 ## (c) What to capture
 
 - Always: both tarballs (`trace.log` = every CDB, data phase and CSW in hex with a monotonic
-  timestamp, plus the session log as `# ...` lines; `daemon.log`; `status-*.json`).
+  timestamp, plus every log line as `# [LEVEL] ...`; `daemon.log`; `status-*.json`).
 - Optional, NixOS only: usbmon. In a separate terminal before starting the script:
   `sudo ~/ugreen-re/vm/capture.sh`, Ctrl-C after `q`. Keep the whole-bus `.pcapng`: the
   `-dev` copy is filtered to the first device address and misses the bridge after a switch.
@@ -86,7 +86,7 @@ packet was granted but not delivered.
 ## Manual commands (instead of the script)
 
 ```sh
-ugreen-link daemon --trace /tmp/p2.trace        # terminal 1 (Ctrl-C stops it cleanly)
+ugreen-link daemon --log-level debug --trace /tmp/p2.trace   # terminal 1 (Ctrl-C stops it cleanly)
 ugreen-link status                              # terminal 2
 ugreen-link watch                               # stream link/device events
 ugreen-link switch --require-link --wait 10     # hint: exit 0 = device re-enumerated, 8 = it did not; 6 = not linked
@@ -112,7 +112,7 @@ no opt-in.
    With no daemon on NixOS this opens the device directly (usb-storage is detached and then
    re-attached, as with every `debug` command). With the NixOS daemon running, the command goes
    through it (with the opt-in above). Both paths send the same bytes.
-2. **With the link:** run the hardware test script (or `ugreen-link daemon`) on both laptops until
+2. **With the link:** run the hardware test script (or `ugreen-link daemon --log-level debug`) on both laptops until
    both show Connected, then run the same two commands on NixOS.
 3. Optional: `--buttons 1` with `mouse 0 0` is a left click; `key 0x04 --mod 0x02` is "A".
 

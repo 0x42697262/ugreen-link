@@ -1,5 +1,11 @@
 # Known issues
 
+**Logs for a bug report:** the daemon logs only problems (warn and error) by default. The lines this
+page asks for (`device gone`, `mouse:` lines, `re-arming crossing`, `files: disk read`) are info or
+debug: run the daemon with `ugreen-link daemon --log-level debug` (or `ugreen-link config set
+LogLevel debug`, applied by a running daemon at once) before you reproduce it. A trace file
+(`--trace FILE`) always has every line, at every level.
+
 ## The bridge vanishes after a switch press (both PCs)
 
 **Symptom:** after a press of the switch button, the bridge (05e3:0627, "590A01 USB Storage") is

@@ -111,7 +111,8 @@ spelling in this table. Defaults are the app's: `BoundaryMode=0`, `ClipboardMode
 ### 3.1 `daemon` (phase 2; phase 1 has `debug` instead)
 
 ```
-ugreen-link daemon [--foreground] [--device BUS:DEV|auto] [--no-reattach]
+ugreen-link daemon [--foreground] [--device BUS:DEV|auto] [--no-reattach] [--wait]
+                   [--trace FILE [--trace-payloads]] [--log-level error|warn|info|debug]
 ```
 
 Owns the device and runs the session. Maps to the whole app lifetime:
@@ -135,9 +136,22 @@ Behavior:
 | `--foreground` | Default. Logs to stderr. (Run it under systemd `--user` for background use.) |
 | `--device auto\|BUS:DEV` | Pick a specific device; default first 05e3:0627 found |
 | `--no-reattach` | Do not re-bind usb-storage to interface 0 on exit |
+| `--log-level LEVEL` | `error`, `warn`, `info` or `debug` (any case): overrides `LogLevel` (section 4) for this run, also after a `config_reload`. Any other value, or none, is a usage error (exit 2) |
 
-Output: log lines (`--json`: one JSON event per line, same events as `watch`). Exit codes: 0 clean
-stop, 4 no device at start (unless `--wait`, see below), 5 permission, 7 busy.
+Output: log lines on stderr (`--json`: one JSON event per line, same events as `watch`). Each log
+line has a level: `error` (a failure: a job failed, the device cannot be opened, a write error, a
+config problem at reload, a gate refusal), `warn` (a recoverable problem or something to know: a
+timeout, a Bulk-Only reset recovery, a canceled job, a refused paste, the watchdog), `info` (a
+lifecycle or state change: start and stop, the device opened or gone, the link state, crossing on
+or off, a file job's summary) or `debug` (per-event detail: each crossing, each packet sent such as
+the `sent 0xc3` keep-alives, each clipboard item, file progress). The daemon writes the lines at the
+effective level and below: `--log-level`, else `LogLevel` (default `warn`: only problems), read
+again at every `config_reload`. A human line is `TIME LEVEL: MESSAGE`
+(`2026-12-21T10:35:39.021Z warn: link: no traffic for 3000 ms, disconnected`); with `--json` a log
+event is `{"t":TIME,"event":"log","level":"warn","message":"..."}`. The other `--json` events are
+not log lines and are not filtered. The trace file (`--trace`) gets every log line at every level.
+For a bug report, run the daemon with `--log-level debug`. Exit codes: 0 clean stop, 4 no device
+at start (unless `--wait`, see below), 5 permission, 7 busy, 2 a bad option.
 
 `--wait` makes the daemon start even without a device and wait for it (useful at login, when the KM
 is on the other PC and the bridge is in the inactive state).
@@ -467,8 +481,7 @@ without read permission; a file larger than 65535 bytes, which is never cut off)
 Lines outside any section (the top level) belong to the macOS app: unknown keys and other lines
 there are kept and not reported.
 
-Warnings (not problems; the file is used): a value migrated on read (below) and a key that is
-parsed but not built (`LogLevel`; docs/flags.md "Not built"). The daemon prints them at start
+Warnings (not problems; the file is used): a value migrated on read (below). The daemon prints them at start
 (`daemon: config warning: ...`), `config get`, `config set`, the offline `hotkey` and the `debug`
 commands print them as `config warning: ...`. Only `config problem` lines stop the daemon.
 
@@ -556,9 +569,10 @@ FileRateLimit=50
 PeerScreen=
 # unlinked edge return: the other PC's pixels per forwarded pixel (1.0 with a flat profile)
 PeerPointerGain=1.0
-# error | warn | info | debug: NOT BUILT (the daemon logs every message); a line with it is a
-# warning, and `config set LogLevel` is refused (docs/flags.md "Not built")
-# LogLevel=info
+# error | warn | info | debug: the daemon writes log lines at this level and below to stderr
+# (default warn: only problems; debug for a bug report); `daemon --log-level` overrides it; the
+# trace file gets every line
+LogLevel=warn
 ```
 
 The macOS app falls back to the defaults (0, 1, 1, and KmKey unchanged = 1) and rewrites the file when
@@ -591,8 +605,8 @@ What the phase-2 code does where this spec left room or differs:
 
 - `daemon --device` accepts only `auto` (one bridge per PC, found by 05e3:0627; a fixed
   BUS:DEV would be wrong after the first switch anyway). `--foreground` is the only mode.
-- `daemon --trace FILE`: every CDB, data phase and CSW in hex with a monotonic timestamp, plus the
-  session log (safety.md "Trace"). Clipboard and file payloads and typed keys are redacted;
+- `daemon --trace FILE`: every CDB, data phase and CSW in hex with a monotonic timestamp, plus
+  every log line at every level as `# [LEVEL] MESSAGE` (safety.md "Trace"). Clipboard and file payloads and typed keys are redacted;
   `--trace-payloads` keeps them.
 - `status --json` has three more objects for diagnostics: `session` (`phase`, `last_state` =
   the last GetState byte, `poll_interval_ms`, `tx` = the transmit request waiting for a grant,
@@ -604,7 +618,8 @@ What the phase-2 code does where this spec left room or differs:
   (the resume gate), `job_stalls` (a job ended because the disk did not deliver mid-chain),
   `hid_stream` (mouse-crossing reports sent as type 2), `hid_piggyback` / `hid_piggyback_failed`
   (reports that rode in a type 0, 1 or 4 CDB, `HidPiggyback`; failed = its command failed)) and
-  `trace` (path or null). `device.unresponsive` is true when the bridge has not answered INQUIRY
+  `trace` (path or null) and `log_level` (the effective level: `--log-level`, else `LogLevel`).
+  `device.unresponsive` is true when the bridge has not answered INQUIRY
   for 30 s since the open (it needs a replug; docs/known-issues.md "Bridge does not answer"). `peer` carries the peer's
   DpConnect fields (`clipboard`, `arrangement_byte`, `connect_type`, `max_transfer`).
 - `switch` waits, like the app, until no transmit request holds the device (`GlSwitchUFP` waits
