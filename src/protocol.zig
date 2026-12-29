@@ -374,6 +374,8 @@ pub const KmKey = enum(u8) {
     pub const default: KmKey = .L_SHIFT;
     /// The index that sends nothing ("none").
     pub const none_index: u8 = 8;
+    /// `parse` also takes the index in decimal.
+    const index_radix = 10;
 
     /// The six keys the macOS settings UI offers (`mKmKeyGroup`).
     pub const ui_choices = [_]KmKey{ .L_CTRL, .L_SHIFT, .L_ALT, .R_CTRL, .R_SHIFT, .R_ALT };
@@ -423,7 +425,7 @@ pub const KmKey = enum(u8) {
         inline for (@typeInfo(KmKey).@"enum".fields) |f| {
             if (std.ascii.eqlIgnoreCase(name, f.name)) return @enumFromInt(f.value);
         }
-        const n = std.fmt.parseInt(u8, name, 10) catch return null;
+        const n = std.fmt.parseInt(u8, name, index_radix) catch return null;
         return std.meta.intToEnum(KmKey, n) catch null;
     }
 
