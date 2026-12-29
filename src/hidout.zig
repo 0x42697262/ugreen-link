@@ -37,6 +37,14 @@ const HidReport = protocol.HidReport;
 pub const queue_len = 64;
 /// A release and a press of the same key closer than this are one synthetic repeat.
 pub const repeat_fold_ms: u64 = 2;
+/// The bound of the motion and smooth-scroll accumulators (report units).
+pub const accumulator_max: f64 = 1e6;
+/// libei discrete scroll: 120 units per wheel click.
+pub const v120_per_click: i32 = 120;
+/// The most wheel clicks waiting to go out.
+pub const wheel_backlog_max: i32 = 10_000;
+/// The largest step of one mouse report, as a float for the accumulators.
+const step_max_f: f64 = @floatFromInt(protocol.mouse_step_max);
 
 pub const Item = struct {
     report: HidReport,
@@ -118,8 +126,8 @@ pub const HidOut = struct {
     pub fn motion(self: *HidOut, dx: f64, dy: f64) void {
         if (!std.math.isFinite(dx) or !std.math.isFinite(dy)) return;
         // Bounded: a bogus huge delta cannot overflow the conversions below.
-        self.acc_x = std.math.clamp(self.acc_x + dx * self.pointer_scale, -1e6, 1e6);
-        self.acc_y = std.math.clamp(self.acc_y + dy * self.pointer_scale, -1e6, 1e6);
+        self.acc_x = std.math.clamp(self.acc_x + dx * self.pointer_scale, -accumulator_max, accumulator_max);
+        self.acc_y = std.math.clamp(self.acc_y + dy * self.pointer_scale, -accumulator_max, accumulator_max);
     }
 
     /// Motion in report units, without `pointer_scale`, on its own queue that goes out before
@@ -127,20 +135,20 @@ pub const HidOut = struct {
     /// gate E2).
     pub fn motionRaw(self: *HidOut, dx: f64, dy: f64) void {
         if (!std.math.isFinite(dx) or !std.math.isFinite(dy)) return;
-        self.slam_x = std.math.clamp(self.slam_x + dx, -1e6, 1e6);
-        self.slam_y = std.math.clamp(self.slam_y + dy, -1e6, 1e6);
+        self.slam_x = std.math.clamp(self.slam_x + dx, -accumulator_max, accumulator_max);
+        self.slam_y = std.math.clamp(self.slam_y + dy, -accumulator_max, accumulator_max);
     }
 
     pub fn scrollDiscrete(self: *HidOut, v120: i32) void {
         self.wheel_v120 +|= v120;
-        const clicks = @divTrunc(self.wheel_v120, 120);
-        self.wheel_v120 -= clicks * 120;
+        const clicks = @divTrunc(self.wheel_v120, v120_per_click);
+        self.wheel_v120 -= clicks * v120_per_click;
         self.addWheel(-clicks);
     }
 
     pub fn scrollSmooth(self: *HidOut, dy: f64) void {
         if (!std.math.isFinite(dy) or self.scroll_step <= 0) return;
-        self.smooth = std.math.clamp(self.smooth + dy, -1e6, 1e6);
+        self.smooth = std.math.clamp(self.smooth + dy, -accumulator_max, accumulator_max);
         const clicks: i32 = @intFromFloat(@trunc(self.smooth / self.scroll_step));
         self.smooth -= @as(f64, @floatFromInt(clicks)) * self.scroll_step;
         self.addWheel(-clicks);
@@ -154,7 +162,7 @@ pub const HidOut = struct {
     fn addWheel(self: *HidOut, clicks: i32) void {
         if (clicks == 0) return;
         self.syncModifiers();
-        self.wheel = std.math.clamp(self.wheel +| clicks, -10_000, 10_000);
+        self.wheel = std.math.clamp(self.wheel +| clicks, -wheel_backlog_max, wheel_backlog_max);
     }
 
     pub fn buttonEvent(self: *HidOut, code: u32, pressed: bool) void {
@@ -292,7 +300,7 @@ pub const HidOut = struct {
         }
         const dx = takeStep(&self.acc_x);
         const dy = takeStep(&self.acc_y);
-        const w: i8 = @intCast(std.math.clamp(self.wheel, -127, 127));
+        const w: i8 = @intCast(std.math.clamp(self.wheel, -protocol.mouse_step_max, protocol.mouse_step_max));
         self.wheel -= w;
         if (dx == 0 and dy == 0 and w == 0) return null;
         self.counters.reports += 1;
@@ -307,7 +315,7 @@ pub const HidOut = struct {
 
     /// Up to 127 whole units from an accumulator, toward zero; the rest stays.
     fn takeStep(acc: *f64) i8 {
-        const whole = std.math.clamp(@trunc(acc.*), -127, 127);
+        const whole = std.math.clamp(@trunc(acc.*), -step_max_f, step_max_f);
         acc.* -= whole;
         return @intFromFloat(whole);
     }
@@ -317,7 +325,7 @@ pub const HidOut = struct {
         while (true) {
             const dx = takeStep(&self.acc_x);
             const dy = takeStep(&self.acc_y);
-            const w: i8 = @intCast(std.math.clamp(self.wheel, -127, 127));
+            const w: i8 = @intCast(std.math.clamp(self.wheel, -protocol.mouse_step_max, protocol.mouse_step_max));
             self.wheel -= w;
             if (dx == 0 and dy == 0 and w == 0) return;
             self.push(.{ .report = self.mouse(w, dx, dy) });
