@@ -299,7 +299,14 @@ report like a type-2 one (protocol.md 9.2); UNVERIFIED on the hardware.
 OBSERVED on the hardware (M7 run on 60b5523, NixOS, `captures/m7-60b5523/`): 256 mouse and keyboard
 reports piggybacked on GetState during a crossing without a transfer, every one answered with CSW
 status 0, the crossing working. Piggybacked reports on type 1 (receive) and type 0 (transmit) were
-not exercised in that run: no input was forwarded while the file came in (see p3-fix12 §5).
+not exercised in that run: no input was forwarded while the file came in (see p3-fix12 §4).
+
+OBSERVED on the hardware (M7 re-run, NixOS e9c4bf4 receiving a 2 GB file from CachyOS while
+forwarding the external mouse, `captures/m7b-e9c4bf4/`): 1948 type-1 reads carried a piggybacked
+report (CDB byte 3 = 8), every one answered with CSW status 0; `hid_piggyback` +1966,
+`hid_piggyback_failed` 0; the copy at about 50 MB/s, sha256 matching, the cursor smooth. So the
+bridge presents reports piggybacked on reads. Type 0 (transmit, the forwarding PC sending) is
+still not observed on the hardware.
 
 A command that carried a report and failed cleanly (CSW failed, no transport error) does not end
 the stream, unlike a failed type 2, so forwarding goes on. A transport error owes a reset, so the

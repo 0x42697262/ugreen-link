@@ -165,6 +165,17 @@ or ssh from NixOS.
 | M7.0 | Crossing with **no** transfer, `HidPiggyback=1` (the default; the reports now ride on the GetState polls, gate P3 r12 G12-P1): cross from NixOS to CachyOS, type a sentence, hold a key for 2 s and release it, click, drag a window, scroll; then cross back. | Everything behaves as in M1–M4 (proven with type 2 only). The held key stops autorepeating at once on release. `status --json` on NixOS: `hid_piggyback` rises, `hid_piggyback_failed` 0 or near 0. Afterwards no key or button stays down on CachyOS. If anything misbehaves: `config set HidPiggyback 0` and repeat, to tell the two apart. |
 | M7 | Mouse during a file transfer (`HidPiggyback=1`, the default): cross from NixOS, then from CachyOS's own keyboard start a 2 GB copy to NixOS (`files send` on CachyOS, `files paste` on NixOS), and move the cursor in circles on CachyOS **with NixOS's mouse** (the forwarded one; not CachyOS's own mouse) while it runs. Check during the copy that `ugreen-link mouse --json` on NixOS shows `counters.inputs` rising (input reaches the capture) and that the log has no "without any input from the compositor" line; then the same with the copy going from NixOS to CachyOS. | The cursor moves smoothly throughout, both ways (no ~100 ms steps). `ugreen-link status --json` on NixOS: `hid_piggyback` rises during the copy, `hid_piggyback_failed` stays 0 or small. In the trace, type 1 CDBs with byte 3 = `08` and the report in bytes 8..15 (`cdb=f2..0108...`). Afterwards no button or key stays down on CachyOS. Repeat with `config set HidPiggyback 0` for comparison (record how it feels). |
 
+**Results so far:**
+- M7, first run (60b5523): not valid. No input was forwarded during the copy; the cursor was moved
+  with CachyOS's own mouse. The 256 reports that rode on GetState in a later crossing without a
+  transfer all passed (partial M7.0).
+- M7, re-run (NixOS e9c4bf4, CachyOS 60b5523): **PASSED**, CachyOS → NixOS direction. 2 GB at about
+  50 MB/s, sha256 OK, cursor smooth. `counters.inputs` 188 → 13617, `hid_piggyback` +1966,
+  `hid_piggyback_failed` 0, 1948 type-1 reads with byte 3 = `08`, all with CSW status 0
+  (`captures/m7b-e9c4bf4/`).
+- Still open: the NixOS → CachyOS direction (the forwarding PC sending, type 0 piggyback), and M7.0
+  in full.
+
 Record for each: what happened, `ugreen-link mouse` on both PCs, and the daemon log lines with
 `mouse:` and `0x50`.
 
