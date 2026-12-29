@@ -14,6 +14,7 @@ const ipc = ugreen.ipc;
 const daemon_mod = ugreen.daemon;
 const portal = ugreen.portal;
 const limits = ugreen.limits;
+const keys = ugreen.keys;
 
 const top_usage =
     \\usage: ugreen-link [--json] [--socket PATH] [--config PATH] [-q] <command> [ARGS]
@@ -114,20 +115,20 @@ fn runAll(args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer, en
     var g = cli.Global{ .env = env.vars };
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
-        const a = args[i];
-        if (std.mem.eql(u8, a, "--json")) {
+        const flag = keys.Flag.parse(args[i]);
+        if (flag == .json) {
             g.json = true;
-        } else if (std.mem.eql(u8, a, "-q") or std.mem.eql(u8, a, "--quiet")) {
+        } else if (flag == .quiet) {
             g.quiet = true;
-        } else if (std.mem.eql(u8, a, "-v") or std.mem.eql(u8, a, "--verbose")) {
+        } else if (flag == .verbose) {
             g.verbose +|= 1;
-        } else if (std.mem.eql(u8, a, "--socket") and i + 1 < args.len) {
+        } else if (flag == .socket and i + 1 < args.len) {
             g.socket = args[i + 1];
             i += 1;
-        } else if (std.mem.eql(u8, a, "--config") and i + 1 < args.len) {
+        } else if (flag == .config and i + 1 < args.len) {
             g.config_path = args[i + 1];
             i += 1;
-        } else if (std.mem.eql(u8, a, "--version")) {
+        } else if (flag == .version) {
             try out.print("ugreen-link {s}\n", .{daemon_mod.version});
             return ExitCode.ok.int();
         } else break;
@@ -141,22 +142,28 @@ fn runAll(args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer, en
         try (if (rest.len == 0) err else out).writeAll(top_usage);
         return if (rest.len == 0) ExitCode.usage.int() else ExitCode.ok.int();
     }
-    const cmd = rest[0];
-    if (std.mem.eql(u8, cmd, "debug")) {
+    const cmd = keys.Command.parse(rest[0]) orelse {
+        try err.print("unknown command '{s}'\n\n", .{rest[0]});
+        try err.writeAll(top_usage);
+        return @intFromEnum(ExitCode.usage);
+    };
+    if (cmd == .debug) {
         var e = env;
         e.config_path = g.config_path;
         e.socket = g.socket;
         return @intFromEnum(try run(rest, out, err, e));
     }
-    if (std.mem.eql(u8, cmd, "daemon")) return cmdDaemon(g, rest[1..], err);
-    if (cli.isClientCommand(cmd)) {
+    if (cmd == .daemon) return cmdDaemon(g, rest[1..], err);
+    // The client commands (`keys.Command.isClient`).
+    {
         // --json and -q are also accepted after the command.
         var sub: [limits.max_command_args][]const u8 = undefined;
         var n: usize = 0;
         for (rest[1..]) |a| {
-            if (std.mem.eql(u8, a, "--json")) {
+            const flag = keys.Flag.parse(a);
+            if (flag == .json) {
                 g.json = true;
-            } else if (std.mem.eql(u8, a, "-q") or std.mem.eql(u8, a, "--quiet")) {
+            } else if (flag == .quiet) {
                 g.quiet = true;
             } else if (n < sub.len) {
                 sub[n] = a;
@@ -171,9 +178,6 @@ fn runAll(args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer, en
             },
         };
     }
-    try err.print("unknown command '{s}'\n\n", .{cmd});
-    try err.writeAll(top_usage);
-    return @intFromEnum(ExitCode.usage);
 }
 
 /// `ugreen-link daemon` (cli-spec.md 3.1).
@@ -188,28 +192,29 @@ fn daemonOptions(g: cli.Global, args: []const []const u8, err: *std.Io.Writer) e
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a = args[i];
-        if (std.mem.eql(u8, a, "--foreground")) {
+        const flag = keys.Flag.parse(a);
+        if (flag == .foreground) {
             // The default (and only) mode.
-        } else if (std.mem.eql(u8, a, "--wait")) {
+        } else if (flag == .wait) {
             opts.wait = true;
-        } else if (std.mem.eql(u8, a, "--no-reattach")) {
+        } else if (flag == .no_reattach) {
             opts.reattach = false;
-        } else if (std.mem.eql(u8, a, "--json")) {
+        } else if (flag == .json) {
             opts.json_log = true;
-        } else if (std.mem.eql(u8, a, "--trace-payloads")) {
+        } else if (flag == .trace_payloads) {
             opts.trace_payloads = true;
-        } else if (std.mem.eql(u8, a, "--trace") and i + 1 < args.len) {
+        } else if (flag == .trace and i + 1 < args.len) {
             opts.trace_path = args[i + 1];
             i += 1;
-        } else if (std.mem.eql(u8, a, "--log-level")) {
+        } else if (flag == .log_level) {
             const v = if (i + 1 < args.len) args[i + 1] else "";
             opts.log_level = ugreen.logging.Level.parse(v) orelse {
                 try err.print("daemon: --log-level takes error, warn, info or debug, got '{s}'\n", .{v});
                 return null;
             };
             i += 1;
-        } else if (std.mem.eql(u8, a, "--device") and i + 1 < args.len) {
-            if (!std.mem.eql(u8, args[i + 1], "auto")) {
+        } else if (flag == .device and i + 1 < args.len) {
+            if (std.meta.stringToEnum(keys.DeviceChoice, args[i + 1]) != .auto) {
                 try err.writeAll("daemon: --device takes only 'auto' in this version (one bridge per PC, found by 05e3:0627)\n");
                 return null;
             }
@@ -316,30 +321,34 @@ fn run(args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer, env: 
         try (if (args.len == 0) err else out).writeAll(usage);
         return if (args.len == 0) .usage else .ok;
     }
-    if (!std.mem.eql(u8, args[0], "debug") or args.len < 2) {
+    if (keys.Command.parse(args[0]) != .debug or args.len < 2) {
         try err.writeAll(usage);
         return .usage;
     }
-    const sub = args[1];
     const rest = args[2..];
 
     const cfg = env.loadConfig(err) orelse return .config;
-    if (std.mem.eql(u8, sub, "keys")) return cmdKeys(out, cfg, hasFlag(rest, "--extended"));
-    if (std.mem.eql(u8, sub, "find")) return cmdFind(out, err);
+    const sub = std.meta.stringToEnum(keys.DebugCommand, args[1]) orelse {
+        try err.print("unknown debug command '{s}'\n\n", .{args[1]});
+        try err.writeAll(usage);
+        return .usage;
+    };
+    if (sub == .keys) return cmdKeys(out, cfg, keys.hasFlag(rest, .extended));
+    if (sub == .find) return cmdFind(out, err);
 
     // Parse everything before touching the device.
     var action: Action = undefined;
-    if (std.mem.eql(u8, sub, "probe")) {
+    if (sub == .probe) {
         action = .probe;
-    } else if (std.mem.eql(u8, sub, "state")) {
+    } else if (sub == .state) {
         action = .state;
-    } else if (std.mem.eql(u8, sub, "flush")) {
+    } else if (sub == .flush) {
         action = .flush;
-    } else if (std.mem.eql(u8, sub, "switch")) {
+    } else if (sub == .@"switch") {
         var arg: protocol.SwitchUfpArg = .invoke;
         var i: usize = 0;
         while (i < rest.len) : (i += 1) {
-            if (std.mem.eql(u8, rest[i], "--arg") and i + 1 < rest.len) {
+            if (keys.Flag.parse(rest[i]) == .arg and i + 1 < rest.len) {
                 i += 1;
                 const v = std.fmt.parseInt(u8, rest[i], 0) catch 0;
                 arg = protocol.SwitchUfpArg.fromByte(v) orelse {
@@ -352,13 +361,13 @@ fn run(args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer, env: 
             }
         }
         action = .{ .switch_ufp = arg };
-    } else if (std.mem.eql(u8, sub, "kmkey")) {
+    } else if (sub == .kmkey) {
         var name: ?[]const u8 = null;
         var flag = false;
         for (rest) |a| {
-            if (std.mem.eql(u8, a, "--extended")) {
+            if (keys.Flag.parse(a) == .extended) {
                 flag = true;
-            } else if (name == null and !std.mem.startsWith(u8, a, "-")) {
+            } else if (name == null and !keys.looksLikeFlag(a)) {
                 name = a;
             } else {
                 try err.print("kmkey: unexpected argument '{s}'\n", .{a});
@@ -380,7 +389,8 @@ fn run(args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer, env: 
             return .refused;
         }
         action = .{ .kmkey = .{ .key = key, .policy = policy } };
-    } else if (std.mem.eql(u8, sub, "hid")) {
+    } else {
+        std.debug.assert(sub == .hid);
         const req = parseHid(rest, err) catch |e| return switch (e) {
             error.WriteFailed => error.WriteFailed,
             error.Usage => .usage,
@@ -396,16 +406,12 @@ fn run(args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer, env: 
         };
         if (try hidViaDaemon(req, out, err, env)) |code| return code;
         action = .{ .hid = req };
-    } else {
-        try err.print("unknown debug command '{s}'\n\n", .{sub});
-        try err.writeAll(usage);
-        return .usage;
     }
     return withDevice(action, out, err, env);
 }
 
 fn isHelp(a: []const u8) bool {
-    return std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "help");
+    return keys.Flag.parse(a) == .help;
 }
 
 const Action = union(enum) {
@@ -438,35 +444,36 @@ fn parseHid(args: []const []const u8, err: *std.Io.Writer) error{ WriteFailed, U
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const a = args[i];
-        if (std.mem.eql(u8, a, "--multi-key")) {
+        const flag = keys.Flag.parse(a);
+        if (flag == .multi_key) {
             multi = true;
             continue;
         }
-        const flag = std.mem.eql(u8, a, "--buttons") or std.mem.eql(u8, a, "--wheel") or std.mem.eql(u8, a, "--mod");
-        if (flag) {
+        if (flag == .buttons or flag == .wheel or flag == .mod) {
             if (i + 1 >= args.len) break;
             i += 1;
             const v = args[i];
-            if (a[2] == 'b') buttons = parseInt(u8, v) orelse break;
-            if (a[2] == 'w') wheel = parseInt(i8, v) orelse break;
-            if (a[2] == 'm') mods = parseInt(u8, v) orelse break;
-            if (a[2] == 'w' and wheel < -protocol.max_request_wheel) break;
-        } else if (npos < pos.len and (a.len == 0 or a[0] != '-' or (a.len > 1 and std.ascii.isDigit(a[1])))) {
+            if (flag == .buttons) buttons = parseInt(u8, v) orelse break;
+            if (flag == .wheel) wheel = parseInt(i8, v) orelse break;
+            if (flag == .mod) mods = parseInt(u8, v) orelse break;
+            if (flag == .wheel and wheel < -protocol.max_request_wheel) break;
+        } else if (npos < pos.len and (!keys.looksLikeFlag(a) or (a.len > 1 and std.ascii.isDigit(a[1])))) {
             pos[npos] = a;
             npos += 1;
         } else break;
     } else {
-        if (std.mem.eql(u8, args[0], "mouse") and npos == 2 and mods == 0 and !multi) {
+        const kind = std.meta.stringToEnum(daemon_mod.HidKind, args[0]);
+        if (kind == .mouse and npos == 2 and mods == 0 and !multi) {
             const dx = parseInt(i32, pos[0]);
             const dy = parseInt(i32, pos[1]);
             if (dx != null and dy != null and @abs(dx.?) <= protocol.max_request_move and @abs(dy.?) <= protocol.max_request_move)
                 return .{ .mouse = .{ .dx = dx.?, .dy = dy.?, .buttons = buttons, .wheel = wheel } };
         }
-        if (std.mem.eql(u8, args[0], "key") and npos == 1 and buttons == 0 and wheel == 0 and !multi) {
+        if (kind == .key and npos == 1 and buttons == 0 and wheel == 0 and !multi) {
             if (parseInt(u8, pos[0])) |u| return .{ .key = .{ .usage = u, .modifiers = mods } };
         }
         // Several keys only with the explicit flag (a hardware probe; the gate needs it too).
-        if (std.mem.eql(u8, args[0], "key") and npos >= 2 and multi and buttons == 0 and wheel == 0) multi: {
+        if (kind == .key and npos >= 2 and multi and buttons == 0 and wheel == 0) multi: {
             var r: protocol.HidRequest = .{ .key = .{ .usage = parseInt(u8, pos[0]) orelse break :multi, .modifiers = mods } };
             for (pos[1..npos], 0..) |p, j| r.key.more[j] = parseInt(u8, p) orelse break :multi;
             r.key.n_more = @intCast(npos - 1);
@@ -573,11 +580,6 @@ fn cmdKeys(out: *std.Io.Writer, cfg: config.Config, flag: bool) error{WriteFaile
         });
     }
     return .ok;
-}
-
-fn hasFlag(args: []const []const u8, flag: []const u8) bool {
-    for (args) |a| if (std.mem.eql(u8, a, flag)) return true;
-    return false;
 }
 
 fn cmdFind(out: *std.Io.Writer, err: *std.Io.Writer) error{WriteFailed}!ExitCode {

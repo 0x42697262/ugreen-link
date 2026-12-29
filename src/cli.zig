@@ -13,6 +13,10 @@ const daemon = ugreen.daemon;
 const posix = std.posix;
 const limits = ugreen.limits;
 const timing = ugreen.timing;
+const keys = ugreen.keys;
+const Flag = keys.Flag;
+const hasFlag = keys.hasFlag;
+const flagValue = keys.flagValue;
 
 pub const Global = struct {
     json: bool = false,
@@ -37,13 +41,6 @@ pub const Exit = struct {
     pub const canceled: u8 = Code.canceled.int();
     pub const config: u8 = Code.config.int();
 };
-
-pub const client_commands = [_][]const u8{ "status", "switch", "hotkey", "config", "arrangement", "mouse", "clipboard", "files", "watch", "stop", "version" };
-
-pub fn isClientCommand(name: []const u8) bool {
-    for (client_commands) |c| if (std.mem.eql(u8, c, name)) return true;
-    return false;
-}
 
 pub const Reply = struct {
     arena: std.heap.ArenaAllocator,
@@ -151,16 +148,6 @@ fn failReply(r: *const Reply, g: Global, out: *std.Io.Writer, err: *std.Io.Write
     return r.errCode().exitCode();
 }
 
-fn hasFlag(args: []const []const u8, f: []const u8) bool {
-    for (args) |a| if (std.mem.eql(u8, a, f)) return true;
-    return false;
-}
-
-fn flagValue(args: []const []const u8, f: []const u8) ?[]const u8 {
-    for (args, 0..) |a, i| if (std.mem.eql(u8, a, f) and i + 1 < args.len) return args[i + 1];
-    return null;
-}
-
 fn get(v: std.json.Value, path: []const []const u8) ?std.json.Value {
     var cur = v;
     for (path) |k| {
@@ -212,10 +199,12 @@ fn heldButtonText(key: bool, button: bool) []const u8 {
 }
 
 /// What `files` prints for a request the daemon accepted.
-fn filesAck(sub: []const u8) []const u8 {
-    if (std.mem.eql(u8, sub, "cancel")) return "canceled\n";
-    if (std.mem.eql(u8, sub, "auto")) return "ok\n";
-    return "pasting\n";
+fn filesAck(sub: keys.FilesCommand) []const u8 {
+    return switch (sub) {
+        .cancel => "canceled\n",
+        .auto => "ok\n",
+        else => "pasting\n",
+    };
 }
 
 /// Human `status` output (cli-spec.md 3.2) plus the phase-2 diagnostics.
@@ -285,25 +274,28 @@ pub fn printStatus(out: *std.Io.Writer, s: std.json.Value) !void {
     if (get(s, &.{"trace"})) |t| if (t == .string) try out.print("trace       : {s}\n", .{t.string});
 }
 
-pub fn run(alloc: std.mem.Allocator, g: Global, cmd: []const u8, args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
-    if (std.mem.eql(u8, cmd, "status")) return cmdStatus(alloc, g, out, err);
-    if (std.mem.eql(u8, cmd, "switch")) return cmdSwitch(alloc, g, args, out, err);
-    if (std.mem.eql(u8, cmd, "hotkey")) return cmdHotkey(alloc, g, args, out, err);
-    if (std.mem.eql(u8, cmd, "config")) return cmdConfig(alloc, g, args, out, err);
-    if (std.mem.eql(u8, cmd, "arrangement")) {
-        if (args.len != 1) {
-            try err.writeAll("usage: ugreen-link arrangement left|right|top|down\n");
-            return Exit.usage;
-        }
-        return cmdConfig(alloc, g, &.{ "set", "BoundaryMode", args[0] }, out, err);
-    }
-    if (std.mem.eql(u8, cmd, "mouse")) return cmdMouse(alloc, g, args, out, err);
-    if (std.mem.eql(u8, cmd, "clipboard")) return cmdClipboard(alloc, g, args, out, err);
-    if (std.mem.eql(u8, cmd, "files")) return cmdFiles(alloc, g, args, out, err);
-    if (std.mem.eql(u8, cmd, "watch")) return cmdWatch(alloc, g, args, out, err);
-    if (std.mem.eql(u8, cmd, "stop")) return cmdStop(alloc, g, out, err);
-    if (std.mem.eql(u8, cmd, "version")) return cmdVersion(alloc, g, out, err);
-    return Exit.usage;
+pub fn run(alloc: std.mem.Allocator, g: Global, cmd: keys.Command, args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
+    return switch (cmd) {
+        .status => cmdStatus(alloc, g, out, err),
+        .@"switch" => cmdSwitch(alloc, g, args, out, err),
+        .hotkey => cmdHotkey(alloc, g, args, out, err),
+        .config => cmdConfig(alloc, g, args, out, err),
+        .arrangement => {
+            if (args.len != 1) {
+                try err.writeAll("usage: ugreen-link arrangement left|right|top|down\n");
+                return Exit.usage;
+            }
+            return cmdConfig(alloc, g, &.{ "set", "BoundaryMode", args[0] }, out, err);
+        },
+        .mouse => cmdMouse(alloc, g, args, out, err),
+        .clipboard => cmdClipboard(alloc, g, args, out, err),
+        .files => cmdFiles(alloc, g, args, out, err),
+        .watch => cmdWatch(alloc, g, args, out, err),
+        .stop => cmdStop(alloc, g, out, err),
+        .version => cmdVersion(alloc, g, out, err),
+        // main's own commands, not sent to a daemon.
+        .daemon, .debug => Exit.usage,
+    };
 }
 
 fn cmdStatus(alloc: std.mem.Allocator, g: Global, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
@@ -320,8 +312,9 @@ fn cmdSwitch(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out:
     var wait: f64 = 0;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
-        if (std.mem.eql(u8, args[i], "--require-link")) continue;
-        if (std.mem.eql(u8, args[i], "--wait") and i + 1 < args.len) {
+        const flag = Flag.parse(args[i]);
+        if (flag == .require_link) continue;
+        if (flag == .wait and i + 1 < args.len) {
             i += 1;
             wait = std.fmt.parseFloat(f64, args[i]) catch -1;
             if (wait < 0 or wait > daemon.max_switch_wait_s) {
@@ -334,7 +327,7 @@ fn cmdSwitch(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out:
         return Exit.usage;
     }
     var rb: [limits.json_bytes]u8 = undefined;
-    const req = try std.fmt.bufPrint(&rb, "{{\"id\":1,\"cmd\":\"switch\",\"args\":{{\"require_link\":{},\"wait\":{d}}}}}", .{ hasFlag(args, "--require-link"), wait });
+    const req = try std.fmt.bufPrint(&rb, "{{\"id\":1,\"cmd\":\"switch\",\"args\":{{\"require_link\":{},\"wait\":{d}}}}}", .{ hasFlag(args, .require_link), wait });
     var r = call(alloc, g, req, err) catch |e| return callExitJson(g, out, e);
     defer r.deinit();
     if (!r.ok) return failReply(&r, g, out, err);
@@ -379,7 +372,7 @@ fn cmdHotkey(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out:
         if (g.json) try out.print("{{\"KmKey\":{d},\"name\":\"{s}\"}}\n", .{ idx, name }) else try out.print("hotkey: {s} (config file; daemon not running)\n", .{name});
         return Exit.ok;
     }
-    if (!std.mem.eql(u8, args[0], "set") or args.len < 2) {
+    if (std.meta.stringToEnum(keys.ConfigAction, args[0]) != .set or args.len < 2) {
         try err.writeAll("usage: ugreen-link hotkey [set <KEY> [--extended] [--require-link]]\n");
         return Exit.usage;
     }
@@ -387,13 +380,13 @@ fn cmdHotkey(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out:
         try err.print("hotkey: unknown key '{s}' (L_CTRL, L_SHIFT, L_ALT, R_CTRL, R_SHIFT, R_ALT)\n", .{args[1]});
         return Exit.usage;
     };
-    for (args[2..]) |a| if (!std.mem.eql(u8, a, "--extended") and !std.mem.eql(u8, a, "--require-link")) {
+    for (args[2..]) |a| if (Flag.parse(a) != .extended and Flag.parse(a) != .require_link) {
         try err.print("hotkey: unexpected argument '{s}'\n", .{a});
         return Exit.usage;
     };
     var rb: [limits.json_bytes]u8 = undefined;
     const req = try std.fmt.bufPrint(&rb, "{{\"id\":1,\"cmd\":\"hotkey_set\",\"args\":{{\"key\":\"{s}\",\"extended\":{},\"require_link\":{}}}}}", .{
-        @tagName(key), hasFlag(args, "--extended"), hasFlag(args, "--require-link"),
+        @tagName(key), hasFlag(args, .extended), hasFlag(args, .require_link),
     });
     var r = call(alloc, g, req, err) catch |e| return callExitJson(g, out, e);
     defer r.deinit();
@@ -422,7 +415,8 @@ fn cmdConfig(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out:
         try err.writeAll("config: neither XDG_CONFIG_HOME nor HOME is set; pass --config PATH\n");
         return Exit.failed;
     };
-    if (args.len >= 1 and std.mem.eql(u8, args[0], "path")) {
+    const action: ?keys.ConfigAction = if (args.len >= 1) std.meta.stringToEnum(keys.ConfigAction, args[0]) else null;
+    if (action == .path) {
         try out.print("{s}\n", .{path});
         return Exit.ok;
     }
@@ -430,8 +424,8 @@ fn cmdConfig(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out:
     // As the daemon reads it: an unreadable or too large file is a problem (exit 12), not the defaults.
     const loaded = config.load(path, &buf);
     const text = loaded.text;
-    if (args.len == 0 or (args.len == 2 and std.mem.eql(u8, args[0], "get"))) {
-        const keys: []const config.Key = if (args.len == 0) std.enums.values(config.Key) else blk: {
+    if (args.len == 0 or (args.len == 2 and action == .get)) {
+        const config_keys: []const config.Key = if (args.len == 0) std.enums.values(config.Key) else blk: {
             const k = config.Key.parse(args[1]) orelse {
                 try err.print("config: unknown key '{s}'\n", .{args[1]});
                 return Exit.usage;
@@ -439,7 +433,7 @@ fn cmdConfig(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out:
             break :blk &[_]config.Key{k};
         };
         if (g.json) try out.writeAll("{");
-        for (keys, 0..) |k, i| {
+        for (config_keys, 0..) |k, i| {
             var raw = config.rawValue(text, k) orelse k.default();
             if (config.migrateValue(k, raw)) |m| raw = m.value;
             const v = config.normalize(k, raw) orelse config.normalize(k, k.default()).?;
@@ -464,7 +458,7 @@ fn cmdConfig(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out:
         }
         return Exit.ok;
     }
-    if (args.len == 3 and std.mem.eql(u8, args[0], "set")) {
+    if (args.len == 3 and action == .set) {
         const k = config.Key.parse(args[1]) orelse {
             try err.print("config: unknown key '{s}'\n", .{args[1]});
             return Exit.usage;
@@ -526,9 +520,12 @@ fn cmdConfig(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out:
 /// (cli-spec 3.10).
 fn cmdFiles(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
     const usage = "usage: ugreen-link files [status | send PATH... | paste [DIR] [--policy ignore|overwrite|rename] [--no-wait] | cancel | auto on|off | policy ignore|overwrite|rename | limit [MBps|off]]\n";
-    const sub: []const u8 = if (args.len == 0) "status" else args[0];
+    const sub: keys.FilesCommand = if (args.len == 0) .status else std.meta.stringToEnum(keys.FilesCommand, args[0]) orelse {
+        try err.writeAll(usage);
+        return Exit.usage;
+    };
     // `files limit [MBps|off]` = config get / set FileRateLimit (off = 0 = unlimited).
-    if (std.mem.eql(u8, sub, "limit")) {
+    if (sub == .limit) {
         if (args.len > 2) {
             try err.writeAll(usage);
             return Exit.usage;
@@ -536,7 +533,7 @@ fn cmdFiles(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out: 
         if (args.len == 1) return cmdConfig(alloc, g, &.{ "get", "FileRateLimit" }, out, err);
         return cmdConfig(alloc, g, &.{ "set", "FileRateLimit", args[1] }, out, err);
     }
-    if (std.mem.eql(u8, sub, "policy")) {
+    if (sub == .policy) {
         if (args.len != 2) {
             try err.writeAll(usage);
             return Exit.usage;
@@ -554,29 +551,38 @@ fn cmdFiles(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out: 
     try s.objectField("args");
     try s.beginObject();
     try s.objectField("action");
+    // The rest go to the daemon.
+    const action: daemon.FilesAction = switch (sub) {
+        .status => .status,
+        .send => .send,
+        .paste => .paste,
+        .cancel => .cancel,
+        .auto => .auto,
+        .policy, .limit => unreachable,
+    };
     var wait = false;
     var pb: [std.fs.max_path_bytes]u8 = undefined;
-    if (std.mem.eql(u8, sub, "auto")) {
-        const on = args.len == 2 and std.mem.eql(u8, args[1], "on");
-        if (args.len != 2 or !(on or std.mem.eql(u8, args[1], "off"))) {
+    if (sub == .auto) {
+        const on_off: ?keys.OnOff = if (args.len == 2) std.meta.stringToEnum(keys.OnOff, args[1]) else null;
+        const on_or_off = on_off orelse {
             try err.writeAll(usage);
             return Exit.usage;
-        }
-        try s.write("auto");
+        };
+        try s.write(@tagName(action));
         try s.objectField("on");
-        try s.write(on);
-    } else if (std.mem.eql(u8, sub, "status") or std.mem.eql(u8, sub, "cancel")) {
+        try s.write(on_or_off == .on);
+    } else if (sub == .status or sub == .cancel) {
         if (args.len > 1) {
             try err.writeAll(usage);
             return Exit.usage;
         }
-        try s.write(sub);
-    } else if (std.mem.eql(u8, sub, "send")) {
+        try s.write(@tagName(action));
+    } else if (sub == .send) {
         if (args.len < 2) {
             try err.writeAll(usage);
             return Exit.usage;
         }
-        try s.write("send");
+        try s.write(@tagName(action));
         try s.objectField("paths");
         try s.beginArray();
         for (args[1..]) |p| {
@@ -587,24 +593,25 @@ fn cmdFiles(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out: 
             try s.write(abs);
         }
         try s.endArray();
-    } else if (std.mem.eql(u8, sub, "paste")) {
-        try s.write("paste");
+    } else if (sub == .paste) {
+        try s.write(@tagName(action));
         // No DIR: the daemon makes a new private folder under PasteDir (user decision G3-F4).
         var dir: ?[]const u8 = null;
         var i: usize = 1;
         wait = true;
         while (i < args.len) : (i += 1) {
-            if (std.mem.eql(u8, args[i], "--no-wait")) {
+            const flag = Flag.parse(args[i]);
+            if (flag == .no_wait) {
                 wait = false;
-            } else if (std.mem.eql(u8, args[i], "--policy")) {
+            } else if (flag == .policy) {
                 i += 1;
-                if (i == args.len or std.meta.stringToEnum(enum { ignore, overwrite, rename }, args[i]) == null) {
+                if (i == args.len or std.meta.stringToEnum(ugreen.files.Policy, args[i]) == null) {
                     try err.writeAll(usage);
                     return Exit.usage;
                 }
                 try s.objectField("policy");
                 try s.write(args[i]);
-            } else if (args[i].len > 0 and args[i][0] == '-') {
+            } else if (keys.looksLikeFlag(args[i])) {
                 try err.writeAll(usage);
                 return Exit.usage;
             } else dir = args[i];
@@ -626,7 +633,7 @@ fn cmdFiles(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out: 
     var r = call(alloc, g, req.written(), err) catch |e| return callExitJson(g, out, e);
     defer r.deinit();
     if (!r.ok) return failReply(&r, g, out, err);
-    if (std.mem.eql(u8, sub, "status")) {
+    if (sub == .status) {
         if (g.json) {
             try out.print("{s}\n", .{r.raw_body});
             return Exit.ok;
@@ -638,8 +645,8 @@ fn cmdFiles(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out: 
         try out.print("{s}\n", .{r.raw_body});
         return Exit.ok;
     }
-    if (std.mem.eql(u8, sub, "paste") and !g.quiet and !g.json) if (get(r.body, &.{"dir"})) |d| if (d == .string) try out.print("pasting into a new folder: {s}\n", .{d.string});
-    if (std.mem.eql(u8, sub, "send")) {
+    if (sub == .paste and !g.quiet and !g.json) if (get(r.body, &.{"dir"})) |d| if (d == .string) try out.print("pasting into a new folder: {s}\n", .{d.string});
+    if (sub == .send) {
         if (!g.quiet) try out.print("offered {d} file(s), {d} bytes ({d} skipped); paste them on the other PC\n", .{ int(r.body, &.{"files"}) orelse 0, int(r.body, &.{"bytes"}) orelse 0, int(r.body, &.{"skipped"}) orelse 0 });
         // Until the large-job fix is confirmed on hardware (filetest-1: a 200 MB job hung the bridge).
         if ((int(r.body, &.{"bytes"}) orelse 0) > large_job_warn_bytes) try err.writeAll("note: large transfers are being re-tested after a bridge hang (docs/known-issues.md); if the bridge stops answering, unplug and replug it\n");
@@ -722,8 +729,11 @@ pub const max_socket_text: usize = ipc.max_text_json;
 /// `clipboard [status] | share on|off | send --text TEXT | send --stdin | recv` (cli-spec 3.9).
 fn cmdClipboard(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
     const usage = "usage: ugreen-link clipboard [status | share on|off | send --text TEXT [--force] | send --stdin [--force] | recv]\n";
-    const sub: []const u8 = if (args.len == 0) "status" else args[0];
-    if (std.mem.eql(u8, sub, "share")) {
+    const sub: keys.ClipboardCommand = if (args.len == 0) .status else std.meta.stringToEnum(keys.ClipboardCommand, args[0]) orelse {
+        try err.writeAll(usage);
+        return Exit.usage;
+    };
+    if (sub == .share) {
         if (args.len != 2) {
             try err.writeAll(usage);
             return Exit.usage;
@@ -741,20 +751,27 @@ fn cmdClipboard(alloc: std.mem.Allocator, g: Global, args: []const []const u8, o
     try s.objectField("args");
     try s.beginObject();
     try s.objectField("action");
+    // The rest go to the daemon.
+    const action: daemon.ClipboardAction = switch (sub) {
+        .status => .status,
+        .send => .send,
+        .recv => .recv,
+        .share => unreachable,
+    };
     var stdin_buf: std.ArrayList(u8) = .empty;
     defer stdin_buf.deinit(alloc);
-    if (std.mem.eql(u8, sub, "status") or std.mem.eql(u8, sub, "recv")) {
+    if (sub == .status or sub == .recv) {
         if (args.len > 1) {
             try err.writeAll(usage);
             return Exit.usage;
         }
-        try s.write(sub);
-    } else if (std.mem.eql(u8, sub, "send")) {
-        try s.write("send");
+        try s.write(@tagName(action));
+    } else if (sub == .send) {
+        try s.write(@tagName(action));
         try s.objectField("text");
         // The command socket carries lines of at most 16 KiB (gate P3 C-5): larger texts go
         // through the desktop clipboard.
-        const text: []const u8 = if (flagValue(args, "--text")) |t| t else if (hasFlag(args, "--stdin")) blk: {
+        const text: []const u8 = if (flagValue(args, .text)) |t| t else if (hasFlag(args, .stdin)) blk: {
             var rb: [limits.stdin_buf_bytes]u8 = undefined;
             var fr = std.fs.File.stdin().reader(&rb);
             fr.interface.appendRemaining(alloc, &stdin_buf, .limited(ipc.max_text_json + 1)) catch {};
@@ -770,14 +787,14 @@ fn cmdClipboard(alloc: std.mem.Allocator, g: Global, args: []const []const u8, o
             try err.print("clipboard send: at most {d} KiB (as JSON) through the command; copy larger texts on the desktop\n", .{ipc.max_text_json / 1024});
             return Exit.usage;
         }
-        if (flagValue(args, "--text") != null or hasFlag(args, "--stdin")) {
+        if (flagValue(args, .text) != null or hasFlag(args, .stdin)) {
             try s.write(text);
         } else {
             try err.writeAll(usage);
             return Exit.usage;
         }
         try s.objectField("force");
-        try s.write(hasFlag(args, "--force"));
+        try s.write(hasFlag(args, .force));
     } else {
         try err.writeAll(usage);
         return Exit.usage;
@@ -792,10 +809,10 @@ fn cmdClipboard(alloc: std.mem.Allocator, g: Global, args: []const []const u8, o
         return Exit.ok;
     }
     if (g.quiet) return Exit.ok;
-    if (std.mem.eql(u8, sub, "recv")) {
+    if (sub == .recv) {
         const t = get(r.body, &.{"text"}) orelse return Exit.ok;
         if (t == .string) try out.print("{s}\n", .{t.string});
-    } else if (std.mem.eql(u8, sub, "send")) {
+    } else if (sub == .send) {
         try out.print("sent {d} bytes (text)\n", .{int(r.body, &.{"bytes"}) orelse 0});
     } else {
         try out.print("clipboard: sharing {s}, backend {s}, sent {d}, received {d}, secret items skipped {d}\n", .{
@@ -810,36 +827,42 @@ fn cmdClipboard(alloc: std.mem.Allocator, g: Global, args: []const []const u8, o
 /// `mouse [status] | enable | disable | hotkey [CHORD|none]` (cli-spec 3.12). enable / disable
 /// write MouseCrossing (like `config set`) and apply it in a running daemon.
 fn cmdMouse(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
-    const sub: []const u8 = if (args.len == 0) "status" else args[0];
-    if (std.mem.eql(u8, sub, "hotkey")) {
+    const mouse_usage = "usage: ugreen-link mouse [status | enable | disable | hotkey [CHORD|none]]\n";
+    const sub: keys.MouseCommand = if (args.len == 0) .status else std.meta.stringToEnum(keys.MouseCommand, args[0]) orelse {
+        try err.writeAll(mouse_usage);
+        return Exit.usage;
+    };
+    if (sub == .hotkey) {
         if (args.len == 1) return cmdConfig(alloc, g, &.{ "get", "ReturnHotkey" }, out, err);
         if (args.len == 2) return cmdConfig(alloc, g, &.{ "set", "ReturnHotkey", args[1] }, out, err);
         try err.writeAll("usage: ugreen-link mouse hotkey [CHORD|none]   (default RSHIFT+RALT; e.g. RCTRL+RSHIFT; the app's LSHIFT+LALT: config set AppReturnHotkey 1)\n");
         return Exit.usage;
     }
-    const action: []const u8 = if (std.mem.eql(u8, sub, "status")) "status" else if (std.mem.eql(u8, sub, "enable") or std.mem.eql(u8, sub, "on")) "enable" else if (std.mem.eql(u8, sub, "disable") or std.mem.eql(u8, sub, "off")) "disable" else {
-        try err.writeAll("usage: ugreen-link mouse [status | enable | disable | hotkey [CHORD|none]]\n");
-        return Exit.usage;
+    const action: daemon.MouseAction = switch (sub) {
+        .status => .status,
+        .enable, .on => .enable,
+        .disable, .off => .disable,
+        .hotkey => unreachable,
     };
     if (args.len > 1) {
-        try err.writeAll("usage: ugreen-link mouse [status | enable | disable | hotkey [CHORD|none]]\n");
+        try err.writeAll(mouse_usage);
         return Exit.usage;
     }
-    if (!std.mem.eql(u8, action, "status")) {
+    if (action != .status) {
         // Persist first (quietly): the daemon reloads and applies it.
         var dummy: [limits.discard_config_out_bytes]u8 = undefined;
         var w = std.Io.Writer.fixed(&dummy);
         var q = g;
         q.quiet = true;
         q.json = false;
-        const rc = try cmdConfig(alloc, q, &.{ "set", "MouseCrossing", if (std.mem.eql(u8, action, "enable")) "1" else "0" }, &w, err);
+        const rc = try cmdConfig(alloc, q, &.{ "set", "MouseCrossing", if (action == .enable) "1" else "0" }, &w, err);
         if (rc != Exit.ok) return rc;
     }
     var req: [limits.json_short_bytes]u8 = undefined;
-    const line = std.fmt.bufPrint(&req, "{{\"id\":1,\"cmd\":\"mouse\",\"args\":{{\"action\":\"{s}\"}}}}", .{action}) catch unreachable;
+    const line = std.fmt.bufPrint(&req, "{{\"id\":1,\"cmd\":\"mouse\",\"args\":{{\"action\":\"{s}\"}}}}", .{@tagName(action)}) catch unreachable;
     var r = call(alloc, g, line, err) catch |e| {
-        if (e == error.NoDaemon and !std.mem.eql(u8, action, "status") and !g.json)
-            try err.print("MouseCrossing={s} saved; it applies when the daemon starts\n", .{if (std.mem.eql(u8, action, "enable")) "1" else "0"});
+        if (e == error.NoDaemon and action != .status and !g.json)
+            try err.print("MouseCrossing={s} saved; it applies when the daemon starts\n", .{if (action == .enable) "1" else "0"});
         return callExitJson(g, out, e);
     };
     defer r.deinit();
@@ -850,7 +873,7 @@ fn cmdMouse(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out: 
     }
     if (g.quiet) return Exit.ok;
     try printMouse(out, r.body);
-    if (std.mem.eql(u8, action, "enable") and std.mem.eql(u8, str(r.body, &.{"state"}), "starting"))
+    if (action == .enable and std.mem.eql(u8, str(r.body, &.{"state"}), "starting"))
         try out.writeAll("(KDE asks for permission the first time; on Hyprland bind release_input_capture as an escape, see docs/hardware-test-mouse.md)\n");
     return Exit.ok;
 }
@@ -875,7 +898,7 @@ fn cmdWatch(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out: 
     var req: std.Io.Writer.Allocating = .init(alloc);
     defer req.deinit();
     try req.writer.writeAll("{\"id\":1,\"cmd\":\"watch\"");
-    if (flagValue(args, "--events")) |list| {
+    if (flagValue(args, .events)) |list| {
         try req.writer.writeAll(",\"args\":{\"events\":[");
         var it = std.mem.splitScalar(u8, list, ',');
         var first = true;
@@ -1014,20 +1037,20 @@ test "client commands without a daemon: exit 3; config works offline" {
     var eb: [4096]u8 = undefined;
     var o = std.Io.Writer.fixed(&ob);
     var e = std.Io.Writer.fixed(&eb);
-    for ([_][]const u8{ "status", "switch", "stop" }) |c| try testing.expectEqual(Exit.no_daemon, try run(testing.allocator, g, c, &.{}, &o, &e));
-    try testing.expectEqual(Exit.no_daemon, try run(testing.allocator, g, "hotkey", &.{ "set", "L_ALT" }, &o, &e));
-    try testing.expectEqual(Exit.usage, try run(testing.allocator, g, "hotkey", &.{ "set", "SHIFT" }, &o, &e));
-    try testing.expectEqual(Exit.usage, try run(testing.allocator, g, "switch", &.{ "--wait", "x" }, &o, &e));
-    try testing.expectEqual(Exit.ok, try run(testing.allocator, g, "arrangement", &.{"Top"}, &o, &e));
-    try testing.expectEqual(Exit.ok, try run(testing.allocator, g, "config", &.{ "set", "kmkey", "r_ctrl" }, &o, &e));
-    try testing.expectEqual(Exit.usage, try run(testing.allocator, g, "config", &.{ "set", "BoundaryMode", "bottom" }, &o, &e));
+    for ([_]keys.Command{ .status, .@"switch", .stop }) |c| try testing.expectEqual(Exit.no_daemon, try run(testing.allocator, g, c, &.{}, &o, &e));
+    try testing.expectEqual(Exit.no_daemon, try run(testing.allocator, g, .hotkey, &.{ "set", "L_ALT" }, &o, &e));
+    try testing.expectEqual(Exit.usage, try run(testing.allocator, g, .hotkey, &.{ "set", "SHIFT" }, &o, &e));
+    try testing.expectEqual(Exit.usage, try run(testing.allocator, g, .@"switch", &.{ "--wait", "x" }, &o, &e));
+    try testing.expectEqual(Exit.ok, try run(testing.allocator, g, .arrangement, &.{"Top"}, &o, &e));
+    try testing.expectEqual(Exit.ok, try run(testing.allocator, g, .config, &.{ "set", "kmkey", "r_ctrl" }, &o, &e));
+    try testing.expectEqual(Exit.usage, try run(testing.allocator, g, .config, &.{ "set", "BoundaryMode", "bottom" }, &o, &e));
     var o2 = std.Io.Writer.fixed(&ob);
-    try testing.expectEqual(Exit.ok, try run(testing.allocator, g, "config", &.{}, &o2, &e));
+    try testing.expectEqual(Exit.ok, try run(testing.allocator, g, .config, &.{}, &o2, &e));
     try testing.expect(std.mem.indexOf(u8, o2.buffered(), "BoundaryMode=2 (top)\n") != null);
     try testing.expect(std.mem.indexOf(u8, o2.buffered(), "KmKey=4 (R_CTRL)\n") != null);
     try testing.expect(std.mem.indexOf(u8, o2.buffered(), "FileMode=1 (overwrite)\n") != null);
     var o3 = std.Io.Writer.fixed(&ob);
-    try testing.expectEqual(Exit.ok, try run(testing.allocator, g, "hotkey", &.{}, &o3, &e));
+    try testing.expectEqual(Exit.ok, try run(testing.allocator, g, .hotkey, &.{}, &o3, &e));
     try testing.expect(std.mem.indexOf(u8, o3.buffered(), "hotkey: R_CTRL") != null);
 }
 
@@ -1043,13 +1066,13 @@ test "--json: errors on stdout too, and config get as JSON" {
     var eb: [4096]u8 = undefined;
     var o = std.Io.Writer.fixed(&ob);
     var e = std.Io.Writer.fixed(&eb);
-    try testing.expectEqual(Exit.no_daemon, try run(testing.allocator, g, "status", &.{}, &o, &e));
+    try testing.expectEqual(Exit.no_daemon, try run(testing.allocator, g, .status, &.{}, &o, &e));
     try testing.expectEqualStrings("{\"ok\":false,\"error\":{\"code\":\"no_daemon\",\"message\":\"the daemon is not running\"}}\n", o.buffered());
     var o2 = std.Io.Writer.fixed(&ob);
-    try testing.expectEqual(Exit.ok, try run(testing.allocator, g, "config", &.{ "get", "BoundaryMode" }, &o2, &e));
+    try testing.expectEqual(Exit.ok, try run(testing.allocator, g, .config, &.{ "get", "BoundaryMode" }, &o2, &e));
     try testing.expectEqualStrings("{\"BoundaryMode\":{\"value\":0,\"name\":\"left\"}}\n", o2.buffered());
     var o3 = std.Io.Writer.fixed(&ob);
-    try testing.expectEqual(Exit.ok, try run(testing.allocator, g, "config", &.{}, &o3, &e));
+    try testing.expectEqual(Exit.ok, try run(testing.allocator, g, .config, &.{}, &o3, &e));
     try testing.expect(std.mem.indexOf(u8, o3.buffered(), "\"LogLevel\":{\"value\":\"warn\",\"name\":\"warn\"}") != null);
 }
 
@@ -1091,18 +1114,18 @@ test "mouse without a daemon: status exit 3; enable / disable save MouseCrossing
     var eb: [4096]u8 = undefined;
     var o = std.Io.Writer.fixed(&ob);
     var e = std.Io.Writer.fixed(&eb);
-    try testing.expectEqual(Exit.no_daemon, try run(testing.allocator, g, "mouse", &.{}, &o, &e));
-    try testing.expectEqual(Exit.no_daemon, try run(testing.allocator, g, "mouse", &.{"enable"}, &o, &e));
+    try testing.expectEqual(Exit.no_daemon, try run(testing.allocator, g, .mouse, &.{}, &o, &e));
+    try testing.expectEqual(Exit.no_daemon, try run(testing.allocator, g, .mouse, &.{"enable"}, &o, &e));
     var fb: [1024]u8 = undefined;
     try testing.expect(std.mem.indexOf(u8, try std.fs.cwd().readFile(g.config_path.?, &fb), "MouseCrossing=1") != null);
     try testing.expect(std.mem.indexOf(u8, e.buffered(), "MouseCrossing=1 saved") != null);
-    try testing.expectEqual(Exit.no_daemon, try run(testing.allocator, g, "mouse", &.{"off"}, &o, &e));
+    try testing.expectEqual(Exit.no_daemon, try run(testing.allocator, g, .mouse, &.{"off"}, &o, &e));
     try testing.expect(std.mem.indexOf(u8, try std.fs.cwd().readFile(g.config_path.?, &fb), "MouseCrossing=0") != null);
-    try testing.expectEqual(Exit.ok, try run(testing.allocator, g, "mouse", &.{ "hotkey", "rctrl+rshift" }, &o, &e));
+    try testing.expectEqual(Exit.ok, try run(testing.allocator, g, .mouse, &.{ "hotkey", "rctrl+rshift" }, &o, &e));
     try testing.expect(std.mem.indexOf(u8, try std.fs.cwd().readFile(g.config_path.?, &fb), "ReturnHotkey=rctrl+rshift") != null);
-    try testing.expectEqual(Exit.usage, try run(testing.allocator, g, "mouse", &.{ "hotkey", "A" }, &o, &e));
-    try testing.expectEqual(Exit.usage, try run(testing.allocator, g, "mouse", &.{"jump"}, &o, &e));
-    try testing.expectEqual(Exit.usage, try run(testing.allocator, g, "mouse", &.{ "enable", "x" }, &o, &e));
+    try testing.expectEqual(Exit.usage, try run(testing.allocator, g, .mouse, &.{ "hotkey", "A" }, &o, &e));
+    try testing.expectEqual(Exit.usage, try run(testing.allocator, g, .mouse, &.{"jump"}, &o, &e));
+    try testing.expectEqual(Exit.usage, try run(testing.allocator, g, .mouse, &.{ "enable", "x" }, &o, &e));
 }
 
 test "mouse status line, also in status" {
@@ -1154,7 +1177,7 @@ test "socket protocol (4.4): a daemon speaking another control protocol (or none
         var o = std.Io.Writer.fixed(&ob);
         var eb: [1024]u8 = undefined;
         var e = std.Io.Writer.fixed(&eb);
-        const code = try run(testing.allocator, .{ .socket = sock }, "stop", &.{}, &o, &e);
+        const code = try run(testing.allocator, .{ .socket = sock }, .stop, &.{}, &o, &e);
         th.join();
         try testing.expectEqual(c[1], code);
         if (c[2].len > 0) try testing.expect(std.mem.indexOf(u8, e.buffered(), c[2]) != null);
@@ -1174,7 +1197,7 @@ test "config set refuses a file written by a newer ugreen-link (exit 12), leavin
     var o = std.Io.Writer.fixed(&ob);
     var eb: [1024]u8 = undefined;
     var e = std.Io.Writer.fixed(&eb);
-    try testing.expectEqual(Exit.config, try run(testing.allocator, g, "config", &.{ "set", "KmKey", "R_ALT" }, &o, &e));
+    try testing.expectEqual(Exit.config, try run(testing.allocator, g, .config, &.{ "set", "KmKey", "R_ALT" }, &o, &e));
     try testing.expect(std.mem.indexOf(u8, e.buffered(), "newer ugreen-link") != null);
     var rb: [256]u8 = undefined;
     try testing.expectEqualStrings("[ugreen-link]\nConfigVersion=2\n", try tmp.dir.readFile("config.ini", &rb));
@@ -1199,7 +1222,7 @@ test "HR-1: config set refuses a config file over the size limit (exit 12) and d
     var o = std.Io.Writer.fixed(&ob);
     var eb: [1024]u8 = undefined;
     var e = std.Io.Writer.fixed(&eb);
-    try testing.expectEqual(Exit.config, try run(testing.allocator, g, "config", &.{ "set", "KmKey", "R_ALT" }, &o, &e));
+    try testing.expectEqual(Exit.config, try run(testing.allocator, g, .config, &.{ "set", "KmKey", "R_ALT" }, &o, &e));
     try testing.expect(std.mem.indexOf(u8, e.buffered(), "too large") != null);
     const back = try tmp.dir.readFileAlloc(testing.allocator, "config.ini", 1 << 20);
     defer testing.allocator.free(back);
@@ -1220,7 +1243,7 @@ test "L-4: config set on a file it cannot read exits 12 with the errno and leave
     var e = std.Io.Writer.fixed(&eb);
     // A directory where the file should be (EISDIR).
     try tmp.dir.makeDir("config.ini");
-    try testing.expectEqual(Exit.config, try run(testing.allocator, g, "config", &.{ "set", "KmKey", "R_ALT" }, &o, &e));
+    try testing.expectEqual(Exit.config, try run(testing.allocator, g, .config, &.{ "set", "KmKey", "R_ALT" }, &o, &e));
     try testing.expect(std.mem.indexOf(u8, e.buffered(), "the config file cannot be read (IsDir); not changing it") != null);
     try testing.expect((try tmp.dir.statFile("config.ini")).kind == .directory);
     try tmp.dir.deleteDir("config.ini");
@@ -1231,7 +1254,7 @@ test "L-4: config set on a file it cannot read exits 12 with the errno and leave
     try f.chmod(0);
     f.close();
     e.end = 0;
-    try testing.expectEqual(Exit.config, try run(testing.allocator, g, "config", &.{ "set", "KmKey", "R_ALT" }, &o, &e));
+    try testing.expectEqual(Exit.config, try run(testing.allocator, g, .config, &.{ "set", "KmKey", "R_ALT" }, &o, &e));
     try testing.expect(std.mem.indexOf(u8, e.buffered(), "the config file cannot be read (AccessDenied); not changing it") != null);
     try testing.expectEqual(@as(std.fs.File.Mode, 0), (try tmp.dir.statFile("config.ini")).mode & 0o777);
 }
@@ -1255,7 +1278,7 @@ test "I-8: config set on a file at the size limit that it would grow says the re
     var o = std.Io.Writer.fixed(&ob);
     var eb: [1024]u8 = undefined;
     var e = std.Io.Writer.fixed(&eb);
-    try testing.expectEqual(Exit.config, try run(testing.allocator, g, "config", &.{ "set", "KmKey", "R_ALT" }, &o, &e));
+    try testing.expectEqual(Exit.config, try run(testing.allocator, g, .config, &.{ "set", "KmKey", "R_ALT" }, &o, &e));
     try testing.expect(std.mem.indexOf(u8, e.buffered(), ": the file would be too large with this change (65535 bytes at most); not changing it\n") != null);
     try testing.expect(std.mem.indexOf(u8, e.buffered(), "the config file is too large") == null);
     const back = try tmp.dir.readFileAlloc(testing.allocator, "config.ini", 1 << 20);
@@ -1276,20 +1299,20 @@ test "fail fast (4.3): config get and the offline hotkey report the file's probl
     var o = std.Io.Writer.fixed(&ob);
     var eb: [2048]u8 = undefined;
     var e = std.Io.Writer.fixed(&eb);
-    try testing.expectEqual(Exit.config, try run(testing.allocator, g, "config", &.{}, &o, &e));
+    try testing.expectEqual(Exit.config, try run(testing.allocator, g, .config, &.{}, &o, &e));
     try testing.expect(std.mem.indexOf(u8, e.buffered(), "config problem: line 1: KmKey=77: allowed a KM hotkey") != null);
     e.end = 0;
-    try testing.expectEqual(Exit.config, try run(testing.allocator, g, "hotkey", &.{}, &o, &e));
+    try testing.expectEqual(Exit.config, try run(testing.allocator, g, .hotkey, &.{}, &o, &e));
     try testing.expect(std.mem.indexOf(u8, e.buffered(), "KmKey=77") != null);
     // Setting another key works, and says what is still wrong.
     e.end = 0;
-    try testing.expectEqual(Exit.ok, try run(testing.allocator, g, "config", &.{ "set", "ScrollStep", "20" }, &o, &e));
+    try testing.expectEqual(Exit.ok, try run(testing.allocator, g, .config, &.{ "set", "ScrollStep", "20" }, &o, &e));
     try testing.expect(std.mem.indexOf(u8, e.buffered(), "config problem: line 1: KmKey=77") != null);
     // Fixed: no more problems.
     e.end = 0;
-    try testing.expectEqual(Exit.ok, try run(testing.allocator, g, "config", &.{ "set", "KmKey", "R_ALT" }, &o, &e));
+    try testing.expectEqual(Exit.ok, try run(testing.allocator, g, .config, &.{ "set", "KmKey", "R_ALT" }, &o, &e));
     try testing.expectEqualStrings("", e.buffered());
-    try testing.expectEqual(Exit.ok, try run(testing.allocator, g, "config", &.{}, &o, &e));
+    try testing.expectEqual(Exit.ok, try run(testing.allocator, g, .config, &.{}, &o, &e));
 }
 
 test "L-5: after config set, the lines that block the daemon and the warnings have their own prefixes" {
@@ -1305,7 +1328,7 @@ test "L-5: after config set, the lines that block the daemon and the warnings ha
     var o = std.Io.Writer.fixed(&ob);
     var eb: [2048]u8 = undefined;
     var e = std.Io.Writer.fixed(&eb);
-    try testing.expectEqual(Exit.ok, try run(testing.allocator, g, "config", &.{ "set", "EdgeResistance", "20" }, &o, &e));
+    try testing.expectEqual(Exit.ok, try run(testing.allocator, g, .config, &.{ "set", "EdgeResistance", "20" }, &o, &e));
     try testing.expectEqualStrings(
         "config warning: line 4: FileRateLimit=5: below the minimum of 10 MB/s: read as 10 (`ugreen-link config set FileRateLimit 10` updates the file)\n" ++
             "config problem: line 3: ScrollStep=0: allowed 1..1000 (pixels per wheel click)\n" ++
@@ -1328,7 +1351,7 @@ test "HR-2: config get reads the file as the daemon does: unreadable or too larg
     var e = std.Io.Writer.fixed(&eb);
     // A directory where the file should be (EISDIR; EACCES takes the same path).
     try tmp.dir.makeDir("config.ini");
-    try testing.expectEqual(Exit.config, try run(testing.allocator, g, "config", &.{ "get", "KmKey" }, &o, &e));
+    try testing.expectEqual(Exit.config, try run(testing.allocator, g, .config, &.{ "get", "KmKey" }, &o, &e));
     try testing.expect(std.mem.indexOf(u8, e.buffered(), "config problem: the config file cannot be read (IsDir)") != null);
     try tmp.dir.deleteDir("config.ini");
     // Over the size limit.
@@ -1338,12 +1361,12 @@ test "HR-2: config get reads the file as the daemon does: unreadable or too larg
     for (0..big.len / 64) |i| big[i * 64 + 63] = '\n';
     try tmp.dir.writeFile(.{ .sub_path = "config.ini", .data = big });
     e.end = 0;
-    try testing.expectEqual(Exit.config, try run(testing.allocator, g, "config", &.{}, &o, &e));
+    try testing.expectEqual(Exit.config, try run(testing.allocator, g, .config, &.{}, &o, &e));
     try testing.expect(std.mem.indexOf(u8, e.buffered(), "config problem: the config file is too large (65535 bytes at most)\n") != null);
     // Missing: the defaults, no problem.
     try tmp.dir.deleteFile("config.ini");
     e.end = 0;
-    try testing.expectEqual(Exit.ok, try run(testing.allocator, g, "config", &.{ "get", "KmKey" }, &o, &e));
+    try testing.expectEqual(Exit.ok, try run(testing.allocator, g, .config, &.{ "get", "KmKey" }, &o, &e));
 }
 
 test "G9-C1: config get shows FileRateLimit 1..9 from the file as 10 with the warning (exit 0); config set 5 stays a usage error" {
@@ -1359,21 +1382,21 @@ test "G9-C1: config get shows FileRateLimit 1..9 from the file as 10 with the wa
     var o = std.Io.Writer.fixed(&ob);
     var eb: [1024]u8 = undefined;
     var e = std.Io.Writer.fixed(&eb);
-    try testing.expectEqual(Exit.ok, try run(testing.allocator, g, "config", &.{ "get", "FileRateLimit" }, &o, &e));
+    try testing.expectEqual(Exit.ok, try run(testing.allocator, g, .config, &.{ "get", "FileRateLimit" }, &o, &e));
     try testing.expectEqualStrings("FileRateLimit=10\n", o.buffered());
     try testing.expectEqualStrings("config warning: line 2: FileRateLimit=5: below the minimum of 10 MB/s: read as 10 (`ugreen-link config set FileRateLimit 10` updates the file)\n", e.buffered());
     o.end = 0;
     e.end = 0;
-    try testing.expectEqual(Exit.usage, try run(testing.allocator, g, "config", &.{ "set", "FileRateLimit", "5" }, &o, &e));
+    try testing.expectEqual(Exit.usage, try run(testing.allocator, g, .config, &.{ "set", "FileRateLimit", "5" }, &o, &e));
     var rb: [256]u8 = undefined;
     try testing.expectEqualStrings("[ugreen-link]\nFileRateLimit=5\n", try tmp.dir.readFile("config.ini", &rb));
     // Setting another key keeps the line and shows its warning.
     e.end = 0;
-    try testing.expectEqual(Exit.ok, try run(testing.allocator, g, "config", &.{ "set", "ScrollStep", "20" }, &o, &e));
+    try testing.expectEqual(Exit.ok, try run(testing.allocator, g, .config, &.{ "set", "ScrollStep", "20" }, &o, &e));
     try testing.expectEqualStrings("config warning: line 2: FileRateLimit=5: below the minimum of 10 MB/s: read as 10 (`ugreen-link config set FileRateLimit 10` updates the file)\n", e.buffered());
     // Setting it replaces the old line: no warning after that.
     e.end = 0;
-    try testing.expectEqual(Exit.ok, try run(testing.allocator, g, "config", &.{ "set", "FileRateLimit", "10" }, &o, &e));
+    try testing.expectEqual(Exit.ok, try run(testing.allocator, g, .config, &.{ "set", "FileRateLimit", "10" }, &o, &e));
     try testing.expectEqualStrings("", e.buffered());
 }
 
@@ -1389,10 +1412,10 @@ test "config set LogLevel debug writes it (exit 0, no warning); a bad value is a
     var o = std.Io.Writer.fixed(&ob);
     var eb: [1024]u8 = undefined;
     var e = std.Io.Writer.fixed(&eb);
-    try testing.expectEqual(Exit.usage, try run(testing.allocator, g, "config", &.{ "set", "LogLevel", "loud" }, &o, &e));
+    try testing.expectEqual(Exit.usage, try run(testing.allocator, g, .config, &.{ "set", "LogLevel", "loud" }, &o, &e));
     try testing.expectError(error.FileNotFound, tmp.dir.statFile("config.ini"));
     e.end = 0;
-    try testing.expectEqual(Exit.ok, try run(testing.allocator, g, "config", &.{ "set", "LogLevel", "DEBUG" }, &o, &e));
+    try testing.expectEqual(Exit.ok, try run(testing.allocator, g, .config, &.{ "set", "LogLevel", "DEBUG" }, &o, &e));
     try testing.expectEqualStrings("", e.buffered());
     try testing.expectEqualStrings("LogLevel=debug\n", o.buffered());
     var fb: [256]u8 = undefined;
@@ -1400,7 +1423,7 @@ test "config set LogLevel debug writes it (exit 0, no warning); a bad value is a
     try testing.expectEqualStrings("debug", config.rawValue(text, .LogLevel).?);
     try testing.expectEqual(ugreen.logging.Level.debug, config.parse(text).config.log_level);
     o.end = 0;
-    try testing.expectEqual(Exit.ok, try run(testing.allocator, g, "config", &.{ "get", "LogLevel" }, &o, &e));
+    try testing.expectEqual(Exit.ok, try run(testing.allocator, g, .config, &.{ "get", "LogLevel" }, &o, &e));
     try testing.expectEqualStrings("", e.buffered());
     try testing.expect(std.mem.indexOf(u8, o.buffered(), "debug") != null);
 }
@@ -1427,18 +1450,18 @@ test "config set and mouse hotkey print the value cleanly (no garbage after it)"
     for (cases) |c| {
         var ob: [512]u8 = undefined;
         var o = std.Io.Writer.fixed(&ob);
-        try testing.expectEqual(Exit.ok, try run(testing.allocator, g, "config", c[0], &o, &e));
+        try testing.expectEqual(Exit.ok, try run(testing.allocator, g, .config, c[0], &o, &e));
         try testing.expectEqualStrings(c[1], o.buffered());
     }
     var ob: [512]u8 = undefined;
     var o = std.Io.Writer.fixed(&ob);
-    try testing.expectEqual(Exit.ok, try run(testing.allocator, g, "mouse", &.{ "hotkey", "RSHIFT+RALT" }, &o, &e));
+    try testing.expectEqual(Exit.ok, try run(testing.allocator, g, .mouse, &.{ "hotkey", "RSHIFT+RALT" }, &o, &e));
     try testing.expectEqualStrings("ReturnHotkey=RSHIFT+RALT\n", o.buffered());
     // --json escapes and keeps the value.
     var jg = g;
     jg.json = true;
     var oj = std.Io.Writer.fixed(&ob);
-    try testing.expectEqual(Exit.ok, try run(testing.allocator, jg, "config", &.{ "set", "PointerScale", "2" }, &oj, &e));
+    try testing.expectEqual(Exit.ok, try run(testing.allocator, jg, .config, &.{ "set", "PointerScale", "2" }, &oj, &e));
     try testing.expectEqualStrings("{\"PointerScale\":{\"value\":\"2.00\",\"name\":\"2.00\"}}\n", oj.buffered());
 }
 
@@ -1479,23 +1502,23 @@ test "clipboard command: share writes ClipboardMode offline; usage errors; no da
     var eb: [1024]u8 = undefined;
     var o = std.Io.Writer.fixed(&ob);
     var e = std.Io.Writer.fixed(&eb);
-    try testing.expectEqual(Exit.ok, try run(testing.allocator, g, "clipboard", &.{ "share", "off" }, &o, &e));
+    try testing.expectEqual(Exit.ok, try run(testing.allocator, g, .clipboard, &.{ "share", "off" }, &o, &e));
     var fb: [256]u8 = undefined;
     try testing.expect(std.mem.indexOf(u8, try std.fs.cwd().readFile(g.config_path.?, &fb), "ClipboardMode=0") != null);
-    try testing.expectEqual(Exit.no_daemon, try run(testing.allocator, g, "clipboard", &.{}, &o, &e));
-    try testing.expectEqual(Exit.no_daemon, try run(testing.allocator, g, "clipboard", &.{ "send", "--text", "hi" }, &o, &e));
-    try testing.expectEqual(Exit.usage, try run(testing.allocator, g, "clipboard", &.{"send"}, &o, &e));
-    try testing.expectEqual(Exit.usage, try run(testing.allocator, g, "clipboard", &.{"paste"}, &o, &e));
-    try testing.expectEqual(Exit.usage, try run(testing.allocator, g, "clipboard", &.{ "share" }, &o, &e));
+    try testing.expectEqual(Exit.no_daemon, try run(testing.allocator, g, .clipboard, &.{}, &o, &e));
+    try testing.expectEqual(Exit.no_daemon, try run(testing.allocator, g, .clipboard, &.{ "send", "--text", "hi" }, &o, &e));
+    try testing.expectEqual(Exit.usage, try run(testing.allocator, g, .clipboard, &.{"send"}, &o, &e));
+    try testing.expectEqual(Exit.usage, try run(testing.allocator, g, .clipboard, &.{"paste"}, &o, &e));
+    try testing.expectEqual(Exit.usage, try run(testing.allocator, g, .clipboard, &.{ "share" }, &o, &e));
     const big = [_]u8{'a'} ** (13 * 1024);
-    try testing.expectEqual(Exit.usage, try run(testing.allocator, g, "clipboard", &.{ "send", "--text", &big }, &o, &e));
+    try testing.expectEqual(Exit.usage, try run(testing.allocator, g, .clipboard, &.{ "send", "--text", &big }, &o, &e));
     // Counted as JSON (gate P3 r2 C2-2): 3 KiB of control bytes is 18 KiB escaped.
     const ctl = [_]u8{0x01} ** (3 * 1024);
-    try testing.expectEqual(Exit.usage, try run(testing.allocator, g, "clipboard", &.{ "send", "--text", &ctl }, &o, &e));
+    try testing.expectEqual(Exit.usage, try run(testing.allocator, g, .clipboard, &.{ "send", "--text", &ctl }, &o, &e));
     const bad = [_]u8{ 0xff, 0xfe, 'a' };
-    try testing.expectEqual(Exit.usage, try run(testing.allocator, g, "clipboard", &.{ "send", "--text", &bad }, &o, &e));
+    try testing.expectEqual(Exit.usage, try run(testing.allocator, g, .clipboard, &.{ "send", "--text", &bad }, &o, &e));
     const ok = [_]u8{'a'} ** (7 * 1024);
-    try testing.expectEqual(Exit.no_daemon, try run(testing.allocator, g, "clipboard", &.{ "send", "--text", &ok }, &o, &e));
+    try testing.expectEqual(Exit.no_daemon, try run(testing.allocator, g, .clipboard, &.{ "send", "--text", &ok }, &o, &e));
 }
 
 test "files command: policy writes FileMode offline; usage errors; missing paths; no daemon" {
@@ -1510,23 +1533,23 @@ test "files command: policy writes FileMode offline; usage errors; missing paths
     var eb: [2048]u8 = undefined;
     var o = std.Io.Writer.fixed(&ob);
     var e = std.Io.Writer.fixed(&eb);
-    try testing.expectEqual(Exit.ok, try run(testing.allocator, g, "files", &.{ "policy", "rename" }, &o, &e));
+    try testing.expectEqual(Exit.ok, try run(testing.allocator, g, .files, &.{ "policy", "rename" }, &o, &e));
     var fb: [256]u8 = undefined;
     try testing.expect(std.mem.indexOf(u8, try std.fs.cwd().readFile(g.config_path.?, &fb), "FileMode=2") != null);
-    try testing.expectEqual(Exit.no_daemon, try run(testing.allocator, g, "files", &.{}, &o, &e));
-    try testing.expectEqual(Exit.no_daemon, try run(testing.allocator, g, "files", &.{ "paste", root, "--no-wait" }, &o, &e));
-    try testing.expectEqual(Exit.no_daemon, try run(testing.allocator, g, "files", &.{ "send", root }, &o, &e));
-    try testing.expectEqual(Exit.usage, try run(testing.allocator, g, "files", &.{"send"}, &o, &e));
-    try testing.expectEqual(Exit.usage, try run(testing.allocator, g, "files", &.{ "paste", root, "--policy", "merge" }, &o, &e));
-    try testing.expectEqual(Exit.usage, try run(testing.allocator, g, "files", &.{ "paste", "--bogus" }, &o, &e));
-    try testing.expectEqual(Exit.usage, try run(testing.allocator, g, "files", &.{"copy"}, &o, &e));
-    try testing.expectEqual(Exit.usage, try run(testing.allocator, g, "files", &.{"policy"}, &o, &e));
-    try testing.expectEqual(Exit.usage, try run(testing.allocator, g, "files", &.{ "auto", "maybe" }, &o, &e));
-    try testing.expectEqual(Exit.no_daemon, try run(testing.allocator, g, "files", &.{ "auto", "on" }, &o, &e));
+    try testing.expectEqual(Exit.no_daemon, try run(testing.allocator, g, .files, &.{}, &o, &e));
+    try testing.expectEqual(Exit.no_daemon, try run(testing.allocator, g, .files, &.{ "paste", root, "--no-wait" }, &o, &e));
+    try testing.expectEqual(Exit.no_daemon, try run(testing.allocator, g, .files, &.{ "send", root }, &o, &e));
+    try testing.expectEqual(Exit.usage, try run(testing.allocator, g, .files, &.{"send"}, &o, &e));
+    try testing.expectEqual(Exit.usage, try run(testing.allocator, g, .files, &.{ "paste", root, "--policy", "merge" }, &o, &e));
+    try testing.expectEqual(Exit.usage, try run(testing.allocator, g, .files, &.{ "paste", "--bogus" }, &o, &e));
+    try testing.expectEqual(Exit.usage, try run(testing.allocator, g, .files, &.{"copy"}, &o, &e));
+    try testing.expectEqual(Exit.usage, try run(testing.allocator, g, .files, &.{"policy"}, &o, &e));
+    try testing.expectEqual(Exit.usage, try run(testing.allocator, g, .files, &.{ "auto", "maybe" }, &o, &e));
+    try testing.expectEqual(Exit.no_daemon, try run(testing.allocator, g, .files, &.{ "auto", "on" }, &o, &e));
     e.end = 0;
-    try testing.expectEqual(Exit.failed, try run(testing.allocator, g, "files", &.{ "send", "/nonexistent/x" }, &o, &e));
+    try testing.expectEqual(Exit.failed, try run(testing.allocator, g, .files, &.{ "send", "/nonexistent/x" }, &o, &e));
     try testing.expect(std.mem.indexOf(u8, e.buffered(), "File(s) not found") != null);
-    try testing.expectEqual(Exit.failed, try run(testing.allocator, g, "files", &.{ "paste", "/nonexistent/dir" }, &o, &e));
+    try testing.expectEqual(Exit.failed, try run(testing.allocator, g, .files, &.{ "paste", "/nonexistent/dir" }, &o, &e));
 }
 
 test "files limit: = config get / set FileRateLimit (MB/s, off = 0), offline; bad values and extra words are usage errors; files status shows it" {
@@ -1550,7 +1573,7 @@ test "files limit: = config get / set FileRateLimit (MB/s, off = 0), offline; ba
     for (cases) |c| {
         var ob: [256]u8 = undefined;
         var o = std.Io.Writer.fixed(&ob);
-        try testing.expectEqual(Exit.ok, try run(testing.allocator, g, "files", c[0], &o, &e));
+        try testing.expectEqual(Exit.ok, try run(testing.allocator, g, .files, c[0], &o, &e));
         try testing.expectEqualStrings(c[1], o.buffered());
         var fb: [256]u8 = undefined;
         const text = std.fs.cwd().readFile(g.config_path.?, &fb) catch "";
@@ -1560,7 +1583,7 @@ test "files limit: = config get / set FileRateLimit (MB/s, off = 0), offline; ba
     var ob: [256]u8 = undefined;
     var o = std.Io.Writer.fixed(&ob);
     for ([_][]const []const u8{ &.{ "limit", "0.5" }, &.{ "limit", "10001" }, &.{ "limit", "-3" }, &.{ "limit", "5", "6" }, &.{ "limit", "9" } }) |a| {
-        try testing.expectEqual(Exit.usage, try run(testing.allocator, g, "files", a, &o, &e));
+        try testing.expectEqual(Exit.usage, try run(testing.allocator, g, .files, a, &o, &e));
     }
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -1606,7 +1629,7 @@ test "files paste end to end through the CLI: the last line has the real counts 
             var o = std.Io.Writer.fixed(&self.out);
             var eb: [2048]u8 = undefined;
             var e = std.Io.Writer.fixed(&eb);
-            self.code = run(testing.allocator, self.g, "files", self.cmd, &o, &e) catch 254;
+            self.code = run(testing.allocator, self.g, .files, self.cmd, &o, &e) catch 254;
             self.out_len = o.buffered().len;
             self.done.store(true, .release);
         }
@@ -1648,7 +1671,7 @@ test "status and mouse end to end through the CLI with a large reply (crossing +
     try D.armMouse(r, &fb, m);
     const Cli = struct {
         g: Global,
-        cmd: []const u8,
+        cmd: keys.Command,
         code: u8 = 255,
         done: std.atomic.Value(bool) = .init(false),
         out: [16384]u8 = undefined,
@@ -1662,7 +1685,7 @@ test "status and mouse end to end through the CLI with a large reply (crossing +
             self.done.store(true, .release);
         }
     };
-    for ([_][]const u8{ "status", "mouse" }) |cmd| {
+    for ([_]keys.Command{ .status, .mouse }) |cmd| {
         for ([_]bool{ false, true }) |json| {
             var c = Cli{ .g = .{ .socket = r.path(0), .json = json }, .cmd = cmd };
             const th = try std.Thread.spawn(.{}, Cli.go, .{&c});
@@ -1672,7 +1695,7 @@ test "status and mouse end to end through the CLI with a large reply (crossing +
                 std.Thread.sleep(50 * std.time.ns_per_us);
             }
             th.join();
-            if (c.code != 0) std.debug.print("{s} json={}: exit {d}\n{s}\n", .{ cmd, json, c.code, c.out[0..c.out_len] });
+            if (c.code != 0) std.debug.print("{s} json={}: exit {d}\n{s}\n", .{ @tagName(cmd), json, c.code, c.out[0..c.out_len] });
             try testing.expectEqual(@as(u8, 0), c.code);
             if (json) try testing.expect(std.mem.indexOf(u8, c.out[0..c.out_len], "\"hover_guard\"") != null);
         }
@@ -1680,9 +1703,9 @@ test "status and mouse end to end through the CLI with a large reply (crossing +
 }
 
 test "HR-13, HR-14: the status and files helpers (no nested conditional expressions; American English)" {
-    try testing.expectEqualStrings("canceled\n", filesAck("cancel"));
-    try testing.expectEqualStrings("ok\n", filesAck("auto"));
-    try testing.expectEqualStrings("pasting\n", filesAck("paste"));
+    try testing.expectEqualStrings("canceled\n", filesAck(.cancel));
+    try testing.expectEqualStrings("ok\n", filesAck(.auto));
+    try testing.expectEqualStrings("pasting\n", filesAck(.paste));
     try testing.expectEqualStrings("", roleNote("Unknown"));
     try testing.expect(std.mem.startsWith(u8, roleNote("Slave"), " (S)"));
     try testing.expectEqualStrings("", heldButtonText(true, false));
