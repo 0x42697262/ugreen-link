@@ -15,9 +15,13 @@ const packet = @import("packet.zig");
 
 pub const vendor_opcode: u8 = 0xF2;
 pub const vendor_cdb_len = 16;
-/// Vendor CDB bytes: [0] opcode, [2] command type, [3] argument, [8..16] a piggybacked HID report.
+/// Vendor CDB bytes: [0] opcode, [1] checksum, [2] command type, [3] argument, [4..8] the data
+/// length (big-endian u32), [8..16] a piggybacked HID report.
+pub const cdb_opcode_offset = 0;
+pub const cdb_checksum_offset = 1;
 pub const cdb_type_offset = 2;
 pub const cdb_arg_offset = 3;
+pub const cdb_len_offset = 4;
 pub const cdb_report_offset = 8;
 
 /// Standard-opcode vendor INQUIRY sent once by the app at device open (`createInterface`).
@@ -44,6 +48,14 @@ pub const hid_report_id_mouse: u8 = 0x01;
 /// Report ID 2: boot keyboard, one key slot, `[02, modifiers, usage, 00 x 5]`
 /// (`SendKeyboardCommand` @0x10bb2..0x10bc5; key-up has usage 0, @0x10bff).
 pub const hid_report_id_keyboard: u8 = 0x02;
+/// Report bytes: [0] the report ID; mouse [1] buttons, bytes from [5] zero; keyboard [1] modifiers,
+/// [2..8] the key slots (the app fills only [2]).
+pub const hid_id_offset = 0;
+pub const hid_buttons_offset = 1;
+pub const hid_mouse_pad_offset = 5;
+pub const hid_modifiers_offset = 1;
+pub const hid_slot_offset = 2;
+pub const hid_second_slot_offset = hid_slot_offset + 1;
 
 /// Mouse button byte: one value at a time, never ORed (`SlaveMouseButtonCommand`
 /// @0x107ac..0x10831 stores 1, 2 or 4 in `monitorStruct`, 0 on release).
@@ -71,6 +83,8 @@ pub fn isAppKeyUsage(u: u8) bool {
 pub const key_slots = 6;
 /// Highest usage the descriptor allows in a slot.
 pub const key_slot_max_usage: u8 = 0x65;
+/// Keys per keyboard report the app sends.
+pub const app_key_rollover: u8 = 1;
 
 /// The type-2 report rule: the DpConnect report, or a mouse / keyboard report in exactly the
 /// shape the app builds. Mouse: buttons one of `mouse_buttons`, wheel/dX/dY any int8, bytes 5..7
@@ -84,16 +98,16 @@ pub fn isAllowedHidReport(r: []const u8) bool {
 /// shape, OBSERVED forwarded by the CM691 on the hardware (docs/safety.md "6-key rollover", reports/p3-6kro.md):
 /// the usages packed from slot 1, distinct, each in `key_usages` and at most 0x65, the rest zero.
 pub fn isAllowedHidReportWith(policy: Policy, r: []const u8) bool {
-    if (r.len == hid_report_len and r[0] == hid_report_id_keyboard and r[3] != 0) {
-        if (policy.key_rollover < 2) return false;
+    if (r.len == hid_report_len and r[hid_id_offset] == hid_report_id_keyboard and r[hid_second_slot_offset] != 0) {
+        if (policy.key_rollover <= app_key_rollover) return false;
         var n: usize = 0;
-        for (r[2..], 0..) |u, i| {
+        for (r[hid_slot_offset..], 0..) |u, i| {
             if (u == 0) {
-                for (r[2 + i ..]) |z| if (z != 0) return false;
+                for (r[hid_slot_offset + i ..]) |z| if (z != 0) return false;
                 break;
             }
             if (u > key_slot_max_usage or !isAppKeyUsage(u)) return false;
-            if (std.mem.indexOfScalar(u8, r[2 .. 2 + i], u) != null) return false;
+            if (std.mem.indexOfScalar(u8, r[hid_slot_offset .. hid_slot_offset + i], u) != null) return false;
             n += 1;
         }
         return n <= @min(policy.key_rollover, key_slots);
@@ -104,15 +118,15 @@ pub fn isAllowedHidReportWith(policy: Policy, r: []const u8) bool {
 fn isAllowedHidReportApp(r: []const u8) bool {
     if (r.len != hid_report_len) return false;
     if (std.mem.eql(u8, r, &hid_report_dp_connect)) return true;
-    switch (r[0]) {
+    switch (r[hid_id_offset]) {
         hid_report_id_mouse => {
-            if (std.mem.indexOfScalar(u8, &mouse_buttons, r[1]) == null) return false;
-            for (r[5..]) |b| if (b != 0) return false;
+            if (std.mem.indexOfScalar(u8, &mouse_buttons, r[hid_buttons_offset]) == null) return false;
+            for (r[hid_mouse_pad_offset..]) |b| if (b != 0) return false;
             return true;
         },
         hid_report_id_keyboard => {
-            if (r[2] != 0 and !isAppKeyUsage(r[2])) return false;
-            for (r[3..]) |b| if (b != 0) return false;
+            if (r[hid_slot_offset] != 0 and !isAppKeyUsage(r[hid_slot_offset])) return false;
+            for (r[hid_second_slot_offset..]) |b| if (b != 0) return false;
             return true;
         },
         else => return false,
@@ -127,6 +141,10 @@ pub fn mouseReport(buttons: u8, wheel: i8, dx: i8, dy: i8) HidReport {
 pub const hid_mod_left_ctrl: u8 = 0x01;
 pub const hid_mod_left_alt: u8 = 0x04;
 pub const hid_usage_delete: u8 = 0x4C;
+pub const hid_usage_caps_lock: u8 = 0x39;
+pub const hid_usage_f1: u8 = 0x3A;
+pub const hid_usage_insert: u8 = 0x49;
+pub const hid_usage_home: u8 = 0x4A;
 
 pub fn keyReport(modifiers: u8, usage: u8) HidReport {
     return .{ hid_report_id_keyboard, modifiers, usage, 0, 0, 0, 0, 0 };
@@ -136,7 +154,7 @@ pub fn keyReport(modifiers: u8, usage: u8) HidReport {
 pub fn keyReportMulti(modifiers: u8, usages: []const u8) HidReport {
     var r: HidReport = .{ hid_report_id_keyboard, modifiers, 0, 0, 0, 0, 0, 0 };
     const n = @min(usages.len, key_slots);
-    @memcpy(r[2..][0..n], usages[0..n]);
+    @memcpy(r[hid_slot_offset..][0..n], usages[0..n]);
     return r;
 }
 
@@ -157,8 +175,8 @@ pub const HidHeld = struct {
     pub fn noteSent(self: *HidHeld, r: HidReport) void {
         switch (r[0]) {
             // Any modifier or any of the 6 slots (6-key rollover: one all-up `02 00..` releases all).
-            hid_report_id_keyboard => self.key = !std.mem.allEqual(u8, r[1..], 0),
-            hid_report_id_mouse => self.button = r[1] != 0,
+            hid_report_id_keyboard => self.key = !std.mem.allEqual(u8, r[hid_modifiers_offset..], 0),
+            hid_report_id_mouse => self.button = r[hid_buttons_offset] != 0,
             else => {},
         }
     }
@@ -167,8 +185,11 @@ pub const HidHeld = struct {
         return self.key or self.button;
     }
 
+    /// The most release reports: a key and a button.
+    pub const max_releases = 2;
+
     /// The release reports for what is held (0, 1 or 2 reports).
-    pub fn releases(self: HidHeld, out: *[2]HidReport) []HidReport {
+    pub fn releases(self: HidHeld, out: *[max_releases]HidReport) []HidReport {
         var n: usize = 0;
         if (self.key) {
             out[n] = key_release;
@@ -188,6 +209,10 @@ pub const max_request_reports = 32;
 pub const max_request_move: i32 = std.math.maxInt(i16);
 /// The wheel step of a mouse `HidRequest` (an int8 in the report; -128 is refused).
 pub const max_request_wheel: i32 = std.math.maxInt(i8);
+/// The reports of a key `HidRequest`: the press and the release.
+pub const key_request_reports = 2;
+/// The largest |dX| and |dY| of one mouse report (int8; -128 is not used).
+pub const mouse_step_max: i32 = std.math.maxInt(i8);
 
 /// What `debug hid` asks for.
 pub const HidRequest = union(enum) {
@@ -203,7 +228,7 @@ pub const HidRequest = union(enum) {
             .mouse => |m| return mouseMove(m.dx, m.dy, m.buttons, m.wheel, out),
             .key => |k| {
                 if (k.usage != 0 and !isAppKeyUsage(k.usage)) return error.UsageNotAllowed;
-                if (out.len < 2) return error.TooManyReports;
+                if (out.len < key_request_reports) return error.TooManyReports;
                 out[0] = keyReport(k.modifiers, k.usage);
                 if (k.n_more > 0) {
                     var all: [key_slots]u8 = undefined;
@@ -217,7 +242,7 @@ pub const HidRequest = union(enum) {
                     out[0] = keyReportMulti(k.modifiers, keys);
                 }
                 out[1] = keyReport(0, 0);
-                return out[0..2];
+                return out[0..key_request_reports];
             },
         }
     }
@@ -233,8 +258,8 @@ pub fn mouseMove(dx: i32, dy: i32, buttons: u8, wheel: i8, out: []HidReport) Mou
     var ry = dy;
     var w = wheel;
     while (true) {
-        const sx: i8 = @intCast(std.math.clamp(rx, -127, 127));
-        const sy: i8 = @intCast(std.math.clamp(ry, -127, 127));
+        const sx: i8 = @intCast(std.math.clamp(rx, -mouse_step_max, mouse_step_max));
+        const sy: i8 = @intCast(std.math.clamp(ry, -mouse_step_max, mouse_step_max));
         if (n == out.len) return error.TooManyReports;
         out[n] = mouseReport(buttons, w, sx, sy);
         n += 1;
@@ -264,6 +289,12 @@ pub fn typeEnabled(ty: CommandType) bool {
 
 /// Length of the SwitchKmKey (type 8) data-out payload.
 pub const km_key_payload_len = 11;
+/// SwitchKmKey payload bytes: [0] the modifier mask, [2] the HID keycode.
+pub const km_payload_modifier_offset = 0;
+pub const km_payload_keycode_offset = 2;
+/// Data length of SendCmd (type 3, out) and GetState (type 4, in).
+pub const send_cmd_len: u32 = 1;
+pub const get_state_len: u32 = 1;
 
 pub const CommandType = enum(u8) {
     transmit_packet = 0,
@@ -294,6 +325,8 @@ pub const SwitchUfpArg = enum(u8) {
 
 /// SendCmd argument: the only caller passes 0x10 (request to transmit).
 pub const send_cmd_request_transmit: u8 = 0x10;
+/// The request byte of the SendCmd payload.
+pub const send_cmd_request_offset = 0;
 
 /// KM hotkey selection, as indexed by `GlSetKmKey(index)` (jump table @0x16cb0).
 /// Index 8 sends nothing in the app, so it has no entry here.
@@ -350,17 +383,17 @@ pub const KmKey = enum(u8) {
                 .modifier = @as(u8, 1) << @intCast(i),
                 .keycode = 0,
             },
-            .CAPS_LOCK => .{ .modifier = 0, .keycode = 0x39 },
-            .INSERT => .{ .modifier = 0, .keycode = 0x49 },
+            .CAPS_LOCK => .{ .modifier = 0, .keycode = hid_usage_caps_lock },
+            .INSERT => .{ .modifier = 0, .keycode = hid_usage_insert },
             // F1..F12 = 0x3A..0x45
             .F1, .F2, .F3, .F4, .F5, .F6, .F7, .F8, .F9, .F10, .F11, .F12 => .{
                 .modifier = 0,
-                .keycode = 0x3A + (i - @intFromEnum(KmKey.F1)),
+                .keycode = hid_usage_f1 + (i - @intFromEnum(KmKey.F1)),
             },
             // Home, PgUp, Delete, End, PgDn = 0x4A..0x4E
             .HOME, .PAGE_UP, .DELETE, .END, .PAGE_DOWN => .{
                 .modifier = 0,
-                .keycode = 0x4A + (i - @intFromEnum(KmKey.HOME)),
+                .keycode = hid_usage_home + (i - @intFromEnum(KmKey.HOME)),
             },
         };
     }
@@ -369,8 +402,8 @@ pub const KmKey = enum(u8) {
     pub fn payload(self: KmKey) [km_key_payload_len]u8 {
         const c = self.code();
         var p = [_]u8{0} ** km_key_payload_len;
-        p[0] = c.modifier;
-        p[2] = c.keycode;
+        p[km_payload_modifier_offset] = c.modifier;
+        p[km_payload_keycode_offset] = c.keycode;
         return p;
     }
 
@@ -462,18 +495,18 @@ pub fn byteSum(bytes: []const u8) u8 {
 /// byte 1 treated as 0 (as `GlIssueScsiCommand` does).
 pub fn checksum(cdb: *const [vendor_cdb_len]u8) u8 {
     var tmp = cdb.*;
-    tmp[1] = 0;
+    tmp[cdb_checksum_offset] = 0;
     return 0 -% byteSum(&tmp);
 }
 
 fn vendorCdb(ty: CommandType, arg: u8, len: u32) [vendor_cdb_len]u8 {
     var c = [_]u8{0} ** vendor_cdb_len;
-    c[0] = vendor_opcode;
-    c[2] = @intFromEnum(ty);
-    c[3] = arg;
-    std.mem.writeInt(u32, c[4..8], len, .big);
+    c[cdb_opcode_offset] = vendor_opcode;
+    c[cdb_type_offset] = @intFromEnum(ty);
+    c[cdb_arg_offset] = arg;
+    std.mem.writeInt(u32, c[cdb_len_offset..][0..@sizeOf(u32)], len, .big);
     // Bytes 8..15 stay zero: byte 8 is forced to 0 by the app, and no HID piggyback.
-    c[1] = checksum(&c);
+    c[cdb_checksum_offset] = checksum(&c);
     return c;
 }
 
@@ -486,13 +519,13 @@ pub fn encode(cmd: Command) EncodeError!Request {
         },
         .hid_cmd => return simple(.hid_cmd, 0, .out, hid_report_len, &hid_report_dp_connect),
         .hid_report => |r| return simple(.hid_cmd, 0, .out, hid_report_len, &r),
-        .send_cmd => return simple(.send_cmd, 0, .out, 1, &.{send_cmd_request_transmit}),
-        .get_state => return simple(.get_state, 0, .in, 1, &.{}),
+        .send_cmd => return simple(.send_cmd, 0, .out, send_cmd_len, &.{send_cmd_request_transmit}),
+        .get_state => return simple(.get_state, 0, .in, get_state_len, &.{}),
         .get_state_hid => {
-            var r = simple(.get_state, 0, .in, 1, &.{});
-            r.cdb_buf[3] = hid_report_len;
-            @memcpy(r.cdb_buf[8..16], &hid_report_dp_connect);
-            r.cdb_buf[1] = checksum(&r.cdb_buf);
+            var r = simple(.get_state, 0, .in, get_state_len, &.{});
+            r.cdb_buf[cdb_arg_offset] = hid_report_len;
+            @memcpy(r.cdb_buf[cdb_report_offset..][0..hid_report_len], &hid_report_dp_connect);
+            r.cdb_buf[cdb_checksum_offset] = checksum(&r.cdb_buf);
             return r;
         },
         .transmit_packet => return simple(.transmit_packet, 0, .out, packet.min_len, &.{}),
@@ -508,10 +541,10 @@ pub fn encode(cmd: Command) EncodeError!Request {
 /// The type of an encoded request that can carry a piggybacked HID report: a vendor CDB of type 0, 1
 /// or 4 whose byte 3 and bytes 8..15 are still zero (so not a GetState with the DpConnect report).
 pub fn piggybackSlot(req: *const Request) ?CommandType {
-    if (req.cdb_len != vendor_cdb_len or req.cdb_buf[0] != vendor_opcode) return null;
-    const ty = std.meta.intToEnum(CommandType, req.cdb_buf[2]) catch return null;
-    if (!piggybackType(ty) or req.cdb_buf[3] != 0) return null;
-    for (req.cdb_buf[8..]) |b| if (b != 0) return null;
+    if (req.cdb_len != vendor_cdb_len or req.cdb_buf[cdb_opcode_offset] != vendor_opcode) return null;
+    const ty = std.meta.intToEnum(CommandType, req.cdb_buf[cdb_type_offset]) catch return null;
+    if (!piggybackType(ty) or req.cdb_buf[cdb_arg_offset] != 0) return null;
+    for (req.cdb_buf[cdb_report_offset..]) |b| if (b != 0) return null;
     return ty;
 }
 
@@ -520,9 +553,9 @@ pub fn piggybackSlot(req: *const Request) ?CommandType {
 /// request `piggybackSlot` accepts; the gate checks the result like any other CDB.
 pub fn attachPiggyback(req: *Request, r: HidReport) void {
     std.debug.assert(piggybackSlot(req) != null);
-    req.cdb_buf[3] = hid_report_len;
-    @memcpy(req.cdb_buf[8..16], &r);
-    req.cdb_buf[1] = checksum(&req.cdb_buf);
+    req.cdb_buf[cdb_arg_offset] = hid_report_len;
+    @memcpy(req.cdb_buf[cdb_report_offset..][0..hid_report_len], &r);
+    req.cdb_buf[cdb_checksum_offset] = checksum(&req.cdb_buf);
 }
 
 fn simple(ty: CommandType, arg: u8, dir: Direction, len: u32, fixed: []const u8) Request {
@@ -549,7 +582,7 @@ pub const Policy = struct {
     extended_km_keys: bool = false,
     /// Keys per keyboard report: 1 (the app) or up to 6 (`[ugreen-link] KeyRollover=6`, or
     /// `debug hid key --multi-key`). Not app-evidenced; OBSERVED on the hardware (docs/safety.md).
-    key_rollover: u8 = 1,
+    key_rollover: u8 = app_key_rollover,
 };
 
 pub const AllowError = error{
@@ -592,8 +625,8 @@ pub fn piggybackType(ty: CommandType) bool {
 /// type-2 rule (`isAllowedHidReportWith`); the DpConnect report rides on GetState only (narrower
 /// than the app, which may put it on 0/1 too).
 fn isAllowedPiggyback(policy: Policy, ty: CommandType, cdb: []const u8) bool {
-    if (!piggybackType(ty) or cdb[3] != hid_report_len) return false;
-    const r = cdb[8..16];
+    if (!piggybackType(ty) or cdb[cdb_arg_offset] != hid_report_len) return false;
+    const r = cdb[cdb_report_offset..][0..hid_report_len];
     if (std.mem.eql(u8, r, &hid_report_dp_connect)) return ty == .get_state;
     return isAllowedHidReportWith(policy, r);
 }
@@ -612,21 +645,21 @@ pub fn checkAllowedWith(policy: Policy, cdb: []const u8, direction: Direction, d
     } else if (data_out != null) return error.TransferMismatch;
 
     if (cdb.len == vendor_inquiry_cdb.len) {
-        if (cdb[0] != vendor_inquiry_cdb[0]) return error.OpcodeNotAllowed;
+        if (cdb[cdb_opcode_offset] != vendor_inquiry_cdb[cdb_opcode_offset]) return error.OpcodeNotAllowed;
         if (!std.mem.eql(u8, cdb, &vendor_inquiry_cdb)) return error.InquiryNotAllowed;
         if (direction != .in or data_len != vendor_inquiry_len) return error.TransferMismatch;
         return;
     }
     if (cdb.len != vendor_cdb_len) return error.BadCdbLength;
-    if (cdb[0] != vendor_opcode) return error.OpcodeNotAllowed;
+    if (cdb[cdb_opcode_offset] != vendor_opcode) return error.OpcodeNotAllowed;
     if (byteSum(cdb) != 0) return error.BadChecksum;
-    const ty = std.meta.intToEnum(CommandType, cdb[2]) catch return error.UnknownCommandType;
+    const ty = std.meta.intToEnum(CommandType, cdb[cdb_type_offset]) catch return error.UnknownCommandType;
     if (!typeEnabled(ty)) return error.CommandNotEnabled;
     const piggyback = isAllowedPiggyback(policy, ty, cdb);
-    if (!piggyback) for (cdb[8..]) |b| if (b != 0) return error.TrailingBytesNotAllowed;
+    if (!piggyback) for (cdb[cdb_report_offset..]) |b| if (b != 0) return error.TrailingBytesNotAllowed;
 
-    const arg = cdb[3];
-    const len = std.mem.readInt(u32, cdb[4..8], .big);
+    const arg = cdb[cdb_arg_offset];
+    const len = std.mem.readInt(u32, cdb[cdb_len_offset..][0..@sizeOf(u32)], .big);
     if (ty == .switch_ufp) {
         if (SwitchUfpArg.fromByte(arg) == null) return error.ArgumentNotAllowed;
     } else if (arg != 0 and !piggyback) return error.ArgumentNotAllowed;
@@ -638,8 +671,8 @@ pub fn checkAllowedWith(policy: Policy, cdb: []const u8, direction: Direction, d
         .transmit_packet => .{ .dir = .out, .len_ok = packet.validReadLength(len) },
         .receive_data => .{ .dir = .in, .len_ok = packet.validReadLength(len) },
         .hid_cmd => .{ .dir = .out, .len_ok = len == hid_report_len },
-        .send_cmd => .{ .dir = .out, .len_ok = len == 1 },
-        .get_state => .{ .dir = .in, .len_ok = len == 1 },
+        .send_cmd => .{ .dir = .out, .len_ok = len == send_cmd_len },
+        .get_state => .{ .dir = .in, .len_ok = len == get_state_len },
         .flush_cmd_req, .switch_ufp => .{ .dir = .none, .len_ok = len == 0 },
         .switch_km_key => .{ .dir = .out, .len_ok = len == km_key_payload_len },
     };
@@ -647,7 +680,7 @@ pub fn checkAllowedWith(policy: Policy, cdb: []const u8, direction: Direction, d
     if (direction != want.dir or data_len != len) return error.TransferMismatch;
 
     switch (ty) {
-        .send_cmd => if (data_out.?[0] != send_cmd_request_transmit) return error.PayloadNotAllowed,
+        .send_cmd => if (data_out.?[send_cmd_request_offset] != send_cmd_request_transmit) return error.PayloadNotAllowed,
         .switch_km_key => {
             const key = KmKey.fromPayload(data_out.?) orelse return error.PayloadNotAllowed;
             if (!key.isUiChoice() and !policy.extended_km_keys) return error.KmKeyNotEnabled;
@@ -700,16 +733,20 @@ pub const InquiryInfo = struct {
     pub const vid_pid_offset = 0x24;
     pub const vid_pid_len = 4;
     /// "GENE": the vendor tag, where the app's check finds it.
+    pub const vendor_tag = "GENE";
     pub const vendor_tag_offset = 0x28;
-    pub const vendor_tag_len = 4;
+    pub const vendor_tag_len = vendor_tag.len;
     /// bcdDevice, little-endian u16.
     pub const bcd_device_offset = 0x31;
+    pub const bcd_device_len = @sizeOf(u16);
     /// Data long enough for every field above.
-    pub const ids_len = bcd_device_offset + 2;
+    pub const ids_len = bcd_device_offset + bcd_device_len;
+    /// The version byte the app requires.
+    pub const app_version: u8 = 2;
 
     /// The app's checkFwContent acceptance (GENE present, byte 0x2f == 2).
     pub fn matchesApp(self: InquiryInfo) bool {
-        return self.gene_offset != null and self.version != null and self.version.? == 2;
+        return self.gene_offset != null and self.version != null and self.version.? == app_version;
     }
 };
 
@@ -740,7 +777,7 @@ pub const connect_error_peer: u8 = 2;
 pub fn parseInquiry(data: []const u8) InquiryInfo {
     return .{
         .len = data.len,
-        .gene_offset = std.mem.indexOf(u8, data, "GENE"),
+        .gene_offset = std.mem.indexOf(u8, data, InquiryInfo.vendor_tag),
         .role = if (data.len > InquiryInfo.role_offset) @enumFromInt(data[InquiryInfo.role_offset]) else null,
         .version = if (data.len > InquiryInfo.version_offset) data[InquiryInfo.version_offset] else null,
     };
@@ -750,13 +787,16 @@ pub fn parseInquiry(data: []const u8) InquiryInfo {
 pub const State = struct {
     raw: u8,
 
+    pub const grant_send_bit: u8 = 0x80;
+    pub const peer_data_bit: u8 = 0x10;
+
     /// Bit 7: the device grants a pending SendCmd(0x10) transmit request.
     pub fn grantSend(self: State) bool {
-        return self.raw & 0x80 != 0;
+        return self.raw & grant_send_bit != 0;
     }
     /// Bit 4: data from the peer is waiting (ReceiveData).
     pub fn peerData(self: State) bool {
-        return self.raw & 0x10 != 0;
+        return self.raw & peer_data_bit != 0;
     }
     /// Bits 0..2: keyboard LED state (LedChanged).
     pub fn leds(self: State) u3 {
