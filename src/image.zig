@@ -246,9 +246,9 @@ fn nextChunk(png: []const u8, pos: *usize) Error!Chunk {
 fn channelsOf(ctype: u8) u8 {
     return switch (ctype) {
         color_type.gray, color_type.palette => 1,
-        color_type.rgb => 3,
-        color_type.gray_alpha => 2,
-        color_type.rgba => 4,
+        color_type.rgb => rgb_channels,
+        color_type.gray_alpha => gray_alpha_channels,
+        color_type.rgba => rgba_channels,
         else => 0,
     };
 }
