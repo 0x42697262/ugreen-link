@@ -1072,6 +1072,8 @@ fn reportError(err: *std.Io.Writer, e: anyerror, path: ?[]const u8) error{WriteF
     try err.writeAll("\n");
 }
 
+const testing = std.testing;
+
 test "argument parsing never touches the device for bad input" {
     var buf: [64 * 1024]u8 = undefined;
     var w = std.Io.Writer.fixed(&buf);
