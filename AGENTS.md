@@ -76,6 +76,9 @@ or the environment themselves.
     redacts them unless `--trace-payloads` is given.
   - Only synthetic data in the repo (no real user names, hosts or paths).
 - **Style:** no nested conditional expressions; American English ("canceled").
+- **4.2 comparisons:** application logic compares no string literals. Parse the text into an enum
+  once (`keys.zig` for the command line) or name the value. A test in `keys.zig` enforces it; its
+  allowlist gives the reason for each exception.
 
 **Scheduled for v0.2 (not yet applied; do not mass-convert in unrelated changes):**
 

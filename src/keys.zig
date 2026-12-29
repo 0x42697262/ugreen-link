@@ -169,3 +169,167 @@ test "client commands are all but daemon and debug" {
     try testing.expect(looksLikeFlag("-1") and looksLikeFlag("--x"));
     try testing.expect(!looksLikeFlag("") and !looksLikeFlag("L_ALT"));
 }
+
+// ---- lint: no string-literal comparisons in the application logic (guidelines 4.2) ----------
+
+/// The application-logic files the lint reads (every file of the 4.2 refactor; the external
+/// wire-format codecs and the vendor tables are not in it).
+const app_files = [_][]const u8{
+    "capture.zig",      "cli.zig",          "clipboard.zig",    "config.zig",
+    "constants.zig",    "daemon.zig",       "env.zig",          "evdev.zig",
+    "exit.zig",         "file_reader.zig",  "file_writer.zig",  "files.zig",
+    "ipc.zig",          "keys.zig",         "limits.zig",       "main.zig",
+    "paths.zig",        "portal.zig",       "session.zig",      "throttle.zig",
+    "timing.zig",       "transport.zig",
+};
+
+/// Comparisons whose arguments must not be string literals.
+const compare_calls = [_][]const u8{
+    "mem.eql(u8,",                  "mem.startsWith(u8,",           "mem.endsWith(u8,",
+    "mem.indexOf(u8,",              "mem.indexOfPos(u8,",           "mem.lastIndexOf(u8,",
+    "ascii.eqlIgnoreCase(",         "ascii.startsWithIgnoreCase(",  "ascii.endsWithIgnoreCase(",
+    "ascii.indexOfIgnoreCase(",
+};
+
+/// A production line the lint lets through, and why. Matched by file and the whole trimmed line.
+const Allowed = struct { file: []const u8, line: []const u8, why: []const u8 };
+
+/// None today: every comparison of a domain value goes through an enum or a named constant. A
+/// new entry needs a reason that a name would not make clearer.
+const allowed_comparisons = [_]Allowed{};
+
+const Finding = struct { line_no: usize, text: []const u8 };
+
+/// The first line of `src`'s production code that compares against a string literal and is not in
+/// `allowed`, or null. Production code is every line outside the top-level `test` blocks, up to
+/// the `const testing = std.testing;` line that starts a file's test section.
+fn literalComparison(file: []const u8, src: []const u8, allowed: []const Allowed) ?Finding {
+    var it = std.mem.splitScalar(u8, src, '\n');
+    var line_no: usize = 0;
+    var in_test = false;
+    while (it.next()) |line| {
+        line_no += 1;
+        if (std.mem.startsWith(u8, line, "const testing = std.testing;")) return null;
+        if (in_test) {
+            if (std.mem.eql(u8, line, "}")) in_test = false;
+            continue;
+        }
+        if (std.mem.startsWith(u8, line, "test \"") or std.mem.startsWith(u8, line, "test {")) {
+            in_test = !std.mem.endsWith(u8, line, "}");
+            continue;
+        }
+        if (!comparesLiteral(line)) continue;
+        const t = std.mem.trim(u8, line, " \t");
+        for (allowed) |a| {
+            if (std.mem.eql(u8, a.file, file) and std.mem.eql(u8, a.line, t)) break;
+        } else return .{ .line_no = line_no, .text = t };
+    }
+    return null;
+}
+
+/// `line` calls one of `compare_calls` with a string literal as a direct argument. Text inside
+/// string and character literals and after `//` is not code.
+fn comparesLiteral(line: []const u8) bool {
+    const t = std.mem.trimLeft(u8, line, " \t");
+    if (std.mem.startsWith(u8, t, "\\\\")) return false;
+    var i: usize = 0;
+    while (i < line.len) : (i += 1) {
+        switch (line[i]) {
+            '"', '\'' => i = literalEnd(line, i),
+            '/' => if (i + 1 < line.len and line[i + 1] == '/') return false,
+            else => for (compare_calls) |c| {
+                if (std.mem.startsWith(u8, line[i..], c) and literalArgument(line, i + std.mem.indexOfScalar(u8, c, '(').?)) return true;
+            },
+        }
+    }
+    return false;
+}
+
+/// The index of the quote that closes the string or character literal opened at `start`.
+fn literalEnd(line: []const u8, start: usize) usize {
+    var i = start + 1;
+    while (i < line.len) : (i += 1) {
+        if (line[i] == '\\') {
+            i += 1;
+        } else if (line[i] == line[start]) return i;
+    }
+    return line.len;
+}
+
+/// The call whose `(` is at `open` has a string literal among its direct arguments (on this line).
+fn literalArgument(line: []const u8, open: usize) bool {
+    var depth: usize = 0;
+    var i = open;
+    while (i < line.len) : (i += 1) {
+        switch (line[i]) {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if (depth == 0) return false;
+            },
+            '"' => {
+                if (depth == 1) return true;
+                i = literalEnd(line, i);
+            },
+            '\'' => i = literalEnd(line, i),
+            else => {},
+        }
+    }
+    return false;
+}
+
+test "the literal-comparison lint: what it catches and what it lets through" {
+    const caught = [_][]const u8{
+        "    if (std.mem.eql(u8, cmd, \"status\")) return;",
+        "    if (std.mem.indexOf(u8, msg, \"sent no files\") != null) return 8;",
+        "    return std.ascii.eqlIgnoreCase(n, \"KDE\") or x;",
+        "    if (mem.startsWith(u8, a, \"-\") and b) {}",
+        "    const x = f(y) and std.mem.eql(u8, z, \"a\\\"b\");",
+    };
+    for (caught) |l| try testing.expect(comparesLiteral(l));
+    const fine = [_][]const u8{
+        "    if (std.mem.eql(u8, cmd, name)) return;",
+        "    if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, line, \" \\t\"), key)) {}",
+        "    const needles = [_][]const u8{ \"mem.eql(u8,\", \"x\" };",
+        "    // std.mem.eql(u8, a, \"b\") in a comment",
+        "    \\\\ std.mem.eql(u8, a, \"b\") in a multiline string",
+        "    if (std.mem.indexOfScalar(u8, s, '\"') != null and std.mem.eql(u8, a, b)) {}",
+        "    log(\"see std.mem.eql(u8, a, \\\"b\\\")\");",
+    };
+    for (fine) |l| try testing.expect(!comparesLiteral(l));
+    const src =
+        \\fn f() void {
+        \\    if (std.mem.eql(u8, a, "x")) {}
+        \\}
+        \\test "t" {
+        \\    if (std.mem.eql(u8, a, "y")) {}
+        \\}
+        \\fn g() void {
+        \\    if (std.mem.eql(u8, a, "z")) {}
+        \\}
+        \\const testing = std.testing;
+        \\fn helper() void {
+        \\    if (std.mem.eql(u8, a, "w")) {}
+        \\}
+    ;
+    try testing.expectEqual(@as(usize, 2), literalComparison("a.zig", src, &.{}).?.line_no);
+    const allow_x = [_]Allowed{.{ .file = "a.zig", .line = "if (std.mem.eql(u8, a, \"x\")) {}", .why = "test" }};
+    try testing.expectEqual(@as(usize, 8), literalComparison("a.zig", src, &allow_x).?.line_no);
+    try testing.expectEqual(@as(usize, 2), literalComparison("b.zig", src, &allow_x).?.line_no);
+}
+
+test "no string-literal comparisons in the application logic (guidelines 4.2; parse into an enum or name the value)" {
+    const files = @import("lint_files").src_files;
+    inline for (app_files) |name| {
+        // A file gone from src/ fails @embedFile; this also keeps the list in step with build.zig's.
+        var found = false;
+        for (files) |f| found = found or std.mem.eql(u8, f, name);
+        try testing.expect(found);
+        if (literalComparison(name, @embedFile(name), &allowed_comparisons)) |f| {
+            std.debug.print("{s}:{d}: compares against a string literal (parse it into an enum, or name the value): {s}\n", .{ name, f.line_no, f.text });
+            return error.TestUnexpectedResult;
+        }
+    }
+    // Every allowed line is still there (a stale entry would hide nothing and mislead).
+    inline for (allowed_comparisons) |a| try testing.expect(std.mem.indexOf(u8, @embedFile(a.file), a.line) != null);
+}
