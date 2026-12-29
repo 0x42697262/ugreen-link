@@ -376,6 +376,9 @@ Error messages reuse the app's strings (`Ui.strings`): "Not enough space on disk
 "write file time out", "Filename is too long", "File size is larger than 4GB".
 
 Exit codes: 0, 6, 7 (transfer already running), 8 (peer timeout), 10 (canceled), 1 (I/O error).
+`files status` reports the peer timeout in the transfer object as `"timed_out":true` (false
+otherwise; an additive field of socket protocol 1). `files paste` exits 8 on that field, not on the
+message text.
 
 `files limit` (ours; the app has no cap) shows or sets `[ugreen-link] FileRateLimit`, the most a
 file job moves per second in MB (10^6 bytes), both directions: `files limit 20`, `files limit off`

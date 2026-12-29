@@ -683,8 +683,7 @@ fn waitFiles(alloc: std.mem.Allocator, g: Global, out: *std.Io.Writer, err: *std
             if (!g.json and !g.quiet) try out.print("{s}\n", .{str(r.body, &.{ "transfer", "message" })});
             if (std.mem.eql(u8, st, "done")) return Exit.ok;
             if (std.mem.eql(u8, st, "canceled")) return Exit.canceled;
-            const msg = str(r.body, &.{ "transfer", "message" });
-            if (std.mem.indexOf(u8, msg, "sent no files") != null) return Exit.timeout;
+            if (boolean(r.body, &.{ "transfer", "timed_out" })) return Exit.timeout;
             return Exit.failed;
         }
         std.Thread.sleep(timing.transfer_poll_ms * std.time.ns_per_ms);
@@ -1699,6 +1698,33 @@ test "status and mouse end to end through the CLI with a large reply (crossing +
             try testing.expectEqual(@as(u8, 0), c.code);
             if (json) try testing.expect(std.mem.indexOf(u8, c.out[0..c.out_len], "\"hover_guard\"") != null);
         }
+    }
+}
+
+test "files paste exits 8 when the daemon says the paste timed out, whatever the message says" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmp.dir.realpath(".", &pb);
+    const replies = [_]struct { []const u8, u8 }{
+        .{ "{\"id\":2,\"ok\":true,\"result\":{\"transfer\":{\"state\":\"failed\",\"message\":\"x\",\"timed_out\":true}},\"socket_protocol\":1}\n", Exit.timeout },
+        .{ "{\"id\":2,\"ok\":true,\"result\":{\"transfer\":{\"state\":\"failed\",\"message\":\"the other PC sent no files within 10 s\",\"timed_out\":false}},\"socket_protocol\":1}\n", Exit.failed },
+        .{ "{\"id\":2,\"ok\":true,\"result\":{\"transfer\":{\"state\":\"canceled\",\"message\":\"paste canceled\",\"timed_out\":false}},\"socket_protocol\":1}\n", Exit.canceled },
+        .{ "{\"id\":2,\"ok\":true,\"result\":{\"transfer\":{\"state\":\"done\",\"message\":\"received 1 file(s), 3 bytes\",\"timed_out\":false}},\"socket_protocol\":1}\n", Exit.ok },
+    };
+    for (replies, 0..) |c, k| {
+        var sb: [std.fs.max_path_bytes]u8 = undefined;
+        const sock = try std.fmt.bufPrint(&sb, "{s}/run{d}/control.sock", .{ root, k });
+        var srv = OneShot{ .fd = try ipc.listen(sock), .reply = c[0] };
+        defer posix.close(srv.fd);
+        const th = try std.Thread.spawn(.{}, OneShot.serve, .{&srv});
+        var ob: [2048]u8 = undefined;
+        var o = std.Io.Writer.fixed(&ob);
+        var eb: [1024]u8 = undefined;
+        var e = std.Io.Writer.fixed(&eb);
+        const code = try waitFiles(testing.allocator, .{ .socket = sock, .quiet = true }, &o, &e);
+        th.join();
+        try testing.expectEqual(c[1], code);
     }
 }
 

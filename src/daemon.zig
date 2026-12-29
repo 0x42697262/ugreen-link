@@ -1881,6 +1881,7 @@ pub fn Daemon(comptime Provider: type) type {
             // Our 0x42 got no job within 10 s.
             if (self.xfer.state == .waiting and now -| self.xfer.started >= paste_timeout_ms) {
                 self.sess.cancelPaste();
+                self.xfer.timed_out = true;
                 self.xferEnd(.failed, "the other PC sent no files within {d} s", .{paste_timeout_ms / std.time.ms_per_s});
             }
         }
@@ -2090,6 +2091,8 @@ pub fn Daemon(comptime Provider: type) type {
             try s.write((if (x.state == .running or x.state == .waiting) self.clock.now() else x.ended) -| x.started);
             try s.objectField("message");
             try s.write(x.msg_buf[0..x.msg_len]);
+            try s.objectField("timed_out");
+            try s.write(x.timed_out);
             try s.endObject();
             try s.endObject();
         }
@@ -2585,6 +2588,8 @@ const Xfer = struct {
     fresh: bool = false,
     msg_buf: [limits.job_msg_bytes]u8 = undefined,
     msg_len: usize = 0,
+    /// The peer sent no job for our paste within `paste_timeout_ms` (`files paste` exits 8).
+    timed_out: bool = false,
     /// The process's storage reads and writes (/proc/self/io) at the job's start (2gb-run2: the
     /// sender's disk read more than the cap). null: not readable.
     io_start: ?ProcIo = null,
@@ -4416,6 +4421,7 @@ test "files: send on one PC, paste on the other: the tree arrives; status, event
     try testing.expectEqual(@as(u64, 1), r.d[0].sess.counters.jobs_refused);
     a = try r.request(1, "{\"id\":10,\"cmd\":\"files\"}", 100, &buf);
     try testing.expect(has(a, "\"direction\":\"out\",\"state\":\"canceled\""));
+    try testing.expect(has(a, "\"timed_out\":false"));
     // Our 0x42 unanswered for 10 s: the paste fails.
     r.d[0].xfer = .{ .dir = .in, .state = .waiting, .started = r.bridge.now };
     a = try r.request(0, try std.fmt.bufPrint(&req, "{{\"id\":12,\"cmd\":\"files\",\"args\":{{\"action\":\"paste\",\"dir\":\"{s}\"}}}}", .{into}), 100, &buf);
@@ -4423,6 +4429,7 @@ test "files: send on one PC, paste on the other: the tree arrives; status, event
     r.runUntil(r.bridge.now + 10_500);
     a = try r.request(0, "{\"id\":11,\"cmd\":\"files\"}", 100, &buf);
     try testing.expect(has(a, "sent no files within 10 s"));
+    try testing.expect(has(a, "\"timed_out\":true"));
     try testing.expect(bothLinked(r));
 }
 
