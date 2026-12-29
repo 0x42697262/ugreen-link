@@ -1864,6 +1864,23 @@ test "HidPiggyback (session hook): the stream's report at its slot only; passed:
     S0.settings.hid_piggyback = true;
     try testing.expectEqualSlices(u8, &ka, &p.take(p.ctx, .get_state).?);
     p.done(p.ctx, ka, true, true);
+    // G12-T1: the key-up rides on a command that fails: still maybe held, and the key-up (all
+    // keys up) goes again first, so the other PC cannot autorepeat the key.
+    h.bridge.setTime(S0.hid_next_at);
+    ts.out.keyEvent(30, false);
+    const ku = p.take(p.ctx, .get_state).?;
+    try testing.expectEqualSlices(u8, &protocol.HidHeld.key_release, &ku);
+    p.done(p.ctx, ku, true, false);
+    try testing.expect(S0.hid_held.key);
+    try testing.expectEqualSlices(u8, &protocol.HidHeld.key_release, &S0.stream_carry.?);
+    h.bridge.setTime(S0.hid_next_at);
+    try testing.expectEqualSlices(u8, &protocol.HidHeld.key_release, &p.take(p.ctx, .get_state).?);
+    p.done(p.ctx, protocol.HidHeld.key_release, true, true);
+    try testing.expect(!S0.hid_held.key);
+    ts.out.keyEvent(30, true);
+    h.bridge.setTime(S0.hid_next_at);
+    try testing.expectEqualSlices(u8, &ka, &p.take(p.ctx, .get_state).?);
+    p.done(p.ctx, ka, true, true);
     // On the wire: the stream's reports ride on the GetStates due at their slot, the release
     // sequence of a detach goes as type 2 only.
     const sd = h.side(0);

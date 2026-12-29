@@ -349,7 +349,8 @@ pub const RequestState = enum { idle, pending, sent, failed };
 /// `RunHidCmd` @0x17e20 then usleep(1000) @0x17dfe, and `IssueHidCmd` itself waits up to 10 ms
 /// for a GetState piggyback (@0x8eb0) before sending type 2: about 1..11 ms per report. The
 /// usleep(10000) @0x17df4 runs only after a release-all (@0x17dba); `ReceiveCtrlAltDel` sleeps
-/// 10 ms between its reports (@0x17c20). ugreen-link never piggybacks mouse or keyboard reports.
+/// 10 ms between its reports (@0x17c20). ugreen-link piggybacks only the crossing stream's reports
+/// (`Settings.hid_piggyback`, docs/safety.md "HID piggyback on types 0, 1 and 4").
 pub const hid_gap_ms: u64 = 10;
 
 /// What `ReceiveCtrlAltDel` @0x17bde types to the peer through the bridge keyboard, 10 ms apart,
@@ -3005,6 +3006,22 @@ pub fn isRefusal(e: anyerror) bool {
         if (e == @field(anyerror, x.name)) return true;
     }
     return false;
+}
+
+test "stateResend (gate P3 r12 G12-T1): a lost key/button press or release is sent again as a state, motion only never" {
+    const none = protocol.HidHeld{};
+    const key = protocol.HidHeld{ .key = true };
+    const button = protocol.HidHeld{ .button = true };
+    // Keyboard: a press always (a state); a release only when a key was held before.
+    try std.testing.expectEqual(@as(?protocol.HidReport, protocol.keyReport(0, 4)), stateResend(none, protocol.keyReport(0, 4)));
+    try std.testing.expectEqual(@as(?protocol.HidReport, protocol.HidHeld.key_release), stateResend(key, protocol.HidHeld.key_release));
+    try std.testing.expectEqual(@as(?protocol.HidReport, null), stateResend(none, protocol.HidHeld.key_release));
+    // Mouse: the button state without motion; a release only when a button was held before.
+    try std.testing.expectEqual(@as(?protocol.HidReport, protocol.mouseReport(1, 0, 0, 0)), stateResend(none, protocol.mouseReport(1, 2, 30, -4)));
+    try std.testing.expectEqual(@as(?protocol.HidReport, protocol.HidHeld.button_release), stateResend(button, protocol.mouseReport(0, 0, 9, 9)));
+    try std.testing.expectEqual(@as(?protocol.HidReport, null), stateResend(none, protocol.mouseReport(0, 1, 9, 9)));
+    // Anything else: nothing.
+    try std.testing.expectEqual(@as(?protocol.HidReport, null), stateResend(key, protocol.hid_report_dp_connect));
 }
 
 test "dataBytes (gate P3 r8 G8-M1 S21): only a 0x88's payload counts against the rate bucket" {
