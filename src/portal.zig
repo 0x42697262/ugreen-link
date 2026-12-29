@@ -31,6 +31,26 @@ const request_iface = "org.freedesktop.portal.Request";
 const session_iface = "org.freedesktop.portal.Session";
 const registry_iface = "org.freedesktop.host.portal.Registry";
 
+/// The signals we take, besides the InputCapture ones (`IcSignal`).
+const response_member = "Response";
+const closed_member = "Closed";
+const name_owner_changed_member = "NameOwnerChanged";
+
+/// The InputCapture signals we act on, by member name.
+const IcSignal = enum { Activated, Deactivated, Disabled, ZonesChanged };
+
+/// The `response` of a Request's Response signal.
+const response_success: u32 = 0;
+const response_canceled: u32 = 1;
+
+/// D-Bus errors meaning the portal, its interface or the method is not there.
+const missing_errors = [_][]const u8{
+    dbus.error_unknown_method,
+    "org.freedesktop.DBus.Error.UnknownInterface",
+    "org.freedesktop.DBus.Error.ServiceUnknown",
+    "org.freedesktop.DBus.Error.UnknownObject",
+};
+
 /// The app id we register (D6). Needs `<app_id>.desktop` in an applications dir; without it the
 /// registration fails and the portal names us by our process.
 pub const default_app_id = "io.github.ugreen_link.UgreenLink";
@@ -225,10 +245,10 @@ pub const PortalBackend = struct {
         const c = &self.conn.?;
         // Match rules before any call (the Request documentation requires it for Response). The
         // bus resolves the well-known sender to the portal's unique name; we also check it.
-        _ = try c.addMatch("type='signal',sender='" ++ portal_dest ++ "',interface='" ++ request_iface ++ "',member='Response'");
+        _ = try c.addMatch("type='signal',sender='" ++ portal_dest ++ "',interface='" ++ request_iface ++ "',member='" ++ response_member ++ "'");
         _ = try c.addMatch("type='signal',sender='" ++ portal_dest ++ "',interface='" ++ ic_iface ++ "',path='" ++ portal_path ++ "'");
-        _ = try c.addMatch("type='signal',sender='" ++ portal_dest ++ "',interface='" ++ session_iface ++ "',member='Closed'");
-        _ = try c.addMatch("type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='" ++ portal_dest ++ "'");
+        _ = try c.addMatch("type='signal',sender='" ++ portal_dest ++ "',interface='" ++ session_iface ++ "',member='" ++ closed_member ++ "'");
+        _ = try c.addMatch("type='signal',sender='" ++ dbus.bus_name ++ "',interface='" ++ dbus.bus_interface ++ "',member='" ++ name_owner_changed_member ++ "',arg0='" ++ portal_dest ++ "'");
         // Start the portal if it is not running yet (D-Bus activation; GetNameOwner alone would
         // not, gate N3), then ask who it is: signals from anyone else are dropped.
         var sb = dbus.Builder.init(self.gpa);
@@ -541,7 +561,7 @@ pub const PortalBackend = struct {
             .register => self.createSession() catch self.fail(.io_error),
             // Frontend 1.22 with an impl of version 1 (xdph 1.5.0): CreateSession2 is not handled
             // there; use the legacy CreateSession.
-            .create_session => if (std.mem.eql(u8, name, "org.freedesktop.DBus.Error.UnknownMethod")) {
+            .create_session => if (std.mem.eql(u8, name, dbus.error_unknown_method)) {
                 self.createSessionV1() catch |e| self.failWith(.io_error, "CreateSession (version 1) could not be sent: {s}", .{@errorName(e)});
             } else self.failWith(why, "InputCapture.CreateSession2 failed: {s}: {s}", .{ name, text }),
             .create_session_v1 => self.failWith(why, "InputCapture.CreateSession (version 1) failed: {s}: {s}", .{ name, text }),
@@ -576,10 +596,8 @@ pub const PortalBackend = struct {
     }
 
     fn isMissing(name: []const u8) bool {
-        return std.mem.eql(u8, name, "org.freedesktop.DBus.Error.UnknownMethod") or
-            std.mem.eql(u8, name, "org.freedesktop.DBus.Error.UnknownInterface") or
-            std.mem.eql(u8, name, "org.freedesktop.DBus.Error.ServiceUnknown") or
-            std.mem.eql(u8, name, "org.freedesktop.DBus.Error.UnknownObject");
+        for (missing_errors) |e| if (std.mem.eql(u8, name, e)) return true;
+        return false;
     }
 
     fn onReturn(self: *PortalBackend, op: Op, m: *dbus.Message) !void {
@@ -715,7 +733,7 @@ pub const PortalBackend = struct {
     fn onSignal(self: *PortalBackend, m: *dbus.Message) !void {
         const path = m.path orelse return;
         const sender = m.sender orelse "";
-        if (m.is("org.freedesktop.DBus", "NameOwnerChanged") and std.mem.eql(u8, sender, dbus.bus_name)) {
+        if (m.is(dbus.bus_interface, name_owner_changed_member) and std.mem.eql(u8, sender, dbus.bus_name)) {
             var r = m.body();
             const name = try r.readString();
             if (!std.mem.eql(u8, name, portal_dest)) return;
@@ -727,12 +745,12 @@ pub const PortalBackend = struct {
             self.bad_signals += 1;
             return;
         }
-        if (m.is(request_iface, "Response")) {
+        if (m.is(request_iface, response_member)) {
             var r = m.body();
             const code = try r.readU32();
             if (self.start_req_len > 0 and std.mem.eql(u8, path, self.start_req[0..self.start_req_len])) {
                 self.start_req_len = 0;
-                if (code != 0) return self.failWith(if (code == 1) .denied else .io_error, "InputCapture.{s}: the portal answered {d} ({s})", .{ if (self.legacy) "CreateSession" else "Start", code, if (code == 1) "canceled by the user" else "other error" });
+                if (code != response_success) return self.failWith(if (code == response_canceled) .denied else .io_error, "InputCapture.{s}: the portal answered {d} ({s})", .{ if (self.legacy) "CreateSession" else "Start", code, if (code == response_canceled) "canceled by the user" else "other error" });
                 var vd = try r.enterVardict();
                 self.remembered = false;
                 if (self.legacy) {
@@ -766,7 +784,7 @@ pub const PortalBackend = struct {
                 try self.call(.connect_eis, portal_path, ic_iface, "ConnectToEIS", &b);
             } else if (self.zones_req_len > 0 and std.mem.eql(u8, path, self.zones_req[0..self.zones_req_len])) {
                 self.zones_req_len = 0;
-                if (code != 0) return self.fail(.io_error);
+                if (code != response_success) return self.fail(.io_error);
                 var vd = try r.enterVardict();
                 if (try vd.get("zone_set", u32)) |zs| self.zone_set = zs;
                 self.n_zones = 0;
@@ -787,7 +805,7 @@ pub const PortalBackend = struct {
                 self.push(.{ .zones = self.zones_out[0..self.n_zones] });
             } else if (self.barriers_req_len > 0 and std.mem.eql(u8, path, self.barriers_req[0..self.barriers_req_len])) {
                 self.barriers_req_len = 0;
-                if (code != 0) return self.push(.{ .barriers_set = .{ .failed = std.math.maxInt(u32) } });
+                if (code != response_success) return self.push(.{ .barriers_set = .{ .failed = std.math.maxInt(u32) } });
                 var vd = try r.enterVardict();
                 var failed: u32 = 0;
                 if (try vd.find("failed_barriers")) |fr0| {
@@ -802,7 +820,7 @@ pub const PortalBackend = struct {
             }
             return;
         }
-        if (m.is(session_iface, "Closed")) {
+        if (m.is(session_iface, closed_member)) {
             if (self.session_len > 0 and std.mem.eql(u8, path, self.session())) self.fail(.closed);
             return;
         }
@@ -815,8 +833,8 @@ pub const PortalBackend = struct {
         const sh = try r.readObjectPath();
         if (self.session_len == 0 or !std.mem.eql(u8, sh, self.session())) return;
         var vd = try r.enterVardict();
-        const member = m.member orelse return;
-        if (std.mem.eql(u8, member, "Activated")) {
+        const signal = std.meta.stringToEnum(IcSignal, m.member orelse return) orelse return;
+        if (signal == .Activated) {
             const id = (try vd.get("activation_id", u32)) orelse 0;
             var cursor: ?cb.Point = null;
             if (try vd.find("cursor_position")) |cr0| {
@@ -826,12 +844,12 @@ pub const PortalBackend = struct {
             }
             const bid = try vd.get("barrier_id", u32);
             self.push(.{ .activated = .{ .activation_id = id, .cursor = cursor, .barrier_id = bid } });
-        } else if (std.mem.eql(u8, member, "Deactivated")) {
+        } else if (signal == .Deactivated) {
             const id = (try vd.get("activation_id", u32)) orelse 0;
             self.push(.{ .deactivated = .{ .activation_id = id } });
-        } else if (std.mem.eql(u8, member, "Disabled")) {
+        } else if (signal == .Disabled) {
             self.push(.disabled);
-        } else if (std.mem.eql(u8, member, "ZonesChanged")) {
+        } else if (signal == .ZonesChanged) {
             if (self.phase == .running) try self.getZones();
         }
     }
