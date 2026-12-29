@@ -14,6 +14,8 @@ const posix = std.posix;
 const limits = ugreen.limits;
 const timing = ugreen.timing;
 const keys = ugreen.keys;
+const capture = ugreen.capture;
+const XferState = daemon.XferState;
 const Flag = keys.Flag;
 const hasFlag = keys.hasFlag;
 const flagValue = keys.flagValue;
@@ -157,12 +159,20 @@ fn get(v: std.json.Value, path: []const []const u8) ?std.json.Value {
     return cur;
 }
 
+/// What `str` returns for a field that is missing or not a string.
+const absent = "-";
+
 fn str(v: std.json.Value, path: []const []const u8) []const u8 {
-    const x = get(v, path) orelse return "-";
+    const x = get(v, path) orelse return absent;
     return switch (x) {
         .string => |s| s,
-        else => "-",
+        else => absent,
     };
+}
+
+/// A string field as the enum `E` the daemon wrote it from (null: missing, or not one of its names).
+fn enumField(comptime E: type, v: std.json.Value, path: []const []const u8) ?E {
+    return std.meta.stringToEnum(E, str(v, path));
 }
 
 fn int(v: std.json.Value, path: []const []const u8) ?i64 {
@@ -186,9 +196,11 @@ fn kmName(idx: i64) []const u8 {
 
 /// The note after the role in `status`.
 fn roleNote(role: []const u8) []const u8 {
-    if (std.mem.eql(u8, role, "Master")) return " (H)            # this PC has the keyboard and mouse";
-    if (std.mem.eql(u8, role, "Slave")) return " (S)             # the other PC has the keyboard and mouse";
-    return "";
+    return switch (daemon.roleFromName(role) orelse return "") {
+        .master => " (H)            # this PC has the keyboard and mouse",
+        .slave => " (S)             # the other PC has the keyboard and mouse",
+        _ => "",
+    };
 }
 
 /// The mouse button part of the `HID held` line.
@@ -337,7 +349,7 @@ fn cmdSwitch(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out:
         try out.print("{s}\n", .{r.raw_body});
     } else if (!g.quiet) {
         try out.print("switch sent (link: {s})\n", .{link});
-        if (!std.mem.eql(u8, link, "Connected"))
+        if (ugreen.session.LinkStatus.parse(link) != .connected)
             try err.writeAll("warning: not linked with the peer; captures show the firmware ignores the switch without a session\n");
         if (moved) |m| if (m == .bool) {
             if (m.bool) try out.writeAll("the bridge re-enumerated on this side (the KM probably moved; check the keyboard and mouse)\n") else try out.print("no re-enumeration on this side within {d} s (check the keyboard and mouse)\n", .{wait});
@@ -667,13 +679,13 @@ fn waitFiles(alloc: std.mem.Allocator, g: Global, out: *std.Io.Writer, err: *std
         var r = call(alloc, g, "{\"id\":2,\"cmd\":\"files\",\"args\":{\"action\":\"status\"}}", err) catch |e| return callExitJson(g, out, e);
         defer r.deinit();
         if (!r.ok) return failReply(&r, g, out, err);
-        const st = str(r.body, &.{ "transfer", "state" });
+        const st = enumField(XferState, r.body, &.{ "transfer", "state" });
         const done = int(r.body, &.{ "transfer", "files_done" }) orelse 0;
         const bytes = int(r.body, &.{ "transfer", "bytes_done" }) orelse 0;
-        const final = !std.mem.eql(u8, st, "waiting") and !std.mem.eql(u8, st, "running");
+        const final = st != .waiting and st != .running;
         if (g.json) {
             if (final or done != last_done or bytes != last_bytes) try out.print("{s}\n", .{r.raw_body});
-        } else if (!g.quiet and (done != last_done or bytes != last_bytes) and std.mem.eql(u8, st, "running")) {
+        } else if (!g.quiet and (done != last_done or bytes != last_bytes) and st == .running) {
             try printProgress(r.body, out);
         }
         try out.flush();
@@ -681,8 +693,8 @@ fn waitFiles(alloc: std.mem.Allocator, g: Global, out: *std.Io.Writer, err: *std
         last_bytes = bytes;
         if (final) {
             if (!g.json and !g.quiet) try out.print("{s}\n", .{str(r.body, &.{ "transfer", "message" })});
-            if (std.mem.eql(u8, st, "done")) return Exit.ok;
-            if (std.mem.eql(u8, st, "canceled")) return Exit.canceled;
+            if (st == .done) return Exit.ok;
+            if (st == .canceled) return Exit.canceled;
             if (boolean(r.body, &.{ "transfer", "timed_out" })) return Exit.timeout;
             return Exit.failed;
         }
@@ -713,9 +725,9 @@ fn printFilesStatus(body: std.json.Value, out: *std.Io.Writer) !void {
     }
     const st = str(body, &.{ "transfer", "state" });
     try out.print("transfer: {s} {s}\n", .{ str(body, &.{ "transfer", "direction" }), st });
-    if (std.mem.eql(u8, st, "running")) try printProgress(body, out);
+    if (std.meta.stringToEnum(XferState, st) == .running) try printProgress(body, out);
     const msg = str(body, &.{ "transfer", "message" });
-    if (msg.len > 0 and !std.mem.eql(u8, msg, "-")) try out.print("{s}\n", .{msg});
+    if (msg.len > 0 and !std.mem.eql(u8, msg, absent)) try out.print("{s}\n", .{msg});
 }
 
 /// `files send` above this many bytes prints a note (large jobs are being re-tested on hardware).
@@ -872,7 +884,7 @@ fn cmdMouse(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out: 
     }
     if (g.quiet) return Exit.ok;
     try printMouse(out, r.body);
-    if (action == .enable and std.mem.eql(u8, str(r.body, &.{"state"}), "starting"))
+    if (action == .enable and enumField(capture.State, r.body, &.{"state"}) == .starting)
         try out.writeAll("(KDE asks for permission the first time; on Hyprland bind release_input_capture as an escape, see docs/hardware-test-mouse.md)\n");
     return Exit.ok;
 }
@@ -880,14 +892,14 @@ fn cmdMouse(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out: 
 fn printMouse(out: *std.Io.Writer, m: std.json.Value) !void {
     const state = str(m, &.{"state"});
     try out.print("mouse crossing: {s} (edge: {s}, backend: {s}", .{ state, str(m, &.{"edge"}), str(m, &.{"backend"}) });
-    if (std.mem.eql(u8, state, "off")) try out.print(", reason: {s}", .{str(m, &.{"reason"})});
+    const st = std.meta.stringToEnum(capture.State, state);
+    if (st == .off) try out.print(", reason: {s}", .{str(m, &.{"reason"})});
     const lr = str(m, &.{"last_return"});
-    if (!std.mem.eql(u8, lr, "none") and lr.len > 0) try out.print(", last return: {s}", .{lr});
+    if (std.meta.stringToEnum(capture.Reason, lr) != .none and lr.len > 0) try out.print(", last return: {s}", .{lr});
     try out.print(", crossings: {d})\n", .{int(m, &.{ "counters", "crossings" }) orelse 0});
-    const reason = str(m, &.{"reason"});
-    if (std.mem.eql(u8, state, "off") and std.mem.eql(u8, reason, "denied"))
+    if (st == .off and enumField(capture.Reason, m, &.{"reason"}) == .denied)
         try out.writeAll("  the permission was denied: Deny was pressed or the dialog was closed (Escape, or it lost focus).\n  Run `ugreen-link mouse enable` to ask again, and tick \"Allow ... without asking next time\".\n");
-    if (std.mem.eql(u8, state, "armed") or std.mem.eql(u8, state, "forwarding") or std.mem.eql(u8, state, "pending")) {
+    if (st == .armed or st == .forwarding or st == .pending) {
         if (get(m, &.{ "permission", "remembered" })) |v| if (v == .bool and !v.bool)
             try out.writeAll("  permission: this run only (the desktop asks again at the next daemon start)\n");
     }
@@ -936,11 +948,11 @@ fn cmdWatch(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out: 
             var arena = std.heap.ArenaAllocator.init(alloc);
             defer arena.deinit();
             const v = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), line, .{}) catch continue;
-            try out.print("{s} {s}", .{ str(v, &.{"t"}), str(v, &.{"event"}) });
+            try out.print("{s} {s}", .{ str(v, &.{daemon.event_time_field}), str(v, &.{daemon.event_name_field}) });
             if (v == .object) {
                 var it = v.object.iterator();
                 while (it.next()) |e| {
-                    if (std.mem.eql(u8, e.key_ptr.*, "t") or std.mem.eql(u8, e.key_ptr.*, "event")) continue;
+                    if (std.mem.eql(u8, e.key_ptr.*, daemon.event_time_field) or std.mem.eql(u8, e.key_ptr.*, daemon.event_name_field)) continue;
                     try out.print(" {s}=", .{e.key_ptr.*});
                     switch (e.value_ptr.*) {
                         .string => |s| try out.writeAll(s),

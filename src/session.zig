@@ -148,6 +148,12 @@ pub const LinkStatus = enum {
             .mismatch => "MisMatch",
         };
     }
+
+    /// The status whose `name` is `text` (`status`: `link.status`), or null.
+    pub fn parse(text: []const u8) ?LinkStatus {
+        for (std.enums.values(LinkStatus)) |s| if (std.mem.eql(u8, text, s.name())) return s;
+        return null;
+    }
 };
 
 pub const Counters = struct {
@@ -2974,6 +2980,11 @@ fn dataBytes(p: []const u8) ?u64 {
 pub fn nextSlot(due: u64, at: u64, gap: u64) u64 {
     if (at -| due >= gap) return at + gap;
     return @max(due + gap, at + gap / 2);
+}
+
+test "LinkStatus.parse reads every status name back, and nothing else" {
+    for (std.enums.values(LinkStatus)) |st| try std.testing.expectEqual(st, LinkStatus.parse(st.name()).?);
+    try std.testing.expectEqual(@as(?LinkStatus, null), LinkStatus.parse("connected"));
 }
 
 test "nextSlot: on the grid while on time or a little late, never closer than half a gap, a new grid after a long wait" {

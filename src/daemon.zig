@@ -81,6 +81,10 @@ pub fn monoMs(_: ?*anyopaque) u64 {
     return @as(u64, @intCast(ts.sec)) * std.time.ms_per_s + @as(u64, @intCast(ts.nsec)) / std.time.ns_per_ms;
 }
 
+/// The first two fields of every `watch` event line: its time and its name.
+pub const event_time_field = "t";
+pub const event_name_field = "event";
+
 /// The control socket's commands (docs/cli-spec.md, the socket protocol).
 pub const Command = enum { status, version, hotkey_get, @"switch", hotkey_set, hid, mouse, clipboard, files, config_reload, watch, stop };
 
@@ -1243,9 +1247,9 @@ pub fn Daemon(comptime Provider: type) type {
             var tb: [limits.timestamp_bytes]u8 = undefined;
             var s: std.json.Stringify = .{ .writer = out };
             try s.beginObject();
-            try s.objectField("t");
+            try s.objectField(event_time_field);
             try s.write(isoNow(&tb));
-            try s.objectField("event");
+            try s.objectField(event_name_field);
             try s.write(@tagName(kindOf(e)));
             switch (e) {
                 .device_opened => |d| {
@@ -1361,9 +1365,9 @@ pub fn Daemon(comptime Provider: type) type {
             var tb: [limits.timestamp_bytes]u8 = undefined;
             var s: std.json.Stringify = .{ .writer = &b.writer };
             s.beginObject() catch return;
-            s.objectField("t") catch return;
+            s.objectField(event_time_field) catch return;
             s.write(isoNow(&tb)) catch return;
-            s.objectField("event") catch return;
+            s.objectField(event_name_field) catch return;
             s.write("config") catch return;
             writeConfigFields(&s, self.cfg) catch return;
             s.endObject() catch return;
@@ -1621,7 +1625,7 @@ pub fn Daemon(comptime Provider: type) type {
             self.xfer = .{ .dir = dir, .state = .running, .files_total = n, .bytes_total = bytes, .started = now, .last_packet = now, .writer_at = now, .auto = self.xfer.auto and dir == .in, .fresh = self.xfer.fresh and dir == .in, .io_start = self.proc_io() };
         }
 
-        fn xferEnd(self: *Self, state: @TypeOf(@as(Xfer, .{}).state), comptime fmt: []const u8, args: anytype) void {
+        fn xferEnd(self: *Self, state: XferState, comptime fmt: []const u8, args: anytype) void {
             self.xfer.state = state;
             self.xfer.ended = self.clock.now();
             const m = std.fmt.bufPrint(&self.xfer.msg_buf, fmt, args) catch self.xfer.msg_buf[0..];
@@ -2528,9 +2532,9 @@ pub fn Daemon(comptime Provider: type) type {
                 var tb: [limits.timestamp_bytes]u8 = undefined;
                 var s: std.json.Stringify = .{ .writer = out };
                 s.beginObject() catch return;
-                s.objectField("t") catch return;
+                s.objectField(event_time_field) catch return;
                 s.write(isoNow(&tb)) catch return;
-                s.objectField("event") catch return;
+                s.objectField(event_name_field) catch return;
                 s.write("log") catch return;
                 s.objectField("level") catch return;
                 s.write(level.name()) catch return;
@@ -2564,9 +2568,12 @@ pub const auto_paste_gap_ms: u64 = 2_000;
 /// `files paste`: how long our 0x42 waits for the peer's job.
 pub const paste_timeout_ms: u64 = 10_000;
 
+/// The state of the file transfer (`files status`: `transfer.state`).
+pub const XferState = enum { idle, waiting, running, done, canceled, failed };
+
 const Xfer = struct {
     dir: enum { none, in, out } = .none,
-    state: enum { idle, waiting, running, done, canceled, failed } = .idle,
+    state: XferState = .idle,
     files_done: u32 = 0,
     files_total: u32 = 0,
     bytes_done: u64 = 0,
@@ -2721,6 +2728,12 @@ pub fn switchWaitMs(seconds: f64) ?u64 {
     if (!std.math.isFinite(seconds)) return null;
     const s = std.math.clamp(seconds, 0, max_switch_wait_s);
     return @intFromFloat(s * std.time.ms_per_s);
+}
+
+/// The role `roleName` writes as `name`; null for "unknown" and anything else.
+pub fn roleFromName(name: []const u8) ?protocol.Role {
+    for ([_]protocol.Role{ .master, .slave }) |r| if (std.mem.eql(u8, name, roleName(r).?)) return r;
+    return null;
 }
 
 pub fn roleName(r: ?protocol.Role) ?[]const u8 {
@@ -2921,6 +2934,12 @@ pub const TestRig = struct {
 
 fn has(hay: []const u8, needle: []const u8) bool {
     return std.mem.indexOf(u8, hay, needle) != null;
+}
+
+test "roleFromName reads back what roleName writes; unknown is no role" {
+    for ([_]protocol.Role{ .master, .slave }) |r| try testing.expectEqual(r, roleFromName(roleName(r).?).?);
+    try testing.expectEqual(@as(?protocol.Role, null), roleFromName(roleName(@enumFromInt(0)).?));
+    try testing.expectEqual(@as(?protocol.Role, null), roleFromName("master"));
 }
 
 test "control socket: every command has a declared policy (this list is the review point); a closed gate refuses before the command runs" {
