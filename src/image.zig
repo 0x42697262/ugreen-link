@@ -1208,6 +1208,32 @@ test "png: RGBA -> PNG -> RGBA round trip, stored blocks, header fields" {
     try testing.expectError(error.TooLarge, encodePng(a, .{ .w = 16385, .h = 1, .px = &px }));
 }
 
+test "golden: encodePng, encodeDib and bmpFile bytes are pinned" {
+    const a = testing.allocator;
+    var px: [3 * 2 * 4]u8 = undefined;
+    for (&px, 0..) |*b, i| b.* = @intCast((i * 37 + 11) & 0xff);
+    const img = Rgba{ .w = 3, .h = 2, .px = &px };
+    const png = try encodePng(a, img);
+    defer a.free(png);
+    try testing.expectEqualSlices(u8, &unhex("89504e470d0a1a0a0000000d49484452000000030000000208060000009d74661a00000025494441547801011a00e5ff" ++
+        "000b30557a9fc4e90e33587da200c7ec11365b80a5caef14395e88780aed8b144f710000000049454e44ae426082"), png);
+    const dib = try encodeDib(a, img);
+    defer a.free(dib);
+    const dib_hex = "280000000300000002000000010020000000000018000000130b0000130b0000000000000000000011ecc736a5805bca39" ++
+        "14ef5e55300b7ae9c49f0e7d5833a2";
+    try testing.expectEqualSlices(u8, &unhex(dib_hex), dib);
+    const bmp = try bmpFile(a, dib);
+    defer a.free(bmp);
+    try testing.expectEqualSlices(u8, &unhex("424d4e0000000000000036000000" ++ dib_hex), bmp);
+    // Two stored blocks, the first one full.
+    var big = try testImage(130, 130, 1);
+    defer big.deinit(a);
+    const big_png = try encodePng(a, big);
+    defer a.free(big_png);
+    try testing.expectEqual(@as(usize, 67803), big_png.len);
+    try testing.expectEqual(@as(u64, 0x532c09265ca16f0b), std.hash.Wyhash.hash(0, big_png));
+}
+
 test "png: CRC mismatch rejected" {
     const a = testing.allocator;
     var img = try testImage(2, 2, 1);
