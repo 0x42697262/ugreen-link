@@ -1073,7 +1073,38 @@ pub const flag_no_reply_expected: u8 = 0x1;
 pub const flag_no_auto_start: u8 = 0x2;
 pub const flag_allow_interactive_authorization: u8 = 0x4;
 
+/// Byte offsets in the fixed part of the message header (specification, "Message Format").
+const fixed_header = struct {
+    const endianness = 0;
+    const message_type = 1;
+    const flags = 2;
+    const version = 3;
+    const body_len = 4;
+    const serial = 8;
+    /// Length of the header fields array, which follows the fixed part.
+    const fields_len = 12;
+    /// Length of the fixed part.
+    const len = 16;
+};
+
+/// Endianness marks of the fixed header.
+const endian_little: u8 = 'l';
+const endian_big: u8 = 'B';
+/// The major protocol version this codec speaks.
+const protocol_version: u8 = 1;
+/// The message type no message may have.
+const message_type_invalid: u8 = 0;
+/// The header ends with padding to this boundary; the body starts there.
+const body_align = 8;
+
+/// A u32 of the fixed header at offset `off`.
+fn fixedU32(head: []const u8, off: usize, endian: Endian) u32 {
+    return std.mem.readInt(u32, head[off..][0..@sizeOf(u32)], endian);
+}
+
 const FieldCode = enum(u8) {
+    /// Not a field; never valid.
+    invalid = 0,
     path = 1,
     interface = 2,
     member = 3,
@@ -1141,10 +1172,10 @@ pub fn encodeMessage(gpa: Allocator, out: *std.ArrayList(u8), h: Header, body: ?
 
     var hb = Builder.init(gpa);
     defer hb.deinit();
-    try hb.byte('l');
+    try hb.byte(endian_little);
     try hb.byte(@intFromEnum(h.type));
     try hb.byte(h.flags);
-    try hb.byte(1);
+    try hb.byte(protocol_version);
     try hb.uint32(@intCast(data.len));
     try hb.uint32(h.serial);
     try hb.beginArray(type_sig.header_field);
@@ -1159,7 +1190,7 @@ pub fn encodeMessage(gpa: Allocator, out: *std.ArrayList(u8), h: Header, body: ?
     if (n_fds > 0) try headerU32(&hb, .unix_fds, @intCast(n_fds));
     try hb.endArray();
 
-    const head_len = std.mem.alignForward(usize, hb.buf.items.len, 8);
+    const head_len = std.mem.alignForward(usize, hb.buf.items.len, body_align);
     if (head_len + data.len > max_message_size) return error.TooLarge;
     try out.ensureUnusedCapacity(gpa, head_len + data.len);
     out.appendSliceAssumeCapacity(hb.buf.items);
@@ -1170,16 +1201,16 @@ pub fn encodeMessage(gpa: Allocator, out: *std.ArrayList(u8), h: Header, body: ?
 /// Total length of the message starting with `head` (needs 16 bytes; null when fewer), checked
 /// against `limit` and the protocol maximum.
 pub fn messageLength(head: []const u8, limit: u32) Error!?usize {
-    if (head.len < 16) return null;
-    const endian: Endian = switch (head[0]) {
-        'l' => .little,
-        'B' => .big,
+    if (head.len < fixed_header.len) return null;
+    const endian: Endian = switch (head[fixed_header.endianness]) {
+        endian_little => .little,
+        endian_big => .big,
         else => return error.InvalidHeader,
     };
-    const body_len = std.mem.readInt(u32, head[4..8], endian);
-    const fields_len = std.mem.readInt(u32, head[12..16], endian);
+    const body_len = fixedU32(head, fixed_header.body_len, endian);
+    const fields_len = fixedU32(head, fixed_header.fields_len, endian);
     if (fields_len > max_array_size) return error.TooLarge;
-    const total = std.mem.alignForward(u64, 16 + @as(u64, fields_len), 8) + body_len;
+    const total = std.mem.alignForward(u64, fixed_header.len + @as(u64, fields_len), body_align) + body_len;
     if (total > limit or total > max_message_size) return error.TooLarge;
     return @intCast(total);
 }
@@ -1221,27 +1252,27 @@ pub const Message = struct {
         const total = (try messageLength(data, max_message_size)) orelse return error.Truncated;
         if (data.len < total) return error.Truncated;
         if (data.len > total) return error.InvalidLength;
-        const endian: Endian = if (data[0] == 'l') .little else .big;
-        if (data[1] == 0 or data[3] != 1) return error.InvalidHeader;
-        const fields_end = 16 + @as(usize, std.mem.readInt(u32, data[12..16], endian));
+        const endian: Endian = if (data[fixed_header.endianness] == endian_little) .little else .big;
+        if (data[fixed_header.message_type] == message_type_invalid or data[fixed_header.version] != protocol_version) return error.InvalidHeader;
+        const fields_end = fixed_header.len + @as(usize, fixedU32(data, fixed_header.fields_len, endian));
         var m = Message{
             .data = data,
             .endian = endian,
-            .type = @enumFromInt(data[1]),
-            .flags = data[2],
-            .serial = std.mem.readInt(u32, data[8..12], endian),
-            .body_offset = std.mem.alignForward(usize, fields_end, 8),
+            .type = @enumFromInt(data[fixed_header.message_type]),
+            .flags = data[fixed_header.flags],
+            .serial = fixedU32(data, fixed_header.serial, endian),
+            .body_offset = std.mem.alignForward(usize, fields_end, body_align),
         };
         if (m.serial == 0) return error.InvalidHeader;
 
-        var r = Reader{ .data = data[0..fields_end], .pos = 12, .end = fields_end, .sig = type_sig.header_fields, .endian = endian };
+        var r = Reader{ .data = data[0..fields_end], .pos = fixed_header.fields_len, .end = fields_end, .sig = type_sig.header_fields, .endian = endian };
         var arr = try r.enterArray();
         while (!arr.atEnd()) {
             var st = try arr.enterStruct();
             const code = try st.readByte();
             var v = try st.enterVariant();
             switch (code) {
-                0 => return error.InvalidHeader,
+                @intFromEnum(FieldCode.invalid) => return error.InvalidHeader,
                 @intFromEnum(FieldCode.path) => m.path = try v.readObjectPath(),
                 @intFromEnum(FieldCode.interface) => m.interface = try v.readString(),
                 @intFromEnum(FieldCode.member) => m.member = try v.readString(),
