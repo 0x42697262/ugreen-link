@@ -325,9 +325,13 @@ connection closes; X servers have no built-in escape key.
   accumulated so far), then motion only. Key and button events go into a bounded FIFO (64). If it
   overflows, the capture is released (section 6): a press must never be lost after it was sent, and a
   release must never be dropped.
-- Reports are always type 2, never piggybacked (the gate allows only the DpConnect piggyback). They go
-  between GetState polls and do not wait for a transmit grant (the existing `sendHid` behavior,
-  @0x8e07 takes no lock).
+- With `HidPiggyback=1` (the default, as the app) the stream's reports ride on the next transmit,
+  receive or GetState CDB at their slot, the stream's own key-ups and button-ups included; with 0
+  they are type 2. Either way they go between GetState polls and do not wait for a transmit grant
+  (`IssueHidCmd` @0x8e07 takes no lock). Release *sequences* (stop, send error, device open),
+  `debug hid` batches and Ctrl+Alt+Delete are always type 2. A stream release that rode on a failed
+  command counts as maybe held and is sent again as a state (docs/safety.md "HID piggyback on types
+  0, 1 and 4").
 
 ## 5. Crossing protocol
 

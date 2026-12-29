@@ -296,6 +296,11 @@ idempotent state resend), so a lost press or release cannot stick. A report whos
 (owed reset, gate refusal) is offered again first. INFERRED: the firmware presents a piggybacked
 report like a type-2 one (protocol.md 9.2); UNVERIFIED on the hardware.
 
+A command that carried a report and failed cleanly (CSW failed, no transport error) does not end
+the stream, unlike a failed type 2, so forwarding goes on. A transport error owes a reset, so the
+next type-2 attempt gets `RecoveryPending` and ends the stream (local input back); the compositor's
+escape works in any case.
+
 ### 6-key rollover: on by default, NOT app-evidenced (descriptor + hardware)
 
 The app fills only the first key slot (`SendKeyboardCommand` @0x10b57), so the app's peer gets
