@@ -244,22 +244,41 @@ fn interfaceFromName(name: []const u8) ?Interface {
     return null;
 }
 
-/// `since` of a known event, or null for an opcode this client does not know.
+/// The version every event exists since, unless it names another `since`.
+const event_since_first: u32 = 1;
+
+/// `destroyed(serial)` has the same opcode on all four input sub-interfaces.
+const input_ev_destroyed: u32 = pointer_ev.destroyed;
+comptime {
+    std.debug.assert(button_ev.destroyed == input_ev_destroyed);
+    std.debug.assert(scroll_ev.destroyed == input_ev_destroyed);
+    std.debug.assert(keyboard_ev.destroyed == input_ev_destroyed);
+}
+
+/// ei_device.region(offset_x, offset_y, width, height, scale): four u32, then an f32.
+const region_u32_args = 4;
+/// ei_keyboard.modifiers(serial, depressed, locked, latched, group): the serial, then four u32.
+const modifiers_state_args = 4;
+/// callback_data of the ei_pingpong.done we send (libei sends 0 too).
+const pong_data: u64 = 0;
+
+/// `since` of a known event, or null for an opcode this client does not know. Event opcodes are
+/// dense from 0, so an interface has its last opcode + 1 events; ei_pingpong has none.
 fn eventSince(iface: Interface, opcode: u32) ?u32 {
     const count: u32 = switch (iface) {
-        .connection => 4,
-        .callback => 1,
+        .connection => connection_ev.ping + 1,
+        .callback => callback_ev.done + 1,
         .pingpong => 0,
-        .seat => 5,
-        .device => 13,
-        .pointer => 2,
-        .scroll => 4,
-        .button => 2,
-        .keyboard => 4,
+        .seat => seat_ev.device + 1,
+        .device => device_ev.region_mapping_id + 1,
+        .pointer => pointer_ev.motion_relative + 1,
+        .scroll => scroll_ev.scroll_stop + 1,
+        .button => button_ev.button + 1,
+        .keyboard => keyboard_ev.modifiers + 1,
     };
     if (opcode >= count) return null;
     if (iface == .device and opcode == device_ev.region_mapping_id) return device_ev.region_mapping_id_since;
-    return 1;
+    return event_since_first;
 }
 
 pub const Event = union(enum) {
@@ -890,7 +909,7 @@ pub const Receiver = struct {
                 if (v == 0 or v > self.versions[@intFromEnum(Interface.pingpong)]) return error.Version;
                 // ei_pingpong.done is a destructor: the object is never registered.
                 var m = Msg.init(id, pingpong_req.done);
-                m.putU64(0);
+                m.putU64(pong_data);
                 try self.queue(&m);
             },
             else => {},
@@ -951,7 +970,7 @@ pub const Receiver = struct {
                 _ = try r.getU32();
             },
             device_ev.region => {
-                for (0..4) |_| _ = try r.getU32();
+                for (0..region_u32_args) |_| _ = try r.getU32();
                 _ = try r.getF32();
             },
             device_ev.interface => {
@@ -1010,7 +1029,7 @@ pub const Receiver = struct {
     fn onInput(self: *Receiver, idx: usize, opcode: u32, r: *Reader) ParseError!void {
         const obj = self.objects[idx];
         // Opcode 0 is `destroyed(serial)` on all four sub-interfaces.
-        if (opcode == 0) {
+        if (opcode == input_ev_destroyed) {
             self.last_serial = try r.getU32();
             self.objects[idx].live = false;
             return;
@@ -1063,7 +1082,7 @@ pub const Receiver = struct {
                 },
                 else => { // modifiers(serial, depressed, locked, latched, group)
                     self.last_serial = try r.getU32();
-                    for (0..4) |_| _ = try r.getU32();
+                    for (0..modifiers_state_args) |_| _ = try r.getU32();
                     return;
                 },
             },
