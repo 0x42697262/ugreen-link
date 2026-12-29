@@ -34,6 +34,7 @@ const image = @import("image.zig");
 const wayland_clip = @import("wayland_clip.zig");
 const logging = @import("logging.zig");
 const limits = @import("limits.zig");
+const timing = @import("timing.zig");
 
 pub const version = "0.1.0";
 pub const app_version = "1.0.001 (\"1.0.005\")";
@@ -75,7 +76,7 @@ pub const Clock = struct {
 pub fn monoMs(_: ?*anyopaque) u64 {
     var ts: linux.timespec = undefined;
     _ = linux.clock_gettime(.MONOTONIC, &ts);
-    return @as(u64, @intCast(ts.sec)) * 1000 + @as(u64, @intCast(ts.nsec)) / 1_000_000;
+    return @as(u64, @intCast(ts.sec)) * std.time.ms_per_s + @as(u64, @intCast(ts.nsec)) / std.time.ns_per_ms;
 }
 
 /// The control socket's commands (docs/cli-spec.md, the socket protocol).
@@ -132,7 +133,7 @@ pub fn isoNow(buf: []u8) []const u8 {
     var ts: linux.timespec = undefined;
     _ = linux.clock_gettime(.REALTIME, &ts);
     const secs: u64 = @intCast(ts.sec);
-    const ms: u64 = @as(u64, @intCast(ts.nsec)) / 1_000_000;
+    const ms: u64 = @as(u64, @intCast(ts.nsec)) / std.time.ns_per_ms;
     return isoFrom(buf, secs, ms);
 }
 
@@ -221,7 +222,7 @@ pub const Tracer = struct {
 
     fn stamp(self: *Tracer) void {
         const ms = self.clock.now();
-        self.w().print("{d}.{d:0>3} ", .{ ms / 1000, ms % 1000 }) catch {};
+        self.w().print("{d}.{d:0>3} ", .{ ms / std.time.ms_per_s, ms % std.time.ms_per_s }) catch {};
     }
 
     /// Hex with the trailing zero bytes elided ("+N zero").
@@ -585,7 +586,7 @@ pub fn Daemon(comptime Provider: type) type {
             while (!self.done) {
                 const now = self.clock.now();
                 const wake = self.work(now);
-                const t: i32 = @intCast(@min(@max(wake, now) - now, 1000));
+                const t: i32 = @intCast(@min(@max(wake, now) - now, timing.poll_max_ms));
                 self.pollIo(t);
             }
             self.shutdown();
@@ -1614,8 +1615,8 @@ pub fn Daemon(comptime Provider: type) type {
                     (if (self.xfer.dir == .out) b.read_bytes -| a.read_bytes else b.write_bytes -| a.write_bytes) / throttle.mb,
                     self.xfer.bytes_done / throttle.mb,
                     if (self.xfer.dir == .out) "sent" else "received",
-                    secs_ms / 1000,
-                    (secs_ms % 1000) / 100,
+                    secs_ms / std.time.ms_per_s,
+                    (secs_ms % std.time.ms_per_s) / timing.ms_per_tenth_s,
                 });
             };
         }
@@ -1631,7 +1632,7 @@ pub fn Daemon(comptime Provider: type) type {
             }
             const now = self.clock.now();
             if (self.last_auto) |l| if (now -| l < auto_paste_gap_ms) {
-                self.log(.warn, "files: an offer within {d} s of the last automatic paste; not taken", .{auto_paste_gap_ms / 1000});
+                self.log(.warn, "files: an offer within {d} s of the last automatic paste; not taken", .{auto_paste_gap_ms / std.time.ms_per_s});
                 return;
             };
             // Busy: no folder is made (gate P3 r2 F2-4).
@@ -1791,7 +1792,7 @@ pub fn Daemon(comptime Provider: type) type {
             const status = res.sender_status;
             if (self.xfer.writer_fail) |f| return self.xferEnd(.failed, "{s}", .{writerFailText(f)});
             if (self.xfer.cancel_reason) |why| return self.xferEnd(.failed, "{s}", .{reasonText(why)});
-            if (self.xfer.stalled) return self.xferEnd(.failed, "the other PC stopped sending (nothing for {d} s)", .{job_idle_ms / 1000});
+            if (self.xfer.stalled) return self.xferEnd(.failed, "the other PC stopped sending (nothing for {d} s)", .{job_idle_ms / std.time.ms_per_s});
             if (self.rx_end_err) |e| return self.xferEnd(if (e == error.Canceled or e == error.PeerCanceled) .canceled else .failed, "receiving ended: {s}", .{@errorName(e)});
             if (status == 1) return self.xferEnd(.failed, "File(s) not found (the other PC offers nothing)", .{});
             if (status != 0) return self.xferEnd(.failed, "Error reading file (on the other PC); {d} file(s) received", .{self.xfer.files_done});
@@ -1802,7 +1803,7 @@ pub fn Daemon(comptime Provider: type) type {
             return switch (f) {
                 .overflow => "the disk did not keep up: the writer's queue was full",
                 .overflow_unpaced => "the disk did not keep up: the writer's queue was full (set ReceiverPacing=1: the other PC is then paused instead)",
-                .stuck => std.fmt.comptimePrint("the disk did not take the data for {d} s", .{job_idle_ms / 1000}),
+                .stuck => std.fmt.comptimePrint("the disk did not take the data for {d} s", .{job_idle_ms / std.time.ms_per_s}),
             };
         }
 
@@ -1854,7 +1855,7 @@ pub fn Daemon(comptime Provider: type) type {
             // Our 0x42 got no job within 10 s.
             if (self.xfer.state == .waiting and now -| self.xfer.started >= paste_timeout_ms) {
                 self.sess.cancelPaste();
-                self.xferEnd(.failed, "the other PC sent no files within {d} s", .{paste_timeout_ms / 1000});
+                self.xferEnd(.failed, "the other PC sent no files within {d} s", .{paste_timeout_ms / std.time.ms_per_s});
             }
         }
 
@@ -1869,7 +1870,7 @@ pub fn Daemon(comptime Provider: type) type {
                 self.xfer.writer_taken = taken;
                 self.xfer.writer_at = now;
             } else if (now -| self.xfer.writer_at >= job_idle_ms) {
-                self.log(.err, "files: the writer took nothing for {d} s; canceling the job", .{job_idle_ms / 1000});
+                self.log(.err, "files: the writer took nothing for {d} s; canceling the job", .{job_idle_ms / std.time.ms_per_s});
                 self.xfer.writer_fail = .stuck;
                 self.sess.cancelIncoming();
                 return;
@@ -1879,7 +1880,7 @@ pub fn Daemon(comptime Provider: type) type {
                 return;
             }
             if (now -| self.xfer.last_packet >= job_idle_ms) {
-                self.log(.warn, "files: the other PC sent nothing for {d} s; canceling the job", .{job_idle_ms / 1000});
+                self.log(.warn, "files: the other PC sent nothing for {d} s; canceling the job", .{job_idle_ms / std.time.ms_per_s});
                 self.xfer.stalled = true;
                 self.sess.cancelIncoming();
             }
@@ -2225,7 +2226,7 @@ pub fn Daemon(comptime Provider: type) type {
                     self.log(.warn, "clipboard: the compositor connection ended ({s}); retrying in 5 s", .{@tagName(why)});
                     w.deinit();
                     self.wl = null;
-                    self.wl_retry_at = self.clock.now() + 5000;
+                    self.wl_retry_at = self.clock.now() + timing.wayland_retry_ms;
                     return;
                 },
             };
@@ -2273,7 +2274,7 @@ pub fn Daemon(comptime Provider: type) type {
                     self.wl = c;
                 } else |e| {
                     c.deinit();
-                    self.wl_retry_at = now + 30_000;
+                    self.wl_retry_at = now + timing.wayland_retry_slow_ms;
                     self.log(.warn, "clipboard: no Wayland compositor ({s}); clipboard sharing is off for now", .{@errorName(e)});
                 }
             }
@@ -2624,8 +2625,8 @@ pub fn mouseConfig(cfg: config.Config, edge: capture.Edge) capture.Config {
         .unlinked = cfg.mouse_crossing_unlinked,
         .hotkey = cfg.return_hotkey,
         .app_hotkey = cfg.app_return_hotkey,
-        .idle_release_ms = @as(u64, cfg.idle_release_s) * 1000,
-        .rearm_after_ms = @as(u64, cfg.rearm_after_escape_s) * 1000,
+        .idle_release_ms = @as(u64, cfg.idle_release_s) * std.time.ms_per_s,
+        .rearm_after_ms = @as(u64, cfg.rearm_after_escape_s) * std.time.ms_per_s,
         .peer_w = cfg.peer_w,
         .peer_h = cfg.peer_h,
         .peer_gain = @as(f64, @floatFromInt(cfg.peer_gain_pct)) / 100.0,
@@ -2687,7 +2688,7 @@ pub const max_switch_wait_s: f64 = 3600;
 pub fn switchWaitMs(seconds: f64) ?u64 {
     if (!std.math.isFinite(seconds)) return null;
     const s = std.math.clamp(seconds, 0, max_switch_wait_s);
-    return @intFromFloat(s * 1000);
+    return @intFromFloat(s * std.time.ms_per_s);
 }
 
 pub fn roleName(r: ?protocol.Role) ?[]const u8 {

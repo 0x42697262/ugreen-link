@@ -34,6 +34,7 @@ pub const env = @import("env.zig");
 pub const paths = @import("paths.zig");
 pub const logging = @import("logging.zig");
 pub const limits = @import("limits.zig");
+pub const timing = @import("timing.zig");
 
 test {
     @import("std").testing.refAllDeclsRecursive(@This());

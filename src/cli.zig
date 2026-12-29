@@ -12,6 +12,7 @@ const protocol = ugreen.protocol;
 const daemon = ugreen.daemon;
 const posix = std.posix;
 const limits = ugreen.limits;
+const timing = ugreen.timing;
 
 pub const Global = struct {
     json: bool = false,
@@ -677,7 +678,7 @@ fn waitFiles(alloc: std.mem.Allocator, g: Global, out: *std.Io.Writer, err: *std
             if (std.mem.indexOf(u8, msg, "sent no files") != null) return Exit.timeout;
             return Exit.failed;
         }
-        std.Thread.sleep(500 * std.time.ns_per_ms);
+        std.Thread.sleep(timing.transfer_poll_ms * std.time.ns_per_ms);
     }
 }
 
@@ -688,7 +689,7 @@ fn printProgress(body: std.json.Value, out: *std.Io.Writer) !void {
     const bt: f64 = @floatFromInt(int(body, &.{ "transfer", "bytes_total" }) orelse 0);
     const ms: f64 = @floatFromInt(@max(int(body, &.{ "transfer", "elapsed_ms" }) orelse 1, 1));
     const pct: f64 = if (bt > 0) bd * 100 / bt else 100;
-    try out.print("{d} / {d} files copied, {d:.2} MB of {d:.2} MB size copied, {d:.1}%, {d:.1} MB/sec\n", .{ fd, ft, bd / 1e6, bt / 1e6, pct, bd / 1e6 / (ms / 1000) });
+    try out.print("{d} / {d} files copied, {d:.2} MB of {d:.2} MB size copied, {d:.1}%, {d:.1} MB/sec\n", .{ fd, ft, bd / 1e6, bt / 1e6, pct, bd / 1e6 / (ms / std.time.ms_per_s) });
 }
 
 fn printFilesStatus(body: std.json.Value, out: *std.Io.Writer) !void {

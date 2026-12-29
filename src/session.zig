@@ -18,6 +18,7 @@ const transport = @import("transport.zig");
 const throttle = @import("throttle.zig");
 const logging = @import("logging.zig");
 const limits = @import("limits.zig");
+const timing = @import("timing.zig");
 
 /// The app's timing, in milliseconds.
 pub const Timing = struct {
@@ -1971,9 +1972,9 @@ pub fn Session(comptime Bus: type) type {
         }
 
         fn nextWake(self: *const Self, now: u64) u64 {
-            if (self.t == null or self.lost) return now + 1000;
+            if (self.t == null or self.lost) return now + timing.session_idle_tick_ms;
             var w: u64 = switch (self.phase) {
-                .idle => now + 1000,
+                .idle => now + timing.session_idle_tick_ms,
                 .inquiry, .init_switch, .init_flush => self.deadline,
                 // S3: a poll left out stays due; the next job packet sets the time.
                 .running => if (self.ownStreamBusy(now)) @max(self.job_next_at, now) else self.next_poll,
@@ -2018,7 +2019,7 @@ pub fn Session(comptime Bus: type) type {
                 self.inquiry_failing_since = since;
                 if (!self.unresponsive and now -| since >= self.timing.inquiry_stuck_ms) {
                     self.unresponsive = true;
-                    self.log(.warn, "device: the bridge has not answered INQUIRY for {d} s (Bulk-Only resets did not help); it needs a replug: unplug the bridge's cable from this PC for 5 s and plug it in again (docs/known-issues.md \"Bridge does not answer\")", .{(now - since) / 1000});
+                    self.log(.warn, "device: the bridge has not answered INQUIRY for {d} s (Bulk-Only resets did not help); it needs a replug: unplug the bridge's cable from this PC for 5 s and plug it in again (docs/known-issues.md \"Bridge does not answer\")", .{(now - since) / std.time.ms_per_s});
                 }
                 return;
             };

@@ -524,7 +524,7 @@ fn hidViaDaemon(req: protocol.HidRequest, out: *std.Io.Writer, err: *std.Io.Writ
         try err.writeAll("error: cannot talk to the daemon\n");
         return .failed;
     };
-    const tv = std.posix.timeval{ .sec = @intCast(env.hid_reply_timeout_ms / 1000), .usec = @intCast((env.hid_reply_timeout_ms % 1000) * 1000) };
+    const tv = std.posix.timeval{ .sec = @intCast(env.hid_reply_timeout_ms / std.time.ms_per_s), .usec = @intCast((env.hid_reply_timeout_ms % std.time.ms_per_s) * std.time.us_per_ms) };
     std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {
         try err.writeAll("error: cannot set a timeout on the daemon socket\n");
         return .failed;

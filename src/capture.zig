@@ -25,6 +25,7 @@ const hidout = @import("hidout.zig");
 const protocol = @import("protocol.zig");
 const logging = @import("logging.zig");
 const limits = @import("limits.zig");
+const timing = @import("timing.zig");
 
 const CaptureBackend = backend_mod.CaptureBackend;
 pub const Edge = backend_mod.Edge;
@@ -528,7 +529,7 @@ pub const Capture = struct {
     /// Hyprland: a Disabled while nothing was captured is set up again, at most three times a
     /// minute.
     fn noteResetup(self: *Capture, now: u64) bool {
-        if (self.n_resetups == 3 and now -| self.resetups[0] <= 60_000) {
+        if (self.n_resetups == 3 and now -| self.resetups[0] <= timing.guard_window_ms) {
             self.n_resetups = 0;
             return false;
         }
@@ -566,7 +567,7 @@ pub const Capture = struct {
         const timer = why == .escaped;
         self.rearm = .{ .why = why, .off_at = now, .since = @max(now, @max(self.last_input, @max(self.last_motion, self.last_stray))), .timer = timer };
         if (timer)
-            self.log(.info, "crossing comes back on by itself in {d} s, or soon after a device reopen or relink (RearmAfterEscapeS)", .{self.rearmDelay() / 1000})
+            self.log(.info, "crossing comes back on by itself in {d} s, or soon after a device reopen or relink (RearmAfterEscapeS)", .{self.rearmDelay() / std.time.ms_per_s})
         else
             self.log(.info, "crossing comes back on by itself at a device reopen or relink (RearmAfterEscapeS)", .{});
     }
@@ -684,7 +685,7 @@ pub const Capture = struct {
                 // Something was captured: now, or until the compositor's Deactivated just before
                 // (Hyprland sends both at once for its escape bind and a layout change).
                 const capturing = self.state == .pending or self.state == .crossing or self.state == .forwarding or
-                    (if (self.deactivated_at) |d| now -| d <= 500 else false);
+                    (if (self.deactivated_at) |d| now -| d <= timing.deactivated_recent_ms else false);
                 self.deactivated_at = null;
                 // Forwarding ends at once (releases first), whatever the reason.
                 self.endForwarding(.escaped, false);
@@ -700,7 +701,7 @@ pub const Capture = struct {
                 // Hyprland also disables the session after a monitor layout change (with
                 // ZonesChanged): then set it up again (gate N6). Otherwise decided in `tick` when
                 // no zones signal follows within 1 s (`DisabledWhy`).
-                if (self.zones_at) |z| if (now -| z <= 2000) {
+                if (self.zones_at) |z| if (now -| z <= timing.zones_recent_ms) {
                     self.logDisabled(.screen_change);
                     if (self.n_zones > 0) self.setBarriers();
                     return;
@@ -722,7 +723,7 @@ pub const Capture = struct {
                 if (d.len > 0) self.log(.warn, "why: {s}", .{d});
                 if (r == .unavailable) self.log(.err, "{s} offers no usable InputCapture; mouse crossing stays off until `ugreen-link mouse enable`", .{self.backend.name()});
                 // A session that broke is reopened after a pause; a refusal is final.
-                if (self.wanted and (r == .session_closed or r == .io_error)) self.retry_at = now + 5000;
+                if (self.wanted and (r == .session_closed or r == .io_error)) self.retry_at = now + timing.capture_retry_ms;
                 if (r == .denied or r == .unavailable) self.wanted = false;
                 if (r == .denied) self.log(.warn, "the permission was denied: Deny was pressed or the dialog was closed (KDE closes it on Escape or when it loses the request). Run `ugreen-link mouse enable` to ask again", .{});
             },
@@ -740,7 +741,7 @@ pub const Capture = struct {
         self.counters.activations += 1;
         if (cursor) |c| self.log(.debug, "activated {d} at ({d:.1}, {d:.1})", .{ id, c.x, c.y }) else self.log(.debug, "activated {d} (no position)", .{id});
         // A loop (activate, release, activate, .. at every motion at the edge): stop it.
-        if (self.loop_window_start == null or now -| self.loop_window_start.? >= 1000) {
+        if (self.loop_window_start == null or now -| self.loop_window_start.? >= timing.activation_window_ms) {
             self.loop_window_start = now;
             self.loop_count = 0;
         }
@@ -756,12 +757,12 @@ pub const Capture = struct {
             std.mem.copyForwards(u64, self.loops[0..2], self.loops[1..3]);
             self.loops[2] = now;
             self.n_loops = @min(self.n_loops + 1, 3);
-            if (self.n_loops == 3 and now -| self.loops[0] <= 60_000) {
+            if (self.n_loops == 3 and now -| self.loops[0] <= timing.guard_window_ms) {
                 self.log(.warn, "three activation loops within a minute: crossing stays off until `ugreen-link mouse enable` or the re-arm", .{});
                 self.wanted = false;
                 self.n_loops = 0;
                 self.scheduleRearm(now, .activation_loop);
-            } else if (self.wanted) self.retry_at = now + 5000;
+            } else if (self.wanted) self.retry_at = now + timing.capture_retry_ms;
             return;
         }
         // The portal passes an Activated only when the previous capture ended (frontend 1.22
@@ -939,7 +940,7 @@ pub const Capture = struct {
         // frontend dropped after our Disable, gate N1): give the cursor back, at most every 50 ms,
         // once the stray input lasts `stray_release_ms` (its Activated may just be on its way).
         if ((now -| self.stray_since.? >= self.cfg.stray_release_ms or sparse_stuck or urgent) and
-            (self.stray_release_at == null or now -| self.stray_release_at.? >= 50))
+            (self.stray_release_at == null or now -| self.stray_release_at.? >= timing.stray_release_gap_ms))
         {
             // One line per run: which input came without an Activated (diagnosis, switch-twice-2).
             if (self.stray_release_at == null or self.stray_release_at.? < self.stray_since.?)
@@ -952,7 +953,7 @@ pub const Capture = struct {
         self.stray_since = null;
         self.backend.stop();
         self.goOff(.capture_stuck);
-        if (self.wanted) self.retry_at = now + 5000;
+        if (self.wanted) self.retry_at = now + timing.capture_retry_ms;
     }
 
     fn noteDown(self: *Capture, code: u32) void {
@@ -1243,15 +1244,15 @@ pub const Capture = struct {
     /// this wants to run.
     pub fn tick(self: *Capture, now: u64) u64 {
         self.now = now;
-        var wake: u64 = now + 1000;
+        var wake: u64 = now + timing.capture_tick_ms;
         if (self.disabled_at) |d| if (self.state != .off) {
-            if (now -| d >= 1000) {
+            if (now -| d >= timing.disabled_decide_ms) {
                 self.disabled_at = null;
                 if (self.cfg.compositor == .hyprland and !self.disabled_capturing) {
                     if (self.noteResetup(now)) {
                         self.logDisabled(.not_capturing);
                         if (self.n_zones > 0) self.setBarriers();
-                        return now + 1000;
+                        return now + timing.capture_tick_ms;
                     }
                     self.log(.warn, "capturing was disabled while nothing was captured four times within a minute: treated as the escape", .{});
                 }
@@ -1260,9 +1261,9 @@ pub const Capture = struct {
                 self.backend.stop();
                 self.goOff(.escaped);
                 self.scheduleRearm(now, .escaped);
-                return now + 1000;
+                return now + timing.capture_tick_ms;
             }
-            wake = @min(wake, d + 1000);
+            wake = @min(wake, d + timing.disabled_decide_ms);
         };
         // An edge change that came while busy (gate X1).
         if ((self.state == .armed or self.state == .idle) and !self.barriers_pending and self.n_zones > 0) {
@@ -1274,8 +1275,8 @@ pub const Capture = struct {
                 self.waiting_since = null;
                 self.backend.stop();
                 self.goOff(.io_error);
-                if (self.wanted) self.retry_at = now + 5000;
-                return now + 1000;
+                if (self.wanted) self.retry_at = now + timing.capture_retry_ms;
+                return now + timing.capture_tick_ms;
             }
             wake = @min(wake, w + self.cfg.answer_ms);
         };
@@ -1284,7 +1285,7 @@ pub const Capture = struct {
             if (now >= due) {
                 self.sink.cancel_cross(self.sink.ctx);
                 self.releaseTo(.cross_failed, 1);
-                return now + 1000;
+                return now + timing.capture_tick_ms;
             }
             wake = @min(wake, due);
         }
@@ -1293,7 +1294,7 @@ pub const Capture = struct {
                 // A crossing held back by the quiet time / cooldown goes now if the push is through.
                 if (self.pushed >= self.cfg.edge_resistance and now >= self.cross_not_before) {
                     self.beginCross(now);
-                    return now + 10;
+                    return now + timing.capture_cross_soon_ms;
                 }
                 if (now < self.cross_not_before) wake = @min(wake, self.cross_not_before);
                 const due = self.last_motion + self.cfg.pending_timeout_ms;
@@ -1306,21 +1307,21 @@ pub const Capture = struct {
                 } else if (now -| self.watch_since >= self.cfg.watchdog_ms) {
                     self.log(.warn, "watchdog: no report went out for {d} ms", .{now - self.watch_since});
                     self.returnHome(.watchdog);
-                    return now + 1000;
+                    return now + timing.capture_tick_ms;
                 }
                 wake = @min(wake, self.watch_since + self.cfg.watchdog_ms);
                 if (!self.silence_logged) {
                     const due = self.last_input + silent_forwarding_ms;
                     if (now >= due) {
                         self.silence_logged = true;
-                        self.log(.info, "forwarding for {d} s without any input from the compositor (moved on the other PC's own mouse, or the capture gets nothing; {d} inputs since the start)", .{ (now - self.last_input) / 1000, self.counters.inputs });
+                        self.log(.info, "forwarding for {d} s without any input from the compositor (moved on the other PC's own mouse, or the capture gets nothing; {d} inputs since the start)", .{ (now - self.last_input) / std.time.ms_per_s, self.counters.inputs });
                     } else wake = @min(wake, due);
                 }
                 if (self.cfg.idle_release_ms > 0) {
                     const due = self.last_input + self.cfg.idle_release_ms;
                     if (now >= due) {
                         self.returnHome(.idle_timeout);
-                        return now + 1000;
+                        return now + timing.capture_tick_ms;
                     }
                     wake = @min(wake, due);
                 }
@@ -1337,7 +1338,7 @@ pub const Capture = struct {
                 if (self.rearm) |q| if (self.state == .off) {
                     const due = self.rearmDue(q);
                     if (now >= due) {
-                        self.log(.info, "re-arming crossing: it was off ({s}) for {d} s; {s}", .{ q.why.name(), (now -| q.off_at) / 1000, q.link orelse "the cooldown passed" });
+                        self.log(.info, "re-arming crossing: it was off ({s}) for {d} s; {s}", .{ q.why.name(), (now -| q.off_at) / std.time.ms_per_s, q.link orelse "the cooldown passed" });
                         self.rearm = null;
                         self.wanted = true;
                         self.startBackend();

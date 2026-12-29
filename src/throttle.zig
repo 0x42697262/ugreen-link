@@ -163,7 +163,7 @@ pub const TokenBucket = struct {
     pub fn initMs(mbps: u32, packet_max: u64, ms: u64) TokenBucket {
         if (mbps == 0) return .{};
         const rate = @as(u64, mbps) * mb;
-        const depth: i64 = @intCast(@max(rate * ms / 1000, packet_max));
+        const depth: i64 = @intCast(@max(rate * ms / std.time.ms_per_s, packet_max));
         return .{ .rate = rate, .depth = depth, .tokens = depth };
     }
 
@@ -177,7 +177,7 @@ pub const TokenBucket = struct {
             return;
         };
         if (now <= last) return;
-        const add = (now - last) *| self.rate / 1000;
+        const add = (now - last) *| self.rate / std.time.ms_per_s;
         self.last = now;
         const t = @as(i128, self.tokens) + add;
         self.tokens = @intCast(@min(t, self.depth));
@@ -197,7 +197,7 @@ pub const TokenBucket = struct {
         const n: i64 = @intCast(@min(need, @as(u64, @intCast(self.depth))));
         if (self.tokens >= n) return 0;
         const missing: u64 = @intCast(n - self.tokens);
-        return (missing * 1000 + self.rate - 1) / self.rate;
+        return (missing * std.time.ms_per_s + self.rate - 1) / self.rate;
     }
 
     /// `n` bytes went (or came) through.
