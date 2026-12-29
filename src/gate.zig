@@ -25,8 +25,8 @@ pub const Checked = struct {
 /// big-endian length in bytes 4..7 of a vendor CDB.
 fn declaredLength(cb: []const u8) ?u32 {
     return switch (cb.len) {
-        6 => cb[4],
-        16 => std.mem.readInt(u32, cb[4..8], .big),
+        protocol.vendor_inquiry_cdb.len => cb[protocol.inquiry_alloc_len_offset],
+        protocol.vendor_cdb_len => std.mem.readInt(u32, cb[protocol.cdb_len_offset..][0..@sizeOf(u32)], .big),
         else => null,
     };
 }
@@ -37,18 +37,18 @@ pub fn checkCbw(cbw: *const [bot.cbw_len]u8, data_out: ?[]const u8) Error!Checke
 
 /// `checkCbw` with an explicit opt-in policy (see `protocol.Policy`).
 pub fn checkCbwWith(policy: protocol.Policy, cbw: *const [bot.cbw_len]u8, data_out: ?[]const u8) Error!Checked {
-    if (std.mem.readInt(u32, cbw[0..4], .little) != bot.cbw_signature) return error.CbwNotAllowed;
-    const data_len = std.mem.readInt(u32, cbw[8..12], .little);
-    const flags = cbw[12];
-    if (cbw[13] != 0) return error.CbwNotAllowed; // LUN 0, reserved bits clear
-    const cb_len = cbw[14];
-    if (cb_len != 6 and cb_len != 16) return error.CbwNotAllowed;
-    for (cbw[15 + cb_len ..]) |b| if (b != 0) return error.CbwNotAllowed;
-    const cb = cbw[15 .. 15 + cb_len];
+    if (std.mem.readInt(u32, cbw[bot.signature_offset..][0..@sizeOf(u32)], .little) != bot.cbw_signature) return error.CbwNotAllowed;
+    const data_len = std.mem.readInt(u32, cbw[bot.cbw_data_len_offset..][0..@sizeOf(u32)], .little);
+    const flags = cbw[bot.cbw_flags_offset];
+    if (cbw[bot.cbw_lun_offset] != 0) return error.CbwNotAllowed; // LUN 0, reserved bits clear
+    const cb_len = cbw[bot.cbw_cb_len_offset];
+    if (cb_len != protocol.vendor_inquiry_cdb.len and cb_len != protocol.vendor_cdb_len) return error.CbwNotAllowed;
+    for (cbw[bot.cbw_cb_offset + cb_len ..]) |b| if (b != 0) return error.CbwNotAllowed;
+    const cb = cbw[bot.cbw_cb_offset .. bot.cbw_cb_offset + cb_len];
 
     const direction: protocol.Direction = switch (flags) {
         bot.flag_data_in => .in,
-        0x00 => if (data_len == 0) .none else .out,
+        bot.flag_data_out => if (data_len == 0) .none else .out,
         else => return error.CbwNotAllowed,
     };
     const declared = declaredLength(cb) orelse return error.CbwNotAllowed;

@@ -27,6 +27,8 @@ pub const cdb_report_offset = 8;
 /// Standard-opcode vendor INQUIRY sent once by the app at device open (`createInterface`).
 pub const vendor_inquiry_cdb = [6]u8{ 0x12, 0x00, 0x00, 0x55, 0x48, 0x00 };
 pub const vendor_inquiry_len: u32 = 0x48;
+/// The INQUIRY CDB's allocation length byte (0x48).
+pub const inquiry_alloc_len_offset = 4;
 
 /// Timeouts used by the app (`SetTimeoutDuration`).
 pub const vendor_timeout_ms: u32 = 6000;

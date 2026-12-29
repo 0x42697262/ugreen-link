@@ -10,19 +10,38 @@ pub const cbw_signature: u32 = 0x43425355; // "USBC"
 pub const csw_signature: u32 = 0x53425355; // "USBS"
 pub const max_cb_len = 16;
 
-/// bmCBWFlags bit 7: data-in.
+/// bmCBWFlags bit 7: data-in; clear: data-out, or no data.
 pub const flag_data_in: u8 = 0x80;
+pub const flag_data_out: u8 = 0x00;
 
 /// Class-specific requests (interface recipient).
 pub const request_mass_storage_reset: u8 = 0xFF;
 pub const request_get_max_lun: u8 = 0xFE;
 
 /// CBW field offsets (USB Mass Storage Bulk-Only Transport 5.1).
+pub const signature_offset = 0;
 pub const cbw_tag_offset = 4;
 pub const cbw_data_len_offset = 8;
 pub const cbw_flags_offset = 12;
+pub const cbw_lun_offset = 13;
 pub const cbw_cb_len_offset = 14;
 pub const cbw_cb_offset = 15;
+/// bCBWLUN bits 0..3 and bCBWCBLength bits 0..4 (the rest is reserved).
+pub const cbw_lun_mask: u8 = 0x0f;
+pub const cbw_cb_len_mask: u8 = 0x1f;
+
+/// CSW field offsets (5.2).
+pub const csw_tag_offset = 4;
+pub const csw_residue_offset = 8;
+pub const csw_status_offset = 12;
+
+fn readU32(b: []const u8, offset: usize) u32 {
+    return std.mem.readInt(u32, b[offset..][0..@sizeOf(u32)], .little);
+}
+
+fn writeU32(b: []u8, offset: usize, v: u32) void {
+    std.mem.writeInt(u32, b[offset..][0..@sizeOf(u32)], v, .little);
+}
 
 pub const DataDirection = enum { none, in, out };
 
@@ -39,13 +58,13 @@ pub const EncodeError = error{BadCdbLength};
 pub fn encodeCbw(c: Cbw) EncodeError![cbw_len]u8 {
     if (c.cb.len == 0 or c.cb.len > max_cb_len) return error.BadCdbLength;
     var b = [_]u8{0} ** cbw_len;
-    std.mem.writeInt(u32, b[0..4], cbw_signature, .little);
-    std.mem.writeInt(u32, b[4..8], c.tag, .little);
-    std.mem.writeInt(u32, b[8..12], c.data_len, .little);
-    b[12] = if (c.direction == .in) flag_data_in else 0;
-    b[13] = c.lun;
-    b[14] = @intCast(c.cb.len);
-    @memcpy(b[15 .. 15 + c.cb.len], c.cb);
+    writeU32(&b, signature_offset, cbw_signature);
+    writeU32(&b, cbw_tag_offset, c.tag);
+    writeU32(&b, cbw_data_len_offset, c.data_len);
+    b[cbw_flags_offset] = if (c.direction == .in) flag_data_in else flag_data_out;
+    b[cbw_lun_offset] = c.lun;
+    b[cbw_cb_len_offset] = @intCast(c.cb.len);
+    @memcpy(b[cbw_cb_offset .. cbw_cb_offset + c.cb.len], c.cb);
     return b;
 }
 
@@ -62,16 +81,16 @@ pub const DecodeError = error{ BadLength, BadSignature, BadCdbLength, BadStatus 
 
 pub fn decodeCbw(b: []const u8) DecodeError!DecodedCbw {
     if (b.len != cbw_len) return error.BadLength;
-    if (std.mem.readInt(u32, b[0..4], .little) != cbw_signature) return error.BadSignature;
-    const cb_len = b[14] & 0x1f;
+    if (readU32(b, signature_offset) != cbw_signature) return error.BadSignature;
+    const cb_len = b[cbw_cb_len_offset] & cbw_cb_len_mask;
     if (cb_len == 0 or cb_len > max_cb_len) return error.BadCdbLength;
     return .{
-        .tag = std.mem.readInt(u32, b[4..8], .little),
-        .data_len = std.mem.readInt(u32, b[8..12], .little),
-        .flags = b[12],
-        .lun = b[13] & 0x0f,
+        .tag = readU32(b, cbw_tag_offset),
+        .data_len = readU32(b, cbw_data_len_offset),
+        .flags = b[cbw_flags_offset],
+        .lun = b[cbw_lun_offset] & cbw_lun_mask,
         .cb_len = cb_len,
-        .cb = b[15..31].*,
+        .cb = b[cbw_cb_offset..][0..max_cb_len].*,
     };
 }
 
@@ -91,20 +110,20 @@ pub const Csw = struct {
 /// the tag against the CBW and handles `phase_error`.
 pub fn decodeCsw(b: []const u8) DecodeError!Csw {
     if (b.len != csw_len) return error.BadLength;
-    if (std.mem.readInt(u32, b[0..4], .little) != csw_signature) return error.BadSignature;
+    if (readU32(b, signature_offset) != csw_signature) return error.BadSignature;
     return .{
-        .tag = std.mem.readInt(u32, b[4..8], .little),
-        .residue = std.mem.readInt(u32, b[8..12], .little),
-        .status = std.meta.intToEnum(Status, b[12]) catch return error.BadStatus,
+        .tag = readU32(b, csw_tag_offset),
+        .residue = readU32(b, csw_residue_offset),
+        .status = std.meta.intToEnum(Status, b[csw_status_offset]) catch return error.BadStatus,
     };
 }
 
 pub fn encodeCsw(c: Csw) [csw_len]u8 {
     var b = [_]u8{0} ** csw_len;
-    std.mem.writeInt(u32, b[0..4], csw_signature, .little);
-    std.mem.writeInt(u32, b[4..8], c.tag, .little);
-    std.mem.writeInt(u32, b[8..12], c.residue, .little);
-    b[12] = @intFromEnum(c.status);
+    writeU32(&b, signature_offset, csw_signature);
+    writeU32(&b, csw_tag_offset, c.tag);
+    writeU32(&b, csw_residue_offset, c.residue);
+    b[csw_status_offset] = @intFromEnum(c.status);
     return b;
 }
 
