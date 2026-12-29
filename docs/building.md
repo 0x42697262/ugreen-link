@@ -12,27 +12,70 @@ zig build test --summary all
 zig build run -- debug find
 ```
 
-Package (static x86_64-linux-musl binary, tests run during the build, udev rule included):
+Package (static x86_64-linux-musl binary, ReleaseSafe, tests run during the build):
 
 ```sh
-nix build                   # result/bin/ugreen-link, result/lib/udev/rules.d/70-ugreen-link.rules
+nix build
 ```
 
-## Release binary for another machine (CachyOS)
+`result/` then holds what `flake.nix` installs:
 
-The release build is a static x86_64-linux-musl executable with no runtime dependencies,
-so it runs on any x86_64 Linux:
+| Path in `result/` | What |
+|---|---|
+| `bin/ugreen-link` | the static binary |
+| `lib/udev/rules.d/70-ugreen-link.rules` | the uaccess rule; picked up by `services.udev.packages` ([udev.md](udev.md)) |
+| `share/applications/io.github.ugreen_link.UgreenLink.desktop` | the portal app id ([setup-mouse.md](setup-mouse.md) step 2; mouse-crossing.md D6) |
+| `share/ugreen-link/udev/71-ugreen-link-group.rules` | the optional group rule, not installed as a rule |
+| `share/ugreen-link/phase2-hwtest.sh` | the phase 2 hardware test |
 
-```sh
-zig build -Doptimize=ReleaseSafe -Dtarget=x86_64-linux-musl -Dcpu=baseline
-scp zig-out/bin/ugreen-link packaging/udev/70-ugreen-link.rules host-b:
-```
+On NixOS, install the rule through your system configuration (udev.md, "NixOS": option A or
+B), then copy the desktop file to `~/.local/share/applications/` (setup-mouse.md step 2).
 
-or copy `result/bin/ugreen-link` from `nix build`. On CachyOS, install the binary to
-`~/.local/bin` (or `/usr/local/bin`) and the udev rule as described in [udev.md](udev.md).
+## Install on CachyOS (and other distributions)
 
-Without Nix, download Zig 0.15.2 from <https://ziglang.org/download/> and run the same
-`zig build` commands.
+The binary is a static x86_64-linux-musl executable with no runtime dependencies, so the one
+built on NixOS runs on any x86_64 Linux. `packaging/install.sh` installs it with the same files
+the Nix package ships.
+
+1. Build on NixOS and copy the binary plus the `packaging` folder:
+   ```sh
+   nix build
+   ssh cachyos mkdir -p ugreen-link
+   scp -r result/bin/ugreen-link packaging cachyos:ugreen-link/
+   ```
+   Or build on CachyOS itself with Zig 0.15.2 (from <https://ziglang.org/download/>), in a
+   checkout of this repository:
+   ```sh
+   zig build -Doptimize=ReleaseSafe -Dtarget=x86_64-linux-musl -Dcpu=baseline
+   ```
+2. On CachyOS, look at what the script would do, then run it:
+   ```sh
+   cd ~/ugreen-link
+   bash packaging/install.sh --dry-run ./ugreen-link    # prints the commands only
+   bash packaging/install.sh ./ugreen-link
+   ```
+   In a checkout where you built with zig, leave out the path: the default is
+   `./zig-out/bin/ugreen-link`.
+
+What it does (sudo only for the paths you cannot write; `PREFIX` defaults to `/usr/local`):
+
+| File | Installed to |
+|---|---|
+| the binary | `$PREFIX/bin/ugreen-link` |
+| `packaging/udev/70-ugreen-link.rules` | `/etc/udev/rules.d/70-ugreen-link.rules`, then `udevadm control --reload` and a trigger for 05e3:0627 |
+| `packaging/desktop/io.github.ugreen_link.UgreenLink.desktop` | `$PREFIX/share/applications/` |
+| `packaging/udev/71-ugreen-link-group.rules` | `$PREFIX/share/ugreen-link/udev/` (reference only; not activated) |
+
+- Running it again replaces only what changed (`unchanged: ...` for the rest).
+- `bash packaging/install.sh --uninstall` removes these files and reloads udev. Your config in
+  `~/.config/ugreen-link` stays.
+- `PREFIX=~/.local bash packaging/install.sh` installs the binary and the desktop file without
+  sudo. The udev rule still needs sudo.
+- The portal looks for the desktop file in `XDG_DATA_DIRS`. If that variable does not list
+  `$PREFIX/share`, copy the file to `~/.local/share/applications/`.
+- Then check access with `ugreen-link debug find` and start the daemon from a terminal in your
+  desktop session, not from a TTY or SSH (known-issues.md, "Permission denied outside the active
+  desktop session").
 
 ## Layout
 
