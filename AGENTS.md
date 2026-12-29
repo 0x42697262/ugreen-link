@@ -76,10 +76,15 @@ or the environment themselves.
     redacts them unless `--trace-payloads` is given.
   - Only synthetic data in the repo (no real user names, hosts or paths).
 - **Style:** no nested conditional expressions; American English ("canceled").
-- **4.2 comparisons:** application logic compares no string literals. Parse the text into an enum
+- **4.2 numbers:** no inline magic numbers in logic: limits in `limits.zig`, durations in
+  `timing.zig`, file modes in `paths.zig`, exit codes in `exit.zig`, input codes in `evdev.zig`,
+  config defaults and ranges in `config.spec`; wire values as named tables in their codec or
+  vendor module (D-1, E2).
+- **4.2 comparisons:** the code (application logic, codecs, vendor modules) compares no string
+  literals. Parse the text into an enum
   once (`keys.zig` for the command line) or name the value. A test in `keys.zig` enforces it; its
   allowlist gives the reason for each exception.
-- **4.2 log lines:** every log line of the application logic is an event in `events.zig`, with
+- **4.2 log lines:** every log line (application logic and hover guard) is an event in `events.zig`, with
   its level and its text. A call site names the event (`self.log(.device_gone, .{})`). A test in
   `events.zig` fails on a log call without an event and on an event that is never logged.
 
@@ -87,9 +92,8 @@ or the environment themselves.
 
 - **4.1, no explanatory comments in code:** *why*, vendor addresses, gate and review IDs move to
   `docs/`. Plan: `$RE/reports/guidelines-audit.md` section C.1.
-- **4.2 phases 2–3, no magic values:** `limits.zig`, `timing.zig`, `keys.zig`, `text.zig`,
-  `events.zig`, one exit-code table, and enums parsed at the boundary. Plan: same audit, section
-  C.2. Phase 1 (`env.zig`, `paths.zig`) is done.
+- **4.2, the rest:** a text catalog (`text.zig`) for CLI output, usage and user-facing errors.
+  Numbers, comparisons and log events are done (v0.2 phases 1–2).
 - Until then, new code follows the target rules where it costs nothing: name new limits and
   durations, and don't add new explanatory comments.
 
