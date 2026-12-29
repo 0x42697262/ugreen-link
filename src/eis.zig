@@ -195,14 +195,31 @@ pub const libeis_cap = struct {
     pub const text: u64 = 1 << 12;
 };
 
+/// Interface names of protocol.xml.
+pub const iface_name = struct {
+    pub const handshake = "ei_handshake";
+    pub const connection = "ei_connection";
+    pub const callback = "ei_callback";
+    pub const pingpong = "ei_pingpong";
+    pub const seat = "ei_seat";
+    pub const device = "ei_device";
+    pub const pointer = "ei_pointer";
+    pub const pointer_absolute = "ei_pointer_absolute";
+    pub const scroll = "ei_scroll";
+    pub const button = "ei_button";
+    pub const keyboard = "ei_keyboard";
+    pub const touchscreen = "ei_touchscreen";
+    pub const text = "ei_text";
+};
+
 /// The interfaces this client announces (and the only ones it registers objects for).
 pub const Interface = enum(u8) { connection, callback, pingpong, seat, device, pointer, scroll, button, keyboard };
 const iface_count = @typeInfo(Interface).@"enum".fields.len;
 
 /// Wire names, indexed by `Interface`.
 pub const interface_names = [iface_count][]const u8{
-    "ei_connection", "ei_callback", "ei_pingpong", "ei_seat",     "ei_device",
-    "ei_pointer",    "ei_scroll",   "ei_button",   "ei_keyboard",
+    iface_name.connection, iface_name.callback, iface_name.pingpong, iface_name.seat, iface_name.device,
+    iface_name.pointer,    iface_name.scroll,   iface_name.button,   iface_name.keyboard,
 };
 /// Highest version of each interface this client implements (protocol.xml of libei 1.6.0),
 /// indexed by `Interface`.
@@ -1105,9 +1122,9 @@ pub const FakeEis = struct {
     keymap_peer: posix.fd_t = -1,
 
     pub const all_names = [_][]const u8{
-        "ei_connection",  "ei_callback", "ei_pingpong",         "ei_seat",   "ei_device",
-        "ei_pointer",     "ei_scroll",   "ei_pointer_absolute", "ei_button", "ei_keyboard",
-        "ei_touchscreen", "ei_text",
+        iface_name.connection,  iface_name.callback, iface_name.pingpong,         iface_name.seat,   iface_name.device,
+        iface_name.pointer,     iface_name.scroll,   iface_name.pointer_absolute, iface_name.button, iface_name.keyboard,
+        iface_name.touchscreen, iface_name.text,
     };
     /// KWin's allowed capabilities: everything (pointer, absolute, keyboard, touch, scroll, button).
     pub const advertised: u64 = libeis_cap.pointer | libeis_cap.pointer_absolute | libeis_cap.scroll |
@@ -1239,7 +1256,7 @@ pub const FakeEis = struct {
                     const cb = try r.getU64();
                     const v = try r.getU32();
                     if (cb == 0 or cb >= server_id_base) return self.violate("sync: bad callback id");
-                    if (v == 0 or v > self.negotiated("ei_callback")) return self.violate("sync: bad version");
+                    if (v == 0 or v > self.negotiated(iface_name.callback)) return self.violate("sync: bad version");
                     self.syncs += 1;
                     var m = Msg.init(cb, callback_ev.done);
                     m.putU64(0);
@@ -1316,7 +1333,7 @@ pub const FakeEis = struct {
             handshake_req.interface_version => {
                 const n = (try r.getString()) orelse return self.violate("null interface name");
                 const v = try r.getU32();
-                if (std.mem.eql(u8, n, "ei_handshake")) return self.violate("interface_version for ei_handshake");
+                if (std.mem.eql(u8, n, iface_name.handshake)) return self.violate("interface_version for ei_handshake");
                 if (v == 0) return self.violate("interface version 0");
                 const i = nameIndex(n) orelse return;
                 if (self.client_versions[i] != 0) return self.violate("duplicate interface_version");
@@ -1329,11 +1346,16 @@ pub const FakeEis = struct {
 
     fn finish(self: *FakeEis) !void {
         self.finished = true;
-        for ([_][]const u8{ "ei_connection", "ei_callback", "ei_pingpong" }) |n| {
+        for ([_][]const u8{ iface_name.connection, iface_name.callback, iface_name.pingpong }) |n| {
             if (self.negotiated(n) == 0) return self.violate("missing required interface");
         }
         // libeis order (client_msg_finish).
-        const order = [_][]const u8{ "ei_callback", "ei_connection", "ei_pingpong", "ei_seat", "ei_device", "ei_pointer", "ei_pointer_absolute", "ei_button", "ei_scroll", "ei_keyboard", "ei_touchscreen", "ei_text" };
+        const order = [_][]const u8{
+            iface_name.callback, iface_name.connection, iface_name.pingpong,
+            iface_name.seat, iface_name.device, iface_name.pointer,
+            iface_name.pointer_absolute, iface_name.button, iface_name.scroll,
+            iface_name.keyboard, iface_name.touchscreen, iface_name.text,
+        };
         for (order) |n| {
             const v = self.negotiated(n);
             if (v == 0) continue;
@@ -1346,14 +1368,14 @@ pub const FakeEis = struct {
         var m = Msg.init(0, handshake_ev.connection);
         m.putU32(self.nextSerial());
         m.putU64(self.connection_id);
-        m.putU32(self.negotiated("ei_connection"));
+        m.putU32(self.negotiated(iface_name.connection));
         try self.send(&m);
-        if (self.negotiated("ei_seat") == 0 or self.negotiated("ei_device") == 0) return self.disconnect();
+        if (self.negotiated(iface_name.seat) == 0 or self.negotiated(iface_name.device) == 0) return self.disconnect();
         // libeis forces a ping before it reports the client as connected.
         self.initial_ping = self.newId();
         m = Msg.init(self.connection_id, connection_ev.ping);
         m.putU64(self.initial_ping);
-        m.putU32(self.negotiated("ei_pingpong"));
+        m.putU32(self.negotiated(iface_name.pingpong));
         try self.send(&m);
     }
 
@@ -1362,18 +1384,18 @@ pub const FakeEis = struct {
         self.seat_id = self.newId();
         var m = Msg.init(self.connection_id, connection_ev.seat);
         m.putU64(self.seat_id);
-        m.putU32(self.negotiated("ei_seat"));
+        m.putU32(self.negotiated(iface_name.seat));
         try self.send(&m);
         m = Msg.init(self.seat_id, seat_ev.name);
         m.putString("ugreen-link input capture seat");
         try self.send(&m);
         const caps = [_]struct { u64, []const u8 }{
-            .{ libeis_cap.pointer, "ei_pointer" },
-            .{ libeis_cap.pointer_absolute, "ei_pointer_absolute" },
-            .{ libeis_cap.scroll, "ei_scroll" },
-            .{ libeis_cap.button, "ei_button" },
-            .{ libeis_cap.keyboard, "ei_keyboard" },
-            .{ libeis_cap.touchscreen, "ei_touchscreen" },
+            .{ libeis_cap.pointer, iface_name.pointer },
+            .{ libeis_cap.pointer_absolute, iface_name.pointer_absolute },
+            .{ libeis_cap.scroll, iface_name.scroll },
+            .{ libeis_cap.button, iface_name.button },
+            .{ libeis_cap.keyboard, iface_name.keyboard },
+            .{ libeis_cap.touchscreen, iface_name.touchscreen },
         };
         for (caps) |c| {
             m = Msg.init(self.seat_id, seat_ev.capability);
@@ -1389,7 +1411,7 @@ pub const FakeEis = struct {
         const dev = self.newId();
         var m = Msg.init(self.seat_id, seat_ev.device);
         m.putU64(dev);
-        m.putU32(self.negotiated("ei_device"));
+        m.putU32(self.negotiated(iface_name.device));
         try self.send(&m);
         m = Msg.init(dev, device_ev.name);
         m.putString(name);
@@ -1414,7 +1436,7 @@ pub const FakeEis = struct {
     fn deviceDone(self: *FakeEis, dev: u64, slot: usize) !void {
         var m = Msg.init(dev, device_ev.done);
         try self.send(&m);
-        if (self.negotiated("ei_device") >= device_req.ready_since) {
+        if (self.negotiated(iface_name.device) >= device_req.ready_since) {
             self.awaiting_ready[slot] = dev;
             return;
         }
@@ -1427,9 +1449,9 @@ pub const FakeEis = struct {
     fn createDevices(self: *FakeEis, caps: u64) !void {
         if (caps & libeis_cap.pointer != 0) {
             self.pointer_dev = try self.deviceHeader("capture pointer");
-            self.pointer_id = try self.deviceInterface(self.pointer_dev, "ei_pointer");
-            self.scroll_id = try self.deviceInterface(self.pointer_dev, "ei_scroll");
-            self.button_id = try self.deviceInterface(self.pointer_dev, "ei_button");
+            self.pointer_id = try self.deviceInterface(self.pointer_dev, iface_name.pointer);
+            self.scroll_id = try self.deviceInterface(self.pointer_dev, iface_name.scroll);
+            self.button_id = try self.deviceInterface(self.pointer_dev, iface_name.button);
             try self.deviceDone(self.pointer_dev, 0);
         }
         if (caps & (libeis_cap.pointer_absolute | libeis_cap.touchscreen) != 0) {
@@ -1438,13 +1460,13 @@ pub const FakeEis = struct {
             for ([_]u32{ 0, 0, 1920, 1080 }) |v| m.putU32(v);
             m.putF32(1.0);
             try self.send(&m);
-            _ = try self.deviceInterface(self.abs_dev, "ei_pointer_absolute");
-            _ = try self.deviceInterface(self.abs_dev, "ei_touchscreen");
+            _ = try self.deviceInterface(self.abs_dev, iface_name.pointer_absolute);
+            _ = try self.deviceInterface(self.abs_dev, iface_name.touchscreen);
             try self.deviceDone(self.abs_dev, 2);
         }
         if (caps & libeis_cap.keyboard != 0) {
             self.keyboard_dev = try self.deviceHeader("capture keyboard");
-            self.keyboard_id = try self.deviceInterface(self.keyboard_dev, "ei_keyboard");
+            self.keyboard_id = try self.deviceInterface(self.keyboard_dev, iface_name.keyboard);
             const pair = try socketPair();
             var m = Msg.init(self.keyboard_id, keyboard_ev.keymap);
             m.putU32(1); // xkb
