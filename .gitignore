@@ -5,4 +5,4 @@ result
 result-*
 *.pcap
 *.pcapng
-# UGREEN binaries, disassembly and captures stay outside the repo (~/ugreen-re). See docs/reverse-engineering.md.
+# UGREEN binaries, disassembly and captures stay outside the repo (`$RE`, docs/reverse-engineering.md).

@@ -16,7 +16,7 @@ NixOS. Adapt the arrangement if yours differs (`left` = this PC is left of the o
 ## 0. Build and copy (NixOS)
 
 ```sh
-cd ~/Projects/ugreen-link-mouse && nix build
+cd ugreen-link && nix build      # in your clone (git clone https://github.com/0x42697262/ugreen-link)
 ./result/bin/ugreen-link debug find            # expect "access: read/write (ok)"
 mkdir -p ~/.local/share/applications
 cp result/share/applications/io.github.ugreen_link.UgreenLink.desktop ~/.local/share/applications/
@@ -97,7 +97,7 @@ double characters, cursor jumps).
 | T6 | Speed: cross and move the mouse fast in circles for 5 s, then return. | Movement smooth enough to use? Note any lag. Afterwards: `grep -c 'cdb=f204020000000008' ~/m3.trace` and the time span of those lines (first and last timestamp) to get reports per second. |
 | T7 | Device loss: cross, then press the switch's **hardware button** (the KM moves to CachyOS, the NixOS bridge re-enumerates). | NixOS input (built-in touchpad and keyboard) comes back at once. Log: `the session ended forwarding: DeviceLost`. After the reopen, `ugreen-link mouse` → `armed` again (or `idle` until the link is back). Press the button again to bring the KM back. |
 | T8 | Crash: in terminal 2 type `sleep 20; pkill -9 -f 'ugreen-link daemon'` and press Enter. Cross within 20 s and **hold the letter `a`** in a CachyOS text field until the kill happens. | The moment the daemon dies, NixOS input comes back (KDE ends the capture). CachyOS may keep repeating `a` (nothing releases it). Restart the daemon (step 1): the first thing it sends is all keys up, so the repeat stops within about a second of the restart. Record how long it repeated. |
-| T9 | Stop: cross, hold a mouse button down (drag), and from the other laptop run `ssh nixos '~/Projects/ugreen-link-mouse/result/bin/ugreen-link stop'` (or `ssh nixos pkill -TERM -f 'ugreen-link daemon'`). | Local input back; the button is released on CachyOS before the daemon exits (the drag ends). |
+| T9 | Stop: cross, hold a mouse button down (drag), and from the other laptop run `ssh nixos 'ugreen-link stop'` (or `ssh nixos pkill -TERM -f 'ugreen-link daemon'`). | Local input back; the button is released on CachyOS before the daemon exits (the drag ends). |
 
 ## 3. Hyprland side (CachyOS), optional in M3
 

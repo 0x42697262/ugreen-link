@@ -1,7 +1,7 @@
 # Golden vectors from a real-app capture (UGREEN Data Link App for macOS, in a VM with
 # usb-host passthrough of 05e3:0627, usbmon recorded on the Linux host).
-# Source: ~/ugreen-re/captures/20261221-103528-dev.pcapng (not in the repo).
-# Extracted with ~/ugreen-re/vm/decode.sh <file> --all, plus the raw CBW/CSW bytes found by tag.
+# Source: $RE/captures/20261221-103528-dev.pcapng (not in the repo).
+# Extracted with $RE/vm/decode.sh <file> --all, plus the raw CBW/CSW bytes found by tag.
 #
 # Format: one vector per line, "<kind> <name> <hex bytes...>". '#' starts a comment.
 #   cdb  <command>  16 CDB bytes as sent (every distinct F2 CDB in the capture, plus the INQUIRY)

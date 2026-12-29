@@ -9,7 +9,7 @@ Nothing from UGREEN is stored in this repository: no binaries, no disassembly du
 Every step below regenerates them from the device you own.
 
 Conventions:
-- `$RE` is a scratch directory outside the repo (we used `~/ugreen-re`).
+- `$RE` is a scratch directory outside the repo (any directory; the docs call it `$RE`).
 - Addresses like `@0x197aa` are x86_64 virtual addresses in `Host_bridge_Framework`; `app:0x1000…`
   are in the main app binary. They are stable for app v1.0.001 / framework 1.03 (pkg "v1.005A").
 - Tools come from nixpkgs with `nix shell`, so nothing needs a global install.

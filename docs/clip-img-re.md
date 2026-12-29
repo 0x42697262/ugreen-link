@@ -1,6 +1,6 @@
 # UGREEN macOS clipboard images: format 2 / 5 reverse engineering
 
-Source: `~/ugreen-re/artifacts/fw.asm` (Host_bridge_Framework, x86_64). Addresses are framework VMAs.
+Source: `$RE/artifacts/fw.asm` (Host_bridge_Framework, x86_64). Addresses are framework VMAs.
 One constant was read from the binary (x86_64 slice at file offset 0x4000; VMA 0x6a62 maps to file
 0xaa62 = `55 48 89 e5`, which confirms the mapping): float @0x1b5b8 = **1.0**.
 Tags: **OBS** = OBSERVED in the disassembly, **INF** = INFERRED, **UNK** = UNKNOWN.

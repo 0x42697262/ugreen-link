@@ -1,6 +1,6 @@
 # Mouse / keyboard crossing: reverse-engineering findings (macOS Host_bridge_Framework, x86_64)
 
-Source: `~/ugreen-re/artifacts/fw.asm` (llvm-objdump of the x86_64 slice of `Host_bridge_Framework`).
+Source: `$RE/artifacts/fw.asm` (llvm-objdump of the x86_64 slice of `Host_bridge_Framework`).
 Constants and data were read from the binary with a small Mach-O reader during the RE pass for
 `docs/mouse-crossing.md`.
 

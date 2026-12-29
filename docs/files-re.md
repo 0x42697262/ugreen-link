@@ -1,6 +1,6 @@
 # File transfer (0x41 fmt 1, 0x42, 0x44/0x87/0x86/0x88/0x07, 0x85) — exact shapes from fw.asm
 
-Source: `~/ugreen-re/artifacts/fw.asm` (x86_64 Host_bridge_Framework). Addresses are fw.asm VAs.
+Source: `$RE/artifacts/fw.asm` (x86_64 Host_bridge_Framework). Addresses are fw.asm VAs.
 Tags: **O** = OBSERVED in code at the cited range, **I** = INFERRED (reason given), **U** = UNKNOWN.
 Data-table addresses (bss, filled by `InitPasteBoardFunc` @0x13049..0x132c6) were resolved by computing
 RIP-relative targets: `fileCopy` @0x26ab8 (sender side), `filePaste` @0x26b38 (receiver side).

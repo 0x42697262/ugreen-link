@@ -1,4 +1,4 @@
-# Golden CDB vectors from the static analysis (~/ugreen-re/notes/protocol.md, section 2,
+# Golden CDB vectors from the static analysis ($RE/notes/protocol.md, section 2,
 # plus the KmKey payloads in section 6 and replay-plan.md step 3). No HID piggyback.
 #
 # Format: "<kind> <name> <hex bytes...>", '#' starts a comment.

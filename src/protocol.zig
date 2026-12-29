@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! UGREEN CM691 host-bridge (05e3:0627) vendor command set.
 //!
-//! Reference: ~/ugreen-re/notes/protocol.md (static analysis of the macOS app) and the
+//! Reference: $RE/notes/protocol.md (static analysis of the macOS app) and the
 //! real-app capture in tests/fixtures. Every command the transport may send is listed here;
 //! `checkAllowed` is the single gate that raw CDB bytes must pass before they reach the wire.
 //!

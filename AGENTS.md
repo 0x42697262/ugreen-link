@@ -1,7 +1,7 @@
 # AGENTS.md: ugreen-link
 
-Repository rules for humans and agents. They override `~/Projects/engineering-guidelines.md` where
-they differ; everything not covered here follows that file.
+Repository rules for humans and agents. They override the owner's engineering guidelines (kept outside the repo) where
+they differ; everything not covered here follows those guidelines.
 
 ## What this is
 
@@ -80,7 +80,7 @@ or the environment themselves.
 **Scheduled for v0.2 (not yet applied; do not mass-convert in unrelated changes):**
 
 - **4.1, no explanatory comments in code:** *why*, vendor addresses, gate and review IDs move to
-  `docs/`. Plan: `~/ugreen-re/reports/guidelines-audit.md` section C.1.
+  `docs/`. Plan: `$RE/reports/guidelines-audit.md` section C.1.
 - **4.2 phases 2–3, no magic values:** `limits.zig`, `timing.zig`, `keys.zig`, `text.zig`,
   `events.zig`, one exit-code table, and enums parsed at the boundary. Plan: same audit, section
   C.2. Phase 1 (`env.zig`, `paths.zig`) is done.
@@ -116,7 +116,7 @@ or the environment themselves.
 - Bug fixes start with a failing test (bridge_sim or fakes). For a bug seen only on hardware, state
   the scenarios tried.
 - Reverse-engineering artifacts (UGREEN binaries, disassembly, captures) stay outside the repo in
-  `~/ugreen-re` (`docs/reverse-engineering.md`).
+  `$RE` (`docs/reverse-engineering.md`).
 - Mark unverified claims UNVERIFIED. Facts in the docs are tagged OBSERVED or INFERRED, with a
   source.
 

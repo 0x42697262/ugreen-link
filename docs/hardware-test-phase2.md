@@ -12,7 +12,7 @@ mouse on the UGREEN switch.
 ## 0. Build and copy (NixOS)
 
 ```sh
-cd ~/Projects/ugreen-link-phase2 && nix build
+cd ugreen-link && nix build      # in your clone (git clone https://github.com/0x42697262/ugreen-link)
 ./result/bin/ugreen-link debug find          # expect "access: read/write (ok)"
 ssh cachyos mkdir -p ugreen-link-p2
 scp result/bin/ugreen-link packaging/udev/70-ugreen-link.rules packaging/hwtest/phase2-hwtest.sh cachyos:ugreen-link-p2/
@@ -57,7 +57,7 @@ cd ~/ugreen-link-p2 && bash ./phase2-hwtest.sh --install-udev
 NixOS:
 
 ```sh
-cd ~/Projects/ugreen-link-phase2 && bash packaging/hwtest/phase2-hwtest.sh
+cd ugreen-link && bash packaging/hwtest/phase2-hwtest.sh
 ```
 
 Start them within a minute of each other. Expected:
@@ -80,7 +80,7 @@ packet was granted but not delivered.
 - Always: both tarballs (`trace.log` = every CDB, data phase and CSW in hex with a monotonic
   timestamp, plus every log line as `# [LEVEL] ...`; `daemon.log`; `status-*.json`).
 - Optional, NixOS only: usbmon. In a separate terminal before starting the script:
-  `sudo ~/ugreen-re/vm/capture.sh`, Ctrl-C after `q`. Keep the whole-bus `.pcapng`: the
+  `sudo $RE/vm/capture.sh`, Ctrl-C after `q`. Keep the whole-bus `.pcapng`: the
   `-dev` copy is filtered to the first device address and misses the bridge after a switch.
 
 ## Manual commands (instead of the script)
