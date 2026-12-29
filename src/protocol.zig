@@ -184,7 +184,7 @@ pub const HidHeld = struct {
 
     /// Update after a report reached the device (CSW passed).
     pub fn noteSent(self: *HidHeld, r: HidReport) void {
-        switch (r[0]) {
+        switch (r[hid_id_offset]) {
             // Any modifier or any of the 6 slots (6-key rollover: one all-up `02 00..` releases all).
             hid_report_id_keyboard => self.key = !std.mem.allEqual(u8, r[hid_modifiers_offset..], 0),
             hid_report_id_mouse => self.button = r[hid_buttons_offset] != 0,
