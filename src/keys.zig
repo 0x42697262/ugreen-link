@@ -174,13 +174,13 @@ test "client commands are all but daemon and debug" {
 
 /// The application-logic files the lint reads (every file of the 4.2 refactor; the external
 /// wire-format codecs and the vendor tables are not in it).
-const app_files = [_][]const u8{
+pub const app_files = [_][]const u8{
     "capture.zig",      "cli.zig",          "clipboard.zig",    "config.zig",
-    "constants.zig",    "daemon.zig",       "env.zig",          "evdev.zig",
-    "exit.zig",         "file_reader.zig",  "file_writer.zig",  "files.zig",
-    "ipc.zig",          "keys.zig",         "limits.zig",       "main.zig",
-    "paths.zig",        "portal.zig",       "session.zig",      "throttle.zig",
-    "timing.zig",       "transport.zig",
+    "constants.zig",    "daemon.zig",       "env.zig",          "events.zig",
+    "evdev.zig",        "exit.zig",         "file_reader.zig",  "file_writer.zig",
+    "files.zig",        "ipc.zig",          "keys.zig",         "limits.zig",
+    "main.zig",         "paths.zig",        "portal.zig",       "session.zig",
+    "throttle.zig",     "timing.zig",       "transport.zig",
 };
 
 /// Comparisons whose arguments must not be string literals.
@@ -198,31 +198,47 @@ const Allowed = struct { file: []const u8, line: []const u8, why: []const u8 };
 /// new entry needs a reason that a name would not make clearer.
 const allowed_comparisons = [_]Allowed{};
 
-const Finding = struct { line_no: usize, text: []const u8 };
+pub const Finding = struct { line_no: usize, text: []const u8 };
 
-/// The first line of `src`'s production code that compares against a string literal and is not in
-/// `allowed`, or null. Production code is every line outside the top-level `test` blocks, up to
+/// The production lines of a source file: every line outside the top-level `test` blocks, up to
 /// the `const testing = std.testing;` line that starts a file's test section.
+pub const ProductionLines = struct {
+    it: std.mem.SplitIterator(u8, .scalar),
+    line_no: usize = 0,
+    in_test: bool = false,
+
+    pub fn init(src: []const u8) ProductionLines {
+        return .{ .it = std.mem.splitScalar(u8, src, '\n') };
+    }
+
+    pub fn next(self: *ProductionLines) ?[]const u8 {
+        while (self.it.next()) |line| {
+            self.line_no += 1;
+            if (std.mem.startsWith(u8, line, "const testing = std.testing;")) return null;
+            if (self.in_test) {
+                if (std.mem.eql(u8, line, "}")) self.in_test = false;
+                continue;
+            }
+            if (std.mem.startsWith(u8, line, "test \"") or std.mem.startsWith(u8, line, "test {")) {
+                self.in_test = !std.mem.endsWith(u8, line, "}");
+                continue;
+            }
+            return line;
+        }
+        return null;
+    }
+};
+
+/// The first line of `src`'s production code (`ProductionLines`) that compares against a string
+/// literal and is not in `allowed`, or null.
 fn literalComparison(file: []const u8, src: []const u8, allowed: []const Allowed) ?Finding {
-    var it = std.mem.splitScalar(u8, src, '\n');
-    var line_no: usize = 0;
-    var in_test = false;
-    while (it.next()) |line| {
-        line_no += 1;
-        if (std.mem.startsWith(u8, line, "const testing = std.testing;")) return null;
-        if (in_test) {
-            if (std.mem.eql(u8, line, "}")) in_test = false;
-            continue;
-        }
-        if (std.mem.startsWith(u8, line, "test \"") or std.mem.startsWith(u8, line, "test {")) {
-            in_test = !std.mem.endsWith(u8, line, "}");
-            continue;
-        }
+    var lines = ProductionLines.init(src);
+    while (lines.next()) |line| {
         if (!comparesLiteral(line)) continue;
         const t = std.mem.trim(u8, line, " \t");
         for (allowed) |a| {
             if (std.mem.eql(u8, a.file, file) and std.mem.eql(u8, a.line, t)) break;
-        } else return .{ .line_no = line_no, .text = t };
+        } else return .{ .line_no = lines.line_no, .text = t };
     }
     return null;
 }
@@ -246,7 +262,7 @@ fn comparesLiteral(line: []const u8) bool {
 }
 
 /// The index of the quote that closes the string or character literal opened at `start`.
-fn literalEnd(line: []const u8, start: usize) usize {
+pub fn literalEnd(line: []const u8, start: usize) usize {
     var i = start + 1;
     while (i < line.len) : (i += 1) {
         if (line[i] == '\\') {
