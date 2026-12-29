@@ -681,12 +681,46 @@ pub const InquiryInfo = struct {
 
     pub const role_offset = 0x2e;
     pub const version_offset = 0x2f;
+    /// The USB VID and PID bytes (`vid_pid` in `version`).
+    pub const vid_pid_offset = 0x24;
+    pub const vid_pid_len = 4;
+    /// "GENE": the vendor tag, where the app's check finds it.
+    pub const vendor_tag_offset = 0x28;
+    pub const vendor_tag_len = 4;
+    /// bcdDevice, little-endian u16.
+    pub const bcd_device_offset = 0x31;
+    /// Data long enough for every field above.
+    pub const ids_len = bcd_device_offset + 2;
 
     /// The app's checkFwContent acceptance (GENE present, byte 0x2f == 2).
     pub fn matchesApp(self: InquiryInfo) bool {
         return self.gene_offset != null and self.version != null and self.version.? == 2;
     }
 };
+
+/// The link status code (`GlGetHbConnectionStatus` @0x16664), as `code` in `status` and `watch`.
+pub const LinkCode = enum(u8) {
+    disconnected = 0,
+    /// Linked; this side is the slave.
+    connected_slave = 1,
+    /// Linked; this side is the master.
+    connected_master = 3,
+    /// The master without a peer (ForceConnected).
+    force_connected = 4,
+    /// The device failed the INQUIRY check (`ConnectError` bit `connect_error_device`).
+    mismatch_device = 0x10,
+    /// The peer's DpConnect versions do not match (`ConnectError` bit `connect_error_peer`).
+    mismatch_peer = 0x20,
+
+    pub fn int(self: LinkCode) u8 {
+        return @intFromEnum(self);
+    }
+};
+
+/// `ConnectError` bits: the INQUIRY check failed (`checkFwContent` @0xa299).
+pub const connect_error_device: u8 = 1;
+/// `ConnectError` bits: the peer's DpConnect versions do not match.
+pub const connect_error_peer: u8 = 2;
 
 pub fn parseInquiry(data: []const u8) InquiryInfo {
     return .{

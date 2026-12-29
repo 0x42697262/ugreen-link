@@ -51,6 +51,8 @@ pub const version_a: u16 = 0x0300;
 pub const version_b: u16 = 0x0102;
 /// [0x1A] ConnectType written by `SendDpConnect` @0x16efe.
 pub const connect_type: u8 = 2;
+/// A peer's ConnectType that takes no images on the clipboard.
+pub const connect_type_no_images: u8 = 4;
 
 pub const Header = struct {
     length: u32,

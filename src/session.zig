@@ -764,16 +764,21 @@ pub fn Session(comptime Bus: type) type {
         }
 
         /// `GlGetHbConnectionStatus` @0x16664.
-        pub fn statusCode(self: *const Self) u8 {
-            if (self.rejected) return 0x10;
-            if (self.t == null or self.phase == .idle) return 0;
-            if (self.connect_error & 1 != 0) return 0x10;
-            if (self.connect_error != 0) return 0x20;
+        pub fn linkCode(self: *const Self) protocol.LinkCode {
+            if (self.rejected) return .mismatch_device;
+            if (self.t == null or self.phase == .idle) return .disconnected;
+            if (self.connect_error & protocol.connect_error_device != 0) return .mismatch_device;
+            if (self.connect_error != 0) return .mismatch_peer;
             const master = self.role == .master;
-            if (self.connected) return if (master) 3 else 1;
+            if (self.connected) return if (master) .connected_master else .connected_slave;
             // `s_cfg+0xC` (ForceConnected enable) is always 1 in the macOS app.
-            if (master) return 4;
-            return 0;
+            if (master) return .force_connected;
+            return .disconnected;
+        }
+
+        /// `linkCode` as its number.
+        pub fn statusCode(self: *const Self) u8 {
+            return self.linkCode().int();
         }
 
         /// We paused the job we receive (its 0x85 code 0 is still owed): the sender waits for us.
@@ -783,11 +788,11 @@ pub fn Session(comptime Bus: type) type {
         }
 
         pub fn status(self: *const Self) LinkStatus {
-            return switch (self.statusCode()) {
-                1, 3 => .connected,
-                4 => .force_connected,
-                0x10, 0x20 => .mismatch,
-                else => .disconnected,
+            return switch (self.linkCode()) {
+                .connected_slave, .connected_master => .connected,
+                .force_connected => .force_connected,
+                .mismatch_device, .mismatch_peer => .mismatch,
+                .disconnected => .disconnected,
             };
         }
 
@@ -1091,7 +1096,7 @@ pub fn Session(comptime Bus: type) type {
             if (self.clip_buf == null) return error.NoBuffer;
             const cap: u64 = if (format == packet.clip_format_dib) packet.max_clip_image else packet.max_clip_bytes;
             if (data.len == 0 or data.len > cap) return error.TooLarge;
-            if (format == packet.clip_format_dib) if (self.peer) |p| if (p.connect_type == 4) return error.NotLinked;
+            if (format == packet.clip_format_dib) if (self.peer) |p| if (p.connect_type == packet.connect_type_no_images) return error.NotLinked;
             self.clip_format = format;
             self.clip_req = .pending;
             self.clip_data = data;
@@ -2031,12 +2036,12 @@ pub fn Session(comptime Bus: type) type {
             self.role = info.role;
             // `checkFwContent` @0xa299: "GENE" and byte 0x2f == 2, else ConnectError |= 1.
             // A new INQUIRY starts a new device session: the peer-version bit is cleared too.
-            self.connect_error = if (info.matchesApp() and info.gene_offset.? == 0x28) 0 else 1;
+            self.connect_error = if (info.matchesApp() and info.gene_offset.? == protocol.InquiryInfo.vendor_tag_offset) 0 else protocol.connect_error_device;
             self.push(.{ .device_opened = .{ .role = self.role } });
             self.log(.info, "device: INQUIRY {d} bytes, role {c}, check {s}", .{
                 r.len, if (self.role) |ro| ro.letter() else '?', if (self.connect_error == 0) "ok" else "FAILED (MisMatch)",
             });
-            if (self.connect_error & 1 != 0) {
+            if (self.connect_error & protocol.connect_error_device != 0) {
                 self.rejected = true;
                 self.release = true;
                 self.phase = .idle;
@@ -2812,7 +2817,7 @@ pub fn Session(comptime Bus: type) type {
             const slave = self.role == .slave;
             if (!c.versionsOk()) {
                 self.log(.err, "peer DpConnect version 0x{x:0>4}/0x{x:0>4}: MisMatch", .{ c.version_a, c.version_b });
-                self.connect_error |= 2;
+                self.connect_error |= protocol.connect_error_peer;
                 if (slave) self.answer_connect = true;
                 self.linkDown();
                 return;
@@ -2837,7 +2842,7 @@ pub fn Session(comptime Bus: type) type {
             // No SwitchKmKey to a device that failed the INQUIRY check (the app never uses it).
             if (self.rejected) return;
             const key = self.settings.km_key orelse return; // index 8: nothing is sent
-            const enable = code == 3;
+            const enable = code == protocol.LinkCode.connected_master.int();
             // `SetKmkey` app:0x100003c20: skip when neither the key nor the flag changed.
             if (key.index() == self.km_last and enable == self.km_enable_last) return;
             self.km_last = key.index();

@@ -34,6 +34,7 @@ const image = @import("image.zig");
 const wayland_clip = @import("wayland_clip.zig");
 const logging = @import("logging.zig");
 const limits = @import("limits.zig");
+const Inq = protocol.InquiryInfo;
 const timing = @import("timing.zig");
 
 pub const version = "0.1.0";
@@ -1059,7 +1060,7 @@ pub fn Daemon(comptime Provider: type) type {
             const extended = argBool(args, "extended");
             if (!key.isUiChoice() and !extended and !self.cfg.allow_extended_km_keys)
                 return self.replyErr(cl, id, .refused, "extended KM key: pass --extended or set [ugreen-link] AllowExtendedKmKeys=1");
-            if (argBool(args, "require_link") and self.sess.statusCode() != 3)
+            if (argBool(args, "require_link") and self.sess.linkCode() != .connected_master)
                 return self.replyErr(cl, id, .not_linked, "the link is not Connected with this PC as Master");
             if (!self.sess.hasDevice()) return self.replyErr(cl, id, .no_device, "05e3:0627 is not open");
             if (self.anyPending(.hotkey)) return self.replyErr(cl, id, .busy, "a hotkey change is already pending");
@@ -1358,15 +1359,16 @@ pub fn Daemon(comptime Provider: type) type {
             try s.write(app_version);
             try s.objectField("device");
             const inq = self.sess.inquiryData();
-            if (inq.len >= 0x33) {
+            if (inq.len >= Inq.ids_len) {
                 try s.beginObject();
                 try s.objectField("vendor_tag");
-                try s.write(inq[0x28..0x2C]);
+                try s.write(inq[Inq.vendor_tag_offset..][0..Inq.vendor_tag_len]);
                 try s.objectField("vid_pid");
                 var b: [16]u8 = undefined;
-                try s.write(std.fmt.bufPrint(&b, "{x:0>2}{x:0>2}:{x:0>2}{x:0>2}", .{ inq[0x24], inq[0x25], inq[0x26], inq[0x27] }) catch "");
+                const id = inq[Inq.vid_pid_offset..][0..Inq.vid_pid_len];
+                try s.write(std.fmt.bufPrint(&b, "{x:0>2}{x:0>2}:{x:0>2}{x:0>2}", .{ id[0], id[1], id[2], id[3] }) catch "");
                 try s.objectField("bcd_device");
-                try s.write(std.fmt.bufPrint(&b, "{x:0>4}", .{std.mem.readInt(u16, inq[0x31..0x33], .little)}) catch "");
+                try s.write(std.fmt.bufPrint(&b, "{x:0>4}", .{std.mem.readInt(u16, inq[Inq.bcd_device_offset..][0..2], .little)}) catch "");
                 try s.endObject();
             } else try s.write(null);
             try s.endObject();
@@ -1403,10 +1405,10 @@ pub fn Daemon(comptime Provider: type) type {
                 try s.objectField("devnum");
                 try s.write(loc.devnum);
             };
-            if (inq.len >= 0x33) {
+            if (inq.len >= Inq.ids_len) {
                 var b: [8]u8 = undefined;
                 try s.objectField("bcd_device");
-                try s.write(std.fmt.bufPrint(&b, "{x:0>4}", .{std.mem.readInt(u16, inq[0x31..0x33], .little)}) catch "");
+                try s.write(std.fmt.bufPrint(&b, "{x:0>4}", .{std.mem.readInt(u16, inq[Inq.bcd_device_offset..][0..2], .little)}) catch "");
                 try s.objectField("inquiry");
                 try s.beginObject();
                 try s.objectField("vendor_check");
@@ -2148,7 +2150,7 @@ pub fn Daemon(comptime Provider: type) type {
         /// sent like text, under the same rules, unless the peer takes no images (ConnectType 4).
         fn localImageClip(self: *Self, bytes: []const u8, mime: []const u8) void {
             if (!self.sess.clipboard or self.sess.status() != .connected or !self.clipOwner()) return;
-            if (self.sess.peer) |p| if (p.connect_type == 4) return;
+            if (self.sess.peer) |p| if (p.connect_type == packet.connect_type_no_images) return;
             if (self.sess.clip_req == .pending) {
                 self.log(.warn, "clipboard: an image was copied while a send was running; not sent", .{});
                 return;
