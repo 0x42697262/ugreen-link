@@ -587,7 +587,7 @@ pub fn normalize(key: Key, v: []const u8) ?Value {
         .AutoPasteDir, .PasteDir => {
             // Absolute and whole, or refused with a warning (gate P3 F-9): a cut value could name
             // another folder.
-            if (t.len >= out.buf.len or std.mem.indexOfAny(u8, t, "\r\n") != null) return null;
+            if (t.len >= out.buf.len or std.mem.indexOfAny(u8, t, line_breaks) != null) return null;
             if (t.len > 0 and t[0] != '/') return null;
             out.set(t, "");
             out.name_is_file = true;
@@ -596,9 +596,14 @@ pub fn normalize(key: Key, v: []const u8) ?Value {
     return out;
 }
 
+/// The line breaks a path value may not hold.
+const line_breaks = "\r\n";
+/// What separates the width from the height in a PeerScreen value.
+const screen_separators = "xX";
+
 /// "1920x1080" -> {1920, 1080}; each side in PeerScreen's range (16..65535).
 fn parseScreen(v: []const u8) ?[2]u32 {
-    const x = std.mem.indexOfAny(u8, v, "xX") orelse return null;
+    const x = std.mem.indexOfAny(u8, v, screen_separators) orelse return null;
     const w = std.fmt.parseInt(u32, std.mem.trim(u8, v[0..x], " "), 10) catch return null;
     const h = std.fmt.parseInt(u32, std.mem.trim(u8, v[x + 1 ..], " "), 10) catch return null;
     const r = spec(.PeerScreen);
