@@ -183,9 +183,66 @@ pub fn sessionAddress(bus_address: ?[]const u8, runtime_dir: ?[]const u8) Addres
 // ---------------------------------------------------------------------------------------------
 // Signatures
 
+/// Type codes of the D-Bus type system (specification, "Type System").
+pub const type_code = struct {
+    pub const byte: u8 = 'y';
+    pub const boolean: u8 = 'b';
+    pub const int16: u8 = 'n';
+    pub const uint16: u8 = 'q';
+    pub const int32: u8 = 'i';
+    pub const uint32: u8 = 'u';
+    pub const int64: u8 = 'x';
+    pub const uint64: u8 = 't';
+    pub const double: u8 = 'd';
+    pub const string: u8 = 's';
+    pub const object_path: u8 = 'o';
+    pub const signature: u8 = 'g';
+    pub const unix_fd: u8 = 'h';
+    pub const array: u8 = 'a';
+    pub const variant: u8 = 'v';
+    pub const struct_open: u8 = '(';
+    pub const struct_close: u8 = ')';
+    pub const dict_open: u8 = '{';
+    pub const dict_close: u8 = '}';
+};
+
+/// Signatures of one type code, and the compound signatures this module writes or expects.
+pub const type_sig = struct {
+    pub const byte: []const u8 = &.{type_code.byte};
+    pub const boolean: []const u8 = &.{type_code.boolean};
+    pub const int16: []const u8 = &.{type_code.int16};
+    pub const uint16: []const u8 = &.{type_code.uint16};
+    pub const int32: []const u8 = &.{type_code.int32};
+    pub const uint32: []const u8 = &.{type_code.uint32};
+    pub const int64: []const u8 = &.{type_code.int64};
+    pub const uint64: []const u8 = &.{type_code.uint64};
+    pub const double: []const u8 = &.{type_code.double};
+    pub const string: []const u8 = &.{type_code.string};
+    pub const object_path: []const u8 = &.{type_code.object_path};
+    pub const signature: []const u8 = &.{type_code.signature};
+    pub const variant: []const u8 = &.{type_code.variant};
+    pub const struct_open: []const u8 = &.{type_code.struct_open};
+    pub const struct_close: []const u8 = &.{type_code.struct_close};
+    /// One entry of a vardict.
+    pub const vardict_entry = "{sv}";
+    /// A vardict: string keys, variant values.
+    pub const vardict = "a{sv}";
+    /// One header field: its code and its value.
+    pub const header_field = "(yv)";
+    /// The header fields array.
+    pub const header_fields = "a(yv)";
+};
+
+/// Structs and dict entries start on an 8-byte boundary.
+const struct_align = 8;
+/// An array starts with its length in bytes.
+const array_len_size = @sizeOf(u32);
+
 fn isBasic(c: u8) bool {
     return switch (c) {
-        'y', 'b', 'n', 'q', 'i', 'u', 'x', 't', 'd', 's', 'o', 'g', 'h' => true,
+        type_code.byte, type_code.boolean, type_code.int16, type_code.uint16, type_code.int32,
+        type_code.uint32, type_code.int64, type_code.uint64, type_code.double, type_code.string,
+        type_code.object_path, type_code.signature, type_code.unix_fd => true,
         else => false,
     };
 }
@@ -193,9 +250,11 @@ fn isBasic(c: u8) bool {
 /// Alignment of a value whose type starts with `c`.
 pub fn alignOf(c: u8) usize {
     return switch (c) {
-        'n', 'q' => 2,
-        'b', 'i', 'u', 'h', 's', 'o', 'a' => 4,
-        'x', 't', 'd', '(', '{' => 8,
+        type_code.int16, type_code.uint16 => @sizeOf(u16),
+        type_code.boolean, type_code.int32, type_code.uint32, type_code.unix_fd => @sizeOf(u32),
+        type_code.string, type_code.object_path, type_code.array => array_len_size,
+        type_code.int64, type_code.uint64, type_code.double => @sizeOf(u64),
+        type_code.struct_open, type_code.dict_open => struct_align,
         else => 1, // y g v
     };
 }
@@ -205,26 +264,29 @@ pub fn alignOf(c: u8) usize {
 fn parseType(sig: []const u8, i: usize, arrays: u32, structs: u32, dict_ok: bool) Error!usize {
     if (i >= sig.len) return error.InvalidSignature;
     switch (sig[i]) {
-        'y', 'b', 'n', 'q', 'i', 'u', 'x', 't', 'd', 's', 'o', 'g', 'h', 'v' => return i + 1,
-        'a' => {
+        type_code.byte, type_code.boolean, type_code.int16, type_code.uint16, type_code.int32,
+        type_code.uint32, type_code.int64, type_code.uint64, type_code.double, type_code.string,
+        type_code.object_path, type_code.signature, type_code.unix_fd, type_code.variant => return i + 1,
+        type_code.array => {
             if (arrays + 1 > max_array_depth) return error.TooDeep;
             return parseType(sig, i + 1, arrays + 1, structs, true);
         },
-        '{' => {
+        type_code.dict_open => {
             if (!dict_ok) return error.InvalidSignature;
             if (structs + 1 > max_struct_depth) return error.TooDeep;
-            if (i + 1 >= sig.len or !isBasic(sig[i + 1])) return error.InvalidSignature;
-            const j = try parseType(sig, i + 2, arrays, structs + 1, false);
-            if (j >= sig.len or sig[j] != '}') return error.InvalidSignature;
+            const key = i + 1;
+            if (key >= sig.len or !isBasic(sig[key])) return error.InvalidSignature;
+            const j = try parseType(sig, key + 1, arrays, structs + 1, false);
+            if (j >= sig.len or sig[j] != type_code.dict_close) return error.InvalidSignature;
             return j + 1;
         },
-        '(' => {
+        type_code.struct_open => {
             if (structs + 1 > max_struct_depth) return error.TooDeep;
             var j = i + 1;
-            if (j < sig.len and sig[j] == ')') return error.InvalidSignature; // empty struct
+            if (j < sig.len and sig[j] == type_code.struct_close) return error.InvalidSignature; // empty struct
             while (true) {
                 if (j >= sig.len) return error.InvalidSignature;
-                if (sig[j] == ')') return j + 1;
+                if (sig[j] == type_code.struct_close) return j + 1;
                 j = try parseType(sig, j, arrays, structs + 1, false);
             }
         },
@@ -358,40 +420,40 @@ pub const Reader = struct {
     }
 
     pub fn readByte(self: *Reader) Error!u8 {
-        _ = try self.takeSig('y');
+        _ = try self.takeSig(type_code.byte);
         return (try self.bytes(1))[0];
     }
     pub fn readBool(self: *Reader) Error!bool {
-        return switch (try self.basic('b', u32)) {
+        return switch (try self.basic(type_code.boolean, u32)) {
             0 => false,
             1 => true,
             else => error.InvalidBool,
         };
     }
     pub fn readI16(self: *Reader) Error!i16 {
-        return self.basic('n', i16);
+        return self.basic(type_code.int16, i16);
     }
     pub fn readU16(self: *Reader) Error!u16 {
-        return self.basic('q', u16);
+        return self.basic(type_code.uint16, u16);
     }
     pub fn readI32(self: *Reader) Error!i32 {
-        return self.basic('i', i32);
+        return self.basic(type_code.int32, i32);
     }
     pub fn readU32(self: *Reader) Error!u32 {
-        return self.basic('u', u32);
+        return self.basic(type_code.uint32, u32);
     }
     pub fn readI64(self: *Reader) Error!i64 {
-        return self.basic('x', i64);
+        return self.basic(type_code.int64, i64);
     }
     pub fn readU64(self: *Reader) Error!u64 {
-        return self.basic('t', u64);
+        return self.basic(type_code.uint64, u64);
     }
     pub fn readDouble(self: *Reader) Error!f64 {
-        return @bitCast(try self.basic('d', u64));
+        return @bitCast(try self.basic(type_code.double, u64));
     }
     /// Index into the message's fd list (`Message.takeFd`).
     pub fn readFdIndex(self: *Reader) Error!u32 {
-        const i = try self.basic('h', u32);
+        const i = try self.basic(type_code.unix_fd, u32);
         if (i >= self.n_fds) return error.InvalidFdIndex;
         return i;
     }
@@ -414,24 +476,24 @@ pub const Reader = struct {
     }
 
     pub fn readString(self: *Reader) Error![]const u8 {
-        _ = try self.takeSig('s');
+        _ = try self.takeSig(type_code.string);
         return self.rawString();
     }
     pub fn readObjectPath(self: *Reader) Error![]const u8 {
-        _ = try self.takeSig('o');
+        _ = try self.takeSig(type_code.object_path);
         const p = try self.rawString();
         if (!validObjectPath(p)) return error.InvalidObjectPath;
         return p;
     }
     pub fn readSignature(self: *Reader) Error![]const u8 {
-        _ = try self.takeSig('g');
+        _ = try self.takeSig(type_code.signature);
         return self.rawSignature();
     }
     /// A string, object path or signature.
     pub fn readStr(self: *Reader) Error![]const u8 {
         return switch (self.peekType() orelse return error.EndOfContainer) {
-            'o' => self.readObjectPath(),
-            'g' => self.readSignature(),
+            type_code.object_path => self.readObjectPath(),
+            type_code.signature => self.readSignature(),
             else => self.readString(),
         };
     }
@@ -454,7 +516,7 @@ pub const Reader = struct {
     /// Reader over the elements of the array at the position; the parent moves past the array.
     /// Iterate with `while (!sub.atEnd())`.
     pub fn enterArray(self: *Reader) Error!Reader {
-        const t = try self.takeSig('a');
+        const t = try self.takeSig(type_code.array);
         const elem = t[1..];
         const n = try self.rawInt(u32);
         if (n > max_array_size) return error.TooLarge;
@@ -468,7 +530,7 @@ pub const Reader = struct {
 
     fn enterGroup(self: *Reader, open: u8) Error!Reader {
         const t = try self.takeSig(open);
-        try self.alignTo(8);
+        try self.alignTo(struct_align);
         const sub = try self.child(.structure, t[1 .. t.len - 1]);
         var probe = sub;
         while (!probe.atEnd()) try probe.skip();
@@ -478,17 +540,17 @@ pub const Reader = struct {
 
     /// Reader over the members of the struct at the position (validated in full).
     pub fn enterStruct(self: *Reader) Error!Reader {
-        return self.enterGroup('(');
+        return self.enterGroup(type_code.struct_open);
     }
 
     /// Reader over the key and value of the dict entry at the position.
     pub fn enterDictEntry(self: *Reader) Error!Reader {
-        return self.enterGroup('{');
+        return self.enterGroup(type_code.dict_open);
     }
 
     /// Reader over the variant's value; `signature()` of the result is the contained type.
     pub fn enterVariant(self: *Reader) Error!Reader {
-        _ = try self.takeSig('v');
+        _ = try self.takeSig(type_code.variant);
         const sig = try self.rawSignature();
         try validateSingle(sig, false);
         const sub = try self.child(.variant, sig);
@@ -501,23 +563,23 @@ pub const Reader = struct {
     /// Skip (and validate) one complete value.
     pub fn skip(self: *Reader) Error!void {
         switch (self.peekType() orelse return error.EndOfContainer) {
-            'y' => _ = try self.readByte(),
-            'b' => _ = try self.readBool(),
-            'n', 'q' => _ = try self.basic(self.peekType().?, u16),
-            'i', 'u' => _ = try self.basic(self.peekType().?, u32),
-            'x', 't', 'd' => _ = try self.basic(self.peekType().?, u64),
-            'h' => _ = try self.readFdIndex(),
-            's' => _ = try self.readString(),
-            'o' => _ = try self.readObjectPath(),
-            'g' => _ = try self.readSignature(),
-            'a' => {
+            type_code.byte => _ = try self.readByte(),
+            type_code.boolean => _ = try self.readBool(),
+            type_code.int16, type_code.uint16 => _ = try self.basic(self.peekType().?, u16),
+            type_code.int32, type_code.uint32 => _ = try self.basic(self.peekType().?, u32),
+            type_code.int64, type_code.uint64, type_code.double => _ = try self.basic(self.peekType().?, u64),
+            type_code.unix_fd => _ = try self.readFdIndex(),
+            type_code.string => _ = try self.readString(),
+            type_code.object_path => _ = try self.readObjectPath(),
+            type_code.signature => _ = try self.readSignature(),
+            type_code.array => {
                 var sub = try self.enterArray();
-                if (std.mem.eql(u8, sub.sig, "y")) return; // bytes need no per-element check
+                if (std.mem.eql(u8, sub.sig, type_sig.byte)) return; // bytes need no per-element check
                 while (!sub.atEnd()) try sub.skip();
             },
-            '(' => _ = try self.enterStruct(),
-            '{' => _ = try self.enterDictEntry(),
-            'v' => _ = try self.enterVariant(),
+            type_code.struct_open => _ = try self.enterStruct(),
+            type_code.dict_open => _ = try self.enterDictEntry(),
+            type_code.variant => _ = try self.enterVariant(),
             else => return error.InvalidSignature,
         }
     }
@@ -550,7 +612,7 @@ pub const Reader = struct {
     /// Iterator over the `a{sv}` at the position (the parent moves past it).
     pub fn enterVardict(self: *Reader) Error!Vardict {
         const t = try self.peekSig();
-        if (!std.mem.eql(u8, t, "a{sv}")) return error.SignatureMismatch;
+        if (!std.mem.eql(u8, t, type_sig.vardict)) return error.SignatureMismatch;
         const arr = try self.enterArray();
         return .{ .start = arr, .cur = arr };
     }
@@ -731,32 +793,32 @@ pub const Builder = struct {
     }
 
     pub fn byte(self: *Builder, v: u8) Error!void {
-        try self.consume("y");
+        try self.consume(type_sig.byte);
         try self.buf.append(self.gpa, v);
     }
     pub fn boolean(self: *Builder, v: bool) Error!void {
-        return self.basic('b', u32, @intFromBool(v));
+        return self.basic(type_code.boolean, u32, @intFromBool(v));
     }
     pub fn int16(self: *Builder, v: i16) Error!void {
-        return self.basic('n', i16, v);
+        return self.basic(type_code.int16, i16, v);
     }
     pub fn uint16(self: *Builder, v: u16) Error!void {
-        return self.basic('q', u16, v);
+        return self.basic(type_code.uint16, u16, v);
     }
     pub fn int32(self: *Builder, v: i32) Error!void {
-        return self.basic('i', i32, v);
+        return self.basic(type_code.int32, i32, v);
     }
     pub fn uint32(self: *Builder, v: u32) Error!void {
-        return self.basic('u', u32, v);
+        return self.basic(type_code.uint32, u32, v);
     }
     pub fn int64(self: *Builder, v: i64) Error!void {
-        return self.basic('x', i64, v);
+        return self.basic(type_code.int64, i64, v);
     }
     pub fn uint64(self: *Builder, v: u64) Error!void {
-        return self.basic('t', u64, v);
+        return self.basic(type_code.uint64, u64, v);
     }
     pub fn double(self: *Builder, v: f64) Error!void {
-        return self.basic('d', u64, @bitCast(v));
+        return self.basic(type_code.double, u64, @bitCast(v));
     }
 
     fn rawString(self: *Builder, s: []const u8) Error!void {
@@ -768,17 +830,17 @@ pub const Builder = struct {
 
     pub fn string(self: *Builder, s: []const u8) Error!void {
         if (!validString(s)) return error.InvalidString;
-        try self.consume("s");
+        try self.consume(type_sig.string);
         try self.rawString(s);
     }
     pub fn objectPath(self: *Builder, p: []const u8) Error!void {
         if (!validObjectPath(p)) return error.InvalidObjectPath;
-        try self.consume("o");
+        try self.consume(type_sig.object_path);
         try self.rawString(p);
     }
     pub fn signatureValue(self: *Builder, g: []const u8) Error!void {
         try validateSignature(g);
-        try self.consume("g");
+        try self.consume(type_sig.signature);
         try self.rawSig(g);
     }
     fn rawSig(self: *Builder, g: []const u8) Error!void {
@@ -789,7 +851,7 @@ pub const Builder = struct {
     /// Unix fd (`h`): the value is the index in this body's fd list. `fd` is borrowed.
     pub fn fd(self: *Builder, f: posix.fd_t) Error!void {
         if (self.fds.items.len >= max_fds) return error.TooManyFds;
-        try self.basic('h', u32, @intCast(self.fds.items.len));
+        try self.basic(type_code.unix_fd, u32, @intCast(self.fds.items.len));
         try self.fds.append(self.gpa, f);
     }
 
@@ -798,12 +860,12 @@ pub const Builder = struct {
         if (elem.len >= max_signature_len) return error.InvalidSignature;
         try validateSingle(elem, true);
         var t: [max_signature_len]u8 = undefined;
-        t[0] = 'a';
+        t[0] = type_code.array;
         @memcpy(t[1..][0..elem.len], elem);
         try self.consume(t[0 .. elem.len + 1]);
-        try self.pad(4);
+        try self.pad(array_len_size);
         const len_pos = self.buf.items.len;
-        try self.buf.appendNTimes(self.gpa, 0, 4);
+        try self.buf.appendNTimes(self.gpa, 0, array_len_size);
         try self.pad(alignOf(elem[0])); // even for an empty array
         try self.push(.{ .kind = .array, .check = true, .len_pos = len_pos, .data_start = self.buf.items.len }, elem);
     }
@@ -813,15 +875,15 @@ pub const Builder = struct {
         if (f.cursor != 0 and f.cursor != f.exp_len) return error.Unbalanced;
         const n = self.buf.items.len - f.data_start; // excludes the padding after the length
         if (n > max_array_size) return error.TooLarge;
-        std.mem.writeInt(u32, self.buf.items[f.len_pos..][0..4], @intCast(n), .little);
+        std.mem.writeInt(u32, self.buf.items[f.len_pos..][0..array_len_size], @intCast(n), .little);
         self.pop();
     }
 
     fn beginGroup(self: *Builder, kind: Kind, open: u8) Error!void {
         if (self.appendMode()) {
             if (kind == .dict_entry) return error.SignatureMismatch; // only as an array element
-            try self.consume("(");
-            try self.pad(8);
+            try self.consume(type_sig.struct_open);
+            try self.pad(struct_align);
             try self.push(.{ .kind = kind, .check = false, .sig_start = self.sig.items.len }, "");
             return;
         }
@@ -832,7 +894,7 @@ pub const Builder = struct {
         const end = try typeEnd(exp, f.cursor);
         const inner = exp[f.cursor + 1 .. end - 1];
         f.cursor = end;
-        try self.pad(8);
+        try self.pad(struct_align);
         try self.push(.{ .kind = kind, .check = true }, inner);
     }
 
@@ -843,20 +905,20 @@ pub const Builder = struct {
         } else {
             if (self.sig.items.len == f.sig_start) return error.InvalidSignature; // empty struct
             self.pop();
-            return self.consume(")");
+            return self.consume(type_sig.struct_close);
         }
         self.pop();
     }
 
     pub fn beginStruct(self: *Builder) Error!void {
-        return self.beginGroup(.structure, '(');
+        return self.beginGroup(.structure, type_code.struct_open);
     }
     pub fn endStruct(self: *Builder) Error!void {
         return self.endGroup(.structure);
     }
     /// Only inside an array of dict entries.
     pub fn beginDictEntry(self: *Builder) Error!void {
-        return self.beginGroup(.dict_entry, '{');
+        return self.beginGroup(.dict_entry, type_code.dict_open);
     }
     pub fn endDictEntry(self: *Builder) Error!void {
         return self.endGroup(.dict_entry);
@@ -865,7 +927,7 @@ pub const Builder = struct {
     /// Start a variant holding one value of type `inner`.
     pub fn beginVariant(self: *Builder, inner: []const u8) Error!void {
         try validateSingle(inner, false);
-        try self.consume("v");
+        try self.consume(type_sig.variant);
         try self.rawSig(inner);
         try self.push(.{ .kind = .variant, .check = true }, inner);
     }
@@ -878,22 +940,22 @@ pub const Builder = struct {
     /// D-Bus signature of a Zig type accepted by `put` / `Reader.read`.
     pub fn sigOf(comptime T: type) []const u8 {
         return comptime switch (T) {
-            u8 => "y",
-            bool => "b",
-            i16 => "n",
-            u16 => "q",
-            i32 => "i",
-            u32 => "u",
-            i64 => "x",
-            u64 => "t",
-            f64 => "d",
-            []const u8, []u8 => "s",
+            u8 => type_sig.byte,
+            bool => type_sig.boolean,
+            i16 => type_sig.int16,
+            u16 => type_sig.uint16,
+            i32 => type_sig.int32,
+            u32 => type_sig.uint32,
+            i64 => type_sig.int64,
+            u64 => type_sig.uint64,
+            f64 => type_sig.double,
+            []const u8, []u8 => type_sig.string,
             else => switch (@typeInfo(T)) {
-                .pointer => |p| if (@typeInfo(p.child) == .array and @typeInfo(p.child).array.child == u8) "s" else @compileError("unsupported type " ++ @typeName(T)),
+                .pointer => |p| if (@typeInfo(p.child) == .array and @typeInfo(p.child).array.child == u8) type_sig.string else @compileError("unsupported type " ++ @typeName(T)),
                 .@"struct" => |s| blk: {
-                    var r: []const u8 = "(";
+                    var r: []const u8 = type_sig.struct_open;
                     for (s.fields) |f| r = r ++ sigOf(f.type);
-                    break :blk r ++ ")";
+                    break :blk r ++ type_sig.struct_close;
                 },
                 else => @compileError("unsupported type " ++ @typeName(T)),
             },
@@ -929,7 +991,7 @@ pub const Builder = struct {
 
     /// `a{sv}` helpers: beginVardict, then entry/entryObjectPath/beginEntry..endEntry, endVardict.
     pub fn beginVardict(self: *Builder) Error!void {
-        return self.beginArray("{sv}");
+        return self.beginArray(type_sig.vardict_entry);
     }
     pub fn endVardict(self: *Builder) Error!void {
         return self.endArray();
@@ -950,7 +1012,7 @@ pub const Builder = struct {
         try self.endEntry();
     }
     pub fn entryObjectPath(self: *Builder, key: []const u8, path: []const u8) Error!void {
-        try self.beginEntry(key, "o");
+        try self.beginEntry(key, type_sig.object_path);
         try self.objectPath(path);
         try self.endEntry();
     }
@@ -959,33 +1021,33 @@ pub const Builder = struct {
     /// `restore_data` and send it back later. Fds (`h`) are not supported.
     pub fn appendFrom(self: *Builder, r: *Reader) Error!void {
         switch (r.peekType() orelse return error.EndOfContainer) {
-            'y' => try self.byte(try r.readByte()),
-            'b' => try self.boolean(try r.readBool()),
-            'n' => try self.int16(try r.readI16()),
-            'q' => try self.uint16(try r.readU16()),
-            'i' => try self.int32(try r.readI32()),
-            'u' => try self.uint32(try r.readU32()),
-            'x' => try self.int64(try r.readI64()),
-            't' => try self.uint64(try r.readU64()),
-            'd' => try self.double(try r.readDouble()),
-            's' => try self.string(try r.readString()),
-            'o' => try self.objectPath(try r.readObjectPath()),
-            'g' => try self.signatureValue(try r.readSignature()),
-            'h' => return error.Unsupported,
-            'a' => {
+            type_code.byte => try self.byte(try r.readByte()),
+            type_code.boolean => try self.boolean(try r.readBool()),
+            type_code.int16 => try self.int16(try r.readI16()),
+            type_code.uint16 => try self.uint16(try r.readU16()),
+            type_code.int32 => try self.int32(try r.readI32()),
+            type_code.uint32 => try self.uint32(try r.readU32()),
+            type_code.int64 => try self.int64(try r.readI64()),
+            type_code.uint64 => try self.uint64(try r.readU64()),
+            type_code.double => try self.double(try r.readDouble()),
+            type_code.string => try self.string(try r.readString()),
+            type_code.object_path => try self.objectPath(try r.readObjectPath()),
+            type_code.signature => try self.signatureValue(try r.readSignature()),
+            type_code.unix_fd => return error.Unsupported,
+            type_code.array => {
                 const t = try r.peekSig();
                 var sub = try r.enterArray();
                 try self.beginArray(t[1..]);
                 while (!sub.atEnd()) try self.appendFrom(&sub);
                 try self.endArray();
             },
-            '(', '{' => |c| {
+            type_code.struct_open, type_code.dict_open => |c| {
                 var sub = try r.enterGroup(c);
-                try self.beginGroup(if (c == '(') .structure else .dict_entry, c);
+                try self.beginGroup(if (c == type_code.struct_open) .structure else .dict_entry, c);
                 while (!sub.atEnd()) try self.appendFrom(&sub);
-                try self.endGroup(if (c == '(') .structure else .dict_entry);
+                try self.endGroup(if (c == type_code.struct_open) .structure else .dict_entry);
             },
-            'v' => {
+            type_code.variant => {
                 var sub = try r.enterVariant();
                 try self.beginVariant(sub.sig);
                 try self.appendFrom(&sub);
@@ -1042,8 +1104,8 @@ fn headerField(hb: *Builder, code: FieldCode, sig: []const u8, value: []const u8
     try hb.byte(@intFromEnum(code));
     try hb.beginVariant(sig);
     switch (sig[0]) {
-        'o' => try hb.objectPath(value),
-        'g' => try hb.signatureValue(value),
+        type_code.object_path => try hb.objectPath(value),
+        type_code.signature => try hb.signatureValue(value),
         else => try hb.string(value),
     }
     try hb.endVariant();
@@ -1053,7 +1115,7 @@ fn headerField(hb: *Builder, code: FieldCode, sig: []const u8, value: []const u8
 fn headerU32(hb: *Builder, code: FieldCode, value: u32) Error!void {
     try hb.beginStruct();
     try hb.byte(@intFromEnum(code));
-    try hb.beginVariant("u");
+    try hb.beginVariant(type_sig.uint32);
     try hb.uint32(value);
     try hb.endVariant();
     try hb.endStruct();
@@ -1085,15 +1147,15 @@ pub fn encodeMessage(gpa: Allocator, out: *std.ArrayList(u8), h: Header, body: ?
     try hb.byte(1);
     try hb.uint32(@intCast(data.len));
     try hb.uint32(h.serial);
-    try hb.beginArray("(yv)");
-    if (h.path) |v| try headerField(&hb, .path, "o", v);
-    if (h.interface) |v| try headerField(&hb, .interface, "s", v);
-    if (h.member) |v| try headerField(&hb, .member, "s", v);
-    if (h.error_name) |v| try headerField(&hb, .error_name, "s", v);
+    try hb.beginArray(type_sig.header_field);
+    if (h.path) |v| try headerField(&hb, .path, type_sig.object_path, v);
+    if (h.interface) |v| try headerField(&hb, .interface, type_sig.string, v);
+    if (h.member) |v| try headerField(&hb, .member, type_sig.string, v);
+    if (h.error_name) |v| try headerField(&hb, .error_name, type_sig.string, v);
     if (h.reply_serial) |v| try headerU32(&hb, .reply_serial, v);
-    if (h.destination) |v| try headerField(&hb, .destination, "s", v);
-    if (h.sender) |v| try headerField(&hb, .sender, "s", v);
-    if (sig.len > 0) try headerField(&hb, .signature, "g", sig);
+    if (h.destination) |v| try headerField(&hb, .destination, type_sig.string, v);
+    if (h.sender) |v| try headerField(&hb, .sender, type_sig.string, v);
+    if (sig.len > 0) try headerField(&hb, .signature, type_sig.signature, sig);
     if (n_fds > 0) try headerU32(&hb, .unix_fds, @intCast(n_fds));
     try hb.endArray();
 
@@ -1172,7 +1234,7 @@ pub const Message = struct {
         };
         if (m.serial == 0) return error.InvalidHeader;
 
-        var r = Reader{ .data = data[0..fields_end], .pos = 12, .end = fields_end, .sig = "a(yv)", .endian = endian };
+        var r = Reader{ .data = data[0..fields_end], .pos = 12, .end = fields_end, .sig = type_sig.header_fields, .endian = endian };
         var arr = try r.enterArray();
         while (!arr.atEnd()) {
             var st = try arr.enterStruct();
@@ -1240,7 +1302,7 @@ pub const Message = struct {
 
     /// First string argument of an error reply, when present.
     pub fn errorText(self: *const Message) ?[]const u8 {
-        if (self.type != .@"error" or self.signature.len == 0 or self.signature[0] != 's') return null;
+        if (self.type != .@"error" or self.signature.len == 0 or self.signature[0] != type_code.string) return null;
         var r = self.body();
         return r.readString() catch null;
     }
@@ -1828,7 +1890,7 @@ pub const Conn = struct {
         }
         if (self.role == .client) {
             if (self.state == .hello and msg.isReplyTo(self.hello_serial)) {
-                if (msg.type != .method_return or !std.mem.eql(u8, msg.signature, "s")) return error.AuthFailed;
+                if (msg.type != .method_return or !std.mem.eql(u8, msg.signature, type_sig.string)) return error.AuthFailed;
                 var r = msg.body();
                 const n = try r.readString();
                 if (n.len == 0 or n.len > self.name_buf.len) return error.ProtocolError;
