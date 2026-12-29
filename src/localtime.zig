@@ -156,6 +156,55 @@ fn parseHeader(d: []const u8) ?Header {
     return .{ .version = d[tzif.version_at], .isutcnt = v[0], .isstdcnt = v[1], .leapcnt = v[2], .timecnt = v[3], .typecnt = v[4], .charcnt = v[5] };
 }
 
+const s_per_min = std.time.s_per_min;
+const s_per_hour = std.time.s_per_hour;
+const s_per_day = std.time.s_per_day;
+const days_per_week = 7;
+
+/// The syntax and limits of a POSIX TZ string (RFC 8536 3.3, 3.3.1).
+const posix_tz = struct {
+    /// A name has at least this many characters.
+    const min_name_len = 3;
+    const quote_open = '<';
+    const quote_close = '>';
+    const plus = '+';
+    const minus = '-';
+    const hms_sep = ':';
+    const rule_sep = ',';
+    const time_sep = '/';
+    const month_rule = 'M';
+    const julian1_rule = 'J';
+    const month_rule_sep = '.';
+    /// Digits of the hours, of the minutes and seconds, and of the fields of a rule.
+    const hour_digits = 3;
+    const min_sec_digits = 2;
+    const max_min_sec = 59;
+    const month_digits = 2;
+    const week_digits = 1;
+    const wday_digits = 1;
+    const day_digits = 3;
+    /// Hours of an offset, and of a rule time (signed, up to 167).
+    const max_offset_hours = 24;
+    const max_rule_hours = 167;
+    const first_month = 1;
+    const last_month = 12;
+    const first_week = 1;
+    /// Week 5: the last such weekday of the month.
+    const last_week = 5;
+    /// Sunday = 0 .. Saturday = 6.
+    const last_wday = 6;
+    /// `Jn`: 1..365, February 29 never counted; `n`: 0..365.
+    const first_julian1 = 1;
+    const last_day = 365;
+    /// `J60` is March 1: from here on a leap year's days are one later.
+    const julian1_march1 = 60;
+    /// The DST offset defaults to one hour ahead of standard time, rule times to 02:00.
+    const default_dst_shift = s_per_hour;
+    const default_rule_time = 2 * s_per_hour;
+    /// Times farther out (about 34 800 years) are not computed.
+    const max_abs_time: i64 = 1 << 40;
+};
+
 /// A POSIX TZ string as a TZif footer has it (RFC 8536 3.3):
 /// `std offset [dst [offset] ,start[/time],end[/time]]`. Names are 3+ letters or `<...>` quoted
 /// (letters, digits, `+`, `-`); offsets are `[+-]hh[:mm[:ss]]`, positive west of Greenwich; the
@@ -172,12 +221,12 @@ const Posix = struct {
     /// The offset at `t`; null when `t` is too far out to compute safely.
     fn offsetAt(z: Posix, t: i64) ?i32 {
         const dst = z.dst orelse return z.std_off;
-        const lim: i64 = 1 << 40; // about 34 800 years
+        const lim = posix_tz.max_abs_time; // about 34 800 years
         if (t < -lim or t > lim) return null;
         // The year of local standard time; transitions in UTC: start in standard time, end in DST.
-        const year = yearOfDay(@divFloor(t + z.std_off, 86400));
-        const start = dst.start.day(year) * 86400 + dst.start.time - z.std_off;
-        const end = dst.end.day(year) * 86400 + dst.end.time - dst.off;
+        const year = yearOfDay(@divFloor(t + z.std_off, s_per_day));
+        const start = dst.start.day(year) * s_per_day + dst.start.time - z.std_off;
+        const end = dst.end.day(year) * s_per_day + dst.end.time - dst.off;
         // Southern hemisphere (start after end in the year): DST spans the new year.
         const in_dst = if (start < end) (t >= start and t < end) else (t < end or t >= start);
         return if (in_dst) dst.off else z.std_off;
@@ -191,20 +240,20 @@ const Rule = struct {
     week: u8 = 0,
     wday: u8 = 0,
     /// local seconds after midnight
-    time: i32 = 2 * 3600,
+    time: i32 = posix_tz.default_rule_time,
 
     /// The rule's day in `year` (days since 1970-01-01).
     fn day(r: Rule, year: i64) i64 {
-        const jan1 = daysFromCivil(year, 1, 1);
+        const jan1 = daysFromCivil(year, civil.january, civil.first_mday);
         switch (r.kind) {
             .julian0 => return jan1 + r.n,
-            .julian1 => return jan1 + r.n - 1 + @intFromBool(isLeap(year) and r.n >= 60),
+            .julian1 => return jan1 + r.n - posix_tz.first_julian1 + @intFromBool(isLeap(year) and r.n >= posix_tz.julian1_march1),
             .month => {
-                const first = daysFromCivil(year, r.n, 1);
-                const next = if (r.n == 12) daysFromCivil(year + 1, 1, 1) else daysFromCivil(year, r.n + 1, 1);
-                const wd0 = @mod(first + 4, 7); // 1970-01-01 was a Thursday; Sunday = 0
-                var d = first + @mod(@as(i64, r.wday) - wd0, 7) + (@as(i64, r.week) - 1) * 7;
-                while (d >= next) d -= 7; // week 5: the last such weekday
+                const first = daysFromCivil(year, r.n, civil.first_mday);
+                const next = if (r.n == civil.december) daysFromCivil(year + 1, civil.january, civil.first_mday) else daysFromCivil(year, r.n + 1, civil.first_mday);
+                const wd0 = @mod(first + civil.epoch_wday, days_per_week); // 1970-01-01 was a Thursday; Sunday = 0
+                var d = first + @mod(@as(i64, r.wday) - wd0, days_per_week) + (@as(i64, r.week) - posix_tz.first_week) * days_per_week;
+                while (d >= next) d -= days_per_week; // week 5: the last such weekday
                 return d;
             },
         }
@@ -214,16 +263,16 @@ const Rule = struct {
 fn parsePosix(s: []const u8) ?Posix {
     var p = PosixParser{ .s = s };
     if (!p.name()) return null;
-    const std_off = -(p.hms(24) orelse return null);
+    const std_off = -(p.hms(posix_tz.max_offset_hours) orelse return null);
     if (p.i == s.len) return .{ .std_off = std_off };
     if (!p.name()) return null;
-    var dst_off = std_off + 3600;
+    var dst_off = std_off + posix_tz.default_dst_shift;
     if (p.peek()) |c| {
-        if (c != ',') dst_off = -(p.hms(24) orelse return null);
+        if (c != posix_tz.rule_sep) dst_off = -(p.hms(posix_tz.max_offset_hours) orelse return null);
     }
-    if (!p.eat(',')) return null;
+    if (!p.eat(posix_tz.rule_sep)) return null;
     const start = p.rule() orelse return null;
-    if (!p.eat(',')) return null;
+    if (!p.eat(posix_tz.rule_sep)) return null;
     const end = p.rule() orelse return null;
     if (p.i != s.len) return null;
     return .{ .std_off = std_off, .dst = .{ .off = dst_off, .start = start, .end = end } };
@@ -249,39 +298,39 @@ const PosixParser = struct {
         var k: usize = 0;
         while (k < digits) : (k += 1) {
             const c = p.peek() orelse break;
-            if (c < '0' or c > '9') break;
-            n = n * 10 + (c - '0');
+            if (!std.ascii.isDigit(c)) break;
+            n = n * decimal_base + (c - '0');
             p.i += 1;
         }
         return if (k == 0) null else n;
     }
 
     fn name(p: *PosixParser) bool {
-        const quoted = p.eat('<');
+        const quoted = p.eat(posix_tz.quote_open);
         const from = p.i;
         while (p.peek()) |c| {
-            const ok = std.ascii.isAlphabetic(c) or (quoted and (std.ascii.isDigit(c) or c == '+' or c == '-'));
+            const ok = std.ascii.isAlphabetic(c) or (quoted and (std.ascii.isDigit(c) or c == posix_tz.plus or c == posix_tz.minus));
             if (!ok) break;
             p.i += 1;
         }
-        if (p.i - from < 3) return false;
-        return !quoted or p.eat('>');
+        if (p.i - from < posix_tz.min_name_len) return false;
+        return !quoted or p.eat(posix_tz.quote_close);
     }
 
     /// `[+-]hh[:mm[:ss]]` in seconds, hours at most `max_h`.
     fn hms(p: *PosixParser, max_h: u32) ?i32 {
-        const neg = p.eat('-');
-        if (!neg) _ = p.eat('+');
-        const hours = p.num(3) orelse return null;
+        const neg = p.eat(posix_tz.minus);
+        if (!neg) _ = p.eat(posix_tz.plus);
+        const hours = p.num(posix_tz.hour_digits) orelse return null;
         if (hours > max_h) return null;
-        var secs: u32 = hours * 3600;
-        if (p.eat(':')) {
-            const m = p.num(2) orelse return null;
-            if (m > 59) return null;
-            secs += m * 60;
-            if (p.eat(':')) {
-                const sec = p.num(2) orelse return null;
-                if (sec > 59) return null;
+        var secs: u32 = hours * s_per_hour;
+        if (p.eat(posix_tz.hms_sep)) {
+            const m = p.num(posix_tz.min_sec_digits) orelse return null;
+            if (m > posix_tz.max_min_sec) return null;
+            secs += m * s_per_min;
+            if (p.eat(posix_tz.hms_sep)) {
+                const sec = p.num(posix_tz.min_sec_digits) orelse return null;
+                if (sec > posix_tz.max_min_sec) return null;
                 secs += sec;
             }
         }
@@ -291,56 +340,92 @@ const PosixParser = struct {
 
     fn rule(p: *PosixParser) ?Rule {
         var r: Rule = undefined;
-        if (p.eat('M')) {
-            const m = p.num(2) orelse return null;
-            if (!p.eat('.')) return null;
-            const w = p.num(1) orelse return null;
-            if (!p.eat('.')) return null;
-            const wd = p.num(1) orelse return null;
-            if (m < 1 or m > 12 or w < 1 or w > 5 or wd > 6) return null;
+        if (p.eat(posix_tz.month_rule)) {
+            const m = p.num(posix_tz.month_digits) orelse return null;
+            if (!p.eat(posix_tz.month_rule_sep)) return null;
+            const w = p.num(posix_tz.week_digits) orelse return null;
+            if (!p.eat(posix_tz.month_rule_sep)) return null;
+            const wd = p.num(posix_tz.wday_digits) orelse return null;
+            if (m < posix_tz.first_month or m > posix_tz.last_month or w < posix_tz.first_week or w > posix_tz.last_week or wd > posix_tz.last_wday) return null;
             r = .{ .kind = .month, .n = @intCast(m), .week = @intCast(w), .wday = @intCast(wd) };
-        } else if (p.eat('J')) {
-            const n = p.num(3) orelse return null;
-            if (n < 1 or n > 365) return null;
+        } else if (p.eat(posix_tz.julian1_rule)) {
+            const n = p.num(posix_tz.day_digits) orelse return null;
+            if (n < posix_tz.first_julian1 or n > posix_tz.last_day) return null;
             r = .{ .kind = .julian1, .n = @intCast(n) };
         } else {
-            const n = p.num(3) orelse return null;
-            if (n > 365) return null;
+            const n = p.num(posix_tz.day_digits) orelse return null;
+            if (n > posix_tz.last_day) return null;
             r = .{ .kind = .julian0, .n = @intCast(n) };
         }
-        if (p.eat('/')) r.time = p.hms(167) orelse return null;
+        if (p.eat(posix_tz.time_sep)) r.time = p.hms(posix_tz.max_rule_hours) orelse return null;
         return r;
     }
 };
 
+const decimal_base = 10;
+
+/// The proleptic Gregorian calendar as H. Hinnant's civil-date algorithms count it: years start
+/// on March 1 (month index 0) and end with February (11); an era is 400 years.
+const civil = struct {
+    const january = 1;
+    const february = 2;
+    const march = 3;
+    const december = 12;
+    const months_per_year = 12;
+    const first_mday = 1;
+    /// 1970-01-01 was a Thursday (Sunday = 0).
+    const epoch_wday = 4;
+    /// The leap year rule: every 4th year, but not every 100th, but every 400th.
+    const leap_cycle = 4;
+    const century = 100;
+    const years_per_era = 400;
+    const days_per_year = 365;
+    const days_per_era = 146097;
+    /// Days from 0000-03-01 to 1970-01-01.
+    const epoch_shift_days = 719468;
+    /// The last day of the first 4-year, 100-year and 400-year cycle of an era.
+    const last_day_4y = 1460;
+    const last_day_100y = 36524;
+    const last_day_era = 146096;
+    /// The day of the year of a month index `mp`: (153 * mp + 2) / 5; back: (5 * doy + 2) / 153.
+    const month_days_num = 153;
+    const month_days_den = 5;
+    const month_days_round = 2;
+    /// The month index of January (and February after it): they belong to the next year.
+    const mp_january = months_per_year - march + january;
+};
+
 fn isLeap(y: i64) bool {
-    return @mod(y, 4) == 0 and (@mod(y, 100) != 0 or @mod(y, 400) == 0);
+    return @mod(y, civil.leap_cycle) == 0 and (@mod(y, civil.century) != 0 or @mod(y, civil.years_per_era) == 0);
 }
 
 /// Days since 1970-01-01 of a proleptic Gregorian date (H. Hinnant's `days_from_civil`).
 fn daysFromCivil(year: i64, month: u32, mday: u32) i64 {
-    const y = if (month <= 2) year - 1 else year;
-    const era = @divFloor(y, 400);
-    const yoe = y - era * 400;
-    const mp: i64 = if (month > 2) month - 3 else month + 9;
-    const doy = @divFloor(153 * mp + 2, 5) + mday - 1;
-    const doe = yoe * 365 + @divFloor(yoe, 4) - @divFloor(yoe, 100) + doy;
-    return era * 146097 + doe - 719468;
+    const y = if (month <= civil.february) year - 1 else year;
+    const era = @divFloor(y, civil.years_per_era);
+    const yoe = y - era * civil.years_per_era;
+    const mp: i64 = if (month > civil.february) month - civil.march else month + (civil.months_per_year - civil.march);
+    const doy = @divFloor(civil.month_days_num * mp + civil.month_days_round, civil.month_days_den) + mday - civil.first_mday;
+    const doe = yoe * civil.days_per_year + @divFloor(yoe, civil.leap_cycle) - @divFloor(yoe, civil.century) + doy;
+    return era * civil.days_per_era + doe - civil.epoch_shift_days;
 }
 
 /// The year of a day since 1970-01-01 (`civil_from_days`).
 fn yearOfDay(days: i64) i64 {
-    const z = days + 719468;
-    const era = @divFloor(z, 146097);
-    const doe = z - era * 146097;
-    const yoe = @divFloor(doe - @divFloor(doe, 1460) + @divFloor(doe, 36524) - @divFloor(doe, 146096), 365);
-    const doy = doe - (365 * yoe + @divFloor(yoe, 4) - @divFloor(yoe, 100));
-    const mp = @divFloor(5 * doy + 2, 153);
-    return yoe + era * 400 + @intFromBool(mp >= 10); // mp 10, 11: January, February of the next year
+    const z = days + civil.epoch_shift_days;
+    const era = @divFloor(z, civil.days_per_era);
+    const doe = z - era * civil.days_per_era;
+    const yoe = @divFloor(doe - @divFloor(doe, civil.last_day_4y) + @divFloor(doe, civil.last_day_100y) - @divFloor(doe, civil.last_day_era), civil.days_per_year);
+    const doy = doe - (civil.days_per_year * yoe + @divFloor(yoe, civil.leap_cycle) - @divFloor(yoe, civil.century));
+    const mp = @divFloor(civil.month_days_den * doy + civil.month_days_round, civil.month_days_num);
+    return yoe + era * civil.years_per_era + @intFromBool(mp >= civil.mp_january); // mp 10, 11: January, February of the next year
 }
 
+/// The length of a `YYYYmmdd-HHMMSS` stamp.
+pub const stamp_len = 15;
+
 /// `YYYYmmdd-HHMMSS` of Unix time `t` shifted by `offset` seconds.
-pub fn stamp(buf: *[15]u8, t: i64, offset: i32) []const u8 {
+pub fn stamp(buf: *[stamp_len]u8, t: i64, offset: i32) []const u8 {
     const local: i64 = t + offset;
     const secs: u64 = if (local < 0) 0 else @intCast(local);
     const es = std.time.epoch.EpochSeconds{ .secs = secs };
@@ -353,7 +438,7 @@ pub fn stamp(buf: *[15]u8, t: i64, offset: i32) []const u8 {
 }
 
 /// Local `YYYYmmdd-HHMMSS` of `t` in TZif `zone` (null or unreadable: UTC).
-pub fn stampAt(buf: *[15]u8, t: i64, zone: ?[]const u8) []const u8 {
+pub fn stampAt(buf: *[stamp_len]u8, t: i64, zone: ?[]const u8) []const u8 {
     const off = if (zone) |z| offsetAt(z, t) orelse 0 else 0;
     return stamp(buf, t, off);
 }
@@ -365,7 +450,7 @@ fn nowSecs() i64 {
 }
 
 /// Local `YYYYmmdd-HHMMSS` now (the paste folder name); `tz` = the value of $TZ (`env.Env.tz`).
-pub fn nowStamp(buf: *[15]u8, tz: ?[]const u8) []const u8 {
+pub fn nowStamp(buf: *[stamp_len]u8, tz: ?[]const u8) []const u8 {
     const src: ZoneSource = if (builtin.is_test) test_source orelse .{} else .{};
     var zb: [max_tzif]u8 = undefined;
     const zone = readZone(&zb, tz, src);
