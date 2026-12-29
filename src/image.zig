@@ -184,6 +184,8 @@ const trns_rgb_len = rgb_channels * sample16_bytes;
 
 /// The zlib container (RFC 1950).
 const zlib_format = struct {
+    const cmf_at = 0;
+    const flg_at = 1;
     const header_len = 2;
     const adler_len = 4;
     /// CMF: the compression method in the low nibble, log2(window size) - 8 in the high one.
@@ -485,8 +487,8 @@ pub fn decodePng(gpa: Allocator, png: []const u8) Error!Rgba {
     // zlib header (RFC 1950): deflate, window <= 32 KiB, FCHECK, no preset dictionary.
     const z = idat.items;
     if (z.len < zlib_format.header_len) return error.BadImage;
-    const cmf = z[0];
-    const flg = z[1];
+    const cmf = z[zlib_format.cmf_at];
+    const flg = z[zlib_format.flg_at];
     if (cmf & zlib_format.method_mask != zlib_format.method_deflate or cmf >> zlib_format.info_shift > zlib_format.info_max) return error.BadImage;
     if ((@as(u16, cmf) << bits_per_byte | flg) % zlib_format.check_mod != 0) return error.BadImage;
     if (flg & zlib_format.dict_bit != 0) return error.BadImage;
@@ -625,8 +627,8 @@ pub fn encodePng(gpa: Allocator, img: Rgba) Error![]u8 {
     put32be(out, chunk, @intCast(zlen));
     @memcpy(out[chunk + chunk_layout.type_at ..][0..chunk_layout.type_len], chunk_type.idat);
     var p = chunk + chunk_layout.data_at;
-    out[p] = zlib_format.cmf_deflate_32k; // deflate, 32 KiB window
-    out[p + 1] = zlib_format.flg_fastest; // FCHECK: 0x7801 % 31 == 0, no dictionary, fastest
+    out[p + zlib_format.cmf_at] = zlib_format.cmf_deflate_32k; // deflate, 32 KiB window
+    out[p + zlib_format.flg_at] = zlib_format.flg_fastest; // FCHECK: 0x7801 % 31 == 0, no dictionary, fastest
     p += zlib_format.header_len;
     var adler: Adler32 = .{};
     var off: usize = 0;
