@@ -163,6 +163,45 @@ const Catalog = struct {
     command_device_gone: Spec = info("{s}: device gone ({s})"),
     command_refused: Spec = err("{s}: REFUSED by the allowlist ({s})"),
     command_failed: Spec = picked(&.{ .warn, .err }, "{s}: {s}"),
+
+    // ---- mouse crossing (capture.zig) ----
+    mouse_backend_start_failed: Spec = err("mouse: capture backend {s} failed to start: {s}"),
+    mouse_backend_note: Spec = warn("mouse: {s}: {s}"),
+    mouse_off: Spec = info("mouse: off ({s})"),
+    mouse_capture_disabled: Spec = picked(&.{ .info, .debug }, "mouse: capturing disabled ({s}): {s}"),
+    mouse_not_rearmed: Spec = warn("mouse: crossing is not re-armed by itself: a new capture session may ask for the permission again; run `ugreen-link mouse enable`"),
+    mouse_rearm_timed: Spec = info("mouse: crossing comes back on by itself in {d} s, or soon after a device reopen or relink (RearmAfterEscapeS)"),
+    mouse_rearm_on_relink: Spec = info("mouse: crossing comes back on by itself at a device reopen or relink (RearmAfterEscapeS)"),
+    mouse_no_barrier_edge: Spec = warn("mouse: no screen edge on the {s} side can take a barrier"),
+    mouse_barriers_failed: Spec = err("mouse: setting barriers failed: {s}"),
+    mouse_enable_failed: Spec = err("mouse: enabling capture failed: {s}"),
+    mouse_session_ready: Spec = info("mouse: capture session ready ({s}{s})"),
+    mouse_token_problem: Spec = warn("mouse: restore token problem ({s}): the desktop may ask for the permission again"),
+    mouse_permission_not_remembered: Spec = warn("mouse: the permission is not remembered: the desktop may ask again at the next start (KDE: tick \"Allow the application to do this without asking next time\")"),
+    mouse_barriers_refused: Spec = warn("mouse: the compositor refused all {d} barriers"),
+    mouse_close_detail: Spec = warn("mouse: why: {s}"),
+    mouse_unavailable: Spec = err("mouse: {s} offers no usable InputCapture; mouse crossing stays off until `ugreen-link mouse enable`"),
+    mouse_permission_denied: Spec = warn("mouse: the permission was denied: Deny was pressed or the dialog was closed (KDE closes it on Escape or when it loses the request). Run `ugreen-link mouse enable` to ask again"),
+    mouse_activated_at: Spec = debug("mouse: activated {d} at ({d:.1}, {d:.1})"),
+    mouse_activated: Spec = debug("mouse: activated {d} (no position)"),
+    mouse_activation_burst: Spec = warn("mouse: {d} activations within a second: stopping the capture session (retry in 5 s)"),
+    mouse_activation_loops: Spec = warn("mouse: three activation loops within a minute: crossing stays off until `ugreen-link mouse enable` or the re-arm"),
+    mouse_input_unactivated: Spec = debug("mouse: {s} input arrives without an Activated from the portal ({s}); releasing"),
+    mouse_input_after_release: Spec = warn("mouse: input still arrives {d} ms after the capture was released (last: {s}): closing the session"),
+    mouse_cross_send_failed: Spec = err("mouse: cannot send the 0x50 MouseCross: {s}"),
+    mouse_cross_not_sent: Spec = warn("mouse: the 0x50 MouseCross was not sent: the cursor stays here"),
+    mouse_cursor_arrived: Spec = debug("mouse: the other PC sent the cursor here; it stays where it is"),
+    mouse_forward_failed: Spec = err("mouse: cannot forward: {s}"),
+    mouse_forwarding: Spec = debug("mouse: forwarding to the other PC (activation {d})"),
+    mouse_cursor_returned: Spec = debug("mouse: the cursor came back over the other PC's edge"),
+    mouse_not_capturing: Spec = warn("mouse: input reached this PC's desktop while the capture was active: the compositor is not capturing"),
+    mouse_back_here: Spec = debug("mouse: back on this PC ({s})"),
+    mouse_session_ended_forwarding: Spec = warn("mouse: the session ended forwarding: {s}"),
+    mouse_disabled_as_escape: Spec = warn("mouse: capturing was disabled while nothing was captured four times within a minute: treated as the escape"),
+    mouse_backend_silent: Spec = warn("mouse: the capture backend did not answer within {d} ms: closing the session"),
+    mouse_watchdog: Spec = warn("mouse: watchdog: no report went out for {d} ms"),
+    mouse_forwarding_without_input: Spec = info("mouse: forwarding for {d} s without any input from the compositor (moved on the other PC's own mouse, or the capture gets nothing; {d} inputs since the start)"),
+    mouse_rearming: Spec = info("mouse: re-arming crossing: it was off ({s}) for {d} s; {s}"),
 };
 
 const catalog: Catalog = .{};
@@ -336,15 +375,10 @@ test "the log-event lint: what it catches and what it lets through" {
     try testing.expectEqual(@as(usize, 8), uncatalogedLog(src, &used).?.line_no);
 }
 
-/// Files whose log lines move into the catalog in the next commits.
-const not_yet_cataloged = [_][]const u8{"capture.zig"};
-
 test "every log call of the application logic names an event, and every event is logged somewhere" {
     var used: std.EnumSet(Event) = .initEmpty();
     inline for (keys.app_files) |name| {
-        for (not_yet_cataloged) |n| {
-            if (std.mem.eql(u8, n, name)) break;
-        } else if (uncatalogedLog(@embedFile(name), &used)) |f| {
+        if (uncatalogedLog(@embedFile(name), &used)) |f| {
             std.debug.print("{s}:{d}: a log call without an event of events.zig: {s}\n", .{ name, f.line_no, f.text });
             return error.TestUnexpectedResult;
         }
