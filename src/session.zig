@@ -2942,7 +2942,7 @@ pub fn Session(comptime Bus: type) type {
                         self.log(.command_refused, .{ what, @errorName(e) });
                     } else {
                         self.counters.errors += 1;
-                        self.logAt(if (e == error.Timeout) .warn else .err, .command_failed, .{ what, @errorName(e) });
+                        self.logAt(.command_failed, if (e == error.Timeout) .warn else .err, .{ what, @errorName(e) });
                     }
                 },
             }
@@ -2963,7 +2963,7 @@ pub fn Session(comptime Bus: type) type {
         }
 
         /// One line of the event `ev`, at `level`, one of the levels the event allows.
-        fn logAt(self: *Self, level: logging.Level, comptime ev: events.Event, args: anytype) void {
+        fn logAt(self: *Self, comptime ev: events.Event, level: events.Choice(ev), args: anytype) void {
             self.logEvent(events.pickedLevel(ev, level), ev, args);
         }
 

@@ -4,7 +4,6 @@
 //! arguments (`self.log(.device_gone, .{})`); the line reads exactly as the text says.
 
 const std = @import("std");
-const builtin = @import("builtin");
 const logging = @import("logging.zig");
 const Level = logging.Level;
 
@@ -253,13 +252,19 @@ pub fn level(comptime ev: Event) Level {
     return s.levels[0];
 }
 
-/// `chosen` as the level of a line of `ev`, an event whose call site picks one of its levels
-/// (`logAt`).
-pub fn pickedLevel(comptime ev: Event, chosen: Level) Level {
+/// The levels a call site may pick for `ev`, an event with a choice of levels (`logAt`): an
+/// enum of exactly those levels, so another level does not compile.
+pub fn Choice(comptime ev: Event) type {
     const s = comptime spec(ev);
     if (s.levels.len < 2) @compileError("." ++ @tagName(ev) ++ " has one level: log it with log");
-    if (builtin.is_test) std.debug.assert(std.mem.indexOfScalar(Level, s.levels, chosen) != null);
-    return chosen;
+    var fields: [s.levels.len]std.builtin.Type.EnumField = undefined;
+    for (s.levels, &fields) |l, *f| f.* = .{ .name = @tagName(l), .value = @intFromEnum(l) };
+    return @Type(.{ .@"enum" = .{ .tag_type = @typeInfo(Level).@"enum".tag_type, .fields = &fields, .decls = &.{}, .is_exhaustive = true } });
+}
+
+/// `chosen` as the level of a line of `ev` (`logAt`).
+pub fn pickedLevel(comptime ev: Event, chosen: Choice(ev)) Level {
+    return @enumFromInt(@intFromEnum(chosen));
 }
 
 const testing = std.testing;
@@ -283,6 +288,20 @@ test "every event has its own text, and one level or a choice of different level
             return error.TestUnexpectedResult;
         }
     }
+}
+
+test "a picked level is one of its event's levels, checked at compile time in every build" {
+    inline for (event_names) |n| {
+        const ev = @field(Event, n);
+        const levels = comptime spec(ev).levels;
+        if (levels.len < 2) continue;
+        const fields = @typeInfo(Choice(ev)).@"enum".fields;
+        try testing.expectEqual(levels.len, fields.len);
+        inline for (fields, 0..) |f, i| {
+            try testing.expectEqual(levels[i], pickedLevel(ev, @field(Choice(ev), f.name)));
+        }
+    }
+    try testing.expect(!@hasField(Choice(.command_failed), "info") and !@hasField(Choice(.command_failed), "debug"));
 }
 
 // ---- lint: every log line of the application logic is an event of the catalog -------------
@@ -355,7 +374,7 @@ fn logCallsCataloged(line: []const u8, used: *std.EnumSet(Event)) bool {
                 const open = i + c.len - 1;
                 if (literalArgument(line, open)) return false;
                 if (std.mem.eql(u8, c, ".logLine(")) continue;
-                const ev = eventArgument(line, open + 1, std.mem.eql(u8, c, ".logAt(")) orelse return false;
+                const ev = eventArgument(line, open + 1, false) orelse return false;
                 used.insert(ev);
             },
         }
@@ -389,7 +408,7 @@ test "the log-event lint: what it catches and what it lets through" {
     used = .initEmpty();
     const fine = [_][]const u8{
         "    self.log(.device_gone, .{});",
-        "    self.logAt(if (e == error.Timeout) .warn else .err, .files_transfer_ended, .{m});",
+        "    self.logAt(.files_transfer_ended, if (e == error.Timeout) .warn else .err, .{m});",
         "    self.log(.device_released, .{if (r) \", re-attached\" else \" (left)\"});",
         "    self.logLine(level, msg);",
         "    .eof => return self.logFail(.hover_guard_off_closed, .{}),",

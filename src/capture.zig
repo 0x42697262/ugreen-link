@@ -443,7 +443,7 @@ pub const Capture = struct {
     }
 
     /// One line of the event `ev`, at `level`, one of the levels the event allows.
-    fn logAt(self: *Capture, level: logging.Level, comptime ev: events.Event, args: anytype) void {
+    fn logAt(self: *Capture, comptime ev: events.Event, level: events.Choice(ev), args: anytype) void {
         self.logEvent(events.pickedLevel(ev, level), ev, args);
     }
 
@@ -561,7 +561,7 @@ pub const Capture = struct {
     }
 
     fn logDisabled(self: *Capture, why: DisabledWhy) void {
-        self.logAt(if (why == .own) .debug else .info, .mouse_capture_disabled, .{ @tagName(why), why.text() });
+        self.logAt(.mouse_capture_disabled, if (why == .own) .debug else .info, .{ @tagName(why), why.text() });
     }
 
     /// Hyprland: a Disabled while nothing was captured is set up again, at most three times a

@@ -1646,12 +1646,12 @@ pub fn Daemon(comptime Provider: type) type {
             self.xfer.ended = self.clock.now();
             const m = std.fmt.bufPrint(&self.xfer.msg_buf, fmt, args) catch self.xfer.msg_buf[0..];
             self.xfer.msg_len = m.len;
-            const level: logging.Level = switch (state) {
+            const level: events.Choice(.files_transfer_ended) = switch (state) {
                 .failed => .err,
                 .canceled => .warn,
                 else => .info,
             };
-            self.logAt(level, .files_transfer_ended, .{m});
+            self.logAt(.files_transfer_ended, level, .{m});
             // What the disk did for it, against the bytes moved (a cap of 50 MB/s that reads
             // 100 MB/s is read amplification: read-ahead thrashing, re-reads).
             if (self.xfer.io_start) |a| if (self.proc_io()) |b| {
@@ -2530,7 +2530,7 @@ pub fn Daemon(comptime Provider: type) type {
         }
 
         /// One line of the event `ev`, at `level`, one of the levels the event allows.
-        fn logAt(self: *Self, level: logging.Level, comptime ev: events.Event, args: anytype) void {
+        fn logAt(self: *Self, comptime ev: events.Event, level: events.Choice(ev), args: anytype) void {
             self.logEvent(events.pickedLevel(ev, level), ev, args);
         }
 
