@@ -6,6 +6,9 @@
 missing on **both** PCs. On the KM side the switch's hubs come back but not the bridge behind
 them. The daemons log `device: 05e3:0627 not present; waiting for it` and stay there.
 
+**Trigger:** the user reports it after a fast double press of the switch button. UNVERIFIED as
+the exact trigger: the logged incident below does not show how many presses there were.
+
 **Recovery:** press the switch button twice more (or unplug and replug the switch). The bridge
 comes back, both daemons reopen it and the link reconnects by itself (`hid: all keys and buttons
 up after the device open`, then `link: Connected`). Nothing needs restarting.
@@ -148,6 +151,52 @@ shows "the bridge does not answer … unplug its cable from this PC for 5 s and 
 that at 09:34:08 (usb-storage's error handling), and the bridge stayed stuck, so there is no
 evidence that it would help; it would also re-enumerate interface 1 (the bridge mouse and
 keyboard) on this PC. Revisit only with a trace where a port reset recovers the bridge.
+
+## Permission denied outside the active desktop session (TTY, SSH)
+
+**Symptom:** the daemon logs `device: permission denied on the usbfs node (udev rule missing, or
+not applied yet); retrying`, or `ugreen-link debug find` says `no write access`, although the udev
+rule is installed. Reported on CachyOS for a daemon started from a text console (TTY) or over SSH.
+
+**Cause:** `70-ugreen-link.rules` uses `TAG+="uaccess"` (docs/udev.md). systemd-logind gives the
+ACL on the usbfs node only to the user of the session that is **active** on the seat, the one in
+front. An SSH login is never on a seat, so it gets no ACL. INFERRED from logind's uaccess rules:
+a daemon started on a TTY keeps its open device, but every switch press re-enumerates the bridge,
+and the new node gets the ACL of whoever is in front then (for example the display manager's
+login screen), so the reopen fails. UNVERIFIED on the hardware beyond the user's report.
+
+**Fix:**
+- Start the daemon from inside the graphical session (a terminal in that session, or the
+  session's autostart). Check with `ugreen-link debug find` (`access: read/write (ok)`) and
+  `loginctl show-session "$XDG_SESSION_ID" -p Active -p Seat` (`Active=yes`, `Seat=seat0`).
+- For SSH-only or headless use, install the optional group rule `71-ugreen-link-group.rules`
+  (docs/udev.md). Read its warning first: every group member becomes a keyboard on the other PC.
+
+## A second compositor on another TTY takes over the portal services
+
+**Symptom (user report):** a second graphical session of the same user, started on another TTY
+(for example Hyprland on tty2 while KDE runs on tty1), breaks mouse crossing and the clipboard in
+the first session. `ugreen-link mouse` then shows an `off` reason or stays `starting`.
+
+**Cause (INFERRED, UNVERIFIED):** xdg-desktop-portal and its backends (-kde, -hyprland) run once
+per user, as systemd user services on the one session bus that all of the user's logins share. A
+compositor that starts imports its `WAYLAND_DISPLAY` and `XDG_CURRENT_DESKTOP` into the systemd
+user environment and starts its own portal backend. From then on the portal answers for the second
+compositor, and user services started later get its display. The InputCapture session of the
+first session's daemon then points at the wrong compositor, or ends.
+
+**Fix (UNVERIFIED):**
+1. Log out of the second session. Don't run two graphical sessions of the same user while you use
+   ugreen-link.
+2. Log out of the first session and back in. Or, from a terminal in the first session:
+   `systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP`, then
+   `systemctl --user restart xdg-desktop-portal` and its backend (`xdg-desktop-portal-kde` or
+   `xdg-desktop-portal-hyprland`).
+3. Restart the daemon from the first session, following the safe restart procedure in "Bridge
+   does not answer" above.
+
+If it happens, keep the daemon log and `journalctl --user -u 'xdg-desktop-portal*'` from the same
+minute.
 
 ## A stop waits for a hung disk read (rare)
 
