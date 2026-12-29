@@ -104,6 +104,12 @@ pub const server_id_base: u64 = 0xff00000000000000;
 pub const context_type_receiver: u32 = 1;
 /// The ei_handshake version we support.
 pub const handshake_version: u32 = 1;
+/// ei_device.device_type.virtual
+pub const device_type_virtual: u32 = 1;
+/// ei_keyboard.keymap_type.xkb
+pub const keymap_type_xkb: u32 = 1;
+/// ei_connection.disconnect_reason.disconnected (on purpose)
+pub const disconnect_reason_disconnected: u32 = 0;
 
 /// Request opcodes (client to server), per interface.
 pub const handshake_req = struct {
@@ -1114,11 +1120,11 @@ pub fn socketPair() ![2]posix.fd_t {
 /// client violations are returned as `error.ClientViolation` instead of a disconnect.
 pub const FakeEis = struct {
     sock: posix.fd_t,
-    in_buf: [16384]u8 = undefined,
+    in_buf: [serve_buf_len]u8 = undefined,
     in_len: usize = 0,
     /// Server ei_device version: 2 like KWin (libeis without EIS_FLAG_DEVICE_READY); 3 makes
     /// devices wait for ei_device.ready before they are resumed.
-    device_version: u32 = 2,
+    device_version: u32 = kwin_device_version,
     serial: u32 = 0,
     next_id: u64 = server_id_base,
     eof: bool = false,
@@ -1149,13 +1155,33 @@ pub const FakeEis = struct {
     scroll_id: u64 = 0,
     button_id: u64 = 0,
     keyboard_id: u64 = 0,
-    awaiting_ready: [3]u64 = .{ 0, 0, 0 },
+    awaiting_ready: [device_slots]u64 = [_]u64{0} ** device_slots,
     initial_ping: u64 = 0,
     /// Outstanding pings sent with `ping()`.
-    pings: [8]u64 = [_]u64{0} ** 8,
+    pings: [max_pings]u64 = [_]u64{0} ** max_pings,
     /// Our end of the socket pair whose other end was sent as the keymap fd: reads EOF once
     /// every copy of the sent fd is closed.
     keymap_peer: posix.fd_t = -1,
+
+    /// Room for the requests that one `serve` call reads.
+    const serve_buf_len = 16384;
+    /// ei_device version of KWin (libeis without EIS_FLAG_DEVICE_READY).
+    const kwin_device_version: u32 = 2;
+    /// The devices that may wait for ei_device.ready, one `awaiting_ready` slot each.
+    const DeviceSlot = enum { pointer, keyboard, absolute };
+    const device_slots = @typeInfo(DeviceSlot).@"enum".fields.len;
+    /// Pings that may be outstanding at once.
+    const max_pings = 8;
+    /// Version of the device sub-interfaces and of the ping objects this server creates.
+    const sub_interface_version: u32 = 1;
+    const ping_version: u32 = 1;
+    /// callback_data of the ei_callback.done this server sends.
+    const callback_data: u64 = 0;
+    /// Region and scale of the absolute device.
+    const abs_region = [region_u32_args]u32{ 0, 0, 1920, 1080 };
+    const abs_scale: f32 = 1.0;
+    /// Keymap size announced with the keymap fd.
+    const keymap_size: u32 = 4096;
 
     pub const all_names = [_][]const u8{
         iface_name.connection,  iface_name.callback, iface_name.pingpong,         iface_name.seat,   iface_name.device,
@@ -1183,7 +1209,7 @@ pub const FakeEis = struct {
     pub fn init(sock: posix.fd_t, device_version: u32) !FakeEis {
         var self = FakeEis{ .sock = sock, .device_version = device_version };
         var m = Msg.init(0, handshake_ev.handshake_version);
-        m.putU32(1);
+        m.putU32(handshake_version);
         try self.send(&m);
         return self;
     }
@@ -1296,7 +1322,7 @@ pub const FakeEis = struct {
                     if (v == 0 or v > self.negotiated(iface_name.callback)) return self.violate("sync: bad version");
                     self.syncs += 1;
                     var m = Msg.init(cb, callback_ev.done);
-                    m.putU64(0);
+                    m.putU64(callback_data);
                     return self.send(&m);
                 },
                 connection_req.disconnect => {
@@ -1354,7 +1380,7 @@ pub const FakeEis = struct {
             handshake_req.handshake_version => {
                 if (self.handshake_version != null) return self.violate("duplicate handshake_version");
                 const v = try r.getU32();
-                if (v == 0 or v > 1) return self.violate("bad handshake version");
+                if (v == 0 or v > handshake_version) return self.violate("bad handshake version");
                 self.handshake_version = v;
             },
             handshake_req.context_type => {
@@ -1454,7 +1480,7 @@ pub const FakeEis = struct {
         m.putString(name);
         try self.send(&m);
         m = Msg.init(dev, device_ev.device_type);
-        m.putU32(1); // virtual
+        m.putU32(device_type_virtual);
         try self.send(&m);
         return dev;
     }
@@ -1464,17 +1490,17 @@ pub const FakeEis = struct {
         var m = Msg.init(dev, device_ev.interface);
         m.putU64(id);
         m.putString(name);
-        m.putU32(1);
+        m.putU32(sub_interface_version);
         try self.send(&m);
         return id;
     }
 
     /// ei_device.done, then resumed (v2) or wait for ei_device.ready (v3).
-    fn deviceDone(self: *FakeEis, dev: u64, slot: usize) !void {
+    fn deviceDone(self: *FakeEis, dev: u64, slot: DeviceSlot) !void {
         var m = Msg.init(dev, device_ev.done);
         try self.send(&m);
         if (self.negotiated(iface_name.device) >= device_req.ready_since) {
-            self.awaiting_ready[slot] = dev;
+            self.awaiting_ready[@intFromEnum(slot)] = dev;
             return;
         }
         m = Msg.init(dev, device_ev.resumed);
@@ -1489,31 +1515,31 @@ pub const FakeEis = struct {
             self.pointer_id = try self.deviceInterface(self.pointer_dev, iface_name.pointer);
             self.scroll_id = try self.deviceInterface(self.pointer_dev, iface_name.scroll);
             self.button_id = try self.deviceInterface(self.pointer_dev, iface_name.button);
-            try self.deviceDone(self.pointer_dev, 0);
+            try self.deviceDone(self.pointer_dev, .pointer);
         }
         if (caps & (libeis_cap.pointer_absolute | libeis_cap.touchscreen) != 0) {
             self.abs_dev = try self.deviceHeader("capture absolute device");
             var m = Msg.init(self.abs_dev, device_ev.region);
-            for ([_]u32{ 0, 0, 1920, 1080 }) |v| m.putU32(v);
-            m.putF32(1.0);
+            for (abs_region) |v| m.putU32(v);
+            m.putF32(abs_scale);
             try self.send(&m);
             _ = try self.deviceInterface(self.abs_dev, iface_name.pointer_absolute);
             _ = try self.deviceInterface(self.abs_dev, iface_name.touchscreen);
-            try self.deviceDone(self.abs_dev, 2);
+            try self.deviceDone(self.abs_dev, .absolute);
         }
         if (caps & libeis_cap.keyboard != 0) {
             self.keyboard_dev = try self.deviceHeader("capture keyboard");
             self.keyboard_id = try self.deviceInterface(self.keyboard_dev, iface_name.keyboard);
             const pair = try socketPair();
             var m = Msg.init(self.keyboard_id, keyboard_ev.keymap);
-            m.putU32(1); // xkb
-            m.putU32(4096);
+            m.putU32(keymap_type_xkb);
+            m.putU32(keymap_size);
             const sent = self.sendWithFd(m.bytes().?, pair[0]);
             closeFd(pair[0]);
             closeFd(self.keymap_peer);
             self.keymap_peer = pair[1];
             try sent;
-            try self.deviceDone(self.keyboard_dev, 1);
+            try self.deviceDone(self.keyboard_dev, .keyboard);
         }
     }
 
@@ -1622,7 +1648,7 @@ pub const FakeEis = struct {
         self.pings[slot] = self.newId();
         var m = Msg.init(self.connection_id, connection_ev.ping);
         m.putU64(self.pings[slot]);
-        m.putU32(1);
+        m.putU32(ping_version);
         try self.send(&m);
     }
 
@@ -1630,7 +1656,7 @@ pub const FakeEis = struct {
     pub fn disconnect(self: *FakeEis) !void {
         var m = Msg.init(self.connection_id, connection_ev.disconnected);
         m.putU32(self.serial);
-        m.putU32(0);
+        m.putU32(disconnect_reason_disconnected);
         m.putString(null);
         try self.send(&m);
     }
