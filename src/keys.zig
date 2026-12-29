@@ -232,20 +232,31 @@ pub const Finding = struct { line_no: usize, text: []const u8 };
 pub const test_section_start = "const testing = std.testing;";
 
 /// The production lines of a source file: every line outside the top-level `test` blocks, up to
-/// the `test_section_start` line.
+/// the `test_section_start` line. `initTests`: the lines after it, outside the `test` blocks
+/// (the test helpers).
 pub const ProductionLines = struct {
     it: std.mem.SplitIterator(u8, .scalar),
     line_no: usize = 0,
     in_test: bool = false,
+    tests: bool = false,
+    in_tests: bool = false,
 
     pub fn init(src: []const u8) ProductionLines {
         return .{ .it = std.mem.splitScalar(u8, src, '\n') };
     }
 
+    pub fn initTests(src: []const u8) ProductionLines {
+        return .{ .it = std.mem.splitScalar(u8, src, '\n'), .tests = true };
+    }
+
     pub fn next(self: *ProductionLines) ?[]const u8 {
         while (self.it.next()) |line| {
             self.line_no += 1;
-            if (std.mem.startsWith(u8, line, test_section_start)) return null;
+            if (std.mem.startsWith(u8, line, test_section_start)) {
+                if (!self.tests) return null;
+                self.in_tests = true;
+                continue;
+            }
             if (self.in_test) {
                 if (std.mem.eql(u8, line, "}")) self.in_test = false;
                 continue;
@@ -254,6 +265,7 @@ pub const ProductionLines = struct {
                 self.in_test = !std.mem.endsWith(u8, line, "}");
                 continue;
             }
+            if (self.tests != self.in_tests) continue;
             return line;
         }
         return null;
@@ -564,4 +576,225 @@ test "no string-literal comparisons in any linted file (guidelines 4.2; parse in
     }
     // Every allowed line is still there (a stale entry would hide nothing and mislead).
     inline for (allowed_comparisons) |a| try testing.expect(std.mem.indexOf(u8, @embedFile(a.file), a.line) != null);
+}
+
+// ---- lint: no production code in a test section -------------------------------------------
+
+/// A source file: its name in src/ and its text.
+pub const Source = struct { name: []const u8, src: []const u8 };
+
+fn sources(comptime names: []const []const u8) [names.len]Source {
+    var out: [names.len]Source = undefined;
+    for (names, 0..) |n, i| out[i] = .{ .name = n, .src = @embedFile(n) };
+    return out;
+}
+
+/// The name a top-level line declares (`fn`, `const`, `var`), or null.
+fn declName(line: []const u8) ?[]const u8 {
+    var s = line;
+    for ([_][]const u8{ "pub ", "export ", "extern ", "inline ", "threadlocal " }) |p| {
+        if (std.mem.startsWith(u8, s, p)) s = s[p.len..];
+    }
+    for ([_][]const u8{ "fn ", "const ", "var " }) |k| {
+        if (!std.mem.startsWith(u8, s, k)) continue;
+        s = s[k.len..];
+        var e: usize = 0;
+        while (e < s.len and isWord(s[e])) e += 1;
+        return if (e > 0) s[0..e] else null;
+    }
+    return null;
+}
+
+fn stem(file: []const u8) []const u8 {
+    return if (std.mem.endsWith(u8, file, ".zig")) file[0 .. file.len - ".zig".len] else file;
+}
+
+/// The library root's import name (main.zig's `@import("ugreen")`) and its file.
+const root_imports = [_][]const u8{ "ugreen", "root.zig" };
+
+/// A name a file gives to another file of src/ (`const name = @import("file.zig");`, or
+/// `const name = ugreen.file;` through the library root).
+const Alias = struct { name: []const u8, file: []const u8, root: bool };
+
+/// The aliases `text` (`Code.text`) declares.
+fn aliases(gpa: std.mem.Allocator, text: []const u8) !std.ArrayList(Alias) {
+    var out: std.ArrayList(Alias) = .empty;
+    errdefer out.deinit(gpa);
+    const import = "=@import(\"";
+    var at: usize = 0;
+    while (std.mem.indexOfPos(u8, text, at, import)) |i| : (at = i + 1) {
+        const path_start = i + import.len;
+        const path_end = std.mem.indexOfScalarPos(u8, text, path_start, '"') orelse break;
+        const path = text[path_start..path_end];
+        var s = i;
+        while (s > 0 and isWord(text[s - 1])) s -= 1;
+        var root = false;
+        for (root_imports) |r| root = root or std.mem.eql(u8, r, path);
+        try out.append(gpa, .{ .name = text[s..i], .file = stem(path), .root = root });
+    }
+    // `const name = R.file;` with R a root alias.
+    const n_imports = out.items.len;
+    for (0..n_imports) |k| {
+        const r = out.items[k];
+        if (!r.root) continue;
+        at = 0;
+        while (std.mem.indexOfPos(u8, text, at, r.name)) |i| : (at = i + 1) {
+            if (i == 0 or text[i - 1] != '=' or !wordAt(text, i, r.name)) continue;
+            const dot = i + r.name.len;
+            if (dot >= text.len or text[dot] != '.') continue;
+            var e = dot + 1;
+            while (e < text.len and isWord(text[e])) e += 1;
+            if (e >= text.len or text[e] != ';') continue;
+            var s = i - 1;
+            while (s > 0 and isWord(text[s - 1])) s -= 1;
+            try out.append(gpa, .{ .name = text[s .. i - 1], .file = text[dot + 1 .. e], .root = false });
+        }
+    }
+    return out;
+}
+
+/// The file (stem) whose declaration the word at `text[start..end]` names: its own file
+/// (`own`) when unqualified, another through an alias (`alias.name`, `ugreen.file.name`,
+/// `@import("file.zig").name`); null for a field, an enum literal or a builtin.
+fn declFile(text: []const u8, start: usize, end: usize, own: []const u8, as: []const Alias) ?[]const u8 {
+    if (start > 0 and text[start - 1] == '@') return null;
+    const range = start >= 2 and text[start - 1] == '.' and text[start - 2] == '.';
+    if (start == 0 or text[start - 1] != '.' or range) {
+        // `name:` declares a field (a parameter or a local could not shadow the declaration).
+        if (end < text.len and text[end] == ':') return null;
+        return own;
+    }
+    const q_end = start - 1;
+    if (q_end > 0 and text[q_end - 1] == ')') {
+        const close = "\")";
+        if (!std.mem.endsWith(u8, text[0..q_end], close)) return null;
+        const open = std.mem.lastIndexOf(u8, text[0 .. q_end - close.len], "@import(\"") orelse return null;
+        return stem(text[open + "@import(\"".len .. q_end - close.len]);
+    }
+    var qs = q_end;
+    while (qs > 0 and isWord(text[qs - 1])) qs -= 1;
+    const q = text[qs..q_end];
+    if (q.len == 0) return null;
+    if (qs > 0 and text[qs - 1] == '.') {
+        var rs = qs - 1;
+        while (rs > 0 and isWord(text[rs - 1])) rs -= 1;
+        if (rs > 0 and text[rs - 1] == '.') return null;
+        for (as) |a| if (a.root and std.mem.eql(u8, a.name, text[rs .. qs - 1])) return q;
+        return null;
+    }
+    for (as) |a| if (!a.root and std.mem.eql(u8, a.name, q)) return a.file;
+    return null;
+}
+
+/// A top-level declaration of a test section (`file`, `decl`) that production code uses
+/// (`user`, `at`).
+pub const TestSectionUse = struct { file: []const u8, decl: []const u8, user: []const u8, at: Finding };
+
+/// The first use, in the production code of a file of `users`, of a top-level declaration in
+/// the test section of a file of `all` (after its `test_section_start` line, outside `test`
+/// blocks), or null. Such a declaration is production code that both lints skip.
+fn testSectionUse(gpa: std.mem.Allocator, all: []const Source, users: []const Source) !?TestSectionUse {
+    const late = try gpa.alloc(std.StringHashMapUnmanaged(void), all.len);
+    @memset(late, .empty);
+    defer {
+        for (late) |*m| m.deinit(gpa);
+        gpa.free(late);
+    }
+    for (all, late) |f, *m| {
+        var lines = ProductionLines.initTests(f.src);
+        while (lines.next()) |l| if (declName(l)) |n| try m.put(gpa, n, {});
+    }
+    for (users) |u| {
+        const code = try Code.init(gpa, u.src);
+        defer code.deinit(gpa);
+        var as = try aliases(gpa, code.text);
+        defer as.deinit(gpa);
+        const t = code.text;
+        var i: usize = 0;
+        while (i < t.len) {
+            if (t[i] == '"') {
+                i = literalEnd(t, i) + 1;
+                continue;
+            }
+            if (!isWord(t[i]) or std.ascii.isDigit(t[i])) {
+                i += 1;
+                continue;
+            }
+            var e = i;
+            while (e < t.len and isWord(t[e])) e += 1;
+            defer i = e;
+            const file = declFile(t, i, e, stem(u.name), as.items) orelse continue;
+            for (all, late) |f, m| {
+                if (!std.mem.eql(u8, stem(f.name), file) or !m.contains(t[i..e])) continue;
+                return .{ .file = f.name, .decl = m.getKey(t[i..e]).?, .user = u.name, .at = code.finding(i) };
+            }
+        }
+    }
+    return null;
+}
+
+fn expectTestSectionUse(want: ?usize, user: []const u8) !void {
+    const b =
+        \\const std = @import("std");
+        \\pub fn early() void {}
+        \\const testing = std.testing;
+        \\pub fn late() void {}
+        \\test "t" {}
+    ;
+    const all = [_]Source{ .{ .name = "a.zig", .src = user }, .{ .name = "b.zig", .src = b } };
+    const got = try testSectionUse(testing.allocator, &all, all[0..1]);
+    if ((want == null) != (got == null) or (got != null and got.?.at.line_no != want.?)) {
+        std.debug.print("want {?d}, got {?d} for:\n{s}\n", .{ want, if (got) |x| x.at.line_no else null, user });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "the test-section rule: production code may not use a declaration after `const testing`" {
+    // A production function after the `const testing` line, used by production code: a hit.
+    try expectTestSectionUse(3,
+        \\const std = @import("std");
+        \\pub fn run() void {
+        \\    helper();
+        \\}
+        \\const testing = std.testing;
+        \\fn helper() void {}
+    );
+    // The same function used by tests only: no hit.
+    try expectTestSectionUse(null,
+        \\const std = @import("std");
+        \\pub fn run() void {}
+        \\test "t" {
+        \\    helper();
+        \\}
+        \\const testing = std.testing;
+        \\fn helper() void {}
+        \\test "u" {
+        \\    helper();
+        \\}
+    );
+    // Another file's test section, by every way of naming it.
+    const caught = [_][]const u8{
+        "const b = @import(\"b.zig\");\nfn f() void {\n    b.late();\n}",
+        "const ugreen = @import(\"ugreen\");\nfn f() void {\n    ugreen.b.late();\n}",
+        "const ugreen = @import(\"ugreen\");\nconst bb = ugreen.b;\nfn f() void {\n    bb.late();\n}",
+        "const x = 1;\nfn f() void {\n    @import(\"b.zig\").late();\n}",
+        "const b = @import(\"b.zig\");\nfn f() void {\n    b\n        .late();\n}",
+    };
+    for (caught, [_]usize{ 3, 3, 4, 3, 4 }) |src, line| try expectTestSectionUse(line, src);
+    const fine = [_][]const u8{
+        "const b = @import(\"b.zig\");\nfn f() void {\n    b.early();\n}",
+        "const b = @import(\"b.zig\");\nfn f() void {\n    self.late();\n    _ = .late;\n    _ = \"late\"; // late()\n}",
+        "const S = struct {\n    late: u8,\n};",
+        "const std = @import(\"std\");\nconst testing = std.testing;\nfn helper() void {\n    b.late();\n}",
+    };
+    for (fine) |src| try expectTestSectionUse(null, src);
+}
+
+test "no production code uses a declaration of a test section (both lints skip the test sections)" {
+    const all = comptime sources(@import("lint_files").src_files);
+    const users = comptime sources(&linted_files);
+    if (try testSectionUse(testing.allocator, &all, &users)) |u| {
+        std.debug.print("{s}:{d}: production code uses {s}, which sits after `" ++ test_section_start ++ "` in {s}: move it above that line: {s}\n", .{ u.user, u.at.line_no, u.decl, u.file, u.at.text });
+        return error.TestUnexpectedResult;
+    }
 }
