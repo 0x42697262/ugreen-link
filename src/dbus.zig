@@ -47,10 +47,15 @@ const Allocator = std.mem.Allocator;
 const Endian = std.builtin.Endian;
 const native_endian = @import("builtin").cpu.arch.endian();
 
+const kib = 1024;
+const mib = 1024 * kib;
+
 /// Hard limits from the specification.
-pub const max_message_size: u32 = 128 * 1024 * 1024;
-pub const max_array_size: u32 = 64 * 1024 * 1024;
+pub const max_message_size: u32 = 128 * mib;
+pub const max_array_size: u32 = 64 * mib;
 pub const max_signature_len = 255;
+/// Longest bus name.
+pub const max_name_len = 255;
 pub const max_depth = 64;
 pub const max_array_depth = 32;
 pub const max_struct_depth = 32;
@@ -68,7 +73,7 @@ const uid_text_len = 16;
 const auth_line_len = 64;
 /// Hex digits that encode one byte.
 const hex_digits_per_byte = 2;
-const recv_chunk = 64 * 1024;
+const recv_chunk = 64 * kib;
 
 /// Words of the SASL handshake (specification, "Authentication Protocol").
 const sasl = struct {
@@ -1417,7 +1422,11 @@ const SCM_RIGHTS: i32 = 1;
 const F_DUPFD_CLOEXEC: i32 = 1030;
 const cmsg_align = @sizeOf(usize);
 /// struct cmsghdr { size_t cmsg_len; int cmsg_level; int cmsg_type; }
-const cmsg_hdr_len = std.mem.alignForward(usize, @sizeOf(usize) + 8, cmsg_align);
+const cmsg_level_off = @sizeOf(usize);
+const cmsg_type_off = cmsg_level_off + @sizeOf(i32);
+const cmsg_hdr_len = std.mem.alignForward(usize, cmsg_type_off + @sizeOf(i32), cmsg_align);
+/// Bytes of one fd in an SCM_RIGHTS payload.
+const fd_size = @sizeOf(i32);
 
 fn cmsgSpace(n: usize) usize {
     return cmsg_hdr_len + std.mem.alignForward(usize, n, cmsg_align);
@@ -1435,12 +1444,12 @@ fn dupFd(f: posix.fd_t) error{BadFd}!posix.fd_t {
 
 /// Build an SCM_RIGHTS control message for `fds` into `buf`; returns its length.
 fn buildRights(buf: []u8, fds: []const posix.fd_t) usize {
-    const space = cmsgSpace(fds.len * 4);
+    const space = cmsgSpace(fds.len * fd_size);
     @memset(buf[0..space], 0);
-    std.mem.writeInt(usize, buf[0..@sizeOf(usize)], cmsg_hdr_len + fds.len * 4, native_endian);
-    std.mem.writeInt(i32, buf[@sizeOf(usize)..][0..4], linux.SOL.SOCKET, native_endian);
-    std.mem.writeInt(i32, buf[@sizeOf(usize) + 4 ..][0..4], SCM_RIGHTS, native_endian);
-    for (fds, 0..) |f, i| std.mem.writeInt(i32, buf[cmsg_hdr_len + i * 4 ..][0..4], f, native_endian);
+    std.mem.writeInt(usize, buf[0..@sizeOf(usize)], cmsg_hdr_len + fds.len * fd_size, native_endian);
+    std.mem.writeInt(i32, buf[cmsg_level_off..][0..@sizeOf(i32)], linux.SOL.SOCKET, native_endian);
+    std.mem.writeInt(i32, buf[cmsg_type_off..][0..@sizeOf(i32)], SCM_RIGHTS, native_endian);
+    for (fds, 0..) |f, i| std.mem.writeInt(i32, buf[cmsg_hdr_len + i * fd_size ..][0..fd_size], f, native_endian);
     return space;
 }
 
@@ -1451,14 +1460,14 @@ pub fn collectFds(control: []const u8, out: []posix.fd_t) usize {
     var off: usize = 0;
     while (control.len - off >= cmsg_hdr_len) {
         const len = std.mem.readInt(usize, control[off..][0..@sizeOf(usize)], native_endian);
-        const level = std.mem.readInt(i32, control[off + @sizeOf(usize) ..][0..4], native_endian);
-        const kind = std.mem.readInt(i32, control[off + @sizeOf(usize) + 4 ..][0..4], native_endian);
+        const level = std.mem.readInt(i32, control[off + cmsg_level_off ..][0..@sizeOf(i32)], native_endian);
+        const kind = std.mem.readInt(i32, control[off + cmsg_type_off ..][0..@sizeOf(i32)], native_endian);
         if (len < cmsg_hdr_len or len > control.len - off) break;
         if (level == linux.SOL.SOCKET and kind == SCM_RIGHTS) {
             const payload = control[off + cmsg_hdr_len .. off + len];
             var i: usize = 0;
-            while (i + 4 <= payload.len) : (i += 4) {
-                const f = std.mem.readInt(i32, payload[i..][0..4], native_endian);
+            while (i + fd_size <= payload.len) : (i += fd_size) {
+                const f = std.mem.readInt(i32, payload[i..][0..fd_size], native_endian);
                 if (n < out.len) {
                     out[n] = f;
                     n += 1;
@@ -1475,7 +1484,7 @@ pub fn collectFds(control: []const u8, out: []posix.fd_t) usize {
 /// sendmsg with MSG_NOSIGNAL; null when the socket is full.
 fn sendChunk(fd: posix.fd_t, data: []const u8, fds: []const posix.fd_t) ConnError!?usize {
     var iov = [1]posix.iovec_const{.{ .base = data.ptr, .len = data.len }};
-    var cbuf: [cmsgSpace(max_fds * 4)]u8 align(@alignOf(usize)) = undefined;
+    var cbuf: [cmsgSpace(max_fds * fd_size)]u8 align(@alignOf(usize)) = undefined;
     var mh = linux.msghdr_const{ .name = null, .namelen = 0, .iov = &iov, .iovlen = 1, .control = null, .controllen = 0, .flags = 0 };
     if (fds.len > 0) {
         mh.control = &cbuf;
@@ -1498,14 +1507,14 @@ fn sendChunk(fd: posix.fd_t, data: []const u8, fds: []const posix.fd_t) ConnErro
 pub const Options = struct {
     /// Largest incoming message accepted; longer ones (up to the protocol maximum of 128 MiB)
     /// are skipped.
-    max_message: u32 = 16 * 1024 * 1024,
+    max_message: u32 = 16 * mib,
     /// Largest amount of unsent output. Automatic replies stop at half of it.
-    max_out: usize = 16 * 1024 * 1024,
+    max_out: usize = 16 * mib,
     /// Bytes read per `onReadable` call (at least one read is attempted).
-    max_read_per_call: usize = 256 * 1024,
+    max_read_per_call: usize = 256 * kib,
     /// Parsed messages waiting for `nextMessage`; reading pauses when either limit is reached.
     max_inbox: usize = 256,
-    max_inbox_bytes: usize = 16 * 1024 * 1024,
+    max_inbox_bytes: usize = 16 * mib,
 };
 
 /// Automatic replies stop while the unsent output is at or above `max_out` divided by this.
@@ -1531,7 +1540,7 @@ pub const Conn = struct {
     unix_fds: bool = false,
     guid_buf: [sasl.guid_len]u8 = undefined,
     guid_len: u8 = 0,
-    name_buf: [255]u8 = undefined,
+    name_buf: [max_name_len]u8 = undefined,
     name_len: u8 = 0,
     next_serial: u32 = 1,
     hello_serial: u32 = 0,
@@ -1785,7 +1794,7 @@ pub const Conn = struct {
         try self.in.ensureUnusedCapacity(self.gpa, recv_chunk);
         const buf = self.in.unusedCapacitySlice();
         var iov = [1]posix.iovec{.{ .base = buf.ptr, .len = @min(buf.len, recv_chunk, limit) }};
-        var cbuf: [cmsgSpace(max_fds_per_read * 4)]u8 align(@alignOf(usize)) = undefined;
+        var cbuf: [cmsgSpace(max_fds_per_read * fd_size)]u8 align(@alignOf(usize)) = undefined;
         var mh = linux.msghdr{ .name = null, .namelen = 0, .iov = &iov, .iovlen = 1, .control = &cbuf, .controllen = cbuf.len, .flags = 0 };
         const rc = while (true) {
             const rc = linux.recvmsg(self.fd, &mh, linux.MSG.CMSG_CLOEXEC | linux.MSG.DONTWAIT);
