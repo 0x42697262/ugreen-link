@@ -99,13 +99,13 @@ fn openPrivateDir(dir: []const u8) ListenError!posix.fd_t {
     var zbuf: [std.fs.max_path_bytes]u8 = undefined;
     const z = std.fmt.bufPrintZ(&zbuf, "{s}", .{dir}) catch return error.NameTooLong;
     var created = false;
-    switch (linux.E.init(linux.mkdir(z, 0o700))) {
+    switch (linux.E.init(linux.mkdir(z, paths.dir_private))) {
         .SUCCESS => created = true,
         .EXIST => {},
         .NOENT => {
             // Missing parents get default permissions; only the last component is ours.
             if (std.fs.path.dirname(dir)) |parent| std.fs.cwd().makePath(parent) catch return error.Unexpected;
-            switch (linux.E.init(linux.mkdir(z, 0o700))) {
+            switch (linux.E.init(linux.mkdir(z, paths.dir_private))) {
                 .SUCCESS => created = true,
                 .EXIST => {},
                 else => return error.Unexpected,
@@ -125,10 +125,10 @@ fn openPrivateDir(dir: []const u8) ListenError!posix.fd_t {
     var st: linux.Stat = undefined;
     if (linux.E.init(linux.fstat(fd, &st)) != .SUCCESS) return error.Unexpected;
     if (st.uid != linux.getuid()) return error.DirectoryInsecure;
-    if (st.mode & 0o077 != 0) {
+    if (st.mode & paths.group_other_bits != 0) {
         // Only a directory this call created may be fixed up (mkdir is subject to umask).
         if (!created) return error.DirectoryInsecure;
-        if (linux.E.init(linux.fchmod(fd, 0o700)) != .SUCCESS) return error.DirectoryInsecure;
+        if (linux.E.init(linux.fchmod(fd, paths.dir_private)) != .SUCCESS) return error.DirectoryInsecure;
     }
     return fd;
 }
@@ -170,7 +170,7 @@ pub fn listen(path: []const u8) ListenError!posix.fd_t {
     }
     const fd = posix.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK, 0) catch return error.Unexpected;
     errdefer posix.close(fd);
-    const old_umask = linux.syscall1(.umask, 0o177);
+    const old_umask = linux.syscall1(.umask, paths.socket_umask);
     const bound = posix.bind(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.un));
     _ = linux.syscall1(.umask, old_umask);
     bound catch return error.Unexpected; // the node is 0600 from the first instant

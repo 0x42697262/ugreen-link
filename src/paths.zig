@@ -6,6 +6,20 @@
 const std = @import("std");
 const Env = @import("env.zig").Env;
 
+/// A directory only the owner may enter (the socket directory, the token directory, paste
+/// folders).
+pub const dir_private: std.posix.mode_t = 0o700;
+/// A file only the owner may read and write (the restore token, the control socket node).
+pub const file_private: std.posix.mode_t = 0o600;
+/// A directory a file paste makes (the umask applies).
+pub const dir_public: std.posix.mode_t = 0o755;
+/// A file a file paste makes (the umask applies).
+pub const file_public: std.posix.mode_t = 0o644;
+/// The group and other permission bits (a private directory has none of them).
+pub const group_other_bits: std.posix.mode_t = 0o077;
+/// The umask while the control socket is bound, so the node is `file_private` from the start.
+pub const socket_umask: std.posix.mode_t = 0o177;
+
 /// The config file: $XDG_CONFIG_HOME/ugreen-link/config.ini (when non-empty), else
 /// $HOME/.config/ugreen-link/config.ini; null when neither is set (or `buf` is too small).
 pub fn configFile(e: Env, buf: []u8) ?[]const u8 {

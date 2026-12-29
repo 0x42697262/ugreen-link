@@ -22,6 +22,7 @@ const constants = @import("constants.zig");
 const eis = @import("eis.zig");
 const cb = @import("capture_backend.zig");
 const Env = @import("env.zig").Env;
+const paths = @import("paths.zig");
 
 const portal_dest = "org.freedesktop.portal.Desktop";
 const portal_path = "/org/freedesktop/portal/desktop";
@@ -920,13 +921,13 @@ pub const PortalBackend = struct {
             // The directory itself: 0700, but never through a symlink (gate N4).
             const dfd = try posix.open(d, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0);
             defer posix.close(dfd);
-            try posix.fchmod(dfd, 0o700);
+            try posix.fchmod(dfd, paths.dir_private);
         }
-        const fd = try posix.open(p, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .NOFOLLOW = true, .CLOEXEC = true }, 0o600);
+        const fd = try posix.open(p, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .NOFOLLOW = true, .CLOEXEC = true }, paths.file_private);
         errdefer std.fs.cwd().deleteFile(p) catch {};
         defer posix.close(fd);
         // An existing file keeps its mode on open: make it 0600.
-        try posix.fchmod(fd, 0o600);
+        try posix.fchmod(fd, paths.file_private);
         const f = std.fs.File{ .handle = fd };
         var hb: [token_header_bytes]u8 = undefined;
         try f.writeAll(try std.fmt.bufPrint(&hb, "{s}{d}\n", .{ token_magic, constants.token_version }));

@@ -1670,7 +1670,7 @@ pub fn Daemon(comptime Provider: type) type {
             while (n < 1000) : (n += 1) {
                 const p = if (n == 1) try std.fmt.bufPrint(buf, "{s}/{s}", .{ base, stamp }) else try std.fmt.bufPrint(buf, "{s}/{s}-{d}", .{ base, stamp, n });
                 // 0700: other local users cannot read automatic pastes (gate P3 r2 F2-8).
-                posix.mkdir(p, 0o700) catch |e| switch (e) {
+                posix.mkdir(p, env_paths.dir_private) catch |e| switch (e) {
                     error.PathAlreadyExists => continue,
                     else => return e,
                 };
@@ -2012,7 +2012,7 @@ pub fn Daemon(comptime Provider: type) type {
             if (base.len == 0 or base[0] != '/') return error.NoHome;
             if (config.isVolatilePath(base) and !self.cfg.allow_volatile_paste_dir) return error.Volatile;
             if (std.fs.path.dirname(base)) |parent| std.fs.cwd().makePath(parent) catch return error.Create;
-            posix.mkdir(base, 0o700) catch |e| if (e != error.PathAlreadyExists) return error.Create;
+            posix.mkdir(base, env_paths.dir_private) catch |e| if (e != error.PathAlreadyExists) return error.Create;
             var rb: [std.fs.max_path_bytes]u8 = undefined;
             const real = std.fs.cwd().realpath(base, &rb) catch return error.Create;
             if (config.isVolatilePath(base) or config.isVolatilePath(real)) {

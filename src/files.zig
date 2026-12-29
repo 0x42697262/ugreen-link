@@ -33,6 +33,7 @@ const builtin = @import("builtin");
 const file_reader = @import("file_reader.zig");
 const throttle = @import("throttle.zig");
 const limits = @import("limits.zig");
+const env_paths = @import("paths.zig");
 
 /// The duplicate policy, ini `FileMode` (`s_cfg+8`, used by `MAC_CreateFileFunc` @0x13b1a).
 pub const Policy = enum(u8) { ignore = 0, overwrite = 1, rename = 2 };
@@ -1485,7 +1486,7 @@ pub const Receiver = struct {
         if (!fileFits(freeBytes(&sf), 0, self.min_free)) return error.no_space;
         var zb: [name_max + 1]u8 = undefined;
         const z = zName(&zb, s.last);
-        switch (errno(linux.mkdirat(dir, z, 0o755))) {
+        switch (errno(linux.mkdirat(dir, z, env_paths.dir_public))) {
             .SUCCESS => return,
             .EXIST => {},
             .NOSPC, .DQUOT => return error.no_space,
@@ -1508,7 +1509,7 @@ pub const Receiver = struct {
             const nn = std.fmt.bufPrint(nb[0..name_max], "{s}({d:0>4})", .{ base, n }) catch return error.name_too_long;
             if (s.parent.len + 1 + nn.len > path_max) return error.name_too_long;
             nb[nn.len] = 0;
-            switch (errno(linux.mkdirat(dir, nb[0..nn.len :0], 0o755))) {
+            switch (errno(linux.mkdirat(dir, nb[0..nn.len :0], env_paths.dir_public))) {
                 .SUCCESS => {},
                 .EXIST => continue,
                 .NOSPC, .DQUOT => return error.no_space,
@@ -1600,7 +1601,7 @@ pub const Receiver = struct {
     /// Create a new file (0644) that must not exist; null if it does.
     fn createExcl(dir: fd_t, name: [*:0]const u8) Fail!?fd_t {
         var fd: fd_t = undefined;
-        return switch (openAt(dir, name, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true }, 0o644, &fd)) {
+        return switch (openAt(dir, name, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true }, env_paths.file_public, &fd)) {
             .SUCCESS => fd,
             .EXIST => null,
             .NOSPC, .DQUOT => error.no_space,
