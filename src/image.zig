@@ -656,8 +656,83 @@ pub fn encodePng(gpa: Allocator, img: Rgba) Error![]u8 {
 // DIB (clipboard format 2) and BMP
 
 const bi_rgb: u32 = 0;
+const bi_rle8: u32 = 1;
+const bi_rle4: u32 = 2;
 const bi_bitfields: u32 = 3;
+const bi_jpeg: u32 = 4;
+const bi_png: u32 = 5;
 const bi_alphabitfields: u32 = 6;
+
+/// BITMAPINFOHEADER fields (also the start of the V4 and V5 headers).
+const dib_layout = struct {
+    const size = 0;
+    const size_len = 4;
+    const width = 4;
+    const height = 8;
+    const planes = 12;
+    const bit_count = 14;
+    const compression = 16;
+    const size_image = 20;
+    const x_pels_per_meter = 24;
+    const y_pels_per_meter = 28;
+    const clr_used = 32;
+    const clr_used_len = 4;
+    /// The R, G, B, A masks: inside a V4/V5 header, or right after a 40-byte one.
+    const masks = 40;
+    const mask_len = 4;
+};
+
+/// biSize values.
+const dib_size = struct {
+    /// BITMAPINFOHEADER, V4 and V5: taken.
+    const info = 40;
+    const v4 = 108;
+    const v5 = 124;
+    /// OS/2 and V2/V3 headers.
+    const core = 12;
+    const os2_short = 16;
+    const v2 = 52;
+    const v3 = 56;
+    const os2 = 64;
+};
+
+/// biBitCount values.
+const dib_bpp = struct {
+    const bgr = 24;
+    const bgra = 32;
+    /// Unsupported: implied by JPEG/PNG, palettes, 16 bpp.
+    const implied = 0;
+    const indexed1 = 1;
+    const indexed2 = 2;
+    const indexed4 = 4;
+    const indexed8 = 8;
+    const rgb16 = 16;
+};
+
+const dib_planes = 1;
+/// A color table entry (RGBQUAD).
+const clr_entry_len = 4;
+/// Rows are padded to a multiple of 4 bytes.
+const dib_row_align = 4;
+/// 72 dpi.
+const pels_per_meter_72dpi = 2835;
+/// The byte of alpha in a BGRA pixel.
+const bgra_alpha = 3;
+/// Masks (r, g, b, a) of 32-bit BI_RGB: BGRA bytes.
+const bgra_masks = [rgba_channels]u32{ 0x00ff_0000, 0x0000_ff00, 0x0000_00ff, 0xff00_0000 };
+/// A color whose mask is empty reads as this.
+const absent_color = 0;
+/// An empty mask: the channel is absent.
+const no_mask = 0;
+
+/// The BMP file header (BITMAPFILEHEADER) before the DIB.
+const bmp_layout = struct {
+    const magic = "BM";
+    const file_size = 2;
+    const reserved = 6;
+    const off_bits = 10;
+    const len = 14;
+};
 
 const Field = struct {
     mask: u32,
@@ -676,9 +751,9 @@ const Field = struct {
     fn get(f: Field, v: u32, none: u8) u8 {
         if (f.bits == 0) return none;
         const x: u32 = (v & f.mask) >> f.shift;
-        if (f.bits >= 8) return @intCast(x >> @intCast(f.bits - 8));
+        if (f.bits >= bits_per_byte) return @intCast(x >> @intCast(f.bits - bits_per_byte));
         const max: u32 = (@as(u32, 1) << @intCast(f.bits)) - 1;
-        return @intCast(x * 255 / max);
+        return @intCast(x * sample8_max / max);
     }
 };
 
@@ -688,55 +763,60 @@ const Dib = struct {
     top_down: bool,
     bpp: u16,
     /// Masks (r, g, b, a) for BI_BITFIELDS / BI_ALPHABITFIELDS, null for BI_RGB.
-    masks: ?[4]u32,
+    masks: ?[rgba_channels]u32,
     /// Offset of the pixel data in the DIB.
     off: usize,
     stride: usize,
 };
 
+/// Mask `i` (r, g, b, a) at `dib_layout.masks`.
+fn dibMask(dib: []const u8, i: usize) u32 {
+    return le32(dib, dib_layout.masks + i * dib_layout.mask_len);
+}
+
 fn parseDib(dib: []const u8) Error!Dib {
-    if (dib.len < 4) return error.BadImage;
-    const size = le32(dib, 0);
+    if (dib.len < dib_layout.size_len) return error.BadImage;
+    const size = le32(dib, dib_layout.size);
     switch (size) {
-        40, 108, 124 => {},
-        12, 16, 52, 56, 64 => return error.Unsupported, // OS/2 and V2/V3 headers
+        dib_size.info, dib_size.v4, dib_size.v5 => {},
+        dib_size.core, dib_size.os2_short, dib_size.v2, dib_size.v3, dib_size.os2 => return error.Unsupported, // OS/2 and V2/V3 headers
         else => return error.BadImage,
     }
     if (dib.len < size) return error.BadImage;
-    const sw: i32 = @bitCast(le32(dib, 4));
-    const sh: i32 = @bitCast(le32(dib, 8));
+    const sw: i32 = @bitCast(le32(dib, dib_layout.width));
+    const sh: i32 = @bitCast(le32(dib, dib_layout.height));
     if (sw <= 0 or sh == 0) return error.BadImage;
     const w: u32 = @intCast(sw);
     const h: u32 = @abs(sh);
-    if (le16(dib, 12) != 1) return error.BadImage;
-    const bpp = le16(dib, 14);
+    if (le16(dib, dib_layout.planes) != dib_planes) return error.BadImage;
+    const bpp = le16(dib, dib_layout.bit_count);
     switch (bpp) {
-        24, 32 => {},
-        0, 1, 2, 4, 8, 16 => return error.Unsupported,
+        dib_bpp.bgr, dib_bpp.bgra => {},
+        dib_bpp.implied, dib_bpp.indexed1, dib_bpp.indexed2, dib_bpp.indexed4, dib_bpp.indexed8, dib_bpp.rgb16 => return error.Unsupported,
         else => return error.BadImage,
     }
-    const comp = le32(dib, 16);
+    const comp = le32(dib, dib_layout.compression);
     var off: usize = size;
-    var masks: ?[4]u32 = null;
+    var masks: ?[rgba_channels]u32 = null;
     switch (comp) {
         bi_rgb => {},
         bi_bitfields, bi_alphabitfields => {
-            if (bpp != 32) return error.BadImage;
-            if (size == 40) {
-                const n: usize = if (comp == bi_alphabitfields) 4 else 3;
-                if (dib.len - off < n * 4) return error.BadImage;
-                masks = .{ le32(dib, 40), le32(dib, 44), le32(dib, 48), if (n == 4) le32(dib, 52) else 0 };
-                off += n * 4;
+            if (bpp != dib_bpp.bgra) return error.BadImage;
+            if (size == dib_size.info) {
+                const n: usize = if (comp == bi_alphabitfields) rgba_channels else rgb_channels;
+                if (dib.len - off < n * dib_layout.mask_len) return error.BadImage;
+                masks = .{ dibMask(dib, 0), dibMask(dib, 1), dibMask(dib, 2), if (n == rgba_channels) dibMask(dib, 3) else no_mask };
+                off += n * dib_layout.mask_len;
             } else {
-                masks = .{ le32(dib, 40), le32(dib, 44), le32(dib, 48), le32(dib, 52) };
+                masks = .{ dibMask(dib, 0), dibMask(dib, 1), dibMask(dib, 2), dibMask(dib, 3) };
             }
             for (masks.?) |m| _ = try Field.init(m);
         },
-        1, 2, 4, 5 => return error.Unsupported, // RLE, JPEG, PNG
+        bi_rle8, bi_rle4, bi_jpeg, bi_png => return error.Unsupported, // RLE, JPEG, PNG
         else => return error.BadImage,
     }
     _ = try rgbaLen(w, h);
-    const stride: usize = if (bpp == 24) (@as(usize, w) * 3 + 3) & ~@as(usize, 3) else @as(usize, w) * 4;
+    const stride: usize = if (bpp == dib_bpp.bgr) (@as(usize, w) * rgb_channels + dib_row_align - 1) & ~@as(usize, dib_row_align - 1) else @as(usize, w) * rgba_bytes;
     const data_len = std.math.mul(usize, stride, h) catch return error.TooLarge;
     const fits = struct {
         fn f(len: usize, o: usize, n: usize) bool {
@@ -744,9 +824,9 @@ fn parseDib(dib: []const u8) Error!Dib {
         }
     }.f;
     // A color table is not expected at 24/32 bpp; skip biClrUsed entries only if that fits.
-    const clr_used = le32(dib, 32);
+    const clr_used = le32(dib, dib_layout.clr_used);
     if (clr_used != 0) {
-        if (std.math.mul(usize, clr_used, 4)) |skip| {
+        if (std.math.mul(usize, clr_used, clr_entry_len)) |skip| {
             if (std.math.add(usize, off, skip)) |o| {
                 if (fits(dib.len, o, data_len)) off = o;
             } else |_| {}
@@ -761,25 +841,25 @@ fn parseDib(dib: []const u8) Error!Dib {
 pub fn encodeDib(gpa: Allocator, img: Rgba) Error![]u8 {
     const n = try rgbaLen(img.w, img.h);
     if (img.px.len != n) return error.BadImage;
-    const out = try gpa.alloc(u8, 40 + n);
+    const out = try gpa.alloc(u8, dib_size.info + n);
     errdefer gpa.free(out);
-    @memset(out[0..40], 0);
-    put32le(out, 0, 40);
-    put32le(out, 4, img.w);
-    put32le(out, 8, img.h);
-    put16le(out, 12, 1);
-    put16le(out, 14, 32);
-    put32le(out, 16, bi_rgb);
-    put32le(out, 20, @intCast(n));
-    put32le(out, 24, 2835);
-    put32le(out, 28, 2835);
-    const stride: usize = @as(usize, img.w) * 4;
+    @memset(out[0..dib_size.info], 0);
+    put32le(out, dib_layout.size, dib_size.info);
+    put32le(out, dib_layout.width, img.w);
+    put32le(out, dib_layout.height, img.h);
+    put16le(out, dib_layout.planes, dib_planes);
+    put16le(out, dib_layout.bit_count, dib_bpp.bgra);
+    put32le(out, dib_layout.compression, bi_rgb);
+    put32le(out, dib_layout.size_image, @intCast(n));
+    put32le(out, dib_layout.x_pels_per_meter, pels_per_meter_72dpi);
+    put32le(out, dib_layout.y_pels_per_meter, pels_per_meter_72dpi);
+    const stride: usize = @as(usize, img.w) * rgba_bytes;
     for (0..img.h) |y| {
         const src = img.px[y * stride ..][0..stride];
-        const dst = out[40 + (img.h - 1 - y) * stride ..][0..stride];
+        const dst = out[dib_size.info + (img.h - 1 - y) * stride ..][0..stride];
         var x: usize = 0;
-        while (x < stride) : (x += 4) {
-            dst[x..][0..4].* = .{ src[x + 2], src[x + 1], src[x], src[x + 3] };
+        while (x < stride) : (x += rgba_bytes) {
+            dst[x..][0..rgba_bytes].* = .{ src[x + 2], src[x + 1], src[x], src[x + 3] };
         }
     }
     return out;
@@ -793,25 +873,22 @@ pub fn decodeDib(gpa: Allocator, dib: []const u8) Error!Rgba {
     const data = dib[d.off..][0 .. d.stride * d.h];
     const w: usize = d.w;
 
-    var fields: [4]Field = undefined;
-    if (d.bpp == 32) {
+    var fields: [rgba_channels]Field = undefined;
+    if (d.bpp == dib_bpp.bgra) {
         if (d.masks) |m| {
             for (&fields, m) |*f, mask| f.* = try Field.init(mask);
         } else {
-            fields = .{
-                try Field.init(0x00ff_0000), try Field.init(0x0000_ff00),
-                try Field.init(0x0000_00ff), try Field.init(0xff00_0000),
-            };
+            for (&fields, bgra_masks) |*f, mask| f.* = try Field.init(mask);
             // 32-bit BI_RGB: an all-zero alpha channel means "no alpha".
             var any = false;
-            var i: usize = 3;
-            while (i < data.len) : (i += 4) {
-                if (data[i] != 0) {
+            var i: usize = bgra_alpha;
+            while (i < data.len) : (i += rgba_bytes) {
+                if (data[i] != alpha_clear) {
                     any = true;
                     break;
                 }
             }
-            if (!any) fields[3] = try Field.init(0);
+            if (!any) fields[3] = try Field.init(no_mask);
         }
     }
 
@@ -820,15 +897,15 @@ pub fn decodeDib(gpa: Allocator, dib: []const u8) Error!Rgba {
     for (0..d.h) |r| {
         const src = data[r * d.stride ..][0..d.stride];
         const y = if (d.top_down) r else d.h - 1 - r;
-        const dst = px[y * w * 4 ..][0 .. w * 4];
+        const dst = px[y * w * rgba_bytes ..][0 .. w * rgba_bytes];
         for (0..w) |x| {
-            const o = dst[x * 4 ..][0..4];
-            if (d.bpp == 24) {
-                const p = src[x * 3 ..][0..3];
-                o.* = .{ p[2], p[1], p[0], 255 };
+            const o = dst[x * rgba_bytes ..][0..rgba_bytes];
+            if (d.bpp == dib_bpp.bgr) {
+                const p = src[x * rgb_channels ..][0..rgb_channels];
+                o.* = .{ p[2], p[1], p[0], alpha_opaque };
             } else {
-                const v = le32(src, x * 4);
-                o.* = .{ fields[0].get(v, 0), fields[1].get(v, 0), fields[2].get(v, 0), fields[3].get(v, 255) };
+                const v = le32(src, x * rgba_bytes);
+                o.* = .{ fields[0].get(v, absent_color), fields[1].get(v, absent_color), fields[2].get(v, absent_color), fields[3].get(v, alpha_opaque) };
             }
         }
     }
@@ -839,34 +916,56 @@ pub fn decodeDib(gpa: Allocator, dib: []const u8) Error!Rgba {
 /// offset (biSize, + 12 masks after a 40-byte BI_BITFIELDS header), then the DIB unchanged.
 pub fn bmpFile(gpa: Allocator, dib: []const u8) Error![]u8 {
     const d = try parseDib(dib);
-    const total = std.math.add(usize, dib.len, 14) catch return error.TooLarge;
+    const total = std.math.add(usize, dib.len, bmp_layout.len) catch return error.TooLarge;
     if (total > std.math.maxInt(u32)) return error.TooLarge;
     const out = try gpa.alloc(u8, total);
-    out[0] = 'B';
-    out[1] = 'M';
-    put32le(out, 2, @intCast(total));
-    put32le(out, 6, 0);
-    put32le(out, 10, @intCast(14 + d.off));
-    @memcpy(out[14..], dib);
+    @memcpy(out[0..bmp_layout.magic.len], bmp_layout.magic);
+    put32le(out, bmp_layout.file_size, @intCast(total));
+    put32le(out, bmp_layout.reserved, 0);
+    put32le(out, bmp_layout.off_bits, @intCast(bmp_layout.len + d.off));
+    @memcpy(out[bmp_layout.len..], dib);
     return out;
 }
 
 // ---------------------------------------------------------------------------------------------
 // Format 5
 
+/// Magic bytes of the image files `sniffMime` knows (besides `png_sig` and `bmp_layout.magic`).
+const file_magic = struct {
+    const jpeg = "\xff\xd8\xff";
+    const gif87a = "GIF87a";
+    const gif89a = "GIF89a";
+    const tiff_le = "II*\x00";
+    const tiff_be = "MM\x00*";
+    const riff = "RIFF";
+    const webp = "WEBP";
+    /// `webp` follows the RIFF tag and the 4-byte RIFF size.
+    const webp_at = 8;
+};
+
+const mime = struct {
+    const png = "image/png";
+    const jpeg = "image/jpeg";
+    const gif = "image/gif";
+    const tiff = "image/tiff";
+    const webp = "image/webp";
+    const bmp = "image/bmp";
+};
+
 /// MIME type of image file bytes, by magic; null if not a known image type.
 pub fn sniffMime(bytes: []const u8) ?[]const u8 {
     const b = bytes;
-    if (std.mem.startsWith(u8, b, &png_sig)) return "image/png";
-    if (std.mem.startsWith(u8, b, "\xff\xd8\xff")) return "image/jpeg";
-    if (std.mem.startsWith(u8, b, "GIF87a") or std.mem.startsWith(u8, b, "GIF89a")) return "image/gif";
-    if (std.mem.startsWith(u8, b, "II*\x00") or std.mem.startsWith(u8, b, "MM\x00*")) return "image/tiff";
-    if (b.len >= 12 and std.mem.eql(u8, b[0..4], "RIFF") and std.mem.eql(u8, b[8..12], "WEBP")) return "image/webp";
-    if (b.len >= 18 and b[0] == 'B' and b[1] == 'M') {
-        const size = le32(b, 14);
-        const off = le32(b, 10);
+    if (std.mem.startsWith(u8, b, &png_sig)) return mime.png;
+    if (std.mem.startsWith(u8, b, file_magic.jpeg)) return mime.jpeg;
+    if (std.mem.startsWith(u8, b, file_magic.gif87a) or std.mem.startsWith(u8, b, file_magic.gif89a)) return mime.gif;
+    if (std.mem.startsWith(u8, b, file_magic.tiff_le) or std.mem.startsWith(u8, b, file_magic.tiff_be)) return mime.tiff;
+    const webp_end = file_magic.webp_at + file_magic.webp.len;
+    if (b.len >= webp_end and std.mem.eql(u8, b[0..file_magic.riff.len], file_magic.riff) and std.mem.eql(u8, b[file_magic.webp_at..webp_end], file_magic.webp)) return mime.webp;
+    if (b.len >= bmp_layout.len + dib_layout.size_len and std.mem.startsWith(u8, b, bmp_layout.magic)) {
+        const size = le32(b, bmp_layout.len + dib_layout.size);
+        const off = le32(b, bmp_layout.off_bits);
         switch (size) {
-            12, 16, 40, 52, 56, 64, 108, 124 => if (off >= 14 + size) return "image/bmp",
+            dib_size.core, dib_size.os2_short, dib_size.info, dib_size.v2, dib_size.v3, dib_size.os2, dib_size.v4, dib_size.v5 => if (off >= bmp_layout.len + size) return mime.bmp,
             else => {},
         }
     }
