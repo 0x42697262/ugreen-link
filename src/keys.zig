@@ -187,6 +187,11 @@ pub const app_files = [_][]const u8{
 /// named tables in the modules, and their log lines and comparisons follow the same rules.
 pub const wayland_files = [_][]const u8{ "hoverguard.zig", "wayland_clip.zig" };
 
+/// The other external wire-format codecs (exception D-1) and the vendor protocol modules (E2):
+/// named tables for their wire values; no string-literal comparisons either.
+pub const codec_files = [_][]const u8{ "dbus.zig", "eis.zig", "image.zig", "localtime.zig" };
+pub const vendor_files = [_][]const u8{ "bot.zig", "device.zig", "gate.zig", "hidout.zig", "keymap.zig", "packet.zig", "protocol.zig", "usbfs.zig" };
+
 /// Comparisons whose arguments must not be string literals.
 const compare_calls = [_][]const u8{
     "mem.eql(u8,",                  "mem.startsWith(u8,",           "mem.endsWith(u8,",
@@ -338,9 +343,9 @@ test "the literal-comparison lint: what it catches and what it lets through" {
     try testing.expectEqual(@as(usize, 2), literalComparison("b.zig", src, &allow_x).?.line_no);
 }
 
-test "no string-literal comparisons in the application logic (guidelines 4.2; parse into an enum or name the value)" {
+test "no string-literal comparisons in the application logic, the codecs and the vendor modules (guidelines 4.2; parse into an enum or name the value)" {
     const files = @import("lint_files").src_files;
-    inline for (app_files ++ wayland_files) |name| {
+    inline for (app_files ++ wayland_files ++ codec_files ++ vendor_files) |name| {
         // A file gone from src/ fails @embedFile; this also keeps the list in step with build.zig's.
         var found = false;
         for (files) |f| found = found or std.mem.eql(u8, f, name);
