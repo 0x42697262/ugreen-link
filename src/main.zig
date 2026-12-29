@@ -653,9 +653,12 @@ fn groupName(etc_group: []const u8, gid: u32) ?[]const u8 {
     return null;
 }
 
+/// The group of the optional udev rule (packaging/udev/71-ugreen-link-group.rules).
+const udev_group = "ugreen-link";
+
 fn accessHint(a: NodeAccess) ?[]const u8 {
     if (a.writable) return null;
-    const ours = if (a.group_name) |n| std.mem.eql(u8, n, "ugreen-link") else false;
+    const ours = if (a.group_name) |n| std.mem.eql(u8, n, udev_group) else false;
     if (ours and !a.in_group and !a.has_acl)
         return "the node is group ugreen-link but you are not in that group and have no ACL, so the " ++
             "uaccess tag did not apply. On NixOS, services.udev.extraRules runs after uaccess " ++

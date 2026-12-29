@@ -127,13 +127,18 @@ pub fn commandPolicy(c: Command) Policy {
     };
 }
 
+/// Desktop names in `XDG_CURRENT_DESKTOP` (any case), and the `KDE_FULL_SESSION` value of a KDE session.
+const desktop_kde = "KDE";
+const desktop_hyprland = "Hyprland";
+const kde_full_session_on = "true";
+
 /// A KDE Plasma session (KWin): `XDG_CURRENT_DESKTOP` lists KDE, or `KDE_FULL_SESSION=true`.
 pub fn isKdeSession(current_desktop: ?[]const u8, kde_full_session: ?[]const u8) bool {
     if (current_desktop) |d| {
         var it = std.mem.splitScalar(u8, d, ':');
-        while (it.next()) |n| if (std.ascii.eqlIgnoreCase(n, "KDE")) return true;
+        while (it.next()) |n| if (std.ascii.eqlIgnoreCase(n, desktop_kde)) return true;
     }
-    if (kde_full_session) |k| return std.mem.eql(u8, k, "true");
+    if (kde_full_session) |k| return std.mem.eql(u8, k, kde_full_session_on);
     return false;
 }
 
@@ -143,7 +148,7 @@ pub fn isKdeSession(current_desktop: ?[]const u8, kde_full_session: ?[]const u8)
 pub fn isHyprlandSession(current_desktop: ?[]const u8, instance_signature: ?[]const u8) bool {
     if (current_desktop) |d| if (d.len > 0) {
         var it = std.mem.splitScalar(u8, d, ':');
-        while (it.next()) |n| if (std.ascii.eqlIgnoreCase(n, "Hyprland")) return true;
+        while (it.next()) |n| if (std.ascii.eqlIgnoreCase(n, desktop_hyprland)) return true;
         // A named desktop wins over a signature inherited by a shell (gate P3 r8 G8-R7).
         return false;
     };
@@ -358,6 +363,18 @@ pub const Tracer = struct {
 
 /// Ends every control-socket reply (guidelines 4.4; `constants.socket_protocol`).
 pub const protocol_field = std.fmt.comptimePrint(",\"socket_protocol\":{d}", .{constants.socket_protocol});
+/// The kernel uevent keys `readUevents` looks for: the bridge's PRODUCT (vendor and product in hex
+/// without leading zeros, then the bcdDevice), and a device that appeared.
+const uevent_bridge_product = std.fmt.comptimePrint("PRODUCT={x}/{x}/", .{ device.vendor_id, device.product_id });
+const uevent_add = "ACTION=add";
+
+/// The first two bytes of a BMP file (the file header's type).
+const bmp_magic = "BM";
+/// The MIME type of a PNG image on the clipboard.
+const png_mime = "image/png";
+/// The password-manager mark's value (any case) that keeps an item on this PC.
+const password_hint_secret = "secret";
+
 /// Reopen delay after the device vanished (udev applies the ACL on the new node first).
 pub const reopen_delay_ms: u64 = 300;
 /// Fallback rescan while there is no device.
@@ -375,15 +392,17 @@ pub const EventMask = struct {
     pub const mouse: u16 = 64;
     pub const cad: u16 = 128;
     pub const transfer: u16 = 256;
+    /// Accepted, nothing is emitted yet.
+    pub const clipboard: u16 = 0;
     pub const all: u16 = 0xFFFF;
 
+    /// The event names `watch` takes, one per mask above.
+    const Name = enum { device, link, leds, config, @"switch", hotkey, mouse, cad, transfer, clipboard };
+
     pub fn parse(name: []const u8) ?u16 {
-        inline for (.{ "device", "link", "leds", "config", "switch", "hotkey", "mouse", "cad", "transfer" }) |n| {
-            if (std.mem.eql(u8, name, n)) return @field(EventMask, n);
-        }
-        // Accepted, nothing is emitted yet.
-        if (std.mem.eql(u8, name, "clipboard")) return 0;
-        return null;
+        return switch (std.meta.stringToEnum(Name, name) orelse return null) {
+            inline else => |n| @field(EventMask, @tagName(n)),
+        };
     }
 };
 
@@ -865,8 +884,8 @@ pub fn Daemon(comptime Provider: type) type {
                 if (n == 0) return;
                 const msg = buf[0..n];
                 // "PRODUCT=5e3/627/7802": the bridge (re)appeared or went away.
-                if (std.mem.indexOf(u8, msg, "PRODUCT=5e3/627/") == null) continue;
-                if (!self.sess.hasDevice() and std.mem.indexOf(u8, msg, "ACTION=add") != null) {
+                if (std.mem.indexOf(u8, msg, uevent_bridge_product) == null) continue;
+                if (!self.sess.hasDevice() and std.mem.indexOf(u8, msg, uevent_add) != null) {
                     self.next_open = @min(self.next_open, self.clock.now() + reopen_delay_ms);
                 }
             }
@@ -2165,7 +2184,7 @@ pub fn Daemon(comptime Provider: type) type {
         /// The DIB of a BMP file, when its pixels start right after the header (and masks), as
         /// `decodeDib` expects; null for other BMPs (gate P3 r3 G3-I7).
         fn bmpDib(bytes: []const u8) ?[]const u8 {
-            if (bytes.len < 50 or !std.mem.eql(u8, bytes[0..2], "BM")) return null;
+            if (bytes.len < 50 or !std.mem.eql(u8, bytes[0..bmp_magic.len], bmp_magic)) return null;
             // A color table (biClrUsed) at 24/32 bpp would shift the pixels `decodeDib` reads; such
             // BMPs are not taken (gate P3 r4 G4-I1).
             if (std.mem.readInt(u32, bytes[46..50], .little) != 0) return null;
@@ -2186,7 +2205,7 @@ pub fn Daemon(comptime Provider: type) type {
                 self.log(.warn, "clipboard: an image was copied while a send was running; not sent", .{});
                 return;
             }
-            var img = (if (std.mem.eql(u8, mime, "image/png")) image.decodePng(self.alloc, bytes) else if (bmpDib(bytes)) |dib| image.decodeDib(self.alloc, dib) else error.BadImage) catch |e| {
+            var img = (if (std.mem.eql(u8, mime, png_mime)) image.decodePng(self.alloc, bytes) else if (bmpDib(bytes)) |dib| image.decodeDib(self.alloc, dib) else error.BadImage) catch |e| {
                 self.log(.err, "clipboard: cannot read the copied image ({s}); not sent", .{@errorName(e)});
                 return;
             };
@@ -2270,7 +2289,7 @@ pub fn Daemon(comptime Provider: type) type {
         fn hintAllowsSharing(data: ?[]const u8) bool {
             const d = data orelse return false;
             const v = std.mem.trim(u8, d, " \t\r\n\x00");
-            return v.len > 0 and !std.ascii.eqlIgnoreCase(v, "secret");
+            return v.len > 0 and !std.ascii.eqlIgnoreCase(v, password_hint_secret);
         }
 
         fn clipReadFailed(self: *Self, e: anyerror) void {
@@ -2608,6 +2627,10 @@ pub const ProcIo = struct {
     read_bytes: u64,
     write_bytes: u64,
 
+    /// Their keys in /proc/self/io.
+    const read_key = "read_bytes";
+    const write_key = "write_bytes";
+
     pub fn parse(text: []const u8) ?ProcIo {
         var r: ?u64 = null;
         var w: ?u64 = null;
@@ -2616,8 +2639,8 @@ pub const ProcIo = struct {
             const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
             const v = std.fmt.parseInt(u64, std.mem.trim(u8, line[colon + 1 ..], " \t"), 10) catch continue;
             const k = line[0..colon];
-            if (std.mem.eql(u8, k, "read_bytes")) r = v;
-            if (std.mem.eql(u8, k, "write_bytes")) w = v;
+            if (std.mem.eql(u8, k, read_key)) r = v;
+            if (std.mem.eql(u8, k, write_key)) w = v;
         }
         return .{ .read_bytes = r orelse return null, .write_bytes = w orelse return null };
     }

@@ -19,6 +19,9 @@ const device = @import("device.zig");
 const gate = @import("gate.zig");
 const limits = @import("limits.zig");
 
+/// The driver name of an interface claimed through usbfs (another process holds the bridge).
+const usbfs_driver = "usbfs";
+
 pub const Error = usbfs.Error || gate.Error || protocol.EncodeError || error{
     /// A data buffer is missing or too small for the command.
     BufferTooSmall,
@@ -551,7 +554,7 @@ pub const Device = struct {
 
         var gd: usbfs.GetDriver = undefined;
         if (try pt.getDriver(&gd)) |name| {
-            if (std.mem.eql(u8, name, "usbfs")) return error.InterfaceBusy;
+            if (std.mem.eql(u8, name, usbfs_driver)) return error.InterfaceBusy;
             // From here on a panic re-attaches the driver (see panicReattach).
             usbfs.crash_port = pt.*;
             if (try pt.disconnectDriver()) {

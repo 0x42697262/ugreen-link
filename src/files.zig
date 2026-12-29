@@ -215,9 +215,16 @@ fn openBeneath(root: fd_t, rel: []const u8, flags: linux.O, out: *fd_t) linux.E 
     return openAt(cur, zb[start..rel.len :0], f, 0, out);
 }
 
+/// The directory itself and its parent, as path components.
+const cur_dir_name = ".";
+const parent_dir_name = "..";
+
 fn dotName(c: []const u8) bool {
-    return std.mem.eql(u8, c, ".") or std.mem.eql(u8, c, "..");
+    return std.mem.eql(u8, c, cur_dir_name) or std.mem.eql(u8, c, parent_dir_name);
 }
+
+/// Finder's per-folder metadata file: not offered.
+const finder_metadata_name = ".DS_Store";
 
 const rename_noreplace: u32 = 1; // RENAME_NOREPLACE
 
@@ -506,7 +513,7 @@ pub const Offer = struct {
         if (p.len == 0 or p[0] != '/' or t.len == 0) return error.BadPath;
         // `.` and `..` would end up in the wire names (the app's receiver follows them, files-re 4.2).
         var it = std.mem.splitScalar(u8, t, '/');
-        while (it.next()) |c| if (std.mem.eql(u8, c, ".") or std.mem.eql(u8, c, "..")) return error.BadPath;
+        while (it.next()) |c| if (dotName(c)) return error.BadPath;
         return t;
     }
 
@@ -613,8 +620,8 @@ pub const Offer = struct {
                 off += d.reclen;
                 const nz: [*:0]const u8 = @ptrCast(&d.name);
                 const name = std.mem.sliceTo(nz, 0);
-                if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
-                if (std.mem.eql(u8, name, ".DS_Store")) continue;
+                if (dotName(name)) continue;
+                if (std.mem.eql(u8, name, finder_metadata_name)) continue;
                 var st: linux.Statx = undefined;
                 if (statxAt(fd, nz, linux.AT.SYMLINK_NOFOLLOW, &st) != .SUCCESS) {
                     self.skipped += 1;
@@ -1413,7 +1420,7 @@ pub const Receiver = struct {
             if (c.len == 0) continue;
             depth += 1;
             if (depth > max_depth) return error.name_too_long;
-            if (std.mem.eql(u8, c, ".") or std.mem.eql(u8, c, "..")) return error.unsafe_path;
+            if (dotName(c)) return error.unsafe_path;
             if (std.mem.indexOfScalar(u8, c, '/') != null) return error.unsafe_path;
             if (c.len > name_max) return error.name_too_long;
             const sep = @intFromBool(out > 0);
