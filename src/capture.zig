@@ -282,7 +282,13 @@ pub const Counters = struct {
     crossings: u64 = 0,
     returns: u64 = 0,
     starts: u64 = 0,
+    /// Input events (motion, buttons, keys, scrolls) taken while forwarding.
+    inputs: u64 = 0,
 };
+
+/// Forwarding this long without any input from the compositor is logged once per crossing (M7 on
+/// 60b5523: 51 s forwarding with one report; the log tells "not moved here" from a lost capture).
+pub const silent_forwarding_ms: u64 = 10_000;
 
 pub const Capture = struct {
     backend: CaptureBackend,
@@ -379,6 +385,8 @@ pub const Capture = struct {
     /// When capturing was last enabled (armed), for the backoff: a re-armed session that goes
     /// off again within `rearm_after_ms` of arming (or before it armed) doubles the cooldown.
     armed_since: ?u64 = null,
+    /// The silent-forwarding line was logged for this crossing.
+    silence_logged: bool = false,
     /// The last session's permission: presented from a stored token, and remembered for next time.
     permission_restored: bool = false,
     permission_remembered: bool = false,
@@ -818,6 +826,7 @@ pub const Capture = struct {
             },
             .forwarding => {
                 self.last_input = now;
+                self.counters.inputs += 1;
                 if (now < self.grace_until) return;
                 self.forwardMotion(dx, dy);
             },
@@ -849,6 +858,7 @@ pub const Capture = struct {
             },
             .forwarding => {
                 self.last_input = now;
+                self.counters.inputs += 1;
                 if (now < self.grace_until) return;
                 switch (in) {
                     .key => |k| {
@@ -1072,6 +1082,7 @@ pub const Capture = struct {
             return;
         };
         self.state = .forwarding;
+        self.silence_logged = false;
         self.counters.crossings += 1;
         self.crossed_linked = self.linked;
         self.cooldown_until = now + self.cfg.cooldown_ms;
@@ -1295,6 +1306,13 @@ pub const Capture = struct {
                     return now + 1000;
                 }
                 wake = @min(wake, self.watch_since + self.cfg.watchdog_ms);
+                if (!self.silence_logged) {
+                    const due = self.last_input + silent_forwarding_ms;
+                    if (now >= due) {
+                        self.silence_logged = true;
+                        self.log("forwarding for {d} s without any input from the compositor (moved on the other PC's own mouse, or the capture gets nothing; {d} inputs since the start)", .{ (now - self.last_input) / 1000, self.counters.inputs });
+                    } else wake = @min(wake, due);
+                }
                 if (self.cfg.idle_release_ms > 0) {
                     const due = self.last_input + self.cfg.idle_release_ms;
                     if (now >= due) {
@@ -2962,6 +2980,28 @@ test "L-3: a token file deleted by a portal start that then fails (no session bu
     try testing.expectError(error.FileNotFound, tmp.dir.statFile("inputcapture.token"));
     try testing.expect(std.mem.indexOf(u8, LogSink.text(), "mouse: capture backend portal failed to start: NoSessionBus") != null);
     try testing.expect(std.mem.indexOf(u8, LogSink.text(), "mouse: portal: the restore token file was written by a newer ugreen-link; deleted it") != null);
+}
+
+test "capture (M7 on 60b5523): inputs taken while forwarding are counted; 10 s forwarding without input is logged once per crossing" {
+    var r = Rig{};
+    try r.arm(.{});
+    LogSink.len = 0;
+    r.cap.log_fn = LogSink.f;
+    try r.crossRight(1, 1);
+    const n0 = r.cap.counters.inputs;
+    r.cap.onEvent(100, .{ .motion = .{ .dx = 1, .dy = 0 } });
+    r.cap.onEvent(200, .{ .key = .{ .code = 30, .pressed = true } });
+    r.cap.onEvent(300, .{ .key = .{ .code = 30, .pressed = false } });
+    try testing.expectEqual(n0 + 3, r.cap.counters.inputs);
+    r.fs.drain();
+    // Quiet: nothing logged before 10 s after the last input, once after.
+    _ = r.cap.tick(10_299);
+    try testing.expect(std.mem.indexOf(u8, LogSink.text(), "without any input from the compositor") == null);
+    _ = r.cap.tick(10_300);
+    _ = r.cap.tick(30_000);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, LogSink.text(), "without any input from the compositor"));
+    try testing.expect(std.mem.indexOf(u8, LogSink.text(), "forwarding for 10 s without any input") != null);
+    try testing.expectEqual(State.forwarding, r.cap.state);
 }
 
 test "capture: 'off (unavailable)' is logged with the backend's exact reason" {

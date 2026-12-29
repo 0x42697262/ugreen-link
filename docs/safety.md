@@ -296,6 +296,11 @@ idempotent state resend), so a lost press or release cannot stick. A report whos
 (owed reset, gate refusal) is offered again first. INFERRED: the firmware presents a piggybacked
 report like a type-2 one (protocol.md 9.2); UNVERIFIED on the hardware.
 
+OBSERVED on the hardware (M7 run on 60b5523, NixOS, `captures/m7-60b5523/`): 256 mouse and keyboard
+reports piggybacked on GetState during a crossing without a transfer, every one answered with CSW
+status 0, the crossing working. Piggybacked reports on type 1 (receive) and type 0 (transmit) were
+not exercised in that run: no input was forwarded while the file came in (see p3-fix12 §5).
+
 A command that carried a report and failed cleanly (CSW failed, no transport error) does not end
 the stream, unlike a failed type 2, so forwarding goes on. A transport error owes a reset, so the
 next type-2 attempt gets `RecoveryPending` and ends the stream (local input back); the compositor's
