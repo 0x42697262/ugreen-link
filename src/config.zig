@@ -405,6 +405,20 @@ const rollover_single_text = decimal(rollover_single);
 const rollover_full_text = decimal(protocol.key_slots);
 const km_none_text = decimal(protocol.KmKey.none_index);
 
+/// The words some keys take instead of a number or a name (any case).
+const word_none = "none";
+const word_off = "off";
+const word_unlimited = "unlimited";
+/// The number that means off (FileRateLimit, PeerScreen).
+const off_number_text = decimal(0);
+
+/// Our section of the file (`[ugreen-link]`; any case).
+const section_name = "ugreen-link";
+
+fn isOurSection(name: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(name, section_name);
+}
+
 fn defaultNumber(comptime key: Key) comptime_int {
     return comptime std.fmt.parseInt(u32, spec(key).default, 10) catch unreachable;
 }
@@ -490,7 +504,7 @@ pub fn normalize(key: Key, v: []const u8) ?Value {
             out.set(digits[i .. i + 1], names[i]);
         },
         .KmKey => {
-            if (std.mem.eql(u8, t, km_none_text) or std.ascii.eqlIgnoreCase(t, "none")) {
+            if (std.mem.eql(u8, t, km_none_text) or std.ascii.eqlIgnoreCase(t, word_none)) {
                 out.set(km_none_text, "none");
                 return out;
             }
@@ -516,7 +530,7 @@ pub fn normalize(key: Key, v: []const u8) ?Value {
             out.set(io_names[i], io_names[i]);
         },
         .FileRateLimit => {
-            if (std.ascii.eqlIgnoreCase(t, "off") or std.ascii.eqlIgnoreCase(t, "unlimited") or std.mem.eql(u8, t, "0")) {
+            if (std.ascii.eqlIgnoreCase(t, word_off) or std.ascii.eqlIgnoreCase(t, word_unlimited) or std.mem.eql(u8, t, off_number_text)) {
                 out.set("0", "off");
                 return out;
             }
@@ -527,7 +541,7 @@ pub fn normalize(key: Key, v: []const u8) ?Value {
             out.name_is_file = true;
         },
         .ReturnHotkey => {
-            if (t.len == 0 or std.ascii.eqlIgnoreCase(t, "none")) {
+            if (t.len == 0 or std.ascii.eqlIgnoreCase(t, word_none)) {
                 out.set("", "none");
                 return out;
             }
@@ -550,7 +564,7 @@ pub fn normalize(key: Key, v: []const u8) ?Value {
             out.name_is_file = true;
         },
         .PeerScreen => {
-            if (t.len == 0 or std.mem.eql(u8, t, "0") or std.ascii.eqlIgnoreCase(t, "off")) {
+            if (t.len == 0 or std.mem.eql(u8, t, off_number_text) or std.ascii.eqlIgnoreCase(t, word_off)) {
                 out.set("", "off");
                 return out;
             }
@@ -644,7 +658,7 @@ const LineIter = struct {
                     return .{ .line = self.n, .section = null, .key = "", .value = "", .kind = .header_error };
                 };
                 const name = std.mem.trim(u8, line[1..end], " \t");
-                if (std.ascii.eqlIgnoreCase(name, "ugreen-link")) {
+                if (isOurSection(name)) {
                     self.section = .ugreen_link;
                     continue;
                 }
@@ -802,7 +816,7 @@ fn withName(out: *std.Io.Writer, text: []const u8, key_name: []const u8, want: S
         if (line.len > 0 and line[0] == '[') {
             const end = std.mem.indexOfScalar(u8, line, ']') orelse line.len;
             const name = std.mem.trim(u8, line[1..end], " \t");
-            section = if (std.ascii.eqlIgnoreCase(name, "ugreen-link")) .ugreen_link else null;
+            section = if (isOurSection(name)) .ugreen_link else null;
             if (section == want) {
                 section_seen = true;
                 last_in_section = idx;
@@ -832,7 +846,7 @@ fn withName(out: *std.Io.Writer, text: []const u8, key_name: []const u8, want: S
         if (line.len > 0 and line[0] == '[') {
             const end = std.mem.indexOfScalar(u8, line, ']') orelse line.len;
             const name = std.mem.trim(u8, line[1..end], " \t");
-            section = if (std.ascii.eqlIgnoreCase(name, "ugreen-link")) .ugreen_link else null;
+            section = if (isOurSection(name)) .ugreen_link else null;
         } else if (section == want and line.len > 0 and line[0] != '#' and line[0] != ';') {
             if (std.mem.indexOfScalar(u8, line, '=')) |eq| {
                 if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, line[0..eq], " \t"), key_name)) {
