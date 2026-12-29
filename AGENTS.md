@@ -80,20 +80,36 @@ or the environment themselves.
   `timing.zig`, file modes in `paths.zig`, exit codes in `exit.zig`, input codes in `evdev.zig`,
   config defaults and ranges in `config.spec`; wire values as named tables in their codec or
   vendor module (D-1, E2).
-- **4.2 comparisons:** the code (application logic, codecs, vendor modules) compares no string
-  literals. Parse the text into an enum
-  once (`keys.zig` for the command line) or name the value. A test in `keys.zig` enforces it; its
-  allowlist gives the reason for each exception.
-- **4.2 log lines:** every log line (application logic and hover guard) is an event in `events.zig`, with
-  its level and its text. A call site names the event (`self.log(.device_gone, .{})`). A test in
-  `events.zig` fails on a log call without an event and on an event that is never logged.
+- **4.2 comparisons:** the code compares no string literals. Parse the text into an enum once
+  (`keys.zig` for the command line) or name the value. A test in `keys.zig` enforces it for every
+  file in `src/` except those in `keys.lint_exclusions`, each with its reason (today only
+  `bridge_sim.zig`, the test-only simulator). The test also catches calls split across lines,
+  aliases such as `const eql = std.mem.eql;`, and `std.mem` or `std.ascii` under another name.
+  Its allowlist gives the reason for each exception.
+- **Test sections:** production code sits above a file's `const testing = std.testing;` line.
+  Tests and test helpers sit below it, and the lints skip them. A test in `keys.zig` fails when
+  production code uses a declaration from below that line.
+- **4.2 log lines:** every log line is an event in `events.zig`, with its level and its text. This
+  covers every linted file, the hover guard included. A call site names the event
+  (`self.log(.device_gone, .{})`), and a level it picks must be one of that event's levels,
+  checked at compile time (`events.Choice`). A test in `events.zig` fails on:
+  - a log call without an event, or with a string literal on any of its lines;
+  - `logLine`, `logEvent` or a log callback used outside the helpers in `events.log_helpers`;
+  - `std.log`;
+  - an event that is never logged.
+
+  Not catalogued: texts passed as `{s}` arguments of one event. These are the 16 `xferEnd`
+  transfer texts (through `files_transfer_ended`), the portal's detail reasons (`setDetail`,
+  through `mouse_backend_note` and `mouse_close_detail`), `DisabledWhy.text()`
+  (`mouse_capture_disabled`), the config problem list (`config_reload_refused`), and short
+  fragments such as `on`/`off`. They wait for the text catalog.
 
 **Scheduled for v0.2 (not yet applied; do not mass-convert in unrelated changes):**
 
 - **4.1, no explanatory comments in code:** *why*, vendor addresses, gate and review IDs move to
   `docs/`. Plan: `$RE/reports/guidelines-audit.md` section C.1.
 - **4.2, the rest:** a text catalog (`text.zig`) for CLI output, usage and user-facing errors.
-  Numbers, comparisons and log events are done (v0.2 phases 1–2).
+  Numbers, comparisons and log events are done (v0.2 phases 1–2, with the gate v02p1 fixes).
 - Until then, new code follows the target rules where it costs nothing: name new limits and
   durations, and don't add new explanatory comments.
 
