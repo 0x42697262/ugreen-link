@@ -59,6 +59,7 @@ const wl = @import("wayland_clip.zig");
 const capture_backend = @import("capture_backend.zig");
 const Env = @import("env.zig").Env;
 const logging = @import("logging.zig");
+const events = @import("events.zig");
 
 const Wire = wl.Wire;
 const Msg = wl.Msg;
@@ -304,12 +305,12 @@ pub const HoverGuard = struct {
         if (self.state != .off) return error.AlreadyConnected;
         var path_buf: [wl.socket_path_len]u8 = undefined;
         _ = wl.socketPath(&path_buf, env.wayland_display, env.xdg_runtime_dir) catch {
-            self.fail("no Wayland display (WAYLAND_DISPLAY / XDG_RUNTIME_DIR)", .{});
+            self.logFail(.hover_guard_off_no_display, .{});
             return error.NoCompositor;
         };
         const rc = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, wl.socket_protocol);
         if (sysErr(rc) != .SUCCESS) {
-            self.fail("cannot create a socket", .{});
+            self.logFail(.hover_guard_off_no_socket, .{});
             return error.NoCompositor;
         }
         const fd: posix.fd_t = @intCast(rc);
@@ -319,7 +320,7 @@ pub const HoverGuard = struct {
             .INTR => continue,
             else => |e| {
                 closeFd(fd);
-                self.fail("cannot connect to the compositor ({s})", .{@tagName(e)});
+                self.logFail(.hover_guard_off_connect_failed, .{@tagName(e)});
                 return error.NoCompositor;
             },
         };
@@ -334,7 +335,7 @@ pub const HoverGuard = struct {
         }
         self.wire.fd = fd;
         self.state = .connecting;
-        wl.setNonBlockCloexec(fd) catch return self.fail("cannot set up the Wayland socket", .{});
+        wl.setNonBlockCloexec(fd) catch return self.logFail(.hover_guard_off_socket_setup, .{});
         self.registry = self.newObj(.registry);
         self.reqArgs(wl.display_id, op.display.req_get_registry, &.{self.registry});
         self.startSync(.globals);
@@ -358,8 +359,8 @@ pub const HoverGuard = struct {
             switch (self.wire.recv(wl.max_read_per_dispatch)) {
                 .data => {},
                 .again => break,
-                .eof => return self.fail("the compositor closed the connection", .{}),
-                .err, .fds => return self.fail("cannot read from the compositor", .{}),
+                .eof => return self.logFail(.hover_guard_off_closed, .{}),
+                .err, .fds => return self.logFail(.hover_guard_off_read_failed, .{}),
             }
         }
         self.flush();
@@ -409,7 +410,7 @@ pub const HoverGuard = struct {
         if (!self.engaged()) return;
         if (self.locked_pointer != 0 and !self.got_locked) {
             self.counters.lock_refused += 1;
-            self.log(.warn, "the compositor never locked the pointer (no keyboard focus for the overlay?)", .{});
+            self.log(.hover_guard_lock_refused, .{});
         }
         // The lock goes first: KWin drops the Release warp while the pointer is locked.
         self.destroy(self.locked_pointer, op.locked_pointer.req_destroy);
@@ -461,7 +462,7 @@ pub const HoverGuard = struct {
         if (!self.engaged()) return;
         self.counters.uncaptured_input += 1;
         self.uncaptured = true;
-        self.log(.warn, "a {s} press reached the overlay: the compositor is not capturing; overlay removed", .{what});
+        self.log(.hover_guard_uncaptured, .{what});
         self.disengage();
     }
 
@@ -471,17 +472,23 @@ pub const HoverGuard = struct {
         return self.opts.lock and self.constraints != 0 and self.pointer != 0 and self.layer_shell_version >= version.layer_shell_on_demand;
     }
 
-    fn log(self: *HoverGuard, level: logging.Level, comptime fmt: []const u8, args: anytype) void {
+    /// One line of `ev` (events.zig), at its level.
+    fn log(self: *HoverGuard, comptime ev: events.Event, args: anytype) void {
+        self.logEvent(ev, args);
+    }
+
+    fn logEvent(self: *HoverGuard, comptime ev: events.Event, args: anytype) void {
         const f = self.log_fn orelse return;
         var buf: [log_line_max]u8 = undefined;
         var w = std.Io.Writer.fixed(&buf);
-        w.print("hover guard: " ++ fmt, args) catch {};
-        f(self.log_ctx, level, w.buffered());
+        w.print(events.spec(ev).fmt, args) catch {};
+        f(self.log_ctx, events.level(ev), w.buffered());
     }
 
-    /// Compositor error, EOF, a full buffer: everything off, the connection closed.
-    fn fail(self: *HoverGuard, comptime fmt: []const u8, args: anytype) void {
-        self.log(.warn, fmt ++ "; hover guard off", args);
+    /// Compositor error, EOF, a full buffer: `ev` is logged, then everything off, the connection
+    /// closed.
+    fn logFail(self: *HoverGuard, comptime ev: events.Event, args: anytype) void {
+        self.logEvent(ev, args);
         self.wire.close();
         self.reset();
         self.state = .failed;
@@ -512,7 +519,7 @@ pub const HoverGuard = struct {
             o.* = .{ .live = true, .id = id, .kind = kind };
             return id;
         };
-        self.fail("too many Wayland objects", .{});
+        self.logFail(.hover_guard_off_too_many_objects, .{});
         return 0;
     }
 
@@ -537,14 +544,14 @@ pub const HoverGuard = struct {
         }
         const bytes = m.bytes() orelse {
             if (fd) |f| closeFd(f);
-            return self.fail("request too long", .{});
+            return self.logFail(.hover_guard_off_request_too_long, .{});
         };
-        self.wire.queue(bytes, fd) catch return self.fail("output buffer full", .{});
+        self.wire.queue(bytes, fd) catch return self.logFail(.hover_guard_off_output_full, .{});
     }
 
     fn flush(self: *HoverGuard) void {
         if (self.wire.fd < 0) return;
-        self.wire.flush() catch self.fail("cannot write to the compositor", .{});
+        self.wire.flush() catch self.logFail(.hover_guard_off_write_failed, .{});
     }
 
     fn reqArgs(self: *HoverGuard, id: u32, opcode: u16, args: []const u32) void {
@@ -582,12 +589,12 @@ pub const HoverGuard = struct {
         defer if (self.wire.fd >= 0) self.wire.consume(pos);
         while (self.wire.fd >= 0) {
             const h = (wl.peekHeader(self.wire.in_buf[pos..self.wire.in_len]) catch
-                return self.fail("malformed message from the compositor", .{})) orelse return;
+                return self.logFail(.hover_guard_off_malformed, .{})) orelse return;
             if (self.wire.in_len - pos < h.size) return;
             var r = Reader{ .data = self.wire.in_buf[pos + wl.header_len .. pos + h.size] };
             pos += h.size;
             self.handle(h.id, h.opcode, &r) catch
-                return self.fail("truncated event {d}.{d} from the compositor", .{ h.id, h.opcode });
+                return self.logFail(.hover_guard_off_truncated, .{ h.id, h.opcode });
         }
     }
 
@@ -612,7 +619,7 @@ pub const HoverGuard = struct {
                     self.unmap_cb = 0;
                     if (self.state == .unmapping) {
                         self.state = .ready;
-                        self.log(.debug, "overlay removed", .{});
+                        self.log(.hover_guard_overlay_removed, .{});
                     }
                 }
             },
@@ -640,11 +647,11 @@ pub const HoverGuard = struct {
                     const s = try r.getU32();
                     const x: i32 = @bitCast(try r.getU32());
                     const y: i32 = @bitCast(try r.getU32());
-                    self.log(.debug, "pointer enter {s} at {f},{f}", .{ self.whose(s), Fixed{ .v = x }, Fixed{ .v = y } });
+                    self.log(.hover_guard_pointer_enter, .{ self.whose(s), Fixed{ .v = x }, Fixed{ .v = y } });
                 },
                 op.pointer.ev_leave => if (self.opts.verbose) {
                     _ = try r.getU32();
-                    self.log(.debug, "pointer leave {s}", .{self.whose(try r.getU32())});
+                    self.log(.hover_guard_pointer_leave, .{self.whose(try r.getU32())});
                 },
                 else => {},
             },
@@ -665,12 +672,12 @@ pub const HoverGuard = struct {
                     self.is_locked = true;
                     self.got_locked = true;
                     self.counters.locked += 1;
-                    self.log(.debug, "pointer locked", .{});
+                    self.log(.hover_guard_pointer_locked, .{});
                 },
                 op.locked_pointer.ev_unlocked => {
                     self.is_locked = false;
                     self.counters.unlocked += 1;
-                    self.log(.debug, "pointer unlocked by the compositor", .{});
+                    self.log(.hover_guard_pointer_unlocked, .{});
                 },
                 else => {},
             },
@@ -689,7 +696,7 @@ pub const HoverGuard = struct {
                 const code = try r.getU32();
                 const msg = (try r.getString()) orelse "";
                 const kind = if (self.find(obj)) |o| @tagName(o.kind) else "?";
-                self.fail("compositor error on object {d} ({s}) code {d}: {s}", .{ obj, kind, code, msg });
+                self.logFail(.hover_guard_off_protocol_error, .{ obj, kind, code, msg });
             },
             op.display.ev_delete_id => {
                 const id = try r.getU32();
@@ -718,17 +725,17 @@ pub const HoverGuard = struct {
     fn onStartupDone(self: *HoverGuard) void {
         if (self.startup_phase == .globals) {
             if (self.layer_shell == 0)
-                return self.fail("the compositor has no zwlr_layer_shell_v1 (layer shell)", .{});
+                return self.logFail(.hover_guard_off_no_layer_shell, .{});
             if (self.compositor == 0 or self.shm == 0)
-                return self.fail("the compositor lacks wl_compositor or wl_shm", .{});
+                return self.logFail(.hover_guard_off_no_shm, .{});
             // A second round trip: the seat's capabilities (and so the pointer) answer the binds.
             return self.startSync(.binds);
         }
         self.state = .ready;
         if (!self.opts.lock) {
-            self.log(.info, "ready (layer shell v{d}; pointer lock off)", .{self.layer_shell_version});
+            self.log(.hover_guard_ready_lock_off, .{self.layer_shell_version});
         } else if (self.canLock()) {
-            self.log(.info, "ready (layer shell v{d}, pointer constraints)", .{self.layer_shell_version});
+            self.log(.hover_guard_ready_lock, .{self.layer_shell_version});
         } else if (!self.no_lock_logged) {
             self.no_lock_logged = true;
             const why = if (self.constraints == 0)
@@ -737,7 +744,7 @@ pub const HoverGuard = struct {
                 "layer shell below v4 has no on-demand keyboard focus, which a lock needs"
             else
                 "the seat has no pointer";
-            self.log(.warn, "ready (layer shell v{d}) without a pointer lock: {s}; the overlay still takes the hover", .{ self.layer_shell_version, why });
+            self.log(.hover_guard_ready_no_lock, .{ self.layer_shell_version, why });
         }
     }
 
@@ -749,14 +756,14 @@ pub const HoverGuard = struct {
                 const h = try r.getU32();
                 self.reqArgs(self.layer_surface, op.layer_surface.req_ack_configure, &.{serial});
                 if (w == 0 or h == 0 or w > max_overlay_side or h > max_overlay_side) {
-                    self.log(.warn, "overlay configured with size {d}x{d}; removed", .{ w, h });
+                    self.log(.hover_guard_overlay_bad_size, .{ w, h });
                     return self.disengage();
                 }
                 if (self.buffer == 0 or w != self.buf_w or h != self.buf_h) {
                     self.destroy(self.buffer, op.buffer.req_destroy);
                     self.buffer = 0;
                     self.createBuffer(w, h) catch |e| {
-                        self.log(.warn, "cannot create the {d}x{d} shm buffer ({s}); overlay removed", .{ w, h, @errorName(e) });
+                        self.log(.hover_guard_buffer_failed, .{ w, h, @errorName(e) });
                         return self.disengage();
                     };
                     if (self.state == .failed) return;
@@ -767,11 +774,11 @@ pub const HoverGuard = struct {
                 self.reqArgs(self.surface, op.surface.req_commit, &.{});
                 if (self.state == .mapping) {
                     self.state = .mapped;
-                    self.log(.debug, "overlay mapped {d}x{d}{s}", .{ w, h, if (self.locked_pointer != 0) ", pointer lock requested" else ", no pointer lock" });
+                    self.log(.hover_guard_overlay_mapped, .{ w, h, if (self.locked_pointer != 0) ", pointer lock requested" else ", no pointer lock" });
                 }
             },
             op.layer_surface.ev_closed => {
-                self.log(.warn, "overlay closed by the compositor", .{});
+                self.log(.hover_guard_overlay_closed, .{});
                 self.disengage();
             },
             else => {},
@@ -845,7 +852,7 @@ pub const GuardedBackend = struct {
         if (self.guard.settled()) return self.sendPending();
         const now = self.clock_fn(self.clock_ctx);
         if (now -| p.since >= release_wait_ms) {
-            self.guard.log(.warn, "no answer from the compositor after {d} ms; sending the Release anyway", .{release_wait_ms});
+            self.guard.log(.hover_guard_release_late, .{release_wait_ms});
             self.sendPending();
         }
     }

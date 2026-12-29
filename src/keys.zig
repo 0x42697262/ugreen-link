@@ -183,6 +183,10 @@ pub const app_files = [_][]const u8{
     "throttle.zig",     "timing.zig",       "transport.zig",
 };
 
+/// The Wayland clients (wire-format codecs, guidelines exception D-1): their wire numbers are
+/// named tables in the modules, and their log lines and comparisons follow the same rules.
+pub const wayland_files = [_][]const u8{ "hoverguard.zig", "wayland_clip.zig" };
+
 /// Comparisons whose arguments must not be string literals.
 const compare_calls = [_][]const u8{
     "mem.eql(u8,",                  "mem.startsWith(u8,",           "mem.endsWith(u8,",

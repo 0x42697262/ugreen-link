@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The log events (guidelines 4.2): every log line of the daemon, the session and the capture is
-//! an event here, with its level and its text. A call site names the event and gives the text's
+//! The log events (guidelines 4.2): every log line of the daemon, the session, the capture and
+//! the hover guard is an event here, with its level and its text. A call site names the event and gives the text's
 //! arguments (`self.log(.device_gone, .{})`); the line reads exactly as the text says.
 
 const std = @import("std");
@@ -202,6 +202,40 @@ const Catalog = struct {
     mouse_watchdog: Spec = warn("mouse: watchdog: no report went out for {d} ms"),
     mouse_forwarding_without_input: Spec = info("mouse: forwarding for {d} s without any input from the compositor (moved on the other PC's own mouse, or the capture gets nothing; {d} inputs since the start)"),
     mouse_rearming: Spec = info("mouse: re-arming crossing: it was off ({s}) for {d} s; {s}"),
+
+    // ---- hover guard: a failure turns it off (hoverguard.zig `logFail`) ----
+    hover_guard_off_no_display: Spec = warn("hover guard: no Wayland display (WAYLAND_DISPLAY / XDG_RUNTIME_DIR); hover guard off"),
+    hover_guard_off_no_socket: Spec = warn("hover guard: cannot create a socket; hover guard off"),
+    hover_guard_off_connect_failed: Spec = warn("hover guard: cannot connect to the compositor ({s}); hover guard off"),
+    hover_guard_off_socket_setup: Spec = warn("hover guard: cannot set up the Wayland socket; hover guard off"),
+    hover_guard_off_closed: Spec = warn("hover guard: the compositor closed the connection; hover guard off"),
+    hover_guard_off_read_failed: Spec = warn("hover guard: cannot read from the compositor; hover guard off"),
+    hover_guard_off_too_many_objects: Spec = warn("hover guard: too many Wayland objects; hover guard off"),
+    hover_guard_off_request_too_long: Spec = warn("hover guard: request too long; hover guard off"),
+    hover_guard_off_output_full: Spec = warn("hover guard: output buffer full; hover guard off"),
+    hover_guard_off_write_failed: Spec = warn("hover guard: cannot write to the compositor; hover guard off"),
+    hover_guard_off_malformed: Spec = warn("hover guard: malformed message from the compositor; hover guard off"),
+    hover_guard_off_truncated: Spec = warn("hover guard: truncated event {d}.{d} from the compositor; hover guard off"),
+    hover_guard_off_protocol_error: Spec = warn("hover guard: compositor error on object {d} ({s}) code {d}: {s}; hover guard off"),
+    hover_guard_off_no_layer_shell: Spec = warn("hover guard: the compositor has no zwlr_layer_shell_v1 (layer shell); hover guard off"),
+    hover_guard_off_no_shm: Spec = warn("hover guard: the compositor lacks wl_compositor or wl_shm; hover guard off"),
+
+    // ---- hover guard: the overlay and the pointer lock (hoverguard.zig) ----
+    hover_guard_lock_refused: Spec = warn("hover guard: the compositor never locked the pointer (no keyboard focus for the overlay?)"),
+    hover_guard_uncaptured: Spec = warn("hover guard: a {s} press reached the overlay: the compositor is not capturing; overlay removed"),
+    hover_guard_overlay_removed: Spec = debug("hover guard: overlay removed"),
+    hover_guard_pointer_enter: Spec = debug("hover guard: pointer enter {s} at {f},{f}"),
+    hover_guard_pointer_leave: Spec = debug("hover guard: pointer leave {s}"),
+    hover_guard_pointer_locked: Spec = debug("hover guard: pointer locked"),
+    hover_guard_pointer_unlocked: Spec = debug("hover guard: pointer unlocked by the compositor"),
+    hover_guard_ready_lock_off: Spec = info("hover guard: ready (layer shell v{d}; pointer lock off)"),
+    hover_guard_ready_lock: Spec = info("hover guard: ready (layer shell v{d}, pointer constraints)"),
+    hover_guard_ready_no_lock: Spec = warn("hover guard: ready (layer shell v{d}) without a pointer lock: {s}; the overlay still takes the hover"),
+    hover_guard_overlay_bad_size: Spec = warn("hover guard: overlay configured with size {d}x{d}; removed"),
+    hover_guard_buffer_failed: Spec = warn("hover guard: cannot create the {d}x{d} shm buffer ({s}); overlay removed"),
+    hover_guard_overlay_mapped: Spec = debug("hover guard: overlay mapped {d}x{d}{s}"),
+    hover_guard_overlay_closed: Spec = warn("hover guard: overlay closed by the compositor"),
+    hover_guard_release_late: Spec = warn("hover guard: no answer from the compositor after {d} ms; sending the Release anyway"),
 };
 
 const catalog: Catalog = .{};
@@ -253,8 +287,9 @@ test "every event has its own text, and one level or a choice of different level
 
 // ---- lint: every log line of the application logic is an event of the catalog -------------
 
-/// `log` and `logAt` name an event; `logLine` writes a finished line. None takes a string literal.
-const log_calls = [_][]const u8{ ".log(", ".logAt(", ".logLine(" };
+/// `log`, `logAt` and `logFail` (the hover guard's: log, then off) name an event; `logLine`
+/// writes a finished line. None takes a string literal.
+const log_calls = [_][]const u8{ ".log(", ".logAt(", ".logFail(", ".logLine(" };
 
 /// The call whose `(` is at `open` has a string literal among its direct arguments (on this line);
 /// a literal inside an argument tuple `.{ ... }` or a nested call is an argument of the text.
@@ -347,6 +382,8 @@ test "the log-event lint: what it catches and what it lets through" {
         "    self.logAt(level, .no_such_event, .{});",
         "    d.logLine(.err, \"line\");",
         "    if (x) self.log(.device_gone, .{}) else self.log(.debug, \"y\", .{});",
+        "    self.logFail(\"cannot read\", .{});",
+        "    return self.logFail(.no_such_event, .{});",
     };
     for (caught) |l| try testing.expect(!logCallsCataloged(l, &used));
     used = .initEmpty();
@@ -355,12 +392,13 @@ test "the log-event lint: what it catches and what it lets through" {
         "    self.logAt(if (e == error.Timeout) .warn else .err, .files_transfer_ended, .{m});",
         "    self.log(.device_released, .{if (r) \", re-attached\" else \" (left)\"});",
         "    self.logLine(level, msg);",
+        "    .eof => return self.logFail(.hover_guard_off_closed, .{}),",
         "    // self.log(.info, \"in a comment\", .{});",
         "    const s = \"self.log(.info, \\\"x\\\", .{})\";",
         "    \\\\ self.log(.info, \"in a multiline string\", .{});",
     };
     for (fine) |l| try testing.expect(logCallsCataloged(l, &used));
-    try testing.expectEqual(@as(usize, 3), used.count());
+    try testing.expectEqual(@as(usize, 4), used.count());
     const src =
         \\fn f() void {
         \\    self.log(.device_gone, .{});
@@ -377,7 +415,7 @@ test "the log-event lint: what it catches and what it lets through" {
 
 test "every log call of the application logic names an event, and every event is logged somewhere" {
     var used: std.EnumSet(Event) = .initEmpty();
-    inline for (keys.app_files) |name| {
+    inline for (keys.app_files ++ keys.wayland_files) |name| {
         if (uncatalogedLog(@embedFile(name), &used)) |f| {
             std.debug.print("{s}:{d}: a log call without an event of events.zig: {s}\n", .{ name, f.line_no, f.text });
             return error.TestUnexpectedResult;
