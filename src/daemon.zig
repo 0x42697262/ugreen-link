@@ -2803,6 +2803,15 @@ pub fn errorCodeFor(e: anyerror) ipc.ErrorCode {
     };
 }
 
+/// The trace file holds every HID report, so it can hold keystrokes while crossing: create it
+/// 0600, make an existing one 0600, and never follow a symlink (it may sit in /tmp).
+pub fn openTraceFile(path: []const u8) !std.fs.File {
+    const fd = try posix.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .NOFOLLOW = true, .CLOEXEC = true }, env_paths.file_private);
+    errdefer posix.close(fd);
+    try posix.fchmod(fd, env_paths.file_private);
+    return .{ .handle = fd };
+}
+
 // ---------------------------------------------------------------------------------------------
 // Tests: the daemon on the bridge simulator, over a real unix socket
 // ---------------------------------------------------------------------------------------------
@@ -4095,15 +4104,6 @@ test "mouse: capturing is enabled only once the device runs (not during its star
     r.runUntil(r.bridge.now + 1_000);
     try testing.expectEqual(session.Phase.running, r.d[0].sess.phase);
     try testing.expectEqual(capture.State.armed, m.state);
-}
-
-/// The trace file holds every HID report, so it can hold keystrokes while crossing: create it
-/// 0600, make an existing one 0600, and never follow a symlink (it may sit in /tmp).
-pub fn openTraceFile(path: []const u8) !std.fs.File {
-    const fd = try posix.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .NOFOLLOW = true, .CLOEXEC = true }, 0o600);
-    errdefer posix.close(fd);
-    try posix.fchmod(fd, 0o600);
-    return .{ .handle = fd };
 }
 
 test "trace file: 0600 when created and when it existed, a symlink is refused" {
