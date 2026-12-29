@@ -927,6 +927,32 @@ pub fn bmpFile(gpa: Allocator, dib: []const u8) Error![]u8 {
     return out;
 }
 
+/// The DIB of a BMP file, when its pixels start right after the header (and masks), as
+/// `decodeDib` expects; null for other BMPs (gate P3 r3 G3-I7).
+pub fn bmpFileDib(bytes: []const u8) ?[]const u8 {
+    const clr_used_at = bmp_layout.len + dib_layout.clr_used;
+    if (bytes.len < clr_used_at + dib_layout.clr_used_len or !std.mem.eql(u8, bytes[0..bmp_layout.magic.len], bmp_layout.magic)) return null;
+    // A color table (biClrUsed) at 24/32 bpp would shift the pixels `decodeDib` reads; such
+    // BMPs are not taken (gate P3 r4 G4-I1).
+    if (le32(bytes, clr_used_at) != 0) return null;
+    const off = le32(bytes, bmp_layout.off_bits);
+    const bi = le32(bytes, bmp_layout.len + dib_layout.size);
+    const comp = le32(bytes, bmp_layout.len + dib_layout.compression);
+    if (@as(u64, off) != bmp_layout.len + @as(u64, bi) + masksAfterHeader(bi, comp)) return null;
+    return bytes[bmp_layout.len..];
+}
+
+/// Bytes of the masks that follow a DIB header of `size` bytes with compression `comp`: the
+/// 3 or 4 masks after a 40-byte BI_BITFIELDS or BI_ALPHABITFIELDS header, else none.
+fn masksAfterHeader(size: u32, comp: u32) u64 {
+    if (size != dib_size.info) return 0;
+    return switch (comp) {
+        bi_bitfields => rgb_channels * dib_layout.mask_len,
+        bi_alphabitfields => rgba_channels * dib_layout.mask_len,
+        else => 0,
+    };
+}
+
 // ---------------------------------------------------------------------------------------------
 // Format 5
 
@@ -2149,6 +2175,16 @@ test "bmp: file header fields" {
     const b3 = try bmpFile(a, &bf);
     defer a.free(b3);
     try testing.expectEqual(@as(u32, 14 + 40 + 12), le32(b3, 10));
+
+    // bmpFileDib takes these files back (the masks after a 40-byte header count), not others.
+    try testing.expectEqualSlices(u8, dib, bmpFileDib(bmp).?);
+    try testing.expectEqualSlices(u8, &v5, bmpFileDib(b5).?);
+    try testing.expectEqualSlices(u8, &bf, bmpFileDib(b3).?);
+    put32le(b3, 30, 6); // BI_ALPHABITFIELDS: 16 mask bytes expected
+    try testing.expect(bmpFileDib(b3) == null);
+    put32le(b3, 10, 14 + 40 + 16);
+    try testing.expect(bmpFileDib(b3) != null);
+    try testing.expect(bmpFileDib(b3[0..49]) == null);
 
     try testing.expectError(error.BadImage, bmpFile(a, dib[0 .. dib.len - 1]));
 }

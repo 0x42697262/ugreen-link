@@ -369,8 +369,6 @@ pub const protocol_field = std.fmt.comptimePrint(",\"socket_protocol\":{d}", .{c
 const uevent_bridge_product = std.fmt.comptimePrint("PRODUCT={x}/{x}/", .{ device.vendor_id, device.product_id });
 const uevent_add = "ACTION=add";
 
-/// The first two bytes of a BMP file (the file header's type).
-const bmp_magic = "BM";
 /// The MIME type of a PNG image on the clipboard.
 const png_mime = "image/png";
 /// The password-manager mark's value (any case) that keeps an item on this PC.
@@ -2182,21 +2180,6 @@ pub fn Daemon(comptime Provider: type) type {
             self.log(.clipboard_image_received, .{bytes.len});
         }
 
-        /// The DIB of a BMP file, when its pixels start right after the header (and masks), as
-        /// `decodeDib` expects; null for other BMPs (gate P3 r3 G3-I7).
-        fn bmpDib(bytes: []const u8) ?[]const u8 {
-            if (bytes.len < 50 or !std.mem.eql(u8, bytes[0..bmp_magic.len], bmp_magic)) return null;
-            // A color table (biClrUsed) at 24/32 bpp would shift the pixels `decodeDib` reads; such
-            // BMPs are not taken (gate P3 r4 G4-I1).
-            if (std.mem.readInt(u32, bytes[46..50], .little) != 0) return null;
-            const off = std.mem.readInt(u32, bytes[10..14], .little);
-            const bi = std.mem.readInt(u32, bytes[14..18], .little);
-            const comp = std.mem.readInt(u32, bytes[30..34], .little);
-            const masks: u64 = if (bi == 40 and comp == 3) 12 else if (bi == 40 and comp == 6) 16 else 0;
-            if (@as(u64, off) != 14 + @as(u64, bi) + masks) return null;
-            return bytes[14..];
-        }
-
         /// A local image (image/png or image/bmp from another app): converted to the app's DIB and
         /// sent like text, under the same rules, unless the peer takes no images (ConnectType 4).
         fn localImageClip(self: *Self, bytes: []const u8, mime: []const u8) void {
@@ -2206,7 +2189,7 @@ pub fn Daemon(comptime Provider: type) type {
                 self.log(.clipboard_image_send_busy, .{});
                 return;
             }
-            var img = (if (std.mem.eql(u8, mime, png_mime)) image.decodePng(self.alloc, bytes) else if (bmpDib(bytes)) |dib| image.decodeDib(self.alloc, dib) else error.BadImage) catch |e| {
+            var img = (if (std.mem.eql(u8, mime, png_mime)) image.decodePng(self.alloc, bytes) else if (image.bmpFileDib(bytes)) |dib| image.decodeDib(self.alloc, dib) else error.BadImage) catch |e| {
                 self.log(.clipboard_image_read_failed, .{@errorName(e)});
                 return;
             };
@@ -5984,20 +5967,19 @@ test "clipboard images (gate P3 r3 G3-I2, G3-C4, G3-I7): marked, sharing off, no
     try testing.expectEqualStrings("text/plain;charset=utf-8", cr.fc[0].receivedMime());
     try testing.expectEqual(@as(u64, 0), r.d[0].clip.counters.images_sent);
     // G3-I7: a BMP whose pixels sit right after the header is taken; another layout is not.
-    const D = Daemon(SimProvider);
     const dib = try image.encodeDib(testing.allocator, img);
     defer testing.allocator.free(dib);
     const bmp = try image.bmpFile(testing.allocator, dib);
     defer testing.allocator.free(bmp);
-    try testing.expect(D.bmpDib(bmp) != null);
+    try testing.expect(image.bmpFileDib(bmp) != null);
     var odd = try testing.allocator.dupe(u8, bmp);
     defer testing.allocator.free(odd);
     std.mem.writeInt(u32, odd[10..14], 200, .little);
-    try testing.expect(D.bmpDib(odd) == null);
+    try testing.expect(image.bmpFileDib(odd) == null);
     std.mem.writeInt(u32, odd[10..14], std.mem.readInt(u32, bmp[10..14], .little), .little);
-    try testing.expect(D.bmpDib(odd) != null);
+    try testing.expect(image.bmpFileDib(odd) != null);
     odd[0] = 'X';
-    try testing.expect(D.bmpDib(odd) == null);
+    try testing.expect(image.bmpFileDib(odd) == null);
 }
 
 test "clipboard images (gate P3 r3 G3-I3): a received format 5 is not put on the clipboard" {
@@ -6065,21 +6047,20 @@ test "files (gate P3 r3 G3-F2, F5): automatic pastes count their declared totals
 }
 
 test "clipboard images (gate P3 r4 G4-I1): a BMP with a color table count at 24/32 bpp is not taken" {
-    const D = Daemon(SimProvider);
     var px: [2 * 1 * 4]u8 = .{ 0x11, 0x22, 0x33, 0xff, 0x44, 0x55, 0x66, 0xff };
     const img = image.Rgba{ .w = 2, .h = 1, .px = &px };
     const dib = try image.encodeDib(testing.allocator, img);
     defer testing.allocator.free(dib);
     const bmp = try image.bmpFile(testing.allocator, dib);
     defer testing.allocator.free(bmp);
-    try testing.expect(D.bmpDib(bmp) != null);
+    try testing.expect(image.bmpFileDib(bmp) != null);
     // biClrUsed = 2, with 8 extra bytes at the end (where the skip would land).
     const odd = try testing.allocator.alloc(u8, bmp.len + 8);
     defer testing.allocator.free(odd);
     @memcpy(odd[0..bmp.len], bmp);
     @memset(odd[bmp.len..], 0);
     std.mem.writeInt(u32, odd[46..50], 2, .little);
-    try testing.expect(D.bmpDib(odd) == null);
+    try testing.expect(image.bmpFileDib(odd) == null);
 }
 
 /// A clipboard manager on side `s`: takes our image/png and owns a copy of it (gate P3 r4 probes).
