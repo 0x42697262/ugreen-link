@@ -78,11 +78,16 @@ commits. "Not yet tested" means the code passes its simulator tests only.
 
 You need the switch connected to both PCs, and ugreen-link running on both.
 
+The source is public at <https://github.com/0x42697262/ugreen-link> (anonymous HTTPS, no account
+needed). Release binaries may be added to the GitHub releases later; until then, build it.
+
 ### NixOS
 
-1. Build in a checkout (the build runs the tests):
+1. Build it (the build runs the tests), either straight from GitHub or in a clone:
    ```sh
-   nix build
+   nix build github:0x42697262/ugreen-link          # no clone needed; result/ in the current folder
+   # or
+   git clone https://github.com/0x42697262/ugreen-link && cd ugreen-link && nix build
    ```
 2. Install the udev rule through your system configuration with `services.udev.packages`, not
    `extraRules` ([docs/udev.md](docs/udev.md), "NixOS"). Then `sudo nixos-rebuild switch`.
@@ -100,18 +105,24 @@ You need the switch connected to both PCs, and ugreen-link running on both.
    `--log-level debug` (or `ugreen-link config set LogLevel debug`) to get every line.
 5. In another terminal: `./result/bin/ugreen-link status`.
 
-With the flake as a system input (docs/udev.md, option B) `ugreen-link` is on your PATH.
+With the flake as a system input, `inputs.ugreen-link.url = "github:0x42697262/ugreen-link";`
+(docs/udev.md, option B), `ugreen-link` is on your PATH and the udev rule is installed.
 
 ### CachyOS and other distributions
 
-Copy the static binary built on NixOS and the `packaging` folder, then run the install script.
-It installs the binary, the udev rule and the desktop file, and reloads udev:
+Clone over HTTPS, build with Zig 0.15.2 (<https://ziglang.org/download/>), and run the install
+script. It installs the binary, the udev rule and the desktop file, and reloads udev:
 
 ```sh
-scp -r result/bin/ugreen-link packaging cachyos:ugreen-link/     # on NixOS
-cd ~/ugreen-link && bash packaging/install.sh ./ugreen-link        # on CachyOS
+git clone https://github.com/0x42697262/ugreen-link && cd ugreen-link
+zig build -Doptimize=ReleaseSafe -Dtarget=x86_64-linux-musl -Dcpu=baseline
+bash packaging/install.sh --dry-run      # prints the commands only
+bash packaging/install.sh                # installs ./zig-out/bin/ugreen-link
 ugreen-link debug find && ugreen-link daemon --wait
 ```
+
+The binary is static (musl), so one built on NixOS (`nix build`) also runs here: pass its path to
+the script (`bash packaging/install.sh /path/to/ugreen-link`), from a clone for the packaging files.
 
 `--dry-run` shows the commands first, `--uninstall` removes everything. Details, and building with
 zig on CachyOS: [docs/building.md](docs/building.md), "Install on CachyOS".

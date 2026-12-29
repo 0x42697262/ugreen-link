@@ -37,25 +37,21 @@ The binary is a static x86_64-linux-musl executable with no runtime dependencies
 built on NixOS runs on any x86_64 Linux. `packaging/install.sh` installs it with the same files
 the Nix package ships.
 
-1. Build on NixOS and copy the binary plus the `packaging` folder:
+1. Get the source over anonymous HTTPS and build with Zig 0.15.2 (from
+   <https://ziglang.org/download/>):
    ```sh
-   nix build
-   ssh cachyos mkdir -p ugreen-link
-   scp -r result/bin/ugreen-link packaging cachyos:ugreen-link/
-   ```
-   Or build on CachyOS itself with Zig 0.15.2 (from <https://ziglang.org/download/>), in a
-   checkout of this repository:
-   ```sh
+   git clone https://github.com/0x42697262/ugreen-link && cd ugreen-link
    zig build -Doptimize=ReleaseSafe -Dtarget=x86_64-linux-musl -Dcpu=baseline
    ```
-2. On CachyOS, look at what the script would do, then run it:
+   Or use a binary built on NixOS (`nix build github:0x42697262/ugreen-link`, then copy
+   `result/bin/ugreen-link` over), and pass its path to the script in step 2. If a release binary is
+   published on the GitHub releases page later, download it and pass its path the same way.
+2. In the clone, look at what the script would do, then run it:
    ```sh
-   cd ~/ugreen-link
-   bash packaging/install.sh --dry-run ./ugreen-link    # prints the commands only
-   bash packaging/install.sh ./ugreen-link
+   bash packaging/install.sh --dry-run      # prints the commands only
+   bash packaging/install.sh                # default: ./zig-out/bin/ugreen-link
+   bash packaging/install.sh /path/to/ugreen-link   # a binary built elsewhere
    ```
-   In a checkout where you built with zig, leave out the path: the default is
-   `./zig-out/bin/ugreen-link`.
 
 What it does (sudo only for the paths you cannot write; `PREFIX` defaults to `/usr/local`):
 
