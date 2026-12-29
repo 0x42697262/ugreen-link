@@ -1,6 +1,7 @@
 # File drag-and-drop across the screen edge — macOS Host_bridge_Framework (fw.asm)
 
-Design history: phase 3e (drag-and-drop) is **not planned**; see `docs/file-drag.md`.
+Design history: phase 3e (drag-and-drop) is **not planned**; see `docs/file-drag.md`. The probe is on
+branch `dragprobe`.
 
 Source: `~/ugreen-re/artifacts/fw.asm` (x86_64). Data values were read (read-only, perl/xxd) from the shipped Mach-O
 `UGREEN Data Link App.app/.../Host_bridge_Framework` (x86_64 slice at file offset 0x4000, VA→file = VA+0x4000).

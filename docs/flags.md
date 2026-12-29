@@ -26,7 +26,7 @@ not config keys are written with their command (`daemon --trace-payloads`, `debu
 | `AppReturnHotkey` | 0 | the app's LSHIFT+LALT as a return chord (Left Shift is the switch's KM hotkey) | mouse-crossing.md 14 | user | 2027-03-31 |
 | `daemon --trace-payloads` | off | user data (clipboard, file contents, typed keys) in the trace file | 4.6, safety.md "Trace" | user | 2027-03-31 |
 | `debug hid key … --multi-key` | off | up to 6 keys in one report from `debug hid` (a hardware probe) | 6KRO hardware test | user | 2027-03-31: remove if `KeyRollover=6` stays proven |
-| `debug dragprobe` | — | drag-and-drop probe (3e is not planned) | user decision (release brief) | user | 2027-03-31: removed from main in release prep (own branch `dragprobe`) |
+| `debug dragprobe` | — | drag-and-drop probe (3e is not planned) | user decision (release brief) | user | 2026-12-30: removed from the release; kept on branch `dragprobe` |
 
 ## Opt-in features and decided defaults (flags with a review)
 

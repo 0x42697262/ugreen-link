@@ -1,6 +1,7 @@
 # Cross-edge file drag-and-drop on Wayland (KWin 6.8.2, Hyprland 0.57.2): research notes
 
-Design history: phase 3e (drag-and-drop) is **not planned**; see `docs/file-drag.md`.
+Design history: phase 3e (drag-and-drop) is **not planned**; see `docs/file-drag.md`. The probe is on
+branch `dragprobe`.
 
 Paths are relative to `/tmp/mresearch/`. KW = `kwin-v6.8.2-src-plugins-eis/src/plugins/eis/`, HY = `Hyprland-0.57.2/src/`.
 Some KWin core files are **not present** here: `src/input.h` (the filter order enum), `src/wayland/seat.cpp`, `layershellv1window.cpp`, and `window.cpp` (hitTest). KIO, Dolphin, Nautilus, and Thunar sources are also missing. Claims that depend on those files are marked **UNKNOWN** or "from memory", each with a way to verify it.

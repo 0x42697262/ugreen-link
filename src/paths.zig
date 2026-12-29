@@ -41,16 +41,6 @@ pub fn userDirsFile(e: Env, buf: []u8) ?[]const u8 {
     return std.fmt.bufPrint(buf, "{s}/.config/user-dirs.dirs", .{home}) catch null;
 }
 
-/// The user's cache folder; `under_home` = the $HOME/.cache fallback (the caller creates it).
-pub const CacheHome = struct { path: []const u8, under_home: bool };
-
-/// $XDG_CACHE_HOME (when absolute), else $HOME/.cache.
-pub fn cacheHome(e: Env, buf: []u8) error{ NoHome, NoSpaceLeft }!CacheHome {
-    if (e.xdg_cache_home) |x| if (x.len > 0 and x[0] == '/') return .{ .path = x, .under_home = false };
-    const home = e.home orelse return error.NoHome;
-    return .{ .path = try std.fmt.bufPrint(buf, "{s}/.cache", .{home}), .under_home = true };
-}
-
 const testing = std.testing;
 
 test "configFile: XDG_CONFIG_HOME when non-empty, else HOME, else none" {
@@ -94,14 +84,3 @@ test "userDirsFile: XDG_CONFIG_HOME when set (even empty), else HOME/.config; no
     try testing.expect(userDirsFile(.{ .xdg_config_home = "/c" }, &b) == null);
 }
 
-test "cacheHome: absolute XDG_CACHE_HOME, else HOME/.cache (to be created), else NoHome" {
-    var b: [256]u8 = undefined;
-    const x = try cacheHome(.{ .xdg_cache_home = "/c", .home = "/h" }, &b);
-    try testing.expectEqualStrings("/c", x.path);
-    try testing.expect(!x.under_home);
-    const h = try cacheHome(.{ .xdg_cache_home = "rel", .home = "/h" }, &b);
-    try testing.expectEqualStrings("/h/.cache", h.path);
-    try testing.expect(h.under_home);
-    try testing.expectEqualStrings("/h/.cache", (try cacheHome(.{ .xdg_cache_home = "", .home = "/h" }, &b)).path);
-    try testing.expectError(error.NoHome, cacheHome(.{}, &b));
-}

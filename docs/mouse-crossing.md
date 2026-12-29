@@ -690,8 +690,8 @@ on hardware; used only in a KDE session, see below): `src/hoverguard.zig`. A `Gu
 - Cost: the focused NixOS window is inactive while the cursor is on the other PC (focus returns
   on unmap). Risk: a hung (not crashed) daemon leaves the overlay up; Alt+Tab breaks the lock, then
   `pkill ugreen-link` from a terminal (or another TTY, Ctrl+Alt+F3).
-- Check first with `ugreen-link debug dragprobe overlay --on-capture --hover-guard --lock`
-  (reports/p3-hoverguard.md). Status: `ugreen-link --json mouse` shows `hover_guard`.
+- It was checked first with `ugreen-link debug dragprobe overlay --on-capture --hover-guard --lock`
+  (reports/p3-hoverguard.md; the probe is kept on branch `dragprobe`, not in the release). Status: `ugreen-link --json mouse` shows `hover_guard`.
 - **OBSERVED on hardware** (NixOS, KDE Plasma 6.8.2, build 509216d, `HoverGuard=1`): while
   crossed into CachyOS, shaking the mouse no longer grows the NixOS cursor: the pointer lock holds
   and the shake-cursor effect stays off; hover previews and tooltips no longer appear. On that

@@ -35,7 +35,7 @@
 //! only surface is the overlay) therefore means the compositor is not capturing any more (a
 //! portal-side drop with no signal): the overlay goes at once and `takeUncaptured` tells the
 //! daemon, which ends forwarding so local input comes back.
-//! Layer shell (wlr-layer-shell-unstable-v1, same as dragprobe.zig):
+//! Layer shell (wlr-layer-shell-unstable-v1):
 //!   zwlr_layer_shell_v1   req: get_layer_surface(new_id, surface, output?, layer, namespace)=0
 //!   zwlr_layer_surface_v1 req: set_size=0 set_anchor=1 set_exclusive_zone=2
 //!                              set_keyboard_interactivity=4 ack_configure=6 destroy=7
@@ -155,7 +155,7 @@ pub const op = struct {
 
 pub const Options = struct {
     lock: bool = true,
-    /// Also log wl_pointer enter/leave (the dragprobe; too chatty for the daemon).
+    /// Also log wl_pointer enter/leave (diagnostics; too chatty for the daemon).
     verbose: bool = false,
 };
 pub const LogFn = *const fn (ctx: ?*anyopaque, msg: []const u8) void;
@@ -910,7 +910,7 @@ pub const GuardedBackend = struct {
 };
 
 // ---------------------------------------------------------------------------------------------
-// Test helper: the compositor side (also used by dragprobe.zig's tests)
+// Test helper: the compositor side
 
 /// The compositor on the server end of a socket pair. Globals: 1 wl_compositor v6, 2 wl_shm v2,
 /// 3 zwlr_layer_shell_v1 (`layer_shell_version`, 0 = absent), 4 wl_seat v7 (pointer),

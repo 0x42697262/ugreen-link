@@ -7,7 +7,7 @@ const std = @import("std");
 /// The environment variables ugreen-link reads; null = unset. Values are kept as found (an
 /// empty value stays ""): each user applies its own rule for empty or relative values.
 pub const Env = struct {
-    /// $HOME: the config file, the restore token, dragprobe's cache and the default PasteDir
+    /// $HOME: the config file, the restore token and the default PasteDir
     /// fallbacks (`paths.zig`, daemon `pasteBase`).
     home: ?[]const u8 = null,
     /// $XDG_CONFIG_HOME: the config file (`paths.configFile`) and user-dirs.dirs
@@ -15,8 +15,6 @@ pub const Env = struct {
     xdg_config_home: ?[]const u8 = null,
     /// $XDG_STATE_HOME: the portal restore token (`paths.restoreToken`).
     xdg_state_home: ?[]const u8 = null,
-    /// $XDG_CACHE_HOME: dragprobe's drop staging folder (`paths.cacheHome`).
-    xdg_cache_home: ?[]const u8 = null,
     /// $XDG_RUNTIME_DIR: the control socket (`paths.controlSocket`), the D-Bus session bus
     /// (`dbus.sessionAddress`) and the Wayland socket (`wayland_clip.socketPath`).
     xdg_runtime_dir: ?[]const u8 = null,
@@ -30,9 +28,9 @@ pub const Env = struct {
     hyprland_instance_signature: ?[]const u8 = null,
     /// $DBUS_SESSION_BUS_ADDRESS: the session bus for the InputCapture portal (`portal.zig`).
     dbus_session_bus_address: ?[]const u8 = null,
-    /// $WAYLAND_DISPLAY: the compositor socket (`wayland_clip`, `hoverguard`, `dragprobe`).
+    /// $WAYLAND_DISPLAY: the compositor socket (`wayland_clip`, `hoverguard`).
     wayland_display: ?[]const u8 = null,
-    /// $WAYLAND_SOCKET: an inherited compositor fd (`wayland_clip`, `dragprobe`).
+    /// $WAYLAND_SOCKET: an inherited compositor fd (`wayland_clip`).
     wayland_socket: ?[]const u8 = null,
     /// $UGREEN_LINK_SOCKET: the control socket (`paths.controlSocket`).
     ugreen_link_socket: ?[]const u8 = null,

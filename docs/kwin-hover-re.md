@@ -1,5 +1,8 @@
 # KWin 6.8.2: the hidden pointer still hovers local windows during an InputCapture
 
+(Design history. `src/dragprobe.zig`, named below, is kept on branch `dragprobe`; it is not in the
+release.)
+
 Report: NixOS, KDE Plasma 6.8.2. While Edge is forwarding to the other PC, the hidden NixOS pointer
 still interacts with NixOS windows. Hover effects appear (tooltips, task manager previews,
 highlights), but clicks do nothing.

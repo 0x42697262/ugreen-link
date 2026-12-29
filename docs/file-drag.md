@@ -2,7 +2,9 @@
 
 Status: **not planned** (user decision after p3-throttle): no drag-and-drop across the edge and no
 file-manager "send" (right-click) integration. The CLI (`files send`, `files paste`, `files auto`)
-is the file UI. This document and the RE notes stay as design history. The decisions were in
+is the file UI. This document and the RE notes stay as design history. The probe
+(`ugreen-link debug dragprobe`, `src/dragprobe.zig`) is kept on branch `dragprobe`; it is not in
+the release. The decisions were in
 reports/p3e-drag-design.md. The
 evidence is in `docs/drag-re.md` (the app, fw.asm) and `docs/drag-wayland.md` (KWin 6.8.2 and
 Hyprland 0.57.2 sources).
