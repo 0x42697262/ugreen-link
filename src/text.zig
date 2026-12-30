@@ -335,7 +335,27 @@ pub const config = struct {
 };
 
 /// `portal.zig`: the InputCapture portal's detail and failure texts.
-pub const portal = struct {};
+pub const portal = struct {
+    pub const legacy_name = "portal (InputCapture version 1)";
+    pub const unexpected_answer = "unexpected answer to {s}: {s}";
+    pub const create_session_v1_send_failed = "CreateSession (version 1) could not be sent: {s}";
+    pub const create_session2_failed = "InputCapture.CreateSession2 failed: {s}: {s}";
+    pub const create_session_v1_failed = "InputCapture.CreateSession (version 1) failed: {s}: {s}";
+    pub const release_failed = "InputCapture.Release failed: {s}: {s}";
+    pub const call_failed = "InputCapture.{s} failed: {s}: {s}";
+    pub const portal_answered = "InputCapture.{s}: the portal answered {d} ({s})";
+    pub const answer_canceled = "canceled by the user";
+    pub const answer_other_error = "other error";
+    pub const create_session_v1_malformed = "InputCapture.CreateSession (version 1): malformed answer ({s})";
+    pub const create_session_v1_capabilities = "InputCapture.CreateSession (version 1) granted capabilities {d}, need keyboard and pointer (3)";
+    pub const legacy_detail = "InputCapture version 1 (legacy CreateSession; no restore token)";
+    pub const token_file_broken = "the restore token file has a broken header line; deleted it, so the desktop asks for the permission once more";
+    pub const token_file_newer = "the restore token file was written by a newer ugreen-link; deleted it, so the desktop asks for the permission once more";
+    /// The failure when the portal's bus name `dest` has no owner.
+    pub fn noPortal(comptime dest: []const u8) []const u8 {
+        return "no portal: GetNameOwner(" ++ dest ++ ") failed: {s}: {s}";
+    }
+};
 
 /// `capture.zig`: why capturing was disabled, and the re-arm reasons.
 pub const capture = struct {};

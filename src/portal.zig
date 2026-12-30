@@ -12,6 +12,7 @@ const eis = @import("eis.zig");
 const cb = @import("capture_backend.zig");
 const Env = @import("env.zig").Env;
 const paths = @import("paths.zig");
+const text = @import("text.zig");
 
 const portal_dest = "org.freedesktop.portal.Desktop";
 const portal_path = "/org/freedesktop/portal/desktop";
@@ -186,7 +187,7 @@ pub const PortalBackend = struct {
         return cast(p).nextEvent();
     }
     fn vName(p: *anyopaque) []const u8 {
-        return if (cast(p).legacy) "portal (InputCapture version 1)" else "portal";
+        return if (cast(p).legacy) text.portal.legacy_name else "portal";
     }
     fn vDetail(p: *anyopaque) []const u8 {
         return cast(p).detail();
@@ -487,7 +488,7 @@ pub const PortalBackend = struct {
                 const rs = m.reply_serial orelse return;
                 const op = self.takePending(rs) orelse return;
                 if (m.type == .@"error") return self.onError(op, m);
-                self.onReturn(op, m) catch |e| self.failWith(.io_error, "unexpected answer to {s}: {s}", .{ opMethod(op), @errorName(e) });
+                self.onReturn(op, m) catch |e| self.failWith(.io_error, text.portal.unexpected_answer, .{ opMethod(op), @errorName(e) });
             },
             .signal => self.onSignal(m) catch {
                 self.bad_signals += 1;
@@ -499,19 +500,19 @@ pub const PortalBackend = struct {
     fn onError(self: *PortalBackend, op: Op, m: *dbus.Message) void {
         const name = m.error_name orelse "";
         var br = m.body();
-        const text: []const u8 = if (m.signature.len > 0 and m.signature[0] == 's') (br.readString() catch "") else "";
+        const error_text: []const u8 = if (m.signature.len > 0 and m.signature[0] == 's') (br.readString() catch "") else "";
         const why: cb.CloseReason = if (isMissing(name)) .unavailable else .io_error;
         switch (op) {
             .register => self.createSession() catch self.fail(.io_error),
             .create_session => if (std.mem.eql(u8, name, dbus.error_unknown_method)) {
-                self.createSessionV1() catch |e| self.failWith(.io_error, "CreateSession (version 1) could not be sent: {s}", .{@errorName(e)});
-            } else self.failWith(why, "InputCapture.CreateSession2 failed: {s}: {s}", .{ name, text }),
-            .create_session_v1 => self.failWith(why, "InputCapture.CreateSession (version 1) failed: {s}: {s}", .{ name, text }),
-            .release => self.failWith(.io_error, "InputCapture.Release failed: {s}: {s}", .{ name, text }),
+                self.createSessionV1() catch |e| self.failWith(.io_error, text.portal.create_session_v1_send_failed, .{@errorName(e)});
+            } else self.failWith(why, text.portal.create_session2_failed, .{ name, error_text }),
+            .create_session_v1 => self.failWith(why, text.portal.create_session_v1_failed, .{ name, error_text }),
+            .release => self.failWith(.io_error, text.portal.release_failed, .{ name, error_text }),
             .start_service => self.askOwner() catch self.fail(.io_error),
-            .name_owner => self.failWith(.unavailable, "no portal: GetNameOwner(" ++ portal_dest ++ ") failed: {s}: {s}", .{ name, text }),
+            .name_owner => self.failWith(.unavailable, text.portal.noPortal(portal_dest), .{ name, error_text }),
             .disable, .close => {},
-            else => self.failWith(why, "InputCapture.{s} failed: {s}: {s}", .{ opMethod(op), name, text }),
+            else => self.failWith(why, text.portal.call_failed, .{ opMethod(op), name, error_text }),
         }
     }
 
@@ -682,13 +683,13 @@ pub const PortalBackend = struct {
             const code = try r.readU32();
             if (self.start_req_len > 0 and std.mem.eql(u8, path, self.start_req[0..self.start_req_len])) {
                 self.start_req_len = 0;
-                if (code != response_success) return self.failWith(if (code == response_canceled) .denied else .io_error, "InputCapture.{s}: the portal answered {d} ({s})", .{ if (self.legacy) "CreateSession" else "Start", code, if (code == response_canceled) "canceled by the user" else "other error" });
+                if (code != response_success) return self.failWith(if (code == response_canceled) .denied else .io_error, text.portal.portal_answered, .{ if (self.legacy) "CreateSession" else "Start", code, if (code == response_canceled) text.portal.answer_canceled else text.portal.answer_other_error });
                 var vd = try r.enterVardict();
                 self.remembered = false;
                 if (self.legacy) {
-                    const caps = self.legacySession(&vd) catch |e| return self.failWith(.io_error, "InputCapture.CreateSession (version 1): malformed answer ({s})", .{@errorName(e)});
-                    if (caps & capabilities != capabilities) return self.failWith(.unavailable, "InputCapture.CreateSession (version 1) granted capabilities {d}, need keyboard and pointer (3)", .{caps});
-                    self.setDetail("InputCapture version 1 (legacy CreateSession; no restore token)", .{});
+                    const caps = self.legacySession(&vd) catch |e| return self.failWith(.io_error, text.portal.create_session_v1_malformed, .{@errorName(e)});
+                    if (caps & capabilities != capabilities) return self.failWith(.unavailable, text.portal.create_session_v1_capabilities, .{caps});
+                    self.setDetail(text.portal.legacy_detail, .{});
                     self.remembered = true;
                 } else if (try vd.get("restore_token", []const u8)) |t| {
                     if (self.saveToken(t)) |_| {
@@ -812,11 +813,11 @@ pub const PortalBackend = struct {
             const nl = std.mem.indexOfScalar(u8, body, '\n') orelse body.len;
             const ver = std.fmt.parseInt(u32, std.mem.trim(u8, body[token_magic.len..nl], " \t\r"), 10) catch 0;
             if (ver == 0) {
-                self.dropTokenFile(p, error.TokenFileBroken, "the restore token file has a broken header line; deleted it, so the desktop asks for the permission once more");
+                self.dropTokenFile(p, error.TokenFileBroken, text.portal.token_file_broken);
                 return;
             }
             if (ver > constants.token_version) {
-                self.dropTokenFile(p, error.TokenFileFromNewerVersion, "the restore token file was written by a newer ugreen-link; deleted it, so the desktop asks for the permission once more");
+                self.dropTokenFile(p, error.TokenFileFromNewerVersion, text.portal.token_file_newer);
                 return;
             }
             body = body[@min(nl + 1, body.len)..];
