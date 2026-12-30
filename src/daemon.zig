@@ -35,7 +35,7 @@ const evdev = @import("evdev.zig");
 const Inq = protocol.InquiryInfo;
 const timing = @import("timing.zig");
 
-pub const version = "0.1.0";
+pub const version = "0.2.0";
 pub const app_version = "1.0.001 (\"1.0.005\")";
 
 pub const Options = struct {

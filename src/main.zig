@@ -1616,7 +1616,7 @@ test "top-level dispatch: usage, --version, unknown command, daemon argument err
     var e = std.Io.Writer.fixed(&eb);
     try std.testing.expectEqual(@as(u8, 2), try runAll(&.{}, &o, &e, .{ .config = .{} }));
     try std.testing.expectEqual(@as(u8, 0), try runAll(&.{"--version"}, &o, &e, .{ .config = .{} }));
-    try std.testing.expect(std.mem.indexOf(u8, o.buffered(), "ugreen-link 0.1.0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, o.buffered(), "ugreen-link 0.2.0") != null);
     try std.testing.expectEqual(@as(u8, 2), try runAll(&.{"frobnicate"}, &o, &e, .{ .config = .{} }));
     try std.testing.expectEqual(@as(u8, 2), try runAll(&.{ "daemon", "--device", "4:31" }, &o, &e, .{ .config = .{} }));
     try std.testing.expectEqual(@as(u8, 2), try runAll(&.{ "daemon", "--bogus" }, &o, &e, .{ .config = .{} }));

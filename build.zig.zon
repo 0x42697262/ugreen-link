@@ -1,6 +1,6 @@
 .{
     .name = .ugreen_link,
-    .version = "0.1.0",
+    .version = "0.2.0",
     .fingerprint = 0xd74c06471f6c2e55,
     .minimum_zig_version = "0.15.2",
     .dependencies = .{},
