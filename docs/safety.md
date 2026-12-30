@@ -457,7 +457,7 @@ is checked byte for byte by `packet.checkOutbound`; anything else stays refused.
 | 0x41 format 1 | 0x800, [0x04] 0, flags 0x01, TxSeq 0, total 0, [0x18] 1, rest zero | `SendDpClipboard` @0x176aa..0x176bd via `SendClipboardDataWithFiles` @0x662c |
 | 0x42 PasteFiles | 0x800, [0x04] 0, flags 0x01, [0x10] 0 (clipboard paste; drag 1 refused), rest zero | `SendDpPasteFiles` @0x17992..0x17a46 |
 | 0x44 SendFiles | 0x800, [0x04] 0x800, flags 0x02, TxSeq 1, [0x10] total, [0x18] file count, [0x1C] 1, rest zero | `MAC_sendFilesPacket` @0x15853 |
-| 0x87 FolderInfo | 0x800, flags 0x02 with [0x04] 0x800, or 0x03 (cancelled) with 0; TxSeq ≠ 0; [0x10..0x33] zero; name `\…\` (UTF-16LE, ≥ 3 units for a folder, ≥ 2 for a file; plain relative components, no NUL, fits the packet); rest zero | `MAC_sendFolderInfoPacket` @0x15a0e |
+| 0x87 FolderInfo | 0x800, flags 0x02 with [0x04] 0x800, or 0x03 (canceled) with 0; TxSeq ≠ 0; [0x10..0x33] zero; name `\…\` (UTF-16LE, ≥ 3 units for a folder, ≥ 2 for a file; plain relative components, no NUL, fits the packet); rest zero | `MAC_sendFolderInfoPacket` @0x15a0e |
 | 0x86 FileInfo | as 0x87 but name `\…` (no trailing `\`); [0x04] 0x800 for an empty file, else at most the first data packet's length; three whole-second FILETIMEs; [0x30] 0x20 | `MAC_sendFileInfoPacket` @0x15bd1 |
 | 0x88 data | as for the clipboard, TxSeq ≥ 1 (a job's TxSeq wraps 255 → 1, @0x573e) | `MAC_sendFileDataPacket` @0x15dbd |
 | 0x07 FileEnd | 0x800, [0x04] 0, flags 0x03, TxSeq ≠ 0, [0x10] status 0..2, rest zero | `MAC_sendFileEndPacket` @0x1592f |
@@ -475,7 +475,7 @@ every other job packet. While a peer stream comes in, nothing but HID reports an
 we cancel or refuse, or to pause it: "Receiver pacing" below) the type 5 goes out from this PC.
 
 What a peer can make us do: nothing new on the wire. A received 0x44 is accepted only after our
-own 0x42 (the app accepts any); a refused or cancelled job gets type 5 + 0x85 code 2. Received
+own 0x42 (the app accepts any); a refused or canceled job gets type 5 + 0x85 code 2. Received
 names are sanitized before any file is created (the app's receiver has a path traversal: it joins
 `..` and absolute parts as they come, files-re 4.2): `..`, `.`, `/`, NUL and control characters
 cancel the job, and every directory below the target is opened with O_NOFOLLOW, so a symlink

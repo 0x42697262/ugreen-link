@@ -105,7 +105,7 @@ consequences:
 4. **The drop.** The file manager moves the placeholder. Its fd shows the destination folder.
    - We send **0x42 drag=1**; the job writes into that folder (`files.Receiver`, all the usual
      safety rules), replacing the placeholder.
-   - A cancelled drop (on nothing, Esc, a target that refuses), or a move across filesystems,
+   - A canceled drop (on nothing, Esc, a target that refuses), or a move across filesystems,
      falls back (3.3).
 5. **Cleanup.** Unmap the overlay after the drop, on Esc, on a 0x50 from the peer, or after 30 s.
    Remove leftover placeholders.
@@ -116,7 +116,7 @@ consequences:
 ### 3.3 Fallback (a real drop whose folder can't be resolved)
 
 Only after a real drop (dnd_drop_performed) whose destination can't be resolved (a move across
-filesystems, a target that copies). A cancelled drag (Esc, a drop on nothing, a refusing target)
+filesystems, a target that copies). A canceled drag (Esc, a drop on nothing, a refusing target)
 asks for nothing (gate P3 r3 E-2). Then ask for the files (0x42 drag=1) and save them into a new
 0700 folder `<PasteDir>/<YYYYmmdd-HHMMSS>/` (the same base as `files paste` without DIR: default
 `$XDG_DOWNLOAD_DIR/ugreen-link`, user decision G3-F4) under the automatic-paste caps and reserve (50 pastes, 20 GiB,

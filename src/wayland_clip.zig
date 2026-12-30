@@ -1669,7 +1669,7 @@ pub const FakeCompositor = struct {
         self.wire.flush() catch return error.Io;
     }
 
-    /// The selection is cleared (the client's source, if any, is cancelled first).
+    /// The selection is cleared (the client's source, if any, is canceled first).
     pub fn clear(self: *FakeCompositor) !void {
         try self.cancelSource();
         self.foreign_mimes = &.{};
@@ -2236,7 +2236,7 @@ test "echo: a foreign selection sent before our set_selection was processed is n
     var evs: [4]Event = undefined;
     try testing.expectEqual(@as(usize, 0), p.events(&evs));
     try testing.expect(!p.c.echo_pending);
-    // After the echo, a foreign selection is reported again (source cancelled first).
+    // After the echo, a foreign selection is reported again (source canceled first).
     try p.feed(comptime (&evm(3, 1, "") ++ selectionBytes(offer_b + 1, &.{"TEXT"})));
     try testing.expectEqual(@as(usize, 2), p.events(&evs));
     try expectEventTags(&.{ .source_cancelled, .selection }, evs[0..2]);

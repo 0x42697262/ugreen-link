@@ -756,7 +756,7 @@ ranking: jobpace-findings (`/var/tmp/jobpace-findings.md`, section 6). What chan
   session issues no SendCmd and no type 0 of its own (0xC3, 0x50, acks, clipboard, 0x42, job
   packets): INFERRED from filetest-1, the receiver's 0xC3 SendCmd made the bridge fail the
   sender's pending type 0 25 ms earlier. HID reports (type 2) still go. The end of the stream
-  stamps the alive time with the clock, not with the loop's start time. Cancelling or refusing
+  stamps the alive time with the clock, not with the loop's start time. Canceling or refusing
   a job mid-stream sends the type 5 first (`GlAbortTransfer` sets TransferAbort; `ReceiveData`
   leaves the stream, @0x18fea), the 0x85 code 2 after the stream ended.
 - **RxSeq (7.3 step 4).** Per received job stream: expected starts at 1; (int8)(TxSeq − expected)

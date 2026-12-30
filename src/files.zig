@@ -591,7 +591,7 @@ pub const Sender = struct {
     idx: usize = 0,
     remaining: u64 = 0,
     end_status: packet.FileEndStatus = .ok,
-    cancelled: bool = false,
+    canceled: bool = false,
     /// `giveUp` was called: the next packet ends the job with status 2.
     gave_up: bool = false,
     files_done: u32 = 0,
@@ -706,7 +706,7 @@ pub const Sender = struct {
     /// the next packet is the 0x07 anyway, the job just ends with it; if nothing was sent yet, `next`
     /// returns null.
     pub fn cancel(self: *Sender) void {
-        self.cancelled = true;
+        self.canceled = true;
     }
 
     /// The disk did not deliver in time (session `job_stall_ms`): the next packet is the 0x07 with status 2.
@@ -720,7 +720,7 @@ pub const Sender = struct {
     pub fn ready(self: *Sender, want: u64) bool {
         var items: [file_reader.item_count]file_reader.Item = undefined;
         const q = self.reader.peek(&items);
-        if (q.stuck or self.cancelled) return true;
+        if (q.stuck or self.canceled) return true;
         const entries = self.offer.entries.items;
         var phase = self.phase;
         var idx = self.idx;
@@ -786,8 +786,8 @@ pub const Sender = struct {
         return .{ .pkt = put(buf, &packet.fileEnd(stream, seq, self.end_status)) };
     }
 
-    fn endIfCancelled(self: *Sender, was_cancelled: bool) void {
-        if (!was_cancelled) return;
+    fn endIfCanceled(self: *Sender, was_canceled: bool) void {
+        if (!was_canceled) return;
         self.reader.stop();
         self.phase = .over;
         self.done = true;
@@ -817,11 +817,11 @@ pub const Sender = struct {
             return self.endPacket(buf, stream, seq);
         }
         const entries = self.offer.entries.items;
-        const cancelling = self.cancelled;
+        const canceling = self.canceled;
         switch (self.phase) {
             .over => return .over,
             .header => {
-                if (cancelling) return .over;
+                if (canceling) return .over;
                 if (entries.len == 0) {
                     self.phase = .end;
                     self.end_status = .not_found;
@@ -836,11 +836,11 @@ pub const Sender = struct {
                 switch (e.kind) {
                     .dir => {
                         self.idx += 1;
-                        defer self.endIfCancelled(cancelling);
-                        return .{ .pkt = put(buf, &packet.folderInfo(stream, seq, e.name, cancelling)) };
+                        defer self.endIfCanceled(canceling);
+                        return .{ .pkt = put(buf, &packet.folderInfo(stream, seq, e.name, canceling)) };
                     },
                     .file => {
-                        if (!cancelling) {
+                        if (!canceling) {
                             var gone = false;
                             const v = self.item(&gone) orelse return self.missing(gone, buf, stream, seq);
                             self.reader.pop();
@@ -856,9 +856,9 @@ pub const Sender = struct {
                                 self.idx += 1;
                             }
                         }
-                        defer self.endIfCancelled(cancelling);
+                        defer self.endIfCanceled(canceling);
                         const next_len = if (e.size > 0) self.dataLen(e.size) else packet.min_len;
-                        return .{ .pkt = put(buf, &packet.fileInfo(stream, seq, e.size, e.times, e.name, next_len, cancelling)) };
+                        return .{ .pkt = put(buf, &packet.fileInfo(stream, seq, e.size, e.times, e.name, next_len, canceling)) };
                     },
                 }
             },
@@ -876,14 +876,14 @@ pub const Sender = struct {
                 self.remaining -= n;
                 self.bytes_done +|= n;
                 const next_len = if (self.remaining > 0) self.dataLen(self.remaining) else packet.min_len;
-                const p = packet.fileData(buf, stream, seq, v.data, next_len, cancelling);
+                const p = packet.fileData(buf, stream, seq, v.data, next_len, canceling);
                 self.reader.pop();
                 if (self.remaining == 0) {
                     self.files_done += 1;
                     self.idx += 1;
                     self.phase = .entries;
                 }
-                self.endIfCancelled(cancelling);
+                self.endIfCanceled(canceling);
                 return .{ .pkt = p };
             },
         }
@@ -2027,7 +2027,7 @@ fn expectListing(dir: std.fs.Dir, want: []const u8) !void {
     try testing.expectEqualStrings(want, got);
 }
 
-test "Receiver: path traversal attempts are cancelled and write nothing outside the target" {
+test "Receiver: path traversal attempts are canceled and write nothing outside the target" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     try tmp.dir.makePath("out/a");
@@ -2058,7 +2058,7 @@ test "Receiver: path traversal attempts are cancelled and write nothing outside 
         try beginJob(&r);
         const a = if (c.folder) folderEntry(&r, c.name) else putFile(&r, c.name, "evil");
         try testing.expectEqual(Action{ .cancel = c.want }, a);
-        // Cancelled jobs stay cancelled.
+        // Canceled jobs stay canceled.
         try testing.expectEqual(Action{ .cancel = c.want }, r.data("more"));
     };
     try expectListing(tmp.dir, "out");
@@ -2644,7 +2644,7 @@ test "Receiver: unexpected data and entries, temporary files removed" {
         try tmp.dir.deleteFile("done");
     }
     {
-        // More bytes than announced: cancelled, temporary file removed.
+        // More bytes than announced: canceled, temporary file removed.
         var r = try Receiver.init(testing.allocator, target, .rename);
         defer r.deinit();
         try beginJob(&r);
@@ -3092,7 +3092,7 @@ test "Receiver: missing parent folders are never created, the depth is at most 6
         try testing.expectEqual(Action{ .cancel = .name_too_long }, entryUnits(&r, false, units[0..n]));
         try expectListing(tmp.dir, "");
     }
-    // A 0x86 or 0x87 below a folder that was neither sent nor exists: cancelled, nothing made.
+    // A 0x86 or 0x87 below a folder that was neither sent nor exists: canceled, nothing made.
     for ([_]Policy{ .ignore, .overwrite, .rename }) |pol| {
         var buf: [300]u16 = undefined;
         const Case = struct { folder: bool, name: []const u16 };

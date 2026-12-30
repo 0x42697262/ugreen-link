@@ -2152,7 +2152,7 @@ test "clipboard text: packets never exceed the build buffer, whatever the peer a
     try testing.expectEqualSlices(u8, &text, rec.data[0..rec.len]);
 }
 
-test "MouseCross 0x50 (gate X6): a cancelled request is not sent, before or after its SendCmd" {
+test "MouseCross 0x50 (gate X6): a canceled request is not sent, before or after its SendCmd" {
     const h = try Harness.create(testing.allocator, .{ .{}, .{} });
     defer h.destroy();
     try testing.expect(h.runFor(5_000, bothConnected));
@@ -2162,7 +2162,7 @@ test "MouseCross 0x50 (gate X6): a cancelled request is not sent, before or afte
     try testing.expectEqual(session.RequestState.failed, h.sess(0).cross_req);
     h.runUntil(h.bridge.now + 300);
     for (h.side(0).sent()[before..]) |t| try testing.expect(t != 0x50);
-    // Cancelled while its transmit waits for the grant.
+    // Canceled while its transmit waits for the grant.
     h.sess(0).cross_req = .idle;
     try h.sess(0).requestMouseCross(3, 1);
     try stepUntil(h, sim_wait_ms, {}, crossTransmitting);
@@ -2251,7 +2251,7 @@ const FakeJob = struct {
     last_stream: u32 = 0,
     last_seq: u8 = 0,
     skipped: usize = 0,
-    cancelled: bool = false,
+    canceled: bool = false,
     built: usize = 0,
     ended: bool = false,
     /// Spoil the packet of this step so the gate refuses it.
@@ -2284,7 +2284,7 @@ const FakeJob = struct {
     fn readyFn(p: *anyopaque, bytes: u64) bool {
         const self = cast(p);
         self.ready_asks += 1;
-        if (self.ended or self.cancelled) return true;
+        if (self.ended or self.canceled) return true;
         const a = self.avail orelse return true;
         const data_end = 3 + self.chunks;
         if (a > data_end) return true;
@@ -2307,7 +2307,7 @@ const FakeJob = struct {
     fn build(self: *FakeJob, buf: []u8, step: u32, stream: u32, seq: u8) ?[]u8 {
         const data_end = 3 + self.chunks;
         const dlen = packet.roundUp(self.chunk + packet.data_offset);
-        const cancel = self.cancelled;
+        const cancel = self.canceled;
         if (step == 0) {
             const p = packet.sendFiles(stream, @as(u64, self.chunk) * self.chunks, 1);
             @memcpy(buf[0..p.len], &p);
@@ -2360,7 +2360,7 @@ const FakeJob = struct {
         self.last_stream = stream;
         self.last_seq = seq;
         self.built += 1;
-        if (self.cancelled or self.step == 3 + self.chunks) self.ended = true;
+        if (self.canceled or self.step == 3 + self.chunks) self.ended = true;
         self.step += 1;
         return .{ .pkt = out };
     }
@@ -2374,7 +2374,7 @@ const FakeJob = struct {
         if (self.step >= 3 and self.step < 3 + self.chunks) self.step = 3 + self.chunks;
     }
     fn cancelFn(p: *anyopaque) void {
-        cast(p).cancelled = true;
+        cast(p).canceled = true;
     }
 };
 
@@ -4221,7 +4221,7 @@ test "S2 (G6-M1 S-tries): the backup is tried 3 times (app @0x18dc3..0x18dde): t
     try testing.expectEqual(@as(usize, 0), rec.bad);
 }
 
-test "S2 (G6-M1 S-cancelresend): a cancel between the 0x85 code 0 and its grant: neither the backup nor the failed packet goes out, only the cancelled one" {
+test "S2 (G6-M1 S-cancelresend): a cancel between the 0x85 code 0 and its grant: neither the backup nor the failed packet goes out, only the canceled one" {
     const h = try Harness.create(testing.allocator, .{ .{}, .{} });
     defer h.destroy();
     const jb = try testing.allocator.alloc(u8, 4 * long_max);
@@ -4247,7 +4247,7 @@ test "S2 (G6-M1 S-cancelresend): a cancel between the 0x85 code 0 and its grant:
     try testing.expectEqual(@as(?anyerror, error.Canceled), h.sess(1).job_err);
     try testing.expectEqual(@as(u64, 0), h.sess(1).counters.job_resends);
     try testing.expectEqual(@as(u64, 0), h.sess(0).counters.job_dups);
-    // One 0x88 after the cancel: the cancelled packet, with the TxSeq the failed one had.
+    // One 0x88 after the cancel: the canceled packet, with the TxSeq the failed one had.
     var ty: [16]u8 = undefined;
     var sq: [16]u8 = undefined;
     const k = sentSince(h.side(1), n0, &ty, &sq);
@@ -4260,7 +4260,7 @@ test "S2 (G6-M1 S-cancelresend): a cancel between the 0x85 code 0 and its grant:
     try testing.expect(h.sess(0).job_in == null);
 }
 
-test "C (G6-M1 C-loopabort): a job cancelled inside the read loop gets its type 5 at once: no GetState and no SendCmd of ours between the cancel and the type 5" {
+test "C (G6-M1 C-loopabort): a job canceled inside the read loop gets its type 5 at once: no GetState and no SendCmd of ours between the cancel and the type 5" {
     const h = try Harness.create(testing.allocator, .{ .{}, .{} });
     defer h.destroy();
     const jb = try testing.allocator.alloc(u8, 4 * long_max);
@@ -4275,7 +4275,7 @@ test "C (G6-M1 C-loopabort): a job cancelled inside the read loop gets its type 
     h.runUntil(h.bridge.now + 500);
     const s = h.side(0);
     const dname = FakeJob.dname;
-    // 0x44 (1), 0x87 (2), then a gap (4): the job is cancelled while its stream goes on.
+    // 0x44 (1), 0x87 (2), then a gap (4): the job is canceled while its stream goes on.
     s.deliver(packet.sendFiles(400, 0, 0));
     s.deliver(packet.folderInfo(400, 2, &dname, false));
     s.deliver(packet.folderInfo(400, 4, &dname, false));
@@ -4368,7 +4368,7 @@ test "paste (G6-M1 P-relink2): a queued 0x42 waits at most 6 s for the link; aft
     try testing.expectEqual(n42, std.mem.count(u8, h.side(0).sent(), &.{0x42}));
 }
 
-test "paste (gate P3 r6 I2): a 0x42 cancelled while its SendCmd waits for the grant is not sent; the request is closed with FlushCmdReq" {
+test "paste (gate P3 r6 I2): a 0x42 canceled while its SendCmd waits for the grant is not sent; the request is closed with FlushCmdReq" {
     const h = try Harness.create(testing.allocator, .{ .{}, .{} });
     defer h.destroy();
     try testing.expect(h.runFor(5_000, bothConnected));
@@ -5075,7 +5075,7 @@ test "R5 (gate P3 r7 G7-M1 S-grantjob): the job ends while the 0x85 code 0 waits
     h.runUntil(h.bridge.now + 1_500);
     try testing.expectEqual(@as(u64, 1), h.sess(0).counters.pauses);
     try testing.expect(h.sess(0).tx != null); // the code 0's SendCmd waits for its grant
-    // The sender gives up (its cancelled last packet) before the grant.
+    // The sender gives up (its canceled last packet) before the grant.
     var cancel = packet.fileEnd(600, 6, .ok);
     cancel[0x0E] = 0x03;
     s.deliver(cancel);

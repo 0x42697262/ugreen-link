@@ -20,7 +20,7 @@ Globals (symbol table): `s_cfg` 0x260f0 (`__data`), `dragWindow` 0x264e0, `s_dra
 |---|---|---|---|
 | 1 | A tap `MyCGEventCallback` @0xf7ef | A LeftMouseDragged sets `mMouseState.0 = 1` (`SetMouseButtonState` @0xfd39). Every move or drag event spawns a `checkMouseState` thread (@0xf8e2) | O |
 | 2 | A `checkMouseState` @0x10118.. | Cursor on the exit edge (`ExtModule+0x10` = `OutOfMonitorForDefault`), linked, owner, timing guards OK, and `mMouseState.0 == 1` ⇒ read `NSDragPboard` / `NSFilenamesPboardType`. If count > 0: `fileCopy+0x10` = path array, `fileCopy+0 = 1`, then `clearContents` on the drag pasteboard | O |
-| 3 | A | `CloseDraggingWindow`, post **Esc** key down+up (keycode 0x35), `ReleaseALLKey`, post **LeftMouseUp** at the cursor ⇒ the local Finder drag is cancelled | O (code); the cancel effect is I |
+| 3 | A | `CloseDraggingWindow`, post **Esc** key down+up (keycode 0x35), `ReleaseALLKey`, post **LeftMouseUp** at the cursor ⇒ the local Finder drag is canceled | O (code); the cancel effect is I |
 | 4 | A | No edge resistance: send **0x50 with [0x14] = 1** right away, set `gbDragTag = 1`, sleep 500 ms, then hand over the cursor (`bIsMaster = 0`, hide, `s_mousePos = 3`), `fileCopy+0 = 0` | O |
 | 5 | B `ReceiveDpMouseCross` @0x174ef | `filePaste+0x10 = [0x14]` (only if B's `s_cfg+0xE && s_cfg+0x98`), `s_mousePos = 2`, owner = B | O |
 | 6 | B, first mouse event ⇒ `checkMouseState` ⇒ `ShowMouse` @0xf3a8 | `filePaste+0x10 != 0` ⇒ `FakeDragging(entry point)` instead of `CGWarpMouseCursorPosition` | O |
@@ -56,7 +56,7 @@ Globals (symbol table): `s_cfg` 0x260f0 (`__data`), `dragWindow` 0x264e0, `s_dra
 | 3 | `ReleaseALLKey()` (117 local key-ups) | @0x10318 | O |
 | 4 | `CGEventCreateMouseEvent(NULL, kCGEventLeftMouseUp=2, current location, button 0)` + post | @0x1031d..0x1034b | O |
 | 5 | If `mMouseState.1 == 1`: post type 2 (**LeftMouseUp**) with button 1; if `mMouseState.2 == 1`: type 2 with button 2. Probably meant to be RightMouseUp/OtherMouseUp | @0x10361..0x103da | O (code), I (bug) |
-| Effect | Finder's drag is cancelled by Esc, so the mouse-up at the edge does not drop. If Esc did not cancel it, the files would drop at the edge point | — | I |
+| Effect | Finder's drag is canceled by Esc, so the mouse-up at the edge does not drop. If Esc did not cancel it, the files would drop at the edge point | — | I |
 | Non-file left-drags | Same Esc + mouse-up, but `fileCopy+0` stays 0 ⇒ normal 20-event resistance | @0x101da → 0x10309 | O |
 
 ### 1.3 0x50 MouseCross with Drag — `SendDpMouseCross` @0x17372

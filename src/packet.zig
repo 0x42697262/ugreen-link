@@ -1250,7 +1250,7 @@ test "file job (SendfilesProcess @0x132d7): builders in the app's shapes; the al
     try checkOutbound(&fileInfo(5, 3, 0, t, &name, min_len, false));
     try checkOutbound(&fileInfo(5, 3, 100, t, &name, 0, true));
     var fic = fileInfo(5, 3, 100, t, &name, 0, true);
-    std.mem.writeInt(u32, fic[4..8], 0x800, .little); // cancelled, but announces a next packet
+    std.mem.writeInt(u32, fic[4..8], 0x800, .little); // canceled, but announces a next packet
     try testing.expectError(E, checkOutbound(&fic));
     for ([_]u8{ 0x00, 0x01, 0x06 }) |fl| { // neither sequenced nor sequenced + last
         var q = fo;

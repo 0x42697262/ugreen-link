@@ -85,7 +85,7 @@ Files that don't exist yet can't be promised through `text/uri-list`. On drop th
 ---
 
 ## 3. Fallbacks that don't depend on DnD
-- **Receiver:** if the drag is cancelled, the target is unknown, or detection failed, save to the auto-paste directory (default the XDG `DOWNLOAD` dir). Show an `org.freedesktop.Notifications` notification with "Open folder" and "Move to…" actions.
+- **Receiver:** if the drag is canceled, the target is unknown, or detection failed, save to the auto-paste directory (default the XDG `DOWNLOAD` dir). Show an `org.freedesktop.Notifications` notification with "Open folder" and "Move to…" actions.
 - **Clipboard paste:** after the transfer to staging, set the receiver clipboard through our existing `ext_data_control` with `text/uri-list` and `x-special/gnome-copied-files` (`copy\nfile://…`), plus `application/x-kde-cutselection=0`. Ctrl+V in Dolphin, Nautilus, or Thunar then copies the files into the current folder. This is a robust "drop anywhere, then paste" option.
 - **Sender:** if no DnD offer was seen, copied files on the clipboard (`text/uri-list` through `ext_data_control`, which we already have) can drive "copy, cross the edge, paste".
 - **Current folder of the file manager:** Nautilus exposes `OpenWindowsWithLocations` (from memory). Dolphin has no API that lists open locations (UNKNOWN). Window titles are ambiguous. **Not reliably knowable.**

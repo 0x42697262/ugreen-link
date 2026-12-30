@@ -600,7 +600,7 @@ file transfer code is in [facts/files.md](facts/files.md).
   `Sender.init` returns an error union, unlike the signature first planned, because it allocates
   the packet copy for `again` and checks `chunk`.
 - **Cancel and give up.** After a packet built while canceled the job is over
-  (`endIfCancelled`). `giveUp` is the session's answer to a disk that did not deliver a packet
+  (`endIfCanceled`). `giveUp` is the session's answer to a disk that did not deliver a packet
   mid-chain within `job_stall_ms`; it uses the app's shape for a file that shrank (FF-002).
 - **Waiting for the reader.** `item` returns the reader's next item only when it belongs to the
   current entry; `missing` waits for it, or ends the job with status 2 when it never comes.
