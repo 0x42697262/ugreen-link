@@ -799,8 +799,78 @@ test "no production code uses a declaration of a test section (both lints skip t
 }
 
 /// A comment the code may not carry (guidelines 4.1): `plain` is a `//` comment that is no doc
-/// comment, `private_doc` a `///` on a declaration without `pub`.
-pub const CommentFinding = struct { line_no: usize, text: []const u8, kind: enum { plain, private_doc } };
+/// comment, `private_doc` a `///` on a declaration without `pub`. In any `///` block:
+/// `review_id` a gate or review ID, `address` a vendor address, `doc_link` a link to the docs,
+/// `long_doc` more than `max_doc_lines` lines.
+pub const CommentFinding = struct {
+    line_no: usize,
+    text: []const u8,
+    kind: enum { plain, private_doc, review_id, address, doc_link, long_doc },
+};
+
+/// The longest `///` block on one declaration or field: a contract, not an explanation.
+const max_doc_lines = 4;
+
+/// Texts that mark a vendor address (`@0x8b37`, `app:0x100003c20`).
+const address_marks = [_][]const u8{ "@0x", "app:0x" };
+
+/// The docs folder and the extension of a doc file (as a whole word: `.mdx` is none).
+const docs_dir = "docs/";
+const doc_extension = ".md";
+
+/// Whether `t` links to the docs.
+fn hasDocLink(t: []const u8) bool {
+    if (std.mem.indexOf(u8, t, docs_dir) != null) return true;
+    var at: usize = 0;
+    while (std.mem.indexOfPos(u8, t, at, doc_extension)) |i| {
+        const end = i + doc_extension.len;
+        if (end == t.len or !isWord(t[end])) return true;
+        at = end;
+    }
+    return false;
+}
+
+/// The length of a gate or review ID at the start of `s`, or null: one or two capitals, digits,
+/// `-`, an optional capital and digits (`F-7`, `C2-5`, `G3-C1`, `FS-025`), or a gate round
+/// (`P3 r2`). Three capitals (`UTF-8`) are no ID: the third is neither a digit nor `-`.
+fn reviewIdLen(s: []const u8) ?usize {
+    var j: usize = 0;
+    while (j < s.len and j < 2 and std.ascii.isUpper(s[j])) j += 1;
+    if (j == 0) return null;
+    const letters = j;
+    while (j < s.len and std.ascii.isDigit(s[j])) j += 1;
+    const digits = j - letters;
+    if (j + 1 < s.len and s[j] == ' ' and s[j + 1] == 'r' and s[0] == 'P' and letters == 1 and digits > 0) {
+        j += 2;
+        const r = j;
+        while (j < s.len and std.ascii.isDigit(s[j])) j += 1;
+        return if (j > r) j else null;
+    }
+    if (j == s.len or s[j] != '-') return null;
+    j += 1;
+    if (j < s.len and std.ascii.isUpper(s[j])) j += 1;
+    const d = j;
+    while (j < s.len and std.ascii.isDigit(s[j])) j += 1;
+    return if (j > d) j else null;
+}
+
+/// Whether `t` holds a gate or review ID as a whole word.
+fn hasReviewId(t: []const u8) bool {
+    for (0..t.len) |i| {
+        if (i > 0 and isWord(t[i - 1])) continue;
+        const n = reviewIdLen(t[i..]) orelse continue;
+        if (i + n == t.len or !isWord(t[i + n])) return true;
+    }
+    return false;
+}
+
+/// What a `///` line may not say, or null.
+fn docProblem(t: []const u8) ?@FieldType(CommentFinding, "kind") {
+    if (hasReviewId(t)) return .review_id;
+    for (address_marks) |m| if (std.mem.indexOf(u8, t, m) != null) return .address;
+    if (hasDocLink(t)) return .doc_link;
+    return null;
+}
 
 /// The comments that may stay: the license line and the formatter's switches.
 const allowed_comments = [_][]const u8{ "// SPDX-License-Identifier: ", "// zig fmt: off", "// zig fmt: on" };
@@ -825,6 +895,7 @@ const private_decl_starts = [_][]const u8{ "fn ", "const ", "var ", "inline fn "
 pub fn explanatoryComment(src: []const u8) ?CommentFinding {
     var lines = ProductionLines.init(src);
     var doc_at: ?CommentFinding = null;
+    var doc_lines: usize = 0;
     while (lines.next()) |line| {
         const t = std.mem.trim(u8, line, " \t");
         if (std.mem.startsWith(u8, t, "\\\\")) {
@@ -832,9 +903,16 @@ pub fn explanatoryComment(src: []const u8) ?CommentFinding {
             continue;
         }
         if (std.mem.startsWith(u8, t, "///") and !std.mem.startsWith(u8, t, "////")) {
-            if (doc_at == null) doc_at = .{ .line_no = lines.line_no, .text = t, .kind = .private_doc };
+            if (doc_at == null) {
+                doc_at = .{ .line_no = lines.line_no, .text = t, .kind = .private_doc };
+                doc_lines = 0;
+            }
+            doc_lines += 1;
+            if (doc_lines > max_doc_lines) return .{ .line_no = doc_at.?.line_no, .text = doc_at.?.text, .kind = .long_doc };
+            if (docProblem(t)) |k| return .{ .line_no = lines.line_no, .text = t, .kind = k };
             continue;
         }
+        if (t.len == 0) continue;
         if (std.mem.startsWith(u8, t, "//!")) continue;
         if (commentStart(line)) |at| {
             const c = line[at..];
@@ -870,6 +948,51 @@ test "the comment lint: what it catches and what it lets through" {
     try expectComment(null, "pub const S = struct {\n    /// a field\n    x: u8,\n};\n");
     try expectComment(null, "const url = \"http://x\";\nconst c = '/';\nconst m =\n    \\\\// text\n;\n");
     try expectComment(null, "test \"t\" {\n    // fine here\n}\nconst testing = std.testing;\n// fine here too\n");
+}
+
+fn expectCommentKind(want: @FieldType(CommentFinding, "kind"), line: usize, src: []const u8) !void {
+    const got = explanatoryComment(src) orelse {
+        std.debug.print("want {s} at {d}, got nothing for:\n{s}\n", .{ @tagName(want), line, src });
+        return error.TestUnexpectedResult;
+    };
+    if (got.kind != want or got.line_no != line) {
+        std.debug.print("want {s} at {d}, got {s} at {d} for:\n{s}\n", .{ @tagName(want), line, @tagName(got.kind), got.line_no, src });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "the comment lint: a private doc comment is caught across blank lines" {
+    try expectCommentKind(.private_doc, 1, "/// what\n\nfn f() void {}\n");
+    try expectCommentKind(.private_doc, 2, "const a = 1;\n/// what\n\n\nconst b = 2;\n");
+    try expectComment(null, "/// what\n\npub fn f() void {}\n");
+}
+
+test "the comment lint: a pub doc comment says what, briefly, without IDs, addresses or doc links" {
+    // Gate and review IDs, in every form, as a whole word.
+    const ids = [_][]const u8{ "F-7", "C2-5", "G3-C1", "FS-025", "W2-8", "G6-T1", "HR-1", "P3 r2", "(C-1)" };
+    for (ids) |id| {
+        var buf: [96]u8 = undefined;
+        const src = try std.fmt.bufPrint(&buf, "/// what\n/// see {s}.\npub fn f() void {{}}\n", .{id});
+        try expectCommentKind(.review_id, 2, src);
+    }
+    try expectCommentKind(.review_id, 2, "pub const S = struct {\n    /// a field (gate finding F-7)\n    x: u8,\n};\n");
+    // Vendor addresses and doc links.
+    try expectCommentKind(.address, 1, "/// The app waits (`InitSlotCmd` @0x8b37).\npub fn f() void {}\n");
+    try expectCommentKind(.address, 1, "/// Like `checkStatus` app:0x1000042d5.\npub fn f() void {}\n");
+    try expectCommentKind(.doc_link, 1, "/// See docs/safety.md.\npub fn f() void {}\n");
+    try expectCommentKind(.doc_link, 1, "/// See [safety](safety.md).\npub fn f() void {}\n");
+    // More than four lines on one declaration, blank lines not counted; four are fine.
+    try expectCommentKind(.long_doc, 1, "/// a\n/// b\n/// c\n/// d\n/// e\npub fn f() void {}\n");
+    try expectCommentKind(.long_doc, 2, "pub const S = struct {\n    /// a\n    /// b\n\n    /// c\n    /// d\n    /// e\n    x: u8,\n};\n");
+    try expectComment(null, "/// a\n/// b\n/// c\n/// d\npub fn f() void {}\n/// a\n/// b\n/// c\n/// d\npub fn g() void {}\n");
+    // No false hits: words that only look like IDs, numbers and plain hex.
+    const fine = [_][]const u8{
+        "/// UTF-8 text, UTF-16LE on the wire.\npub fn f() void {}\n",
+        "/// Keys F1..F12, a 2-key rollover, x86-64, 0x88 packets, IPv4.\npub fn f() void {}\n",
+        "/// The P3 build, ABC-1, AB-x, A-, -1.\npub fn f() void {}\n",
+        "/// A path like /tmp/x.mdx or a.md5 sum.\npub fn f() void {}\n",
+    };
+    for (fine) |src| try expectComment(null, src);
 }
 
 test "no explanatory comments in production code (guidelines 4.1; the why lives in docs/)" {

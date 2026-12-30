@@ -92,13 +92,26 @@ and every level a call site may pick maps back to one of the event's levels.
   simulator included) and fails on:
   - a plain `//` comment, full-line or trailing (outside string and character literals and
     multiline strings);
-  - a `///` doc comment on a declaration without `pub` (`fn`, `const`, `var`, …).
+  - a `///` doc comment on a declaration without `pub` (`fn`, `const`, `var`, …), also when blank
+    lines separate the two (Zig accepts that);
+  - in any `///` block (on a `pub` declaration or a field):
+    - a gate or review ID as a whole word (`reviewIdLen`): one or two capitals, digits, `-`, an
+      optional capital and digits (`F-7`, `C2-5`, `G3-C1`, `FS-025`), or a gate round (`P3 r2`).
+      Three capitals (`UTF-8`) and key names (`F12`) are no ID;
+    - a vendor address (`address_marks`: `@0x`, `app:0x`);
+    - a link to the docs (`docs/`, or `.md` as a whole word);
+    - more than `max_doc_lines` (4) `///` lines on one declaration or field, blank lines not
+      counted. No declaration needs more today, so there is no allowlist.
+- Not checked: whether a `pub` doc says *what* (the contract) rather than *why*. That is left to
+  review.
 - Allowed: `//!` module docs, `///` on `pub` declarations and on fields, the license line
   (`// SPDX-License-Identifier: `) and the formatter switches (`// zig fmt: off` / `on`).
 - Tests and the test section are not read: comments there are allowed.
 - Where the *why* goes instead: the topic docs listed in [README.md](README.md) and the fact tables
   in [facts/](facts/) (`facts/session.md`, `facts/files.md`, `facts/daemon.md`, `facts/mouse.md`,
   `facts/wire.md`). Docs name the code (`session.jobNotReady`); the code does not point to docs.
+- The lint's own tests ("the comment lint: …") pin each check with small samples, and samples that
+  only look like a hit (`UTF-16LE`, `F1..F12`, `x86-64`, `.mdx`) must pass.
 
 ## Other rule tests
 

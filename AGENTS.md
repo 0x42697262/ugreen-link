@@ -111,8 +111,11 @@ or the environment themselves.
   trailing) and no `///` on private declarations. `///` on `pub` declarations and fields says
   *what* (the contract, at most about 3 lines); `//!` says what the module is. The *why*, vendor
   addresses, observed behavior and gate or review IDs go to `docs/` (topic docs and
-  `docs/facts/*.md`, indexed in `docs/README.md`). A test in `keys.zig` enforces it
-  (`docs/lints.md`).
+  `docs/facts/*.md`, indexed in `docs/README.md`). A test in `keys.zig` enforces, in the
+  production code of every file of `src/`: no plain `//`, no `///` on a private declaration (also
+  across blank lines), and in every `///` block no gate or review ID (`F-7`, `G3-C1`, `P3 r2`), no
+  vendor address (`@0x`, `app:0x`), no link to the docs (`docs/`, `.md`) and at most 4 lines.
+  Whether a doc says *what* rather than *why* is left to review (`docs/lints.md`).
 
 **Still open:**
 
