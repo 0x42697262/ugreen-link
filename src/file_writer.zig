@@ -443,19 +443,31 @@ const TidSys = struct {
     }
 };
 
-/// Holds the writer before each 0x88 until `open` (a disk that does not answer).
+/// Holds the writer before each 0x88 until `open` (a disk that does not answer), at most
+/// `hold_cap_ms`.
 const Gate = struct {
     var open: std.atomic.Value(bool) = .init(true);
     fn hook(pkt: []const u8) void {
         if (pkt.len > 0x0C and pkt[0x0C] == @intFromEnum(packet.Type.data)) {
-            while (!open.load(.acquire)) std.Thread.sleep(std.time.ns_per_ms);
+            const end = std.time.milliTimestamp() + hold_cap_ms;
+            while (!open.load(.acquire)) {
+                if (std.time.milliTimestamp() >= end) return holdExpired("Gate");
+                std.Thread.sleep(std.time.ns_per_ms);
+            }
         }
     }
 };
 
 const wait_limit_ms: i64 = 5_000;
+/// The longest real time a test hook holds the writer before it lets go by itself (a test that
+/// failed before its release).
+const hold_cap_ms: i64 = 30_000;
 /// Bound for the own time (`ownNs`) of calls that must not wait for the writer.
 const no_wait_bound_ms: u64 = 1_000;
+
+fn holdExpired(comptime hook: []const u8) void {
+    std.debug.print("FileWriter test: " ++ hook ++ ": the writer was not released within {d} ms; letting it go\n", .{hold_cap_ms});
+}
 
 const schedstat_path = "/proc/thread-self/schedstat";
 
@@ -823,7 +835,14 @@ const Counted = struct {
         _ = allowed.fetchAdd(n, .acq_rel);
     }
     fn hook(_: []const u8) void {
-        while (passed.load(.acquire) >= allowed.load(.acquire)) std.Thread.sleep(std.time.ns_per_ms);
+        const end = std.time.milliTimestamp() + hold_cap_ms;
+        while (passed.load(.acquire) >= allowed.load(.acquire)) {
+            if (std.time.milliTimestamp() >= end) {
+                holdExpired("Counted");
+                break;
+            }
+            std.Thread.sleep(std.time.ns_per_ms);
+        }
         _ = passed.fetchAdd(1, .acq_rel);
     }
 };

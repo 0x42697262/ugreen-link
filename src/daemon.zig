@@ -5151,9 +5151,7 @@ test "files (G8-P4): the session's pause asks the daemon's writer ring: full bel
         var open: std.atomic.Value(bool) = .init(false);
         // The writer waits before each 0x88 until `open`.
         fn hook(pkt: []const u8) void {
-            if (pkt[0x0C] == @intFromEnum(packet.Type.data)) {
-                while (!open.load(.acquire)) std.Thread.sleep(std.time.ns_per_ms);
-            }
+            if (pkt[0x0C] == @intFromEnum(packet.Type.data)) _ = holdUntil(&open, "G8-P4: the writer at a 0x88");
         }
     };
     Hold.open.store(false, .release);
@@ -5463,7 +5461,7 @@ test "files (G9-W1): with ReceiverPacing=0 a full data queue cancels the job (it
         var open: std.atomic.Value(bool) = .init(false);
         fn hook(pkt: []const u8) void {
             if (pkt[0x0C] != @intFromEnum(packet.Type.data)) return;
-            while (!open.load(.acquire)) std.Thread.sleep(std.time.ns_per_ms);
+            _ = holdUntil(&open, "G9-W1 ReceiverPacing=0: the writer at a 0x88");
         }
     };
     Hold.open.store(false, .release);
@@ -5541,7 +5539,10 @@ const Metered = struct {
     var passed: std.atomic.Value(u32) = .init(0);
     /// The writer reached the hook with a 0x88 (it waits there until allowed).
     var entered: std.atomic.Value(u32) = .init(0);
-    fn reset() void {
+    /// The test, for the message when a hold runs out.
+    var who: []const u8 = "";
+    fn reset(test_name: []const u8) void {
+        who = test_name;
         allowed.store(0, .release);
         passed.store(0, .release);
         entered.store(0, .release);
@@ -5552,7 +5553,14 @@ const Metered = struct {
     fn hook(pkt: []const u8) void {
         if (pkt[0x0C] != @intFromEnum(packet.Type.data)) return;
         _ = entered.fetchAdd(1, .acq_rel);
-        while (passed.load(.acquire) >= allowed.load(.acquire)) std.Thread.sleep(std.time.ns_per_ms);
+        const end = std.time.milliTimestamp() + hold_cap_ms;
+        while (passed.load(.acquire) >= allowed.load(.acquire)) {
+            if (std.time.milliTimestamp() >= end) {
+                std.debug.print("{s}: Metered: the writer was not allowed its 0x88 within {d} ms; letting it go\n", .{ who, hold_cap_ms });
+                break;
+            }
+            std.Thread.sleep(std.time.ns_per_ms);
+        }
         _ = passed.fetchAdd(1, .acq_rel);
     }
 };
@@ -5560,14 +5568,14 @@ const Metered = struct {
 /// Daemon 0 receives `chunks` chunks of one file from daemon 1, its writer on its thread and
 /// metered; returns once the receiver paused the sender for its full queue and the writer, past
 /// the 0x86, waits in the hook at the first 0x88 (wall clock: the virtual clock must not race it).
-fn pausedJob(r: *TestRig, rr: *RealRig, src: std.fs.Dir, into: []const u8, chunks: usize) !void {
+fn pausedJob(r: *TestRig, rr: *RealRig, src: std.fs.Dir, into: []const u8, chunks: usize, who: []const u8) !void {
     fileRig(r);
     // The real bridge holds one packet of a stream until it is read; the model buffers more, and
     // a type 5 drops all it holds. A sender 3 ms per packet and a receiver that reads the stream
     // in one loop keep it to one (the backup brings that one back).
     r.d[0].sess.timing.rx_rounds = 64;
     r.d[1].sess.timing.job_gap = 3;
-    Metered.reset();
+    Metered.reset(who);
     r.d[0].writer.mode = .thread;
     r.d[0].writer.before_packet = Metered.hook;
     r.runUntil(r.bridge.now + 3_000);
@@ -5601,7 +5609,7 @@ test "files (G9-F1, PROBE-A): a writer that takes one packet every 10 s holds th
     defer dst.cleanup();
     var dp: [std.fs.max_path_bytes]u8 = undefined;
     var rr = RealRig{ .r = r };
-    try pausedJob(r, &rr, src.dir, try dst.dir.realpath(".", &dp), 12);
+    try pausedJob(r, &rr, src.dir, try dst.dir.realpath(".", &dp), 12, "G9-F1 PROBE-A");
     const sent = r.bridge.sides[1].n_sent;
     // 6 data packets queued: two more taken make the queue half free (the code 0 goes then).
     for (0..2) |k| {
@@ -5639,7 +5647,7 @@ test "files (G9-F1): a writer that takes nothing for 15 s while the sender is pa
     defer dst.cleanup();
     var dp: [std.fs.max_path_bytes]u8 = undefined;
     var rr = RealRig{ .r = r };
-    try pausedJob(r, &rr, src.dir, try dst.dir.realpath(".", &dp), 12);
+    try pausedJob(r, &rr, src.dir, try dst.dir.realpath(".", &dp), 12, "G9-F1 stuck writer");
     r.runUntil(r.bridge.now + job_idle_ms - 500);
     try testing.expect(r.d[0].xfer.writer_fail == null);
     r.runUntil(r.bridge.now + 1_000);
@@ -5778,7 +5786,7 @@ test "files (G9-W2, FW1, FW2): writer thread: a refused packet and the job's res
     const r = try TestRig.create();
     defer r.destroy();
     try threadRig(r);
-    Metered.reset();
+    Metered.reset("G9-W2 FW1, FW2");
     defer Metered.allow(1000);
     r.d[0].writer.before_packet = Metered.hook;
     var dst = ramTmpDir(.{ .iterate = true });
@@ -5841,7 +5849,7 @@ test "files (G9-W2, FW17, FW24): writer thread: while the received job closes, `
     const r = try TestRig.create();
     defer r.destroy();
     try threadRig(r);
-    Metered.reset();
+    Metered.reset("G9-W2 FW17, FW24");
     defer Metered.allow(1000);
     r.d[0].writer.before_packet = Metered.hook;
     var dst = ramTmpDir(.{ .iterate = true });
@@ -5875,7 +5883,7 @@ test "files (G9-W3, PROBE-C): writer thread: `files cancel` while 4 small files 
     const r = try TestRig.create();
     defer r.destroy();
     try threadRig(r);
-    Metered.reset();
+    Metered.reset("G9-W3 PROBE-C");
     defer Metered.allow(1000);
     r.d[0].writer.before_packet = Metered.hook;
     var dst = ramTmpDir(.{ .iterate = true });
