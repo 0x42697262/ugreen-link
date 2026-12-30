@@ -1,19 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The receiving side's writer (docs/files.md "Throttling"): the packets of a received file job
-//! are written on a thread of their own, so a disk that is slow (or an I/O priority that the disk
-//! serves last) never holds up the daemon thread, which forwards the mouse and keyboard.
-//!
-//! The daemon thread hands each job packet over, copied: a 0x88 into one of `slot_count` slots of
-//! `packet.max_len` bytes, the small packets (0x87, 0x86, 0x07) into one of `small_count` slots of
-//! `small_len` bytes; one queue of descriptors keeps the packets in order. The writer thread runs
-//! the `files.Receiver` it owns for the job and lowers its own I/O priority (`FileIoPriority`)
-//! while the job runs. When the slots run low the session pauses the sender before its next 0x88
-//! (`backlogFull`, `backlogDraining`), as the app's receiver does when its writer ring is full
-//! (`GlReceiveAndWriteFile` @0x53e8). `push` never waits for the writer: a full queue is
-//! `error.Overflow` (the daemon cancels the job).
-//!
-//! The `inline` mode does the same work in the caller, without a thread (the simulator tests run
-//! on a virtual clock that a real thread would race).
+//! The receiving side's writer: the packets of a received file job are written on a thread of
+//! their own, by the `files.Receiver` it owns for the job. A 0x88 is copied into one of `slot_count`
+//! data slots, a 0x87, 0x86 or 0x07 into one of `small_count` small slots; one queue of descriptors
+//! keeps them in order. `push` never waits: a full queue is `error.Overflow`. The `inline` mode does
+//! the same work in the caller, without a thread.
 
 const std = @import("std");
 const linux = std.os.linux;
@@ -48,7 +38,6 @@ pub const Result = struct { files_done: u32, bytes_done: u64, sender_status: u8 
 /// An I/O priority call that failed (the first failure only; it is logged by the daemon).
 pub const PrioNote = struct { what: []const u8, err: linux.E };
 
-/// A queue of packets of one size class (`slot_len` bytes each).
 const Pool = struct {
     slot_len: usize,
     cap: usize,
@@ -68,13 +57,11 @@ const Pool = struct {
         return p.buf[i * p.slot_len ..][0..p.slot_len];
     }
 
-    /// Not half free.
     fn draining(p: *const Pool) bool {
         return p.free() * 2 < p.cap;
     }
 };
 
-/// One queued packet: which pool holds it, and its length.
 const Desc = struct { big: bool, len: u32 };
 
 pub const FileWriter = struct {
@@ -83,7 +70,6 @@ pub const FileWriter = struct {
     /// Set and read by the daemon thread only.
     state: State = .idle,
 
-    // Shared with the writer thread, under `mu`.
     mu: std.Thread.Mutex = .{},
     /// The writer waits for work (the daemon thread never waits).
     work_cv: std.Thread.Condition = .{},
@@ -116,7 +102,6 @@ pub const FileWriter = struct {
     efd: ?posix.fd_t = null,
     thread: ?std.Thread = null,
 
-    // The writer's own (the thread's; the caller's in the inline mode), from `start` to the result.
     receiver: ?files.Receiver = null,
     /// Tests inject the syscall.
     ioprio: throttle.IoPrio = .{},
@@ -151,7 +136,6 @@ pub const FileWriter = struct {
         self.state = .idle;
     }
 
-    /// The queues, the eventfd and the thread, made at the first job.
     fn ensureThread(self: *FileWriter) !void {
         if (self.thread != null) return;
         for ([_]*Pool{ &self.big, &self.small }) |p| {
@@ -189,9 +173,8 @@ pub const FileWriter = struct {
         if (self.mode == .@"inline") self.lower();
     }
 
-    /// A packet of the job (0x87, 0x86, 0x88, 0x07; copied). Never waits: when its queue is full
-    /// (the session's pause keeps the data slots from filling while pacing is on) the packet is
-    /// not taken (`error.Overflow`) and the job is to be canceled.
+    /// A packet of the job (0x87, 0x86, 0x88, 0x07; copied). Never waits: when its queue is full the
+    /// packet is not taken (`error.Overflow`) and the job is to be canceled.
     pub fn push(self: *FileWriter, pkt: []const u8) error{Overflow}!void {
         std.debug.assert(self.state == .running);
         self.pushes += 1;
@@ -206,7 +189,6 @@ pub const FileWriter = struct {
         }
         const i = pool.tail();
         self.mu.unlock();
-        // A free slot is the daemon thread's until `count` covers it.
         @memcpy(pool.slot(i)[0..pkt.len], pkt);
         self.mu.lock();
         self.order[(self.order_head + self.order_count) % self.order.len] = .{ .big = big, .len = @intCast(pkt.len) };
@@ -220,7 +202,6 @@ pub const FileWriter = struct {
         return pkt.len > packet.header_len and pkt[packet.type_offset] == @intFromEnum(packet.Type.data);
     }
 
-    /// Under `mu`.
     fn dropQueued(self: *FileWriter) void {
         self.order_head = 0;
         self.order_count = 0;
@@ -230,7 +211,6 @@ pub const FileWriter = struct {
         }
     }
 
-    /// Under `mu`: a queue is not half free.
     fn drainingLocked(self: *const FileWriter) bool {
         return self.big.draining() or self.small.draining();
     }
@@ -322,8 +302,6 @@ pub const FileWriter = struct {
         _ = posix.read(f, std.mem.asBytes(&v)) catch {};
     }
 
-    // ---- the writer's side ---------------------------------------------------------------
-
     fn wake(self: *FileWriter) void {
         const f = self.efd orelse return;
         const one: u64 = 1;
@@ -345,8 +323,6 @@ pub const FileWriter = struct {
         self.note(self.ioprio.lower(self.level));
     }
 
-    /// One packet, as the daemon took them before (parse; 0x87/0x86 entry, 0x88 data, 0x07 end;
-    /// a last flag on anything but the 0x07: the sender canceled, this was its last packet).
     fn handle(self: *FileWriter, pkt: []const u8) void {
         const r = &self.receiver.?;
         const h = packet.parseHeader(pkt) orelse return;
@@ -374,8 +350,6 @@ pub const FileWriter = struct {
         }
     }
 
-    /// The counts first (deinit leaves the receiver undefined), then abort if asked, the sender's
-    /// status, deinit and the priority from before.
     fn finish(self: *FileWriter, abort: bool) Result {
         var r = self.receiver.?;
         self.receiver = null;
@@ -397,9 +371,6 @@ pub const FileWriter = struct {
                 self.mu.lock();
                 continue;
             }
-            // Stopped mid-job (or before its end was written): what is queued is dropped, the job
-            // aborted. An aborted job drops its queue too: a canceled job publishes no file that
-            // was still queued (gate P3 r9 G9-W3).
             if (self.quit and self.job) {
                 self.dropQueued();
                 self.close_pending = true;
@@ -419,7 +390,6 @@ pub const FileWriter = struct {
                 self.order_count -= 1;
                 pool.head = (pool.head + 1) % pool.cap;
                 pool.count -= 1;
-                // Half free again: the paused sender may come back.
                 if (was_draining and !self.drainingLocked()) self.wake();
                 continue;
             }
@@ -440,8 +410,6 @@ pub const FileWriter = struct {
         self.mu.unlock();
     }
 };
-
-// ---- tests ---------------------------------------------------------------------------------------
 
 const testing = std.testing;
 

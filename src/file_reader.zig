@@ -1,21 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The sending side's reader (docs/files.md "Throttling"): the files of a job we send are read on a
-//! thread of their own, ahead of the packets, so a disk that is slow (memory pressure, swap, an I/O
-//! priority that the disk serves last) never holds up the daemon thread, which forwards the mouse
-//! and keyboard and keeps our job stream going.
-//!
-//! The thread walks the offer's entries in the job's order: for each file it opens it (below its
-//! pinned root, no symlinks), queues an `opened` item (or `failed`), then reads it from start to end
-//! into a ring of `slot_count` chunk buffers, one `data` item per chunk (`short` when the file ended
-//! early). One queue of items keeps them in order. `files.Sender` takes them on the daemon thread
-//! without waiting (`front` is null while the next one is not read yet). The thread lowers its own
-//! I/O priority (`FileIoPriority`) while it reads a job, drops the pages it has read from the page
-//! cache (POSIX_FADV_DONTNEED behind the read position every `files.range_sync_step`, the rest at
-//! close) and closes each file after its last chunk.
-//!
-//! The `inline` mode does the same work in the caller, without a thread, when the caller asks for
-//! an item (the simulator tests run on a virtual clock that a real thread would race, and a lone
-//! `files.Sender` reads that way).
+//! The sending side's reader: the files of a job we send are read ahead on a thread of their own,
+//! into a ring of `slot_count` chunk buffers, with one queued `Item` per opened file, chunk or short
+//! read, in the job's order. `files.Sender` takes them on the daemon thread without waiting (`front`
+//! is null while the next one is not read yet). The `inline` mode does the same work in the caller,
+//! without a thread.
 
 const std = @import("std");
 const linux = std.os.linux;
@@ -27,7 +15,6 @@ const throttle = @import("throttle.zig");
 pub const slot_count: usize = 16;
 /// Items queued at most: the data chunks plus one per file opened (a run of empty files).
 pub const item_count: usize = 4 * slot_count;
-/// A test hook that holds the reads: the thread asks it again after this long.
 const hold_retry_ns: u64 = std.time.ns_per_ms;
 
 pub const Mode = enum { thread, @"inline" };
@@ -58,11 +45,8 @@ pub const Peek = struct { n: usize, stuck: bool };
 
 const Job = struct { offer: *const files.Offer, chunk: u32, level: throttle.IoLevel };
 
-/// Where the reader is (the reader's own: the thread's, the caller's in the inline mode).
 const Cursor = struct {
-    /// The job (`FileReader.gen`) this cursor belongs to.
     gen: u64 = 0,
-    /// Reading the job (false once its reading is over).
     active: bool = false,
     idx: usize = 0,
     fd: ?posix.fd_t = null,
@@ -80,7 +64,6 @@ pub const FileReader = struct {
     slot_len: usize,
     mode: Mode = .thread,
 
-    // Shared with the reader thread, under `mu`.
     mu: std.Thread.Mutex = .{},
     /// The thread waits for a change of the consumer's (the daemon thread never waits).
     cv: std.Thread.Condition = .{},
@@ -113,7 +96,6 @@ pub const FileReader = struct {
     efd: ?posix.fd_t = null,
     thread: ?std.Thread = null,
 
-    // The reader's own.
     cur: Cursor = .{},
     /// Tests inject the syscall.
     ioprio: throttle.IoPrio = .{},
@@ -142,7 +124,6 @@ pub const FileReader = struct {
         self.slots = &.{};
     }
 
-    /// The ring, the eventfd and the thread, made at the first job.
     fn ensure(self: *FileReader) !void {
         if (self.slots.len == 0) self.slots = try self.alloc.alloc(u8, slot_count * self.slot_len);
         if (self.mode != .thread or self.thread != null) return;
@@ -154,7 +135,6 @@ pub const FileReader = struct {
         self.thread = try std.Thread.spawn(.{}, loop, .{self});
     }
 
-    /// Under `mu`.
     fn dropQueued(self: *FileReader) void {
         self.head = 0;
         self.count = 0;
@@ -279,10 +259,6 @@ pub const FileReader = struct {
         _ = posix.read(f, std.mem.asBytes(&v)) catch {};
     }
 
-    // ---- the reader's side ---------------------------------------------------------------
-
-    /// Inline: read until `want` items are queued, the ring is full, the reading is over or a test
-    /// hook holds it.
     fn pump(self: *FileReader, want: usize) void {
         while (true) {
             self.mu.lock();
@@ -299,7 +275,6 @@ pub const FileReader = struct {
         _ = posix.write(f, std.mem.asBytes(&one)) catch {};
     }
 
-    /// Under `mu`.
     fn wakeLocked(self: *FileReader) void {
         if (!self.want_wake) return;
         self.want_wake = false;
@@ -322,7 +297,6 @@ pub const FileReader = struct {
         return h();
     }
 
-    /// Queue `it` for job `g`; false when that job is over or the entry was skipped meanwhile.
     fn push(self: *FileReader, g: u64, it: Item) bool {
         self.mu.lock();
         defer self.mu.unlock();
@@ -334,7 +308,6 @@ pub const FileReader = struct {
         return true;
     }
 
-    /// The pages read leave the page cache too (len 0 = to the end), then the file is closed.
     fn closeFile(self: *FileReader) void {
         const c = &self.cur;
         const fd = c.fd orelse return;
@@ -343,14 +316,12 @@ pub const FileReader = struct {
         c.fd = null;
     }
 
-    /// Done with a job: the file closed, the I/O priority from before.
     fn leave(self: *FileReader) void {
         self.closeFile();
         self.note(self.ioprio.restore());
         self.cur.active = false;
     }
 
-    /// The job's reading is over (all read, or a file failed).
     fn finish(self: *FileReader, g: u64) void {
         self.leave();
         self.mu.lock();
@@ -360,7 +331,6 @@ pub const FileReader = struct {
         self.wakeLocked();
     }
 
-    /// One open or one chunk read.
     fn readStep(self: *FileReader) Step {
         const c = &self.cur;
         self.mu.lock();
@@ -370,7 +340,6 @@ pub const FileReader = struct {
         const item_free = self.count < item_count;
         const slot_free = self.data_count < slot_count;
         const slot = (self.data_head + self.data_count) % slot_count;
-        // The offer is used only between files (the entries, the open), and only for this job.
         const busy = job != null and c.gen == g and c.fd == null;
         self.offer_busy = busy;
         self.mu.unlock();
@@ -424,7 +393,6 @@ pub const FileReader = struct {
         const n: usize = @intCast(@min(@as(u64, j.chunk), c.left));
         const dst = self.slots[slot * self.slot_len ..][0..n];
         if (files.readFull(c.fd.?, dst) != n) {
-            // The file shrank since the walk (`fread` != planned n, @0x15ee4).
             if (self.push(g, .{ .idx = c.idx, .kind = .short })) self.finish(g) else self.closeFile();
             return .progress;
         }
@@ -463,8 +431,6 @@ pub const FileReader = struct {
         self.leave();
     }
 };
-
-// ---- tests ---------------------------------------------------------------------------------------
 
 const testing = std.testing;
 const packet = @import("packet.zig");

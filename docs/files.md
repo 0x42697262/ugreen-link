@@ -496,3 +496,62 @@ file transfer code is in [facts/files.md](facts/files.md).
   and the gap between the HID reports that ride on its reads ("Throttling" item 2).
 - **`TokenBucket`:** tokens may go negative, for a packet that went out without a check; the next
   `waitMs` is longer by that much. `mb` is 10^6 bytes, as in the progress line's MB/sec.
+
+### Writer thread (`file_writer.zig`)
+
+- **Why a thread.** A slow disk, or an I/O priority that the disk serves last, must never hold up
+  the daemon thread, which forwards the mouse and keyboard. `FileWriter` runs the job's
+  `files.Receiver` on its own thread and lowers that thread's I/O priority (`FileIoPriority`)
+  while the job runs.
+- **The `inline` mode** does the same work in the caller, without a thread: the simulator tests
+  run on a virtual clock that a real thread would race.
+- **Pacing.** When the slots run low (`backlogFull`), the session pauses the sender before its
+  next 0x88, as the app's receiver does when its writer ring is full; `backlogDraining` holds the
+  pause's 0x85 code 0 until both pools are half free again (`Pool.draining`, `drainingLocked`).
+  The session's pause keeps the data slots from filling while pacing is on; `push` never waits for
+  the writer, and a full queue is `error.Overflow`, after which the daemon cancels the job
+  ("Throttling" item 1).
+- **Shared state.** The fields from `mu` to `efd` are shared with the writer thread and used under
+  `mu`; `dropQueued` and `drainingLocked` run under `mu`. `receiver`, `ioprio` and the test hooks
+  are the writer's own (the thread's; the caller's in the inline mode), from `start` to the
+  result. In `push`, a free slot belongs to the daemon thread until `order_count` covers it, so the
+  copy into it runs without the lock.
+- **`handle`** treats each packet as the daemon did before the thread: parse it, then a 0x87 or
+  0x86 is an entry, a 0x88 data, a 0x07 the end. A last flag on anything but the 0x07 means the
+  sender canceled and this was its last packet.
+- **`finish`** reads the counts first (deinit leaves the receiver undefined), then aborts if
+  asked, takes the sender's status, deinits the receiver and puts the I/O priority back.
+- **Stop and abort.** Stopped mid-job (or before its end was written), the writer drops what is
+  queued and aborts the job. An aborted job (`close(abort=true)`) drops its queue too, so a
+  canceled job publishes no file that was still queued (gate finding G9-W3).
+- **Wake.** The eventfd turns readable when both pools are half free again (the paused sender
+  may come back), when the writer refused a packet, and when it finished the job.
+
+### Reader thread (`file_reader.zig`)
+
+- **Why a thread.** A disk that is slow (memory pressure, swap, an I/O priority that the disk
+  serves last) must never hold up the daemon thread, which forwards the mouse and keyboard and
+  keeps our job stream going ("Throttling" item 6).
+- **What the thread does.** It walks the offer's entries in the job's order. For each file it
+  opens it (below its pinned root, no symlinks) and queues an `opened` item (or `failed`), then
+  reads it from start to end into the ring, one `data` item per chunk (`short` when the file ended
+  early). One queue of items keeps them in order. It lowers its own I/O priority
+  (`FileIoPriority`) while it reads a job, drops the pages it has read from the page cache
+  (POSIX_FADV_DONTNEED behind the read position every `files.range_sync_step`, the rest at
+  close, `closeFile`) and closes each file after its last chunk.
+- **The `inline` mode** does the same work in the caller when the caller asks for an item
+  (`pump`): the simulator tests run on a virtual clock that a real thread would race, and a lone
+  `files.Sender` reads that way.
+- **Shared state.** The fields from `mu` to `efd` are shared with the reader thread, under `mu`
+  (`dropQueued` and `wakeLocked` run under it). `cur` (a `Cursor`: the job generation it belongs
+  to and whether it is still reading) and the fields after it are the reader's own: the thread's,
+  or the caller's in the inline mode.
+- **The offer.** The thread uses the offer only between files (the entries, the open below its
+  roots), and only for the job it belongs to; `offer_busy` says so, and `offerFree` tells the
+  daemon when an offer may be freed.
+- **`gen`.** `start` and `stop` bump it, so `push` never queues an item of an older job, and an
+  entry skipped meanwhile (`skip_to`) gets nothing more queued.
+- **Test hook.** `before_read` returning false holds the reader (a disk that does not answer); the
+  thread asks it again after `hold_retry_ns`.
+- **A file that shrank** since the walk (fewer bytes read than planned) ends with a `short` item:
+  the job ends with 0x07 status 2, as the app does ([facts/files.md](facts/files.md) FF-002).
