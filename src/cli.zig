@@ -376,7 +376,7 @@ fn cmdSwitch(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out:
         if (flag == .wait and i + 1 < args.len) {
             i += 1;
             wait = std.fmt.parseFloat(f64, args[i]) catch -1;
-            if (wait < 0 or wait > daemon.max_switch_wait_s) {
+            if (!std.math.isFinite(wait) or wait < 0 or wait > daemon.max_switch_wait_s) {
                 try err.print("switch: --wait takes seconds (0..3600), got '{s}'\n", .{args[i]});
                 return Exit.usage;
             }
@@ -1099,7 +1099,8 @@ test "client commands without a daemon: exit 3; config works offline" {
     for ([_]keys.Command{ .status, .@"switch", .stop }) |c| try testing.expectEqual(Exit.no_daemon, try run(testing.allocator, g, c, &.{}, &o, &e));
     try testing.expectEqual(Exit.no_daemon, try run(testing.allocator, g, .hotkey, &.{ "set", "L_ALT" }, &o, &e));
     try testing.expectEqual(Exit.usage, try run(testing.allocator, g, .hotkey, &.{ "set", "SHIFT" }, &o, &e));
-    try testing.expectEqual(Exit.usage, try run(testing.allocator, g, .@"switch", &.{ "--wait", "x" }, &o, &e));
+    for ([_][]const u8{ "x", "nan", "-nan", "NaN", "inf", "-1", "3601" }) |w|
+        try testing.expectEqual(Exit.usage, try run(testing.allocator, g, .@"switch", &.{ "--wait", w }, &o, &e));
     try testing.expectEqual(Exit.ok, try run(testing.allocator, g, .arrangement, &.{"Top"}, &o, &e));
     try testing.expectEqual(Exit.ok, try run(testing.allocator, g, .config, &.{ "set", "kmkey", "r_ctrl" }, &o, &e));
     try testing.expectEqual(Exit.usage, try run(testing.allocator, g, .config, &.{ "set", "BoundaryMode", "bottom" }, &o, &e));

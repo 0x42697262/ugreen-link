@@ -15,6 +15,7 @@ Bug fixes. The wire to the device is unchanged.
 - `config set` (and the shortcuts that write the config) warns when the running daemon refuses
   or does not answer the reload; the exit code stays 0 because the file was written.
 - A daemon that closes the connection or sends an unreadable reply is now named as such.
+- `switch --wait nan` is a usage error (exit 2); before, the daemon refused the request (exit 1).
 
 **Daemon**
 - Mouse crossing that went off with `no_barrier` after a screen-layout change comes back on by
