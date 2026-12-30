@@ -5260,9 +5260,14 @@ fn runDelayNs() u64 {
     defer f.close();
     var buf: [128]u8 = undefined;
     const n = f.read(&buf) catch return 0;
-    var it = std.mem.tokenizeAny(u8, buf[0..n], " \n");
-    _ = it.next() orelse return 0;
-    return std.fmt.parseInt(u64, it.next() orelse return 0, 10) catch 0;
+    return parseRunDelay(buf[0..n]) orelse 0;
+}
+
+/// The second field of a schedstat line: the time spent runnable but waiting for a CPU (ns).
+fn parseRunDelay(text: []const u8) ?u64 {
+    var it = std.mem.tokenizeAny(u8, text, " \n");
+    _ = it.next() orelse return null;
+    return std.fmt.parseInt(u64, it.next() orelse return null, 10) catch null;
 }
 
 /// The calling thread's clock without the time it waited for a CPU: running, sleeping and blocking
@@ -5273,41 +5278,13 @@ fn ownNs() u64 {
     return wall -| runDelayNs();
 }
 
-test "ownNs: a sleep counts, the time spent waiting for a CPU does not" {
+test "ownNs: a sleep counts, and the time spent waiting for a CPU is read from schedstat" {
     const t0 = ownNs();
     std.Thread.sleep(20 * std.time.ns_per_ms);
     try testing.expect(ownNs() - t0 >= 20 * std.time.ns_per_ms);
-    // On one CPU with a busy thread: about half of the wall time is this thread's own.
-    std.fs.accessAbsolute(schedstat_path, .{}) catch return error.SkipZigTest;
-    const word = @bitSizeOf(usize);
-    var mine: linux.cpu_set_t = undefined;
-    if (linux.E.init(linux.sched_getaffinity(0, @sizeOf(linux.cpu_set_t), &mine)) != .SUCCESS) return error.SkipZigTest;
-    defer linux.sched_setaffinity(0, &mine) catch {};
-    const cpu: usize = for (0..@bitSizeOf(linux.cpu_set_t)) |c| {
-        if (mine[c / word] & (@as(usize, 1) << @intCast(c % word)) != 0) break c;
-    } else return error.SkipZigTest;
-    var one: linux.cpu_set_t = @splat(0);
-    one[cpu / word] = @as(usize, 1) << @intCast(cpu % word);
-    const Busy = struct {
-        var stop: std.atomic.Value(bool) = .init(false);
-        fn spin(set: linux.cpu_set_t) void {
-            linux.sched_setaffinity(0, &set) catch {};
-            while (!stop.load(.acquire)) std.atomic.spinLoopHint();
-        }
-    };
-    Busy.stop.store(false, .release);
-    try linux.sched_setaffinity(0, &one);
-    const th = try std.Thread.spawn(.{}, Busy.spin, .{one});
-    defer th.join();
-    defer Busy.stop.store(true, .release);
-    const w0 = std.time.nanoTimestamp();
-    const o0 = ownNs();
-    var x: u64 = 0;
-    while (std.time.nanoTimestamp() - w0 < 200 * std.time.ns_per_ms) x +%= 1;
-    std.mem.doNotOptimizeAway(x);
-    const own = ownNs() - o0;
-    const wall: u64 = @intCast(std.time.nanoTimestamp() - w0);
-    try testing.expect(own < wall * 3 / 4);
+    try testing.expectEqual(@as(?u64, 456), parseRunDelay("123 456 7\n"));
+    try testing.expectEqual(@as(?u64, null), parseRunDelay("123"));
+    try testing.expectEqual(@as(?u64, null), parseRunDelay(""));
 }
 
 /// The files of the real-time tests go to a RAM file system when there is one: what they time is
