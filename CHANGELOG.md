@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.2 (unreleased)
+## 0.2.2 (2026-12-31)
 
 Code upkeep only: the daemon and the command line behave as in 0.2.1, with the same output, and
 the wire to the device is unchanged.
