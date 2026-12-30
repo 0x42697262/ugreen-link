@@ -1978,6 +1978,10 @@ test "V-6: switch --wait waits the reply timeout plus the wait" {
     try testing.expect(std.time.milliTimestamp() - t0 >= wait_ms + stuck_test_timeout_ms);
 }
 
+/// The reply timeout of the test below: its first line comes from a server thread, which a busy
+/// machine may wake late; the event after it comes twice as late.
+const late_watch_timeout_ms: u64 = 500;
+
 test "V-6: watch keeps waiting for events after its first line, longer than the reply timeout" {
     var sd: StuckDaemon = undefined;
     try sd.start();
@@ -1990,7 +1994,7 @@ test "V-6: watch keeps waiting for events after its first line, longer than the 
             var lr = ipc.LineReader{ .fd = c };
             _ = (lr.next() catch return) orelse return;
             ipc.writeAll(c, "{\"id\":1,\"ok\":true,\"result\":{\"watching\":true},\"socket_protocol\":1}\n") catch return;
-            std.Thread.sleep(3 * stuck_test_timeout_ms * std.time.ns_per_ms);
+            std.Thread.sleep(2 * late_watch_timeout_ms * std.time.ns_per_ms);
             ipc.writeAll(c, "{\"t\":\"2026-01-01T00:00:00.000Z\",\"event\":\"link\",\"status\":\"Connected\"}\n") catch return;
         }
     };
@@ -2000,7 +2004,7 @@ test "V-6: watch keeps waiting for events after its first line, longer than the 
     var eb: [1024]u8 = undefined;
     var o = std.Io.Writer.fixed(&ob);
     var e = std.Io.Writer.fixed(&eb);
-    const code = try run(testing.allocator, .{ .socket = sd.path(), .reply_timeout_ms = stuck_test_timeout_ms }, .watch, &.{}, &o, &e);
+    const code = try run(testing.allocator, .{ .socket = sd.path(), .reply_timeout_ms = late_watch_timeout_ms }, .watch, &.{}, &o, &e);
     th.join();
     try testing.expectEqual(Exit.ok, code);
     try testing.expect(std.mem.indexOf(u8, o.buffered(), "2026-01-01T00:00:00.000Z link status=Connected\n") != null);
