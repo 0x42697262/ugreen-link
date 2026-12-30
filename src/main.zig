@@ -15,61 +15,11 @@ const daemon_mod = ugreen.daemon;
 const portal = ugreen.portal;
 const limits = ugreen.limits;
 const keys = ugreen.keys;
+const text = ugreen.text;
 
-const top_usage =
-    \\usage: ugreen-link [--json] [--socket PATH] [--config PATH] [-q] <command> [ARGS]
-    \\
-    \\Commands:
-    \\  daemon [--wait] [--trace FILE [--trace-payloads]] [--no-reattach] [--device auto]
-    \\         [--log-level error|warn|info|debug]
-    \\                           own the bridge and run the Data Link session (foreground);
-    \\                           --log-level overrides LogLevel (default warn) for this run
-    \\  status                   device, role, link state, last GetState, counters
-    \\  switch [--require-link] [--wait SECONDS]
-    \\                           "Invoke Port-Switching" (SwitchUFP 0x80)
-    \\  hotkey [set KEY [--extended] [--require-link]]
-    \\                           show / set the KM switching hotkey (L_CTRL ... R_ALT)
-    \\  config [get KEY | set KEY VALUE | path]
-    \\  arrangement left|right|top|down
-    \\  mouse [status | enable | disable | hotkey [CHORD|none]]
-    \\  clipboard [status | share on|off | send --text TEXT | send --stdin | recv]
-    \\  files [status | send PATH... | paste [DIR] [--policy P] [--no-wait] | cancel | policy P | limit [MBps|off]]
-    \\                           copy files between the PCs (P: ignore, overwrite, rename; limit: FileRateLimit)
-    \\  watch [--events link,device,leds,config,switch,hotkey,mouse,cad,transfer]
-    \\  stop                     stop the daemon (DpDisconnect if linked)
-    \\  version
-    \\  debug <command>          direct device access without a daemon (see `debug --help`)
-    \\
-;
+const top_usage = text.main.top_usage;
 
-const usage =
-    \\usage: ugreen-link debug <command>
-    \\
-    \\Commands (each opens 05e3:0627 over usbfs, detaches usb-storage from interface 0,
-    \\runs, then re-attaches usb-storage):
-    \\  find                     locate the device in sysfs (no device I/O)
-    \\  probe                    vendor INQUIRY + GetState; prints role H/S and raw bytes
-    \\  state                    GetState (1 byte)
-    \\  flush                    FlushCmdReq
-    \\  switch [--arg 0x80|0x01] SwitchUFP (default 0x80 = "Invoke Port-Switching")
-    \\  kmkey <KEY> [--extended] SwitchKmKey; KEY is one of the names from `debug keys`.
-    \\                           Without opt-in only the 6 macOS menu keys are allowed;
-    \\                           --extended (or [ugreen-link] AllowExtendedKmKeys=1 in
-    \\                           ~/.config/ugreen-link/config.ini) allows all 27.
-    \\  keys                     list KM hotkey names (no device I/O)
-    \\  hid mouse <dx> <dy> [--buttons 0|1|2|4] [--wheel N]
-    \\                           mouse report(s) through IssueHidCmd (type 2): they appear on
-    \\                           the OTHER PC's bridge mouse. Moves over 127 are split.
-    \\  hid key <usage> [--mod MASK]
-    \\  hid key <usage> <usage>.. --multi-key   (2..6 keys held in one report: a hardware probe,
-    \\                                          not app-evidenced, OBSERVED forwarded; docs/safety.md)
-    \\                           keyboard press + release (HID usage from the app's KeyCodeTable,
-    \\                           e.g. 0x04 = A; modifier bits 01 LCtrl 02 LShift 04 LAlt 08 LGUI ...)
-    \\                           With a daemon running, `hid` goes through it instead of the device.
-    \\
-    \\Only commands the UGREEN app sends are allowed; everything else is refused.
-    \\
-;
+const usage = text.main.debug_usage;
 
 const ExitCode = ugreen.exit.Code;
 
@@ -127,7 +77,7 @@ fn runAll(args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer, en
             g.config_path = args[i + 1];
             i += 1;
         } else if (flag == .version) {
-            try out.print("ugreen-link {s}\n", .{daemon_mod.version});
+            try out.print(text.main.version_line, .{daemon_mod.version});
             return ExitCode.ok.int();
         } else break;
     }
@@ -139,7 +89,7 @@ fn runAll(args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer, en
         return if (rest.len == 0) ExitCode.usage.int() else ExitCode.ok.int();
     }
     const cmd = keys.Command.parse(rest[0]) orelse {
-        try err.print("unknown command '{s}'\n\n", .{rest[0]});
+        try err.print(text.main.unknown_command, .{rest[0]});
         try err.writeAll(top_usage);
         return @intFromEnum(ExitCode.usage);
     };
@@ -167,7 +117,7 @@ fn runAll(args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer, en
         return cli.run(std.heap.page_allocator, g, cmd, sub[0..n], out, err) catch |e| switch (e) {
             error.WriteFailed => error.WriteFailed,
             else => blk: {
-                try err.print("error: {s}\n", .{@errorName(e)});
+                try err.print(text.main.error_line, .{@errorName(e)});
                 break :blk @intFromEnum(ExitCode.failed);
             },
         };
@@ -199,23 +149,23 @@ fn daemonOptions(g: cli.Global, args: []const []const u8, err: *std.Io.Writer) e
         } else if (flag == .log_level) {
             const v = if (i + 1 < args.len) args[i + 1] else "";
             opts.log_level = ugreen.logging.Level.parse(v) orelse {
-                try err.print("daemon: --log-level takes error, warn, info or debug, got '{s}'\n", .{v});
+                try err.print(text.main.daemon_bad_log_level, .{v});
                 return null;
             };
             i += 1;
         } else if (flag == .device and i + 1 < args.len) {
             if (std.meta.stringToEnum(keys.DeviceChoice, args[i + 1]) != .auto) {
-                try err.writeAll("daemon: --device takes only 'auto' in this version (one bridge per PC, found by 05e3:0627)\n");
+                try err.writeAll(text.main.daemon_bad_device);
                 return null;
             }
             i += 1;
         } else {
-            try err.print("daemon: unexpected argument '{s}'\n", .{a});
+            try err.print(text.main.daemon_unexpected_argument, .{a});
             return null;
         }
     }
     if (opts.trace_payloads and opts.trace_path == null) {
-        try err.writeAll("daemon: --trace-payloads needs --trace FILE (it only changes what the trace file contains)\n");
+        try err.writeAll(text.main.daemon_trace_payloads_needs_trace);
         return null;
     }
     return opts;
@@ -225,24 +175,24 @@ fn runDaemon(comptime P: type, provider: *P, g: cli.Global, args: []const []cons
     var opts = (try daemonOptions(g, args, err)) orelse return @intFromEnum(ExitCode.usage);
     var sbuf: [std.fs.max_path_bytes]u8 = undefined;
     opts.socket_path = ipc.socketPath(&sbuf, g.socket, g.env) catch {
-        try err.writeAll("daemon: socket path too long\n");
+        try err.writeAll(text.main.daemon_socket_path_too_long);
         return @intFromEnum(ExitCode.usage);
     };
     var cbuf: [config.max_file_bytes + 1]u8 = undefined;
     const parsed = config.loadFrom(g.config_path, &cbuf);
     if (!parsed.ok()) {
-        try parsed.report(err, "daemon: " ++ config.problem_prefix);
-        try err.writeAll("daemon: not started; fix the config file (`ugreen-link config path`), or set the values with `ugreen-link config set`\n");
+        try parsed.report(err, text.main.daemonPrefixed(config.problem_prefix));
+        try err.writeAll(text.main.daemon_config_refused);
         return @intFromEnum(ExitCode.config);
     }
-    try parsed.reportWarnings(err, "daemon: " ++ config.warning_prefix);
+    try parsed.reportWarnings(err, text.main.daemonPrefixed(config.warning_prefix));
 
     const old_mask = blockSignals();
     defer _ = linux.sigprocmask(linux.SIG.SETMASK, &old_mask, null);
     var stop_set = linux.sigemptyset();
     for ([_]u6{ linux.SIG.TERM, linux.SIG.INT, linux.SIG.HUP, linux.SIG.QUIT }) |s| linux.sigaddset(&stop_set, s);
     const sfd = std.posix.signalfd(-1, &stop_set, linux.SFD.CLOEXEC | linux.SFD.NONBLOCK) catch {
-        try err.writeAll("daemon: signalfd failed\n");
+        try err.writeAll(text.main.daemon_signalfd_failed);
         return @intFromEnum(ExitCode.failed);
     };
     defer std.posix.close(sfd);
@@ -259,7 +209,7 @@ fn runDaemon(comptime P: type, provider: *P, g: cli.Global, args: []const []cons
     if (@hasField(P, "reattach")) provider.reattach = opts.reattach;
     const D = daemon_mod.Daemon(P);
     const d = D.create(std.heap.page_allocator, provider, opts, parsed.config) catch {
-        try err.writeAll("daemon: out of memory\n");
+        try err.writeAll(text.main.daemon_out_of_memory);
         return @intFromEnum(ExitCode.failed);
     };
     defer d.destroy();
@@ -267,17 +217,17 @@ fn runDaemon(comptime P: type, provider: *P, g: cli.Global, args: []const []cons
     d.log_out = err;
     d.listen() catch |e| {
         switch (e) {
-            error.AlreadyRunning => try err.print("daemon: another daemon is running ({s})\n", .{opts.socket_path}),
-            error.DirectoryInsecure => try err.print("daemon: the directory of {s} must be yours, mode 0700 and not a symlink (an existing directory is never chmod-ed; use a new one)\n", .{opts.socket_path}),
-            error.NotASocket => try err.print("daemon: {s} exists and is not a socket; not touching it\n", .{opts.socket_path}),
-            else => try err.print("daemon: cannot listen on {s} ({s})\n", .{ opts.socket_path, @errorName(e) }),
+            error.AlreadyRunning => try err.print(text.main.daemon_already_running, .{opts.socket_path}),
+            error.DirectoryInsecure => try err.print(text.main.daemon_directory_insecure, .{opts.socket_path}),
+            error.NotASocket => try err.print(text.main.daemon_not_a_socket, .{opts.socket_path}),
+            else => try err.print(text.main.daemon_cannot_listen, .{ opts.socket_path, @errorName(e) }),
         }
         return @intFromEnum(if (e == error.AlreadyRunning) ExitCode.busy else ExitCode.failed);
     };
     var tracer: daemon_mod.Tracer = undefined;
     if (opts.trace_path) |tp| {
         const f = daemon_mod.openTraceFile(tp) catch |e| {
-            try err.print("daemon: cannot create the trace file {s} ({s})\n", .{ tp, @errorName(e) });
+            try err.print(text.main.daemon_cannot_create_trace, .{ tp, @errorName(e) });
             d.shutdown();
             return @intFromEnum(ExitCode.failed);
         };
@@ -287,7 +237,7 @@ fn runDaemon(comptime P: type, provider: *P, g: cli.Global, args: []const []cons
     }
     defer if (opts.trace_path != null) tracer.file.close();
     d.openUevents();
-    d.log(.daemon_started, .{ daemon_mod.version, opts.socket_path, if (opts.trace_path != null) ", trace " else "", opts.trace_path orelse "" });
+    d.log(.daemon_started, .{ daemon_mod.version, opts.socket_path, if (opts.trace_path != null) text.main.daemon_started_trace else "", opts.trace_path orelse "" });
     d.openFirst() catch |e| {
         try reportError(err, e, null);
         d.shutdown();
@@ -310,7 +260,7 @@ fn run(args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer, env: 
 
     const cfg = env.loadConfig(err) orelse return .config;
     const sub = std.meta.stringToEnum(keys.DebugCommand, args[1]) orelse {
-        try err.print("unknown debug command '{s}'\n\n", .{args[1]});
+        try err.print(text.main.unknown_debug_command, .{args[1]});
         try err.writeAll(usage);
         return .usage;
     };
@@ -332,11 +282,11 @@ fn run(args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer, env: 
                 i += 1;
                 const v = std.fmt.parseInt(u8, rest[i], 0) catch 0;
                 arg = protocol.SwitchUfpArg.fromByte(v) orelse {
-                    try err.print("switch: --arg must be 0x80 or 0x01 (the only values the app sends), got '{s}'\n", .{rest[i]});
+                    try err.print(text.main.switch_bad_arg, .{rest[i]});
                     return .usage;
                 };
             } else {
-                try err.print("switch: unexpected argument '{s}'\n", .{rest[i]});
+                try err.print(text.main.switch_unexpected_argument, .{rest[i]});
                 return .usage;
             }
         }
@@ -350,22 +300,21 @@ fn run(args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer, env: 
             } else if (name == null and !keys.looksLikeFlag(a)) {
                 name = a;
             } else {
-                try err.print("kmkey: unexpected argument '{s}'\n", .{a});
+                try err.print(text.main.kmkey_unexpected_argument, .{a});
                 return .usage;
             }
         }
         const key_name = name orelse {
-            try err.writeAll("kmkey: expected one key name, see `ugreen-link debug keys`\n");
+            try err.writeAll(text.main.kmkey_expected_key);
             return .usage;
         };
         const key = protocol.KmKey.parse(key_name) orelse {
-            try err.print("kmkey: unknown key '{s}', see `ugreen-link debug keys`\n", .{key_name});
+            try err.print(text.main.kmkey_unknown_key, .{key_name});
             return .usage;
         };
         const policy = protocol.Policy{ .extended_km_keys = flag or cfg.allow_extended_km_keys };
         if (!key.isUiChoice() and !policy.extended_km_keys) {
-            try err.print("kmkey: {s} is an extended key (firmware table, not in the macOS menu). " ++
-                "Pass --extended or set [ugreen-link] AllowExtendedKmKeys=1 in the config file.\n", .{@tagName(key)});
+            try err.print(text.main.kmkey_extended_refused, .{@tagName(key)});
             return .refused;
         }
         action = .{ .kmkey = .{ .key = key, .policy = policy } };
@@ -378,9 +327,9 @@ fn run(args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer, env: 
         var rb: [protocol.max_request_reports]protocol.HidReport = undefined;
         _ = req.reports(&rb) catch |e| {
             switch (e) {
-                error.UsageNotAllowed => try err.writeAll("hid: that usage is not in the app's KeyCodeTable; the allowlist refuses it\n"),
-                error.ButtonsNotAllowed => try err.writeAll("hid: --buttons must be 0, 1, 2 or 4 (the app sends one button value at a time)\n"),
-                error.TooManyReports => try err.writeAll("hid: move too large (at most 31 steps of 127)\n"),
+                error.UsageNotAllowed => try err.writeAll(text.main.hid_usage_not_allowed),
+                error.ButtonsNotAllowed => try err.writeAll(text.main.hid_buttons_not_allowed),
+                error.TooManyReports => try err.writeAll(text.main.hid_move_too_large),
             }
             return if (e == error.UsageNotAllowed) .refused else .usage;
         };
@@ -408,7 +357,7 @@ fn parseInt(comptime T: type, s: []const u8) ?T {
 }
 
 fn parseHid(args: []const []const u8, err: *std.Io.Writer) error{ WriteFailed, Usage }!protocol.HidRequest {
-    const bad = "usage: ugreen-link debug hid mouse <dx> <dy> [--buttons 0|1|2|4] [--wheel N] | hid key <usage> [--mod MASK] | hid key <usage> <usage>.. --multi-key (up to 6)\n";
+    const bad = text.main.hid_usage;
     if (args.len == 0) {
         try err.writeAll(bad);
         return error.Usage;
@@ -476,11 +425,11 @@ fn hidViaDaemon(req: protocol.HidRequest, out: *std.Io.Writer, err: *std.Io.Writ
     const fd = ipc.connectWithin(path, env.hid_reply_timeout_ms) catch |e| switch (e) {
         error.NoDaemon => return null,
         error.Timeout => {
-            try err.print("error: no reply from the daemon within {d} ms\n", .{env.hid_reply_timeout_ms});
+            try err.print(text.main.daemon_reply_timeout, .{env.hid_reply_timeout_ms});
             return .failed;
         },
         else => {
-            try err.print("error: cannot use the daemon socket {s} ({s})\n", .{ path, @errorName(e) });
+            try err.print(text.main.daemon_socket_unusable, .{ path, @errorName(e) });
             return .failed;
         },
     };
@@ -494,22 +443,22 @@ fn hidViaDaemon(req: protocol.HidRequest, out: *std.Io.Writer, err: *std.Io.Writ
         },
     } catch unreachable;
     ipc.writeAll(fd, line) catch {
-        try err.writeAll("error: cannot talk to the daemon\n");
+        try err.writeAll(text.main.daemon_write_failed);
         return .failed;
     };
     var lr = ipc.LineReader{ .fd = fd };
     const got = lr.next() catch |e| {
         if (e == error.Timeout) {
-            try err.print("error: no reply from the daemon within {d} ms\n", .{env.hid_reply_timeout_ms});
-        } else try err.print("error: no reply from the daemon ({s})\n", .{@errorName(e)});
+            try err.print(text.main.daemon_reply_timeout, .{env.hid_reply_timeout_ms});
+        } else try err.print(text.main.daemon_no_reply_error, .{@errorName(e)});
         return .failed;
     };
     const reply = got orelse {
-        try err.writeAll("error: no reply from the daemon\n");
+        try err.writeAll(text.main.daemon_no_reply);
         return .failed;
     };
     var r = cli.parseReply(std.heap.page_allocator, reply) catch {
-        try err.print("error: unreadable reply from the daemon: {s}\n", .{reply});
+        try err.print(text.main.daemon_unreadable_reply, .{reply});
         return .failed;
     };
     cli.checkProtocol(&r, err) catch |e| return switch (e) {
@@ -518,10 +467,10 @@ fn hidViaDaemon(req: protocol.HidRequest, out: *std.Io.Writer, err: *std.Io.Writ
     };
     defer r.deinit();
     if (r.ok) {
-        try out.print("hid via the daemon: {s}\n", .{reply});
+        try out.print(text.main.hid_via_daemon, .{reply});
         return .ok;
     }
-    try err.print("error: {s}\n", .{reply});
+    try err.print(text.main.error_line, .{reply});
     return switch (r.errCode()) {
         .no_device => .no_device,
         .busy => .busy,
@@ -534,27 +483,27 @@ fn hidViaDaemon(req: protocol.HidRequest, out: *std.Io.Writer, err: *std.Io.Writ
 fn cmdKeys(out: *std.Io.Writer, cfg: config.Config, flag: bool) error{WriteFailed}!ExitCode {
     const extended = flag or cfg.allow_extended_km_keys;
     const extended_why = blk: {
-        if (cfg.allow_extended_km_keys) break :blk "allowed ([ugreen-link] AllowExtendedKmKeys=1 in the config file)";
-        if (flag) break :blk "allowed (--extended)";
-        break :blk "not allowed (only the 6 macOS menu keys; opt in with --extended or AllowExtendedKmKeys=1)";
+        if (cfg.allow_extended_km_keys) break :blk text.main.extended_allowed_by_config;
+        if (flag) break :blk text.main.extended_allowed_by_flag;
+        break :blk text.main.extended_not_allowed;
     };
-    try out.print("Extended KM keys: {s}\n", .{extended_why});
-    try out.writeAll("KM hotkey names (GlSetKmKey index, payload [modifier, 0, keycode, 0 x 8]):\n");
+    try out.print(text.main.extended_keys_line, .{extended_why});
+    try out.writeAll(text.main.keys_header);
     inline for (@typeInfo(protocol.KmKey).@"enum".fields) |f| {
         const k: protocol.KmKey = @enumFromInt(f.value);
         const c = k.code();
         const status = blk: {
-            if (k.isUiChoice()) break :blk "allowed   macOS menu";
-            if (extended) break :blk "allowed   extended";
-            break :blk "needs opt-in";
+            if (k.isUiChoice()) break :blk text.main.key_allowed_menu;
+            if (extended) break :blk text.main.key_allowed_extended;
+            break :blk text.main.key_needs_opt_in;
         };
-        try out.print("  {s:<10} index {d:>2}  modifier 0x{x:0>2} keycode 0x{x:0>2}  {s}{s}\n", .{
+        try out.print(text.main.key_line, .{
             f.name,
             f.value,
             c.modifier,
             c.keycode,
             status,
-            if (k == protocol.KmKey.default) " (app default)" else "",
+            if (k == protocol.KmKey.default) text.main.key_app_default else "",
         });
     }
     return .ok;
@@ -567,14 +516,14 @@ fn cmdFind(out: *std.Io.Writer, err: *std.Io.Writer) error{WriteFailed}!ExitCode
     };
     var pbuf: [device.Location.dev_path_bytes]u8 = undefined;
     const path = loc.devPath(&pbuf) catch unreachable;
-    try out.print("device: {s} bus {d:0>3} dev {d:0>3} -> {s}\n", .{ loc.name(), loc.busnum, loc.devnum, path });
+    try out.print(text.main.find_device_line, .{ loc.name(), loc.busnum, loc.devnum, path });
     try printAccess(out, nodeAccess(path));
     return .ok;
 }
 
 fn printAccess(out: *std.Io.Writer, a: NodeAccess) error{WriteFailed}!void {
-    try out.print("access: {s}\n", .{if (a.writable) "read/write (ok)" else "no write access (install the udev rule, see docs/udev.md)"});
-    if (accessHint(a)) |h| try out.print("hint: {s}\n", .{h});
+    try out.print(text.main.access_line, .{if (a.writable) text.main.access_read_write else text.main.access_no_write});
+    if (accessHint(a)) |h| try out.print(text.main.hint_line, .{h});
 }
 
 const NodeAccess = struct {
@@ -604,8 +553,8 @@ fn nodeAccess(path: [:0]const u8) NodeAccess {
     var xbuf: [1]u8 = undefined;
     a.has_acl = linux.E.init(linux.getxattr(path, "system.posix_acl_access", &xbuf, 0)) == .SUCCESS;
     var gbuf: [limits.group_file_max_bytes]u8 = undefined;
-    if (std.fs.cwd().readFile("/etc/group", &gbuf)) |text| {
-        if (groupName(text, st.gid)) |n| {
+    if (std.fs.cwd().readFile("/etc/group", &gbuf)) |group_file| {
+        if (groupName(group_file, st.gid)) |n| {
             const len = @min(n.len, a.name_buf.len);
             @memcpy(a.name_buf[0..len], n[0..len]);
             a.group_name = a.name_buf[0..len];
@@ -632,15 +581,11 @@ fn accessHint(a: NodeAccess) ?[]const u8 {
     if (a.writable) return null;
     const ours = if (a.group_name) |n| std.mem.eql(u8, n, udev_group) else false;
     if (ours and !a.in_group and !a.has_acl)
-        return "the node is group ugreen-link but you are not in that group and have no ACL, so the " ++
-            "uaccess tag did not apply. On NixOS, services.udev.extraRules runs after uaccess " ++
-            "(99-local.rules): install the rule with services.udev.packages instead, or add yourself " ++
-            "to the ugreen-link group and log in again (docs/udev.md)";
+        return text.main.hint_not_in_group;
     if (ours and a.in_group)
-        return "you are in group ugreen-link but the node is not group-writable; check the rule's MODE";
+        return text.main.hint_not_group_writable;
     if (!ours)
-        return "the ugreen-link udev rule has not been applied to this node (install it, then replug " ++
-            "or run udevadm trigger; docs/udev.md)";
+        return text.main.hint_rule_not_applied;
     return null;
 }
 
@@ -703,10 +648,10 @@ test "daemon options: --log-level LEVEL overrides LogLevel; a bad or missing val
 }
 
 test "groupName parses /etc/group" {
-    const text = "root:x:0:\nwheel:x:1:alice\nugreen-link:x:977:\n";
-    try std.testing.expectEqualStrings("ugreen-link", groupName(text, 977).?);
-    try std.testing.expectEqualStrings("root", groupName(text, 0).?);
-    try std.testing.expect(groupName(text, 5) == null);
+    const etc_group = "root:x:0:\nwheel:x:1:alice\nugreen-link:x:977:\n";
+    try std.testing.expectEqualStrings("ugreen-link", groupName(etc_group, 977).?);
+    try std.testing.expectEqualStrings("root", groupName(etc_group, 0).?);
+    try std.testing.expect(groupName(etc_group, 5) == null);
 }
 
 /// Block every blockable signal but `fault_signals`, and unblock `unblocked_while_detached`;
@@ -827,7 +772,7 @@ pub const Env = struct {
 
 fn closeDevice(dev: *transport.Device, err: *std.Io.Writer) void {
     dev.close() catch |e| {
-        err.print("warning: could not re-attach {s} to interface 0: {s}\n", .{ dev.detachedDriver() orelse "usb-storage", @errorName(e) }) catch {};
+        err.print(text.main.reattach_failed, .{ dev.detachedDriver() orelse "usb-storage", @errorName(e) }) catch {};
         err.flush() catch {};
     };
 }
@@ -844,7 +789,7 @@ fn withDevice(action: Action, out: *std.Io.Writer, err: *std.Io.Writer, env: Env
 
     var pbuf: [device.Location.dev_path_bytes]u8 = undefined;
     const path = dev.location.devPath(&pbuf) catch unreachable;
-    try out.print("device: {s} ({s}), interface 0 bulk-in 0x{x:0>2} bulk-out 0x{x:0>2}, detached driver: {s}\n", .{
+    try out.print(text.main.device_opened, .{
         dev.location.name(), path, dev.endpoints.bulk_in, dev.endpoints.bulk_out, dev.detachedDriver() orelse "none",
     });
     try out.flush();
@@ -861,8 +806,8 @@ fn withDevice(action: Action, out: *std.Io.Writer, err: *std.Io.Writer, env: Env
 
 fn printCdb(out: *std.Io.Writer, cmd: protocol.Command) error{WriteFailed}!void {
     const req = protocol.encode(cmd) catch unreachable;
-    try out.print("  CDB {x}", .{req.cdb()});
-    if (req.fixedOut()) |d| try out.print("  data-out {x}", .{d});
+    try out.print(text.main.cdb_line, .{req.cdb()});
+    if (req.fixedOut()) |d| try out.print(text.main.cdb_data_out, .{d});
     try out.writeAll("\n");
 }
 
@@ -871,22 +816,22 @@ fn perform(dev: *transport.Device, action: Action, out: *std.Io.Writer) (transpo
     switch (action) {
         .probe => {
             const inq = try t.inquiry();
-            try out.print("inquiry: {d} bytes, CSW passed, residue {d}\n", .{ inq.len, inq.residue });
+            try out.print(text.main.inquiry_line, .{ inq.len, inq.residue });
             try printCdb(out, .vendor_inquiry);
             try hexdump(out, inq.data());
             const info = inq.info();
             if (info.gene_offset) |o| {
-                try out.print("  \"GENE\" at 0x{x:0>2}\n", .{o});
-            } else try out.writeAll("  \"GENE\" not found (the app would reject this device)\n");
+                try out.print(text.main.gene_at, .{o});
+            } else try out.writeAll(text.main.gene_not_found);
             if (info.role) |r| {
                 const what = switch (r) {
-                    .master => "H (Master: this host owns the KM)",
-                    .slave => "S (Slave: the other host owns the KM)",
+                    .master => text.main.role_master,
+                    .slave => text.main.role_slave,
                     _ => "unknown",
                 };
-                try out.print("  role (byte 0x2e): 0x{x:0>2} {s}\n", .{ r.letter(), what });
-            } else try out.writeAll("  role: not present (short INQUIRY data)\n");
-            if (info.version) |v| try out.print("  byte 0x2f: 0x{x:0>2}{s}\n", .{ v, if (v == 2) " (ok)" else " (app expects 0x02: MisMatch)" });
+                try out.print(text.main.role_line, .{ r.letter(), what });
+            } else try out.writeAll(text.main.role_missing);
+            if (info.version) |v| try out.print(text.main.version_byte_line, .{ v, if (v == 2) text.main.version_byte_ok else text.main.version_byte_mismatch });
             try printState(out, try t.getState());
             try printCdb(out, .get_state);
         },
@@ -896,20 +841,20 @@ fn perform(dev: *transport.Device, action: Action, out: *std.Io.Writer) (transpo
         },
         .flush => {
             try t.flushCmdReq();
-            try out.writeAll("FlushCmdReq: ok (CSW passed)\n");
+            try out.writeAll(text.main.flush_ok);
             try printCdb(out, .flush_cmd_req);
         },
         .switch_ufp => |arg| {
             try t.switchUfp(arg);
-            try out.print("SwitchUFP 0x{x:0>2}: ok (CSW passed)\n", .{@intFromEnum(arg)});
+            try out.print(text.main.switch_ok, .{@intFromEnum(arg)});
             try printCdb(out, .{ .switch_ufp = arg });
-            try out.writeAll("  If the KM moved, the bridge re-enumerates with a new address.\n");
+            try out.writeAll(text.main.switch_reenumerates);
         },
         .kmkey => |k| {
             const key = k.key;
             t.policy = k.policy;
             try t.setKmKey(key);
-            try out.print("SwitchKmKey {s} (index {d}): ok (CSW passed)\n", .{ @tagName(key), key.index() });
+            try out.print(text.main.kmkey_ok, .{ @tagName(key), key.index() });
             try printCdb(out, .{ .switch_km_key = key });
         },
         .hid => |req| {
@@ -933,10 +878,10 @@ fn perform(dev: *transport.Device, action: Action, out: *std.Io.Writer) (transpo
                     return e;
                 };
                 held.noteSent(r);
-                try out.print("IssueHidCmd report {x}: ok (CSW passed)\n", .{&r});
+                try out.print(text.main.hid_report_ok, .{&r});
                 try printCdb(out, .{ .hid_report = r });
             }
-            try out.writeAll("  The report appears on the OTHER PC's bridge HID interface (if the firmware forwards it).\n");
+            try out.writeAll(text.main.hid_report_forwarded);
         },
     }
 }
@@ -956,13 +901,13 @@ fn releaseHeld(t: anytype, held: protocol.HidHeld, out: *std.Io.Writer, cause: a
             ok = true;
             break;
         }
-        try out.print("IssueHidCmd release {x}: {s}\n", .{ &r, if (ok) "sent after the error" else "FAILED (a key or button may stay held on the other PC)" });
-        if (!ok) try out.print("  to release it: ugreen-link debug hid {s}\n", .{if (r[0] == protocol.hid_report_id_keyboard) "key 0" else "mouse 0 0"});
+        try out.print(text.main.hid_release_line, .{ &r, if (ok) text.main.hid_release_sent else text.main.hid_release_failed });
+        if (!ok) try out.print(text.main.hid_release_hint, .{if (r[0] == protocol.hid_report_id_keyboard) text.main.hid_release_key_args else text.main.hid_release_mouse_args});
     }
 }
 
 fn printState(out: *std.Io.Writer, s: protocol.State) error{WriteFailed}!void {
-    try out.print("state: 0x{x:0>2} (CSW passed; grant-send {d}, peer-data {d}, keyboard LEDs 0b{b:0>3})\n", .{
+    try out.print(text.main.state_line, .{
         s.raw, @intFromBool(s.grantSend()), @intFromBool(s.peerData()), s.leds(),
     });
 }
@@ -982,26 +927,26 @@ fn hexdump(out: *std.Io.Writer, data: []const u8) error{WriteFailed}!void {
 
 fn reportError(err: *std.Io.Writer, e: anyerror, path: ?[]const u8) error{WriteFailed}!void {
     const msg: []const u8 = switch (e) {
-        error.DeviceNotFound => "05e3:0627 (UGREEN host bridge) not found in /sys/bus/usb/devices",
-        error.MultipleDevices => "more than one 05e3:0627 device found; unplug the extra one",
-        error.PermissionDenied => "permission denied on the usbfs node: install packaging/udev/70-ugreen-link.rules and replug (see docs/udev.md)",
-        error.DeviceLost => "the device disappeared (it re-enumerates with a new address after every switch); run the command again",
-        error.InterfaceBusy => "interface 0 is claimed by another process (another ugreen-link?)",
-        error.Timeout => "the device did not answer in time (Bulk-Only reset done)",
-        error.CommandFailed => "the device reported command failure (CSW status 1)",
-        error.PhaseError => "Bulk-Only phase error (reset recovery done)",
-        error.InvalidCsw => "invalid or missing status wrapper (reset recovery done)",
-        error.ShortData => "the device answered without the expected data bytes (no reset needed)",
-        error.CommandNotEnabled, error.CbwNotAllowed => "refused by the command allowlist",
-        error.InquiryCheckFailed => "this 05e3:0627 failed the INQUIRY check (\"GENE\" at 0x28, byte 0x2f == 2): no HID report is sent to it",
-        error.KmKeyNotEnabled => "extended KM key refused: pass --extended or set [ugreen-link] AllowExtendedKmKeys=1",
-        error.NoStorageInterface, error.NotBulkOnly, error.MissingBulkEndpoints, error.WrongDevice, error.MalformedDescriptors => "unexpected USB descriptors: is this really the CM691 host bridge?",
+        error.DeviceNotFound => text.main.err_device_not_found,
+        error.MultipleDevices => text.main.err_multiple_devices,
+        error.PermissionDenied => text.main.err_permission_denied,
+        error.DeviceLost => text.main.err_device_lost,
+        error.InterfaceBusy => text.main.err_interface_busy,
+        error.Timeout => text.main.err_timeout,
+        error.CommandFailed => text.main.err_command_failed,
+        error.PhaseError => text.main.err_phase_error,
+        error.InvalidCsw => text.main.err_invalid_csw,
+        error.ShortData => text.main.err_short_data,
+        error.CommandNotEnabled, error.CbwNotAllowed => text.main.err_refused,
+        error.InquiryCheckFailed => text.main.err_inquiry_check_failed,
+        error.KmKeyNotEnabled => text.main.err_km_key_refused,
+        error.NoStorageInterface, error.NotBulkOnly, error.MissingBulkEndpoints, error.WrongDevice, error.MalformedDescriptors => text.main.err_unexpected_descriptors,
         else => "",
     };
     if (msg.len > 0) {
-        try err.print("error: {s} ({s})", .{ msg, @errorName(e) });
+        try err.print(text.main.error_with_name, .{ msg, @errorName(e) });
     } else {
-        try err.print("error: {s}", .{@errorName(e)});
+        try err.print(text.main.error_name, .{@errorName(e)});
     }
     if (path) |p| try err.print(" [{s}]", .{p});
     try err.writeAll("\n");
@@ -1896,12 +1841,12 @@ test "HR-7: --trace-payloads reaches the trace file: its header says \"with payl
         }
         try std.testing.expect(up and done);
         var rb: [512]u8 = undefined;
-        const text = try std.fs.cwd().readFile(trace, &rb);
+        const trace_text = try std.fs.cwd().readFile(trace, &rb);
         const want = if (payloads) ", with payloads)\n" else ", payloads redacted)\n";
-        const nl = std.mem.indexOfScalar(u8, text, '\n') orelse return error.TestUnexpectedResult;
-        errdefer std.debug.print("trace header: {s}\n", .{text[0..nl]});
-        try std.testing.expect(std.mem.startsWith(u8, text, "# ugreen-link trace "));
-        try std.testing.expect(std.mem.endsWith(u8, text[0 .. nl + 1], want));
+        const nl = std.mem.indexOfScalar(u8, trace_text, '\n') orelse return error.TestUnexpectedResult;
+        errdefer std.debug.print("trace header: {s}\n", .{trace_text[0..nl]});
+        try std.testing.expect(std.mem.startsWith(u8, trace_text, "# ugreen-link trace "));
+        try std.testing.expect(std.mem.endsWith(u8, trace_text[0 .. nl + 1], want));
     }
 }
 

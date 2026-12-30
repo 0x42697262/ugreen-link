@@ -111,7 +111,166 @@ pub const cli = struct {
 };
 
 /// `main.zig`: the entry point, the usage and the `debug` commands.
-pub const main = struct {};
+pub const main = struct {
+    pub const top_usage =
+        \\usage: ugreen-link [--json] [--socket PATH] [--config PATH] [-q] <command> [ARGS]
+        \\
+        \\Commands:
+        \\  daemon [--wait] [--trace FILE [--trace-payloads]] [--no-reattach] [--device auto]
+        \\         [--log-level error|warn|info|debug]
+        \\                           own the bridge and run the Data Link session (foreground);
+        \\                           --log-level overrides LogLevel (default warn) for this run
+        \\  status                   device, role, link state, last GetState, counters
+        \\  switch [--require-link] [--wait SECONDS]
+        \\                           "Invoke Port-Switching" (SwitchUFP 0x80)
+        \\  hotkey [set KEY [--extended] [--require-link]]
+        \\                           show / set the KM switching hotkey (L_CTRL ... R_ALT)
+        \\  config [get KEY | set KEY VALUE | path]
+        \\  arrangement left|right|top|down
+        \\  mouse [status | enable | disable | hotkey [CHORD|none]]
+        \\  clipboard [status | share on|off | send --text TEXT | send --stdin | recv]
+        \\  files [status | send PATH... | paste [DIR] [--policy P] [--no-wait] | cancel | policy P | limit [MBps|off]]
+        \\                           copy files between the PCs (P: ignore, overwrite, rename; limit: FileRateLimit)
+        \\  watch [--events link,device,leds,config,switch,hotkey,mouse,cad,transfer]
+        \\  stop                     stop the daemon (DpDisconnect if linked)
+        \\  version
+        \\  debug <command>          direct device access without a daemon (see `debug --help`)
+        \\
+    ;
+    pub const debug_usage =
+        \\usage: ugreen-link debug <command>
+        \\
+        \\Commands (each opens 05e3:0627 over usbfs, detaches usb-storage from interface 0,
+        \\runs, then re-attaches usb-storage):
+        \\  find                     locate the device in sysfs (no device I/O)
+        \\  probe                    vendor INQUIRY + GetState; prints role H/S and raw bytes
+        \\  state                    GetState (1 byte)
+        \\  flush                    FlushCmdReq
+        \\  switch [--arg 0x80|0x01] SwitchUFP (default 0x80 = "Invoke Port-Switching")
+        \\  kmkey <KEY> [--extended] SwitchKmKey; KEY is one of the names from `debug keys`.
+        \\                           Without opt-in only the 6 macOS menu keys are allowed;
+        \\                           --extended (or [ugreen-link] AllowExtendedKmKeys=1 in
+        \\                           ~/.config/ugreen-link/config.ini) allows all 27.
+        \\  keys                     list KM hotkey names (no device I/O)
+        \\  hid mouse <dx> <dy> [--buttons 0|1|2|4] [--wheel N]
+        \\                           mouse report(s) through IssueHidCmd (type 2): they appear on
+        \\                           the OTHER PC's bridge mouse. Moves over 127 are split.
+        \\  hid key <usage> [--mod MASK]
+        \\  hid key <usage> <usage>.. --multi-key   (2..6 keys held in one report: a hardware probe,
+        \\                                          not app-evidenced, OBSERVED forwarded; docs/safety.md)
+        \\                           keyboard press + release (HID usage from the app's KeyCodeTable,
+        \\                           e.g. 0x04 = A; modifier bits 01 LCtrl 02 LShift 04 LAlt 08 LGUI ...)
+        \\                           With a daemon running, `hid` goes through it instead of the device.
+        \\
+        \\Only commands the UGREEN app sends are allowed; everything else is refused.
+        \\
+    ;
+    pub const kmkey_extended_refused = "kmkey: {s} is an extended key (firmware table, not in the macOS menu). " ++
+        "Pass --extended or set [ugreen-link] AllowExtendedKmKeys=1 in the config file.\n";
+    pub const hint_not_in_group = "the node is group ugreen-link but you are not in that group and have no ACL, so the " ++
+        "uaccess tag did not apply. On NixOS, services.udev.extraRules runs after uaccess " ++
+        "(99-local.rules): install the rule with services.udev.packages instead, or add yourself " ++
+        "to the ugreen-link group and log in again (docs/udev.md)";
+    pub const hint_rule_not_applied = "the ugreen-link udev rule has not been applied to this node (install it, then replug " ++
+        "or run udevadm trigger; docs/udev.md)";
+    /// `prefix` after the `daemon: ` of the daemon's start errors.
+    pub fn daemonPrefixed(comptime prefix: []const u8) []const u8 {
+        return "daemon: " ++ prefix;
+    }
+    pub const version_line = "ugreen-link {s}\n";
+    pub const unknown_command = "unknown command '{s}'\n\n";
+    pub const error_line = "error: {s}\n";
+    pub const daemon_bad_log_level = "daemon: --log-level takes error, warn, info or debug, got '{s}'\n";
+    pub const daemon_bad_device = "daemon: --device takes only 'auto' in this version (one bridge per PC, found by 05e3:0627)\n";
+    pub const daemon_unexpected_argument = "daemon: unexpected argument '{s}'\n";
+    pub const daemon_trace_payloads_needs_trace = "daemon: --trace-payloads needs --trace FILE (it only changes what the trace file contains)\n";
+    pub const daemon_socket_path_too_long = "daemon: socket path too long\n";
+    pub const daemon_config_refused = "daemon: not started; fix the config file (`ugreen-link config path`), or set the values with `ugreen-link config set`\n";
+    pub const daemon_signalfd_failed = "daemon: signalfd failed\n";
+    pub const daemon_out_of_memory = "daemon: out of memory\n";
+    pub const daemon_already_running = "daemon: another daemon is running ({s})\n";
+    pub const daemon_directory_insecure = "daemon: the directory of {s} must be yours, mode 0700 and not a symlink (an existing directory is never chmod-ed; use a new one)\n";
+    pub const daemon_not_a_socket = "daemon: {s} exists and is not a socket; not touching it\n";
+    pub const daemon_cannot_listen = "daemon: cannot listen on {s} ({s})\n";
+    pub const daemon_cannot_create_trace = "daemon: cannot create the trace file {s} ({s})\n";
+    pub const daemon_started_trace = ", trace ";
+    pub const unknown_debug_command = "unknown debug command '{s}'\n\n";
+    pub const switch_bad_arg = "switch: --arg must be 0x80 or 0x01 (the only values the app sends), got '{s}'\n";
+    pub const switch_unexpected_argument = "switch: unexpected argument '{s}'\n";
+    pub const kmkey_unexpected_argument = "kmkey: unexpected argument '{s}'\n";
+    pub const kmkey_expected_key = "kmkey: expected one key name, see `ugreen-link debug keys`\n";
+    pub const kmkey_unknown_key = "kmkey: unknown key '{s}', see `ugreen-link debug keys`\n";
+    pub const hid_usage_not_allowed = "hid: that usage is not in the app's KeyCodeTable; the allowlist refuses it\n";
+    pub const hid_buttons_not_allowed = "hid: --buttons must be 0, 1, 2 or 4 (the app sends one button value at a time)\n";
+    pub const hid_move_too_large = "hid: move too large (at most 31 steps of 127)\n";
+    pub const hid_usage = "usage: ugreen-link debug hid mouse <dx> <dy> [--buttons 0|1|2|4] [--wheel N] | hid key <usage> [--mod MASK] | hid key <usage> <usage>.. --multi-key (up to 6)\n";
+    pub const daemon_reply_timeout = "error: no reply from the daemon within {d} ms\n";
+    pub const daemon_socket_unusable = "error: cannot use the daemon socket {s} ({s})\n";
+    pub const daemon_write_failed = "error: cannot talk to the daemon\n";
+    pub const daemon_no_reply_error = "error: no reply from the daemon ({s})\n";
+    pub const daemon_no_reply = "error: no reply from the daemon\n";
+    pub const daemon_unreadable_reply = "error: unreadable reply from the daemon: {s}\n";
+    pub const hid_via_daemon = "hid via the daemon: {s}\n";
+    pub const extended_allowed_by_config = "allowed ([ugreen-link] AllowExtendedKmKeys=1 in the config file)";
+    pub const extended_allowed_by_flag = "allowed (--extended)";
+    pub const extended_not_allowed = "not allowed (only the 6 macOS menu keys; opt in with --extended or AllowExtendedKmKeys=1)";
+    pub const extended_keys_line = "Extended KM keys: {s}\n";
+    pub const keys_header = "KM hotkey names (GlSetKmKey index, payload [modifier, 0, keycode, 0 x 8]):\n";
+    pub const key_allowed_menu = "allowed   macOS menu";
+    pub const key_allowed_extended = "allowed   extended";
+    pub const key_needs_opt_in = "needs opt-in";
+    pub const key_line = "  {s:<10} index {d:>2}  modifier 0x{x:0>2} keycode 0x{x:0>2}  {s}{s}\n";
+    pub const key_app_default = " (app default)";
+    pub const find_device_line = "device: {s} bus {d:0>3} dev {d:0>3} -> {s}\n";
+    pub const access_line = "access: {s}\n";
+    pub const access_read_write = "read/write (ok)";
+    pub const access_no_write = "no write access (install the udev rule, see docs/udev.md)";
+    pub const hint_line = "hint: {s}\n";
+    pub const hint_not_group_writable = "you are in group ugreen-link but the node is not group-writable; check the rule's MODE";
+    pub const reattach_failed = "warning: could not re-attach {s} to interface 0: {s}\n";
+    pub const device_opened = "device: {s} ({s}), interface 0 bulk-in 0x{x:0>2} bulk-out 0x{x:0>2}, detached driver: {s}\n";
+    pub const cdb_line = "  CDB {x}";
+    pub const cdb_data_out = "  data-out {x}";
+    pub const inquiry_line = "inquiry: {d} bytes, CSW passed, residue {d}\n";
+    pub const gene_at = "  \"GENE\" at 0x{x:0>2}\n";
+    pub const gene_not_found = "  \"GENE\" not found (the app would reject this device)\n";
+    pub const role_master = "H (Master: this host owns the KM)";
+    pub const role_slave = "S (Slave: the other host owns the KM)";
+    pub const role_line = "  role (byte 0x2e): 0x{x:0>2} {s}\n";
+    pub const role_missing = "  role: not present (short INQUIRY data)\n";
+    pub const version_byte_line = "  byte 0x2f: 0x{x:0>2}{s}\n";
+    pub const version_byte_ok = " (ok)";
+    pub const version_byte_mismatch = " (app expects 0x02: MisMatch)";
+    pub const flush_ok = "FlushCmdReq: ok (CSW passed)\n";
+    pub const switch_ok = "SwitchUFP 0x{x:0>2}: ok (CSW passed)\n";
+    pub const switch_reenumerates = "  If the KM moved, the bridge re-enumerates with a new address.\n";
+    pub const kmkey_ok = "SwitchKmKey {s} (index {d}): ok (CSW passed)\n";
+    pub const hid_report_ok = "IssueHidCmd report {x}: ok (CSW passed)\n";
+    pub const hid_report_forwarded = "  The report appears on the OTHER PC's bridge HID interface (if the firmware forwards it).\n";
+    pub const hid_release_line = "IssueHidCmd release {x}: {s}\n";
+    pub const hid_release_sent = "sent after the error";
+    pub const hid_release_failed = "FAILED (a key or button may stay held on the other PC)";
+    pub const hid_release_hint = "  to release it: ugreen-link debug hid {s}\n";
+    pub const hid_release_key_args = "key 0";
+    pub const hid_release_mouse_args = "mouse 0 0";
+    pub const state_line = "state: 0x{x:0>2} (CSW passed; grant-send {d}, peer-data {d}, keyboard LEDs 0b{b:0>3})\n";
+    pub const err_device_not_found = "05e3:0627 (UGREEN host bridge) not found in /sys/bus/usb/devices";
+    pub const err_multiple_devices = "more than one 05e3:0627 device found; unplug the extra one";
+    pub const err_permission_denied = "permission denied on the usbfs node: install packaging/udev/70-ugreen-link.rules and replug (see docs/udev.md)";
+    pub const err_device_lost = "the device disappeared (it re-enumerates with a new address after every switch); run the command again";
+    pub const err_interface_busy = "interface 0 is claimed by another process (another ugreen-link?)";
+    pub const err_timeout = "the device did not answer in time (Bulk-Only reset done)";
+    pub const err_command_failed = "the device reported command failure (CSW status 1)";
+    pub const err_phase_error = "Bulk-Only phase error (reset recovery done)";
+    pub const err_invalid_csw = "invalid or missing status wrapper (reset recovery done)";
+    pub const err_short_data = "the device answered without the expected data bytes (no reset needed)";
+    pub const err_refused = "refused by the command allowlist";
+    pub const err_inquiry_check_failed = "this 05e3:0627 failed the INQUIRY check (\"GENE\" at 0x28, byte 0x2f == 2): no HID report is sent to it";
+    pub const err_km_key_refused = "extended KM key refused: pass --extended or set [ugreen-link] AllowExtendedKmKeys=1";
+    pub const err_unexpected_descriptors = "unexpected USB descriptors: is this really the CM691 host bridge?";
+    pub const error_with_name = "error: {s} ({s})";
+    pub const error_name = "error: {s}";
+};
 
 /// `daemon.zig`: socket reply messages, transfer end texts, status texts.
 pub const daemon = struct {};
