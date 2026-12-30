@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.1 (unreleased)
+## 0.2.1 (2026-12-31)
 
 Bug fixes. The wire to the device is unchanged.
 
