@@ -1,32 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Captured input -> the app's HID reports (docs/mouse-crossing.md section 4).
-//!
-//! Pure: no I/O, no clock. The capture feeds evdev-level events (`motion`, `button`, `key`,
-//! `scroll*`); the session pulls one report per slot with `next`. Every report is one of the
-//! shapes the gate allows (`protocol.isAllowedHidReport`): mouse `01 b w dx dy 00 00 00` with one
-//! button value, keyboard `02 m u 00..` with one key slot.
-//!
-//! Rules:
-//! - Motion accumulates with its fractional remainder and goes out clamped to +-127 per report;
-//!   the rest carries over to the next slot. Nothing is truncated or lost.
-//! - Buttons: one value at a time (the app's shape). A press reports its value; a release
-//!   reports 0 only when the released button is the one being reported.
-//! - Before a button, wheel or key report, the motion accumulated so far goes out first, so a
-//!   click lands where the pointer is.
-//! - Keys: one slot (the app). A press reports `02 mods usage`; a release reports `02 mods 00`
-//!   only when the released key is the one in the slot. With `rollover` 6 (`KeyRollover=6`, the default)
-//!   each held key has its own slot (up to 6, usages <= 0x65) and a release sends the rest.
-//! - Lazy modifiers: a modifier press is sent only together with the next key, button or wheel
-//!   report. A modifier pressed and released with nothing in between is sent as a press then a
-//!   release (a tap). So a chord that ends the capture (the return hotkey, the compositor's
-//!   escape) never reaches the peer half-pressed.
-//! - Repeat folding: a release of key K followed by a press of K before the release went out
-//!   cancels both (Hyprland synthesizes repeats as release + press pairs; the peer repeats a held
-//!   key itself).
-//! - Keys, buttons and modifiers that were already down when the capture started were never
-//!   forwarded, so their releases are dropped.
-//! - The queue of key / button reports is bounded; on overflow `overflowed` is set and the
-//!   owner must end the capture (a press must never be lost after it was sent).
+//! Captured input to the app's HID reports. Pure: no I/O, no clock. The capture feeds evdev-level
+//! events (`motion`, `button`, `key`, `scroll*`); the session pulls one report per slot with
+//! `next`. Every report is a shape `protocol.isAllowedHidReport` accepts.
 
 const std = @import("std");
 const protocol = @import("protocol.zig");
@@ -44,7 +19,6 @@ pub const accumulator_max: f64 = 1e6;
 pub const v120_per_click: i32 = 120;
 /// The most wheel clicks waiting to go out.
 pub const wheel_backlog_max: i32 = 10_000;
-/// The largest step of one mouse report, as a float for the accumulators.
 const step_max_f: f64 = @floatFromInt(protocol.mouse_step_max);
 
 pub const Item = struct {
@@ -122,18 +96,14 @@ pub const HidOut = struct {
         return self.q_len > 0 or self.wheel != 0 or @abs(self.acc_x) >= 1 or @abs(self.acc_y) >= 1 or @abs(self.slam_x) >= 1 or @abs(self.slam_y) >= 1;
     }
 
-    // ---- input -----------------------------------------------------------------------------
-
     pub fn motion(self: *HidOut, dx: f64, dy: f64) void {
         if (!std.math.isFinite(dx) or !std.math.isFinite(dy)) return;
-        // Bounded: a bogus huge delta cannot overflow the conversions below.
         self.acc_x = std.math.clamp(self.acc_x + dx * self.pointer_scale, -accumulator_max, accumulator_max);
         self.acc_y = std.math.clamp(self.acc_y + dy * self.pointer_scale, -accumulator_max, accumulator_max);
     }
 
     /// Motion in report units, without `pointer_scale`, on its own queue that goes out before
-    /// anything else (the unlinked "slam" to the peer's edge; user motion must not cancel it,
-    /// gate E2).
+    /// anything else.
     pub fn motionRaw(self: *HidOut, dx: f64, dy: f64) void {
         if (!std.math.isFinite(dx) or !std.math.isFinite(dy)) return;
         self.slam_x = std.math.clamp(self.slam_x + dx, -accumulator_max, accumulator_max);
@@ -199,9 +169,8 @@ pub const HidOut = struct {
                 }
                 const was_down = self.mods_down & bit != 0;
                 self.mods_down &= ~bit;
-                if (!was_down) return; // pressed before the capture started
+                if (!was_down) return;
                 if (self.mods_sent & bit == 0) {
-                    // A tap with nothing in between: press, then release.
                     self.pushKey(self.mods_sent | bit, null);
                 }
                 self.pushKey(self.mods_sent & ~bit, null);
@@ -209,9 +178,6 @@ pub const HidOut = struct {
             .usage => |u| {
                 if (self.rollover > 1) return self.multiKey(code, u, pressed);
                 if (pressed) {
-                    // Repeat folding: "release K" still queued and less than `repeat_fold_ms` old,
-                    // then "press K": drop both. Hyprland's synthetic repeats come as such a pair from
-                    // one timer callback; a human double tap ("ll") is tens of ms apart.
                     if (self.q_len > 0) {
                         const last = &self.q[(self.q_head + self.q_len - 1) % queue_len];
                         if (last.released_code == code and self.now -| last.at <= repeat_fold_ms) {
@@ -236,14 +202,10 @@ pub const HidOut = struct {
         }
     }
 
-    /// A key with rollover > 1: each held key has its own slot (up to `rollover`); a release
-    /// sends the remaining keys. A press beyond the rollover is dropped (its release too). Only
-    /// usages up to 0x65 take part (the descriptor's logical max); the others (Lang keys) go out
-    /// alone as in the app, after the held keys are released.
     fn multiKey(self: *HidOut, code: u32, u: u8, pressed: bool) void {
         const idx = std.mem.indexOfScalar(u32, self.key_codes[0..self.n_keys], code);
         if (pressed) {
-            if (idx != null) return; // already held
+            if (idx != null) return;
             if (self.q_len > 0) {
                 const last = &self.q[(self.q_head + self.q_len - 1) % queue_len];
                 if (last.released_code == code and self.now -| last.at <= repeat_fold_ms and self.n_keys < self.rollover and u <= protocol.key_slot_max_usage) {
@@ -256,7 +218,6 @@ pub const HidOut = struct {
                 }
             }
             if (u > protocol.key_slot_max_usage) {
-                // Outside the slots' range: the app's one-key report, alone.
                 self.flushMotion();
                 self.n_keys = 0;
                 self.mods_sent = self.mods_down;
@@ -282,8 +243,6 @@ pub const HidOut = struct {
         }
     }
 
-    // ---- output ----------------------------------------------------------------------------
-
     /// The next report to send (one per slot), or null if nothing is waiting.
     pub fn next(self: *HidOut) ?HidReport {
         if (@abs(self.slam_x) >= 1 or @abs(self.slam_y) >= 1) {
@@ -308,20 +267,16 @@ pub const HidOut = struct {
         return self.mouse(w, dx, dy);
     }
 
-    // ---- helpers ---------------------------------------------------------------------------
-
     fn mouse(self: *const HidOut, w: i8, dx: i8, dy: i8) HidReport {
         return protocol.mouseReport(self.button, w, dx, dy);
     }
 
-    /// Up to 127 whole units from an accumulator, toward zero; the rest stays.
     fn takeStep(acc: *f64) i8 {
         const whole = std.math.clamp(@trunc(acc.*), -step_max_f, step_max_f);
         acc.* -= whole;
         return @intFromFloat(whole);
     }
 
-    /// Queue the accumulated motion (and wheel) ahead of a discrete report.
     fn flushMotion(self: *HidOut) void {
         while (true) {
             const dx = takeStep(&self.acc_x);
@@ -334,16 +289,13 @@ pub const HidOut = struct {
         }
     }
 
-    /// Send the held modifiers before a button or wheel report (Ctrl+click, Ctrl+wheel).
     fn syncModifiers(self: *HidOut) void {
         if (self.mods_down == self.mods_sent) return;
         self.flushMotion();
         self.pushKey(self.mods_down, null);
     }
 
-    /// Queue a keyboard report with `mods` and the keys held now.
     fn pushKey(self: *HidOut, mods: u8, released_code: ?u32) void {
-        // Motion and wheel queued so far go out first (Ctrl+wheel: the wheel before Ctrl-up).
         self.flushMotion();
         self.mods_sent = mods;
         const r = if (self.rollover > 1) protocol.keyReportMulti(mods, self.keys[0..self.n_keys]) else protocol.keyReport(mods, self.slot);

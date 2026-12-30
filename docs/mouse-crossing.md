@@ -335,6 +335,43 @@ connection closes; X servers have no built-in escape key.
   command counts as maybe held and is sent again as a state (docs/safety.md "HID piggyback on types
   0, 1 and 4").
 
+### 4.4 In the code (`keymap`, `hidout.HidOut`)
+
+`keymap` (facts FM-027..FM-029 in facts/mouse.md):
+- `keymap.rows` maps an evdev key to the usage of the same physical key on the HID keyboard page
+  0x07 (the mapping of Linux `hid-input.c`), built from the USB HID Usage Tables and
+  linux/input-event-codes.h; each row carries the kernel's name without `KEY_`. `usage_by_code`
+  covers the codes 0..255 (`table_codes`); 0 means no mapping.
+- `keymap.key` returns only usages in `protocol.key_usages` (the app's `KeyCodeTable`, FM-027).
+  So `102nd` (0x64, the ISO key) is in the table but dropped; `compose` (0x65) is the Application /
+  Menu key.
+- The eight modifier keys map to a bit of the modifier byte (`keymap.modifierBit`), never to a
+  usage: the descriptor's logical max 0x65 would make E0..E7 in a slot invisible (FM-028).
+- `keymap.button` returns the app's single button value (1 left, 2 right, 4 middle); side and
+  extra buttons are dropped (FM-029).
+
+`hidout.HidOut`:
+- The motion and smooth-scroll accumulators are bounded by `accumulator_max`, so a bogus huge
+  delta cannot overflow the conversions. `takeStep` takes up to 127 whole units toward zero; the
+  rest stays.
+- `flushMotion` queues the accumulated motion (and wheel) ahead of a discrete report. `pushKey`
+  flushes first, so with Ctrl+wheel the wheel goes out before Ctrl-up; `syncModifiers` sends the
+  held modifiers before a button or wheel report (Ctrl+click, Ctrl+wheel).
+- Lazy modifiers: a modifier tapped with nothing in between goes out as a press, then a release.
+  A modifier pressed before the capture started has its release dropped.
+- Repeat folding: a "release K" still queued and less than `repeat_fold_ms` old, then "press K",
+  drops both. Hyprland's synthetic repeats come as such a pair from one timer callback; a human
+  double tap ("ll") is tens of ms apart (FM-030, gate K2).
+- Rollover (`rollover` > 1; `KeyRollover=6` is the default): in `multiKey` each held key has its
+  own slot (up to `rollover`) and a release sends the remaining keys. A press beyond the rollover
+  is dropped, and so is its release. Only usages up to 0x65 (the descriptor's logical max) take
+  part; the others (Lang keys) go out alone as in the app, after the held keys are released.
+  `rollover_next` takes effect at the next `reset` (a reload while keys are held).
+- `motionRaw` is the unlinked "slam" to the peer's edge (5.1). It has its own queue, drained
+  first, so user motion cannot cancel it (gate E2, 15.6).
+- The queue of key and button reports is bounded. On overflow `overflowed` is set and the owner
+  must end the capture: a press must never be lost after it was sent (4.3).
+
 ## 5. Crossing protocol
 
 ### 5.1 Unlinked (peer without ugreen-link: ForceConnected)

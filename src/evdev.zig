@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Linux input event codes (linux/input-event-codes.h) that the application logic names: the
-//! hotkey keys and the mouse buttons. A standard external format (AGENTS.md E2, D-1): the values
-//! are the kernel's.
+//! hotkey keys and the mouse buttons.
 
 pub const key_esc: u32 = 1;
 pub const key_w: u32 = 17;
