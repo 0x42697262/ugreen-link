@@ -185,7 +185,21 @@ pub const capture = struct {};
 pub const hoverguard = struct {};
 
 /// `session.zig`: the texts of the session's log events.
-pub const session = struct {};
+pub const session = struct {
+    pub const abort_transfer_pause = "AbortTransfer (pause)";
+    pub const transmit_announce = "transmit (0x84)";
+    pub const transmit_file_job = "transmit (file job)";
+    pub const transmit_announce_backup = "transmit (0x84 of the backup)";
+    pub const transmit_file_job_backup = "transmit (file job backup)";
+    pub const inquiry_mismatch = "FAILED (MisMatch)";
+    pub const recovery_early = " early, for a key release";
+    pub const recovery_cause_unknown = "a protocol error";
+    pub const recovery_skipped_owed = "owed: nothing is sent until it has run, at most one per 10 s";
+    pub const recovery_skipped_rate = "at most one per 10 s";
+};
 
 /// `throttle.zig`: the I/O priority failure texts.
-pub const throttle = struct {};
+pub const throttle = struct {
+    pub const restore_none_too = "ioprio_set (restore, also class NONE)";
+    pub const restore_none_instead = "ioprio_set (restore; class NONE set instead)";
+};

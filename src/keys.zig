@@ -1105,14 +1105,10 @@ const text_catalogs = [_][]const u8{ "text.zig", "events.zig" };
 /// Files whose texts move into the catalog in later commits (emptied by the last of them).
 const text_pending = [_][]const u8{
     "capture.zig",
-    "cli.zig",
-    "config.zig",
     "daemon.zig",
     "hoverguard.zig",
     "main.zig",
     "portal.zig",
-    "session.zig",
-    "throttle.zig",
 };
 
 /// A literal that reads like text but is not ours to word: a wire or file-format word.

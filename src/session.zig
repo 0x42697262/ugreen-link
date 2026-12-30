@@ -14,6 +14,7 @@ const logging = @import("logging.zig");
 const events = @import("events.zig");
 const limits = @import("limits.zig");
 const timing = @import("timing.zig");
+const text = @import("text.zig");
 
 /// The app's timing, in milliseconds.
 pub const Timing = struct {
@@ -125,9 +126,9 @@ pub const LinkStatus = enum {
         };
     }
 
-    /// The status whose `name` is `text` (`status`: `link.status`), or null.
-    pub fn parse(text: []const u8) ?LinkStatus {
-        for (std.enums.values(LinkStatus)) |s| if (std.mem.eql(u8, text, s.name())) return s;
+    /// The status whose `name` is `status_name` (`status`: `link.status`), or null.
+    pub fn parse(status_name: []const u8) ?LinkStatus {
+        for (std.enums.values(LinkStatus)) |s| if (std.mem.eql(u8, status_name, s.name())) return s;
         return null;
     }
 };
@@ -1253,7 +1254,7 @@ pub fn Session(comptime Bus: type) type {
             if (why == .backlog) self.counters.backlog_pauses += 1;
             self.pace_need = @min(self.job_file_left, next_len -| packet.data_offset);
             self.t.?.abortTransfer() catch |e| {
-                self.cmdError("AbortTransfer (pause)", e);
+                self.cmdError(text.session.abort_transfer_pause, e);
                 if (self.lost) return true;
                 self.log(.job_pause_failed, .{s});
                 self.job_in = null;
@@ -1372,7 +1373,7 @@ pub fn Session(comptime Bus: type) type {
             if (p.len != packet.min_len) {
                 const a = packet.streamAnnounce(j.stream, @intCast(p.len));
                 self.t.?.transmitPacket(&a) catch |e| {
-                    self.cmdError("transmit (0x84)", e);
+                    self.cmdError(text.session.transmit_announce, e);
                     return self.jobFailed(e, now);
                 };
                 self.counters.packets_out += 1;
@@ -1418,7 +1419,7 @@ pub fn Session(comptime Bus: type) type {
             const p = j.pending.?;
             const sent = if (p.len == packet.min_len) t.transmitPacket(p[0..packet.min_len]) else t.transmitLong(p);
             sent catch |e| {
-                self.cmdError("transmit (file job)", e);
+                self.cmdError(text.session.transmit_file_job, e);
                 return self.jobFailed(e, now);
             };
             const h = packet.parseHeader(p).?;
@@ -1467,14 +1468,14 @@ pub fn Session(comptime Bus: type) type {
             if (b.len != packet.min_len) {
                 const a = packet.streamAnnounce(j.stream, @intCast(b.len));
                 t.transmitPacket(&a) catch |e| {
-                    self.cmdError("transmit (0x84 of the backup)", e);
+                    self.cmdError(text.session.transmit_announce_backup, e);
                     return self.backupFailed(e, now);
                 };
                 self.counters.packets_out += 1;
             }
             const sent = if (b.len == packet.min_len) t.transmitPacket(b[0..packet.min_len]) else t.transmitLong(b);
             sent catch |e| {
-                self.cmdError("transmit (file job backup)", e);
+                self.cmdError(text.session.transmit_file_job_backup, e);
                 return self.backupFailed(e, now);
             };
             const h = packet.parseHeader(b).?;
@@ -1808,7 +1809,7 @@ pub fn Session(comptime Bus: type) type {
             self.connect_error = if (info.matchesApp() and info.gene_offset.? == protocol.InquiryInfo.vendor_tag_offset) 0 else protocol.connect_error_device;
             self.push(.{ .device_opened = .{ .role = self.role } });
             self.log(.device_inquiry, .{
-                r.len, if (self.role) |ro| ro.letter() else '?', if (self.connect_error == 0) "ok" else "FAILED (MisMatch)",
+                r.len, if (self.role) |ro| ro.letter() else '?', if (self.connect_error == 0) "ok" else text.session.inquiry_mismatch,
             });
             if (self.connect_error & protocol.connect_error_device != 0) {
                 self.inquiry_rejected = true;
@@ -2534,7 +2535,7 @@ pub fn Session(comptime Bus: type) type {
             self.counters.owed_resets = t.owed_resets_run;
             self.counters.bot_resets = t.recoveries;
             self.recovery_wait_logged = false;
-            self.log(.recovery_sent_owed, .{ if (t.early_resets > self.counters.early_resets) " early, for a key release" else "", t.recoveries });
+            self.log(.recovery_sent_owed, .{ if (t.early_resets > self.counters.early_resets) text.session.recovery_early else "", t.recoveries });
             self.counters.early_resets = t.early_resets;
         }
 
@@ -2550,11 +2551,11 @@ pub fn Session(comptime Bus: type) type {
             self.recovery_wait_logged = false;
             if (@hasField(T, "recoveries")) if (self.t) |t| if (t.recoveries != self.counters.bot_resets) {
                 self.counters.bot_resets = t.recoveries;
-                self.log(.recovery_sent, .{ what, if (t.recovery_cause) |c| @errorName(c) else "a protocol error", t.recoveries });
+                self.log(.recovery_sent, .{ what, if (t.recovery_cause) |c| @errorName(c) else text.session.recovery_cause_unknown, t.recoveries });
             };
             if (@hasField(T, "resets_skipped")) if (self.t) |t| if (t.resets_skipped != self.counters.resets_skipped) {
                 self.counters.resets_skipped = t.resets_skipped;
-                self.log(.recovery_skipped, .{ what, if (t.owed_reset) "owed: nothing is sent until it has run, at most one per 10 s" else "at most one per 10 s", t.resets_skipped });
+                self.log(.recovery_skipped, .{ what, if (t.owed_reset) text.session.recovery_skipped_owed else text.session.recovery_skipped_rate, t.resets_skipped });
             };
             switch (e) {
                 error.DeviceLost, error.Poisoned => {

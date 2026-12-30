@@ -5,6 +5,7 @@
 const std = @import("std");
 const linux = std.os.linux;
 const packet = @import("packet.zig");
+const text = @import("text.zig");
 
 /// `FileIoPriority`.
 pub const IoLevel = enum {
@@ -108,10 +109,10 @@ pub const IoPrio = struct {
         const e = errnoOf(self.sys(.set, ioprio_who_process, 0, old)) orelse return .done;
         if (errnoOf(self.sys(.set, ioprio_who_process, 0, 0))) |e2| {
             self.restore_failed = true;
-            return self.fail("ioprio_set (restore, also class NONE)", e2);
+            return self.fail(text.throttle.restore_none_too, e2);
         }
         if (e == .INVAL and prioClass(old) == class_none) return .done;
-        return self.fail("ioprio_set (restore; class NONE set instead)", e);
+        return self.fail(text.throttle.restore_none_instead, e);
     }
 };
 
