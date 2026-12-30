@@ -27,7 +27,7 @@ pub const Counters = struct {
 pub const Received = union(enum) {
     /// UTF-8.
     text: []const u8,
-    /// Format 2 (a DIB) or 5 (image file bytes), still to be converted by the caller.
+    /// Format 2 (a DIB), still to be converted by the caller.
     image: struct { format: u8, bytes: []const u8 },
 };
 

@@ -2485,7 +2485,8 @@ pub const ProcIo = struct {
 
 const WriterFail = enum { overflow, overflow_unpaced, stuck };
 
-/// Descriptors the clipboard client may poll (its socket and up to 4 pipes).
+/// Descriptors the clipboard client may poll: its socket and up to `wayland_clip.max_pipes`
+/// pipes, with room to spare.
 pub const max_clip_fds = 6;
 
 /// Descriptors a capture backend may poll (D-Bus + EIS, with room to spare).

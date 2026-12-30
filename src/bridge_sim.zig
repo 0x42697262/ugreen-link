@@ -311,7 +311,7 @@ pub const Bridge = struct {
     /// in the bridge is free, and a read that waits for the sender (`pump`) waits for its wire time.
     link_bytes_per_ms: u64 = 0,
     /// Real bytes each simulated byte stands for (the model's packets are smaller than the real
-    /// 0x80000; `hidGap` explains the scale).
+    /// 0x80000).
     wire_scale: u64 = 1,
     /// Wire time below 1 ms carried over (microseconds).
     wire_us: u64 = 0,

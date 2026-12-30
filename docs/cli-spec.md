@@ -320,8 +320,9 @@ Maps to: **Share Clipboard** and the framework's pasteboard polling (`PollPasteb
 @0x70de.
 
 - With `ClipboardMode=1` the daemon syncs automatically through the Wayland `ext_data_control_v1`
-  clipboard (docs/clipboard.md): it sends new text while linked and while this PC owns the cursor,
-  never secret-marked items, and sets the local clipboard when text arrives. `ClipboardBackend=none`
+  clipboard (docs/clipboard.md): it sends new text and images while linked and while this PC owns
+  the cursor, never secret-marked items, and sets the local clipboard when a text or an image
+  arrives. `ClipboardBackend=none`
   turns that off. X11 is not built.
 - `send` / `recv` are for headless use and tests: push one item now, or print / save the last item
   received from the peer.
@@ -330,7 +331,8 @@ Maps to: **Share Clipboard** and the framework's pasteboard polling (`PollPasteb
 
 Output: `sent 42 bytes (text)` / the text itself for `recv`. JSON: `{"kind":"text","bytes":42}`.
 Exit codes: 0, 6 (not linked), 2, 9 (clipboard sharing off: `send` refused unless `--force`), 7 (a
-send in progress). Phase 3b: text only (`--image` comes later).
+send in progress). `send` and `recv` carry text only (`--image` comes later); automatic sharing
+also carries images.
 
 ### 3.10 `files` (phase 3)
 

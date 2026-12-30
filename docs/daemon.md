@@ -13,7 +13,8 @@ in [facts/daemon.md](facts/daemon.md).
 - The polled descriptors (`PollSource`): the listening socket, a signalfd, a kernel uevent socket,
   the file writer's and the file reader's eventfds (`fixed_poll_fds` = 5), plus the clients
   (`limits.max_clients`), the capture backend (`max_mouse_fds`: D-Bus and EIS, with room to spare)
-  and the Wayland clipboard client (`max_clip_fds`: its socket and up to 4 pipes).
+  and the Wayland clipboard client (`max_clip_fds` = 6: its socket and up to
+  `wayland_clip.max_pipes` (4) pipes, with one to spare).
 - The signalfd carries SIGTERM, SIGINT, SIGHUP and SIGQUIT: each starts a clean stop.
 - The uevent socket (`openUevents`: NETLINK_KOBJECT_UEVENT, group 1, best effort) wakes the reopen
   after a re-enumeration. `readUevents` looks for the bridge's `PRODUCT=` key

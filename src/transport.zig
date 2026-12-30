@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Bulk-Only Transport state machine over an abstract bus, plus the usbfs-backed `Device`.
 //!
-//! Every command goes through `protocol.checkAllowed` right before its CBW is written; there is
-//! no other path to the wire. Error handling follows the BOT spec (section 6.7):
+//! Every command passes `gate.checkCbwWith` on its final CBW bytes right before they are written;
+//! there is no other path to the wire. Error handling follows the BOT spec (section 6.7):
 //!   - data-phase STALL           -> clear halt on that endpoint, then read the CSW
 //!   - CSW STALL                  -> clear halt on bulk-in, read the CSW once more
 //!   - phase error / bad CSW / CBW failure / timeout -> Reset Recovery
