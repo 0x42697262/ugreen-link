@@ -125,13 +125,17 @@ fn callWithin(alloc: std.mem.Allocator, g: Global, req: []const u8, timeout_ms: 
         try err.writeAll(closed_without_reply);
         return error.ConnectFailed;
     };
-    var r = parseReply(alloc, line) catch |e| {
+    var r = try parseOrSay(alloc, line, err);
+    try checkProtocol(&r, err);
+    return r;
+}
+
+fn parseOrSay(alloc: std.mem.Allocator, line: []const u8, err: *std.Io.Writer) !Reply {
+    return parseReply(alloc, line) catch |e| {
         if (e == error.OutOfMemory) return e;
         try err.print("error: the daemon's reply is not valid ({s})\n", .{@errorName(e)});
         return error.BadReply;
     };
-    try checkProtocol(&r, err);
-    return r;
 }
 
 fn connectOrSay(g: Global, pb: []u8, timeout_ms: u64, err: *std.Io.Writer) !posix.fd_t {
@@ -983,7 +987,7 @@ fn cmdWatch(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out: 
             try err.writeAll(closed_without_reply);
             return Exit.failed;
         };
-        var r = parseReply(alloc, line) catch return Exit.failed;
+        var r = parseOrSay(alloc, line, err) catch return Exit.failed;
         checkProtocol(&r, err) catch return Exit.failed;
         defer r.deinit();
         if (!r.ok) return failReply(&r, g, out, err);
@@ -2094,6 +2098,7 @@ test "a daemon that closes the connection without a reply, or answers garbage, i
         .{ "", .status, "error: the daemon closed the connection without a reply (its log may say why)\n" },
         .{ "", .watch, "error: the daemon closed the connection without a reply (its log may say why)\n" },
         .{ "not json\n", .status, "error: the daemon's reply is not valid (" },
+        .{ "not json\n", .watch, "error: the daemon's reply is not valid (" },
     };
     for (cases, 0..) |c, k| {
         var sb: [std.fs.max_path_bytes]u8 = undefined;
