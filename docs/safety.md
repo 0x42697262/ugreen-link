@@ -295,8 +295,10 @@ gets the type-2 error path (retry, owed reset run early). A report that rode on 
 failed (CSW not passed, transport error) counts as maybe held (as a failed type 2 does), and when it
 carried a key or button state a copy with motion and wheel zeroed goes out again first (an
 idempotent state resend), so a lost press or release cannot stick. A report whose CBW never went out
-(owed reset, gate refusal) is offered again first. INFERRED: the firmware presents a piggybacked
-report like a type-2 one (protocol.md 9.2); UNVERIFIED on the hardware.
+(owed reset, gate refusal) is offered again first. A gate refusal of the CDB with the report never
+fails the command itself: `runInner` sends the command again without the report when
+`transport.isRefusal` says the error is the gate's and no CBW was sent. INFERRED: the firmware
+presents a piggybacked report like a type-2 one (protocol.md 9.2); UNVERIFIED on the hardware.
 
 OBSERVED on the hardware (M7 run on 60b5523, NixOS, `captures/m7-60b5523/`): 256 mouse and keyboard
 reports piggybacked on GetState during a crossing without a transfer, every one answered with CSW

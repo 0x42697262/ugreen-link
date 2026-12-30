@@ -226,7 +226,8 @@ Maps to: **Advanced Setting → HW Switching Key** (window "UGREEN Setup", label
 combo box with exactly these six items) → `ChangeKmkey:` app:0x100003a9a → `GlSetKmKey(index)`
 @0x16b2c → command type 8, 11-byte payload `[modifier, 0, 0, 0…]`. Writes `KmKey=` to the config.
 
-- `set` sends the command immediately (the app sends it on combo change) and saves the config.
+- `set` sends the command immediately (the app sends it on combo change; `Session.requestKmKey`)
+  and saves the config.
 - The daemon re-sends it whenever the link status changes, like `checkStatus` app:0x1000042d5.
 - The app only enables the combo box when the status is 3 (Connected, Master). We allow `set` in any
   state but print the link state; `--require-link` refuses unless Connected/Master (exit 6).

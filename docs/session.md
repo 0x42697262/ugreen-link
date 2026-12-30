@@ -233,10 +233,11 @@ S3 are the labels of the jobpace findings (S3 is "Polling" above).
   (`job_refused`, the last two).
 - **`requestPaste`** is refused while a job runs: the app's `SendDpPasteFiles` refuses while it
   sends one (FS-032; gate finding W2-8).
-- **The TxSeq check (R4, `jobSeqBehind`, `job_rx_seq`).** A packet with (int8)(TxSeq - expected)
-  < 0 is a duplicate (the sender resent its backup after an 0x85 code 0) and is dropped; its [0x04]
-  is still followed. A delivered packet sets expected = TxSeq + 1 (255 -> 1). A gap means packets
-  are missing: unlike the app, which accepts gaps, the job is canceled (FS-025).
+- **The TxSeq check (R4, `jobSeqBehind`, `jobSeqOk`, `job_rx_seq`).** A packet with (int8)(TxSeq -
+  expected) < 0 is a duplicate (the sender resent its backup after an 0x85 code 0) and is dropped;
+  its [0x04] is still followed. A delivered packet sets expected = TxSeq + 1 (255 -> 1). A gap
+  means packets are missing: unlike the app, which accepts gaps, `jobSeqOk` cancels the job
+  (`error.PacketsMissing`; FS-025). This difference from the app is deliberate.
 - **`jobPacket`.** While `pace_start` is unset, the first 0x86..0x88 sets it (FS-021).
   `job_file_left` tracks whether the job's next packet is a 0x88, the only read the app's pacing
   check runs before. The data bytes count against `rx_bucket` (`dataBytes`).

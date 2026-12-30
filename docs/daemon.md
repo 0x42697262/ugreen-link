@@ -111,7 +111,8 @@ server keeps them:
 - The `status` and `mouse` replies nest the crossing counters in a `counters` object: a counter
   named like a field (`locked`) made the reply invalid JSON once (a duplicate key, so `status` and
   `mouse` failed in the CLI; fixed in 509216d). The CLI parses replies with duplicate keys
-  leniently for the same reason: a newer daemon must not make every command fail.
+  leniently for the same reason (`cli.parseReply`: the last one wins): a newer daemon must not
+  make every command fail.
 - `status` lists under `hid_held` the keys and buttons this PC may still hold down on the other PC
   (a release that was given up).
 - `cmdReload` is fail-fast: on any problem the running settings stay and the reply lists every
@@ -222,8 +223,9 @@ mkdir: nothing there can be overwritten or merged, and the rename policy applies
   the peer's packets, transmit requests, file jobs, Bulk-Only reset recovery, bridge commands), mouse
   crossing (`capture.zig`), and the hover guard (a failure that turns it off through `logFail`;
   the overlay and the pointer lock).
-- Privacy (guidelines 4.6): a received clipboard text is logged without its length, since an
-  unmarked password's length is private too (gate P3 r2 C2-5).
+- Privacy (guidelines 4.6): a received clipboard text is logged without its length
+  (`Daemon.clipData`: the event `clipboard_text_received` takes no arguments), since an unmarked
+  password's length is private too (gate P3 r2 C2-5).
 
 ## Trace file
 
@@ -257,7 +259,8 @@ mkdir: nothing there can be overwritten or merged, and the rename policy applies
   capture and the portal and maps a locked overlay while the cursor is on the other PC, dropping it
   before every Release.
 - `debug` commands parse everything before they touch the device, and close it on every path out,
-  output errors included (a closed stdout, a full disk).
+  output errors included (a closed stdout, a full disk): `main.withDevice` defers
+  `main.closeDevice`, which gives usb-storage back (`Device.close`) and only warns if it cannot.
 - Like the daemon, `debug` gives a bridge nothing after the INQUIRY unless it passes the app's
   INQUIRY check (FD-006).
 - `debug hid`: with a daemon running, the request goes over its socket (the daemon owns the

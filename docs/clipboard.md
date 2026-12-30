@@ -78,7 +78,7 @@ Copy a picture on one PC, paste it on the other.
   pixel, BI_RGB, rows bottom-up, the alpha in the 4th byte (`SendClipboardDataWithImage` @0x6a62;
   docs/clip-img-re.md). The same rules as for text: sharing on, linked, this PC owns the cursor,
   never an item marked secret. Not to a peer whose DpConnect says ConnectType 4 (the app sends no
-  images then).
+  images then; `Daemon.localImageClip` checks `packet.connect_type_no_images`).
 - **Receiving:** format 2 (from the Mac app or us) is decoded and offered as `image/png`; format 5
   (image file bytes) is refused: the app never sends it, and nothing the peer sends reaches local
   apps undecoded. A copied image marked secret is skipped (logged, never read).
@@ -101,9 +101,11 @@ returns. App facts: [facts/daemon.md](facts/daemon.md) FD-003, FD-004 and FD-010
   mark first (decision C2); `hintAllowsSharing` shares it only when the mark is readable, non-empty
   and not `secret` in any case (gate P3 C-2: fail closed). Only the current selection's text is
   used (`clip_sel`; gate P3 C-3): a new selection drops the results of older reads, so a late read
-  of an old item cannot go out over the new one (gate P3 r2 C2-1). A failed read (timeout, too
-  big) counts as a read error (`Daemon.clip_read_errors`, shown as `read_errors`; gate P3 r2
-  C2-3).
+  of an old item cannot go out over the new one (gate P3 r2 C2-1). For the same reason
+  `Daemon.clipData` and `Daemon.applyImage` reset `clip_sel` to 0 once they have set a received
+  item: a read still running for the previous local selection is then dropped. A failed read
+  (timeout, too big) counts as a read error (`Daemon.clip_read_errors`, shown as `read_errors`;
+  gate P3 r2 C2-3).
 - **Echo protection** (`Clipboard.last_hash`): the hash of the last text that crossed the link in
   either direction. An explicit `clipboard send` is never an echo (it clears the hash). For images
   the hash is over the pixels: the same picture coming back is our canonical DIB of it, whatever
@@ -112,8 +114,9 @@ returns. App facts: [facts/daemon.md](facts/daemon.md) FD-003, FD-004 and FD-010
   only. Format 5 is refused: the app never sends it, and its bytes would reach local apps undecoded
   (gate P3 r3 G3-I3). `Daemon.applyImage` decodes a DIB and offers it as `image/png`. A stream ends
   at exactly its TotalSize, as the app's receiver, and the last flag must agree.
-- **Logs:** a received text is logged without its length: an unmarked password's length is
-  private too (gate P3 r2 C2-5).
+- **Logs:** a received text is logged without its length (`Daemon.clipData`, event
+  `clipboard_text_received` without arguments): an unmarked password's length is private too (gate
+  P3 r2 C2-5).
 - **Command socket** (`cli.cmdClipboard`): a socket line is at most 16 KiB (gate P3 C-5), so
   `clipboard send` takes at most `limits.max_text_json` bytes counted as JSON, where a control
   byte takes 6 (`ipc.jsonStringLen`; gate P3 r2 C2-2). Larger texts go through the desktop

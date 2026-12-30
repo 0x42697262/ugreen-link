@@ -406,11 +406,13 @@ connection closes; X servers have no built-in escape key.
   entry point → A is the owner and B is the forwarder. B's built-in keyboard and touchpad now drive A's
   cursor, which is the "one cursor" model. Nothing reaches B's capture from the bridge, because A no
   longer forwards.
-- Grace after a crossing (`CrossGraceMs`, default 50): the new forwarder drops captured events for this
-  long after its 0x50 succeeded, before anything is pressed. This covers the time until the old
-  forwarder reads the 0x50 (its next GetState, ≤ 20 ms, plus processing). Without the grace, the old
-  forwarder's last reports would echo back for a few milliseconds. The app has a similar 200 ms window
-  (@0xfa36) and a ping-pong guard that is meant to be 100..300 ms (in fact µs, section 13).
+- Grace after a crossing (`capture.Config.cross_grace_ms`, default 50, and `Capture.grace_until`;
+  `CrossGraceMs` is a design name, never built as a config key): the new forwarder drops captured
+  events for this long after its 0x50 succeeded, before anything is pressed. This covers the time
+  until the old forwarder reads the 0x50 (its next GetState, ≤ 20 ms, plus processing). Without the
+  grace, the old forwarder's last reports would echo back for a few milliseconds. The app has a
+  similar 200 ms window (@0xfa36) and a ping-pong guard that is meant to be 100..300 ms (in fact µs,
+  section 13).
 - If both send 0x50 at once, each sees "0x50 received while Pending/Forwarding" → each stops forwarding
   and becomes owner. The result is the start state: both owners, no loop.
 - Hotkey return while linked: A releases and becomes owner. B was already owner, so both are owners. No
@@ -868,7 +870,7 @@ Changes:
 | Finding | Change |
 |---|---|
 | N1 our Disable does not reach KWin (xdp-kde 6.8.2 `Disable` calls `session->enable()`), and the frontend then drops Activated: a hidden capture we do not know about | a too-early activation is **held** (pending, no crossing before the quiet time / cooldown ends) instead of released and disabled (this replaces the "rest" of 15.5); input that arrives while we do not capture is answered with a Release (at most every 50 ms; the frontend passes Release through), and `capture_stuck` stays as the last resort |
-| X1 an edge change while busy left the barriers on the old edge | the barriers remember their edge; a mismatch is fixed as soon as the state is armed / idle |
+| X1 an edge change while busy left the barriers on the old edge | the barriers remember their edge (`Capture.barrier_edge`); `Capture.tick` sets them again as soon as the state is armed / idle |
 | X2, X3, X4 Deactivated, a zone change and the hotkey were not handled during `crossing` | all three end it (with Release); the hotkey works while the 0x50 waits |
 | X5 forwarding without a 0x50 while linked (unlinked fallback) could loop | never while linked; a crossing that started linked ends when the link drops, even with unlinked crossing on |
 | X6 an abandoned 0x50 went out later | `cancelMouseCross`: dropped before its SendCmd, or closed with FlushCmdReq when its grant arrives |
@@ -977,8 +979,10 @@ transition is unit-tested with fakes. The facts it rests on (`FM-…`) are in fa
 
 The release guarantee (section 6): whenever forwarding ends, for any reason, `endForwarding`
 detaches the session's stream (the session sends the releases for what the wire holds), forgets
-the input state and releases the capture, so local input comes back. `returnHome` is that path for
-a return by the user (hotkey, overflow, watchdog, idle); `releaseTo` gives a pending activation
+the input state and releases the capture, so local input comes back. Its `release_capture` flag
+is false only when the capture is already over (the compositor disabled it, or the session
+closed), so nothing is left to release. `returnHome` is that path for a return by the user
+(hotkey, overflow, watchdog, idle); `releaseTo` gives a pending activation
 back with the cursor `inset` pixels inside the edge. `streamEnded` is the session ending the stream
 (send error, device lost, stop): the releases are the session's job, and local input comes back at
 once.
