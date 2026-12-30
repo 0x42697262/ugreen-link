@@ -1127,7 +1127,7 @@ once.
   exit edge, 5 px inside, along the edge at value · size / 4096.
 - Unlinked with the peer's size known (`cross`, which starts forwarding): the peer cursor is first put exactly on
   its entry edge, since moves beyond the edge are clamped by the peer whatever its acceleration,
-  and then tracked (`virt`). The peer moves `peer_gain` px per unit, so the slam is divided by
+  and then tracked (`peer_edge_dist`). The peer moves `peer_gain` px per unit, so the slam is divided by
   min(gain, 1) to cross its whole screen (gate E1). The push beyond the resistance is the first
   motion on the peer.
 - `forwardMotion` tracks the peer cursor along the crossing axis (positive = into the peer, away
@@ -1159,12 +1159,12 @@ The rules are in section 15.8. In the code:
 - `logStartNote` logs a note from the start itself (the portal: a restore token file it deleted),
   whether or not the start then succeeded.
 
-### 18.9 Positions (`sanePoint`, `releasePoint`, `onEdgeScreen`)
+### 18.9 Positions (`plausiblePoint`, `releasePoint`, `clampToBarrierScreen`)
 
-- `sanePoint` drops an activation position that is missing, not finite, or more than one screen
+- `plausiblePoint` drops an activation position that is missing, not finite, or more than one screen
   away from the zones: xdph may report it scaled (3a.3).
 - `releasePoint`: the local cursor reappears at the activation point, or the middle of the first
   barrier, `inset` pixels inside the exit edge.
-- `onEdgeScreen`: with several screens, the union's edge is only partly covered by screens (the
+- `clampToBarrierScreen`: with several screens, the union's edge is only partly covered by screens (the
   ones that got a barrier). The point moves along the edge into the nearest of them, so the cursor
   never lands in a gap between screens.

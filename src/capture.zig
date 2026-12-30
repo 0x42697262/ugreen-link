@@ -316,7 +316,7 @@ pub const Capture = struct {
     activation_id: u32 = 0,
     activation_at: ?Point = null,
     /// Pending: motion pushed past the edge (outward positive).
-    pushed: f64 = 0,
+    edge_push: f64 = 0,
     pending_since: u64 = 0,
     last_motion: u64 = 0,
     last_input: u64 = 0,
@@ -345,8 +345,8 @@ pub const Capture = struct {
     loop_count: u32 = 0,
     /// Unlinked edge return: the peer cursor's distance from its entry edge (null = not tracked)
     /// and how far it was pushed back past that edge.
-    virt: ?f64 = null,
-    back_push: f64 = 0,
+    peer_edge_dist: ?f64 = null,
+    peer_back_push: f64 = 0,
     /// Linked crossing: when the 0x50 was requested, and input is dropped until `grace_until`.
     crossing_since: u64 = 0,
     grace_until: u64 = 0,
@@ -794,11 +794,11 @@ pub const Capture = struct {
         self.cross_not_before = @max(self.quiet_until, self.cooldown_until);
         if (now < self.cross_not_before) self.last_return = .too_soon;
         self.activation_id = id;
-        self.activation_at = self.sanePoint(cursor);
+        self.activation_at = self.plausiblePoint(cursor);
         self.stray_since = null;
         self.n_runs = 0;
         self.state = .pending;
-        self.pushed = 0;
+        self.edge_push = 0;
         self.pending_since = now;
         self.last_motion = now;
         self.n_down = 0;
@@ -823,13 +823,13 @@ pub const Capture = struct {
                     .top => -dy,
                 };
                 if (!std.math.isFinite(outward)) return;
-                self.pushed += outward;
+                self.edge_push += outward;
                 self.last_motion = now;
-                if (self.pushed <= -release_inset_back_px) {
+                if (self.edge_push <= -release_inset_back_px) {
                     self.releaseTo(.moved_back, release_inset_back_px);
                     return;
                 }
-                if (self.pushed >= self.cfg.edge_resistance and now >= self.cross_not_before) self.beginCross(now);
+                if (self.edge_push >= self.cfg.edge_resistance and now >= self.cross_not_before) self.beginCross(now);
             },
             .forwarding => {
                 self.last_input = now;
@@ -855,7 +855,7 @@ pub const Capture = struct {
             .crossing => switch (in) {
                 .key => |k| if (k.pressed) {
                     self.noteDown(k.code);
-                    const hit = (if (self.cfg.hotkey) |c| self.chordDone(c, k.code) else false) or (self.cfg.app_hotkey and self.chordDone(app_hotkey, k.code));
+                    const hit = (if (self.cfg.hotkey) |c| self.chordCompleted(c, k.code) else false) or (self.cfg.app_hotkey and self.chordCompleted(app_hotkey, k.code));
                     if (hit) self.releaseTo(.hotkey, release_inset_px);
                 } else self.noteUp(k.code),
                 else => {},
@@ -869,8 +869,8 @@ pub const Capture = struct {
                         self.out.now = now;
                         if (k.pressed) {
                             self.noteDown(k.code);
-                            if (self.cfg.hotkey) |c| if (self.chordDone(c, k.code)) return self.returnHome(.hotkey);
-                            if (self.cfg.app_hotkey and self.chordDone(app_hotkey, k.code)) return self.returnHome(.app_hotkey);
+                            if (self.cfg.hotkey) |c| if (self.chordCompleted(c, k.code)) return self.returnHome(.hotkey);
+                            if (self.cfg.app_hotkey and self.chordCompleted(app_hotkey, k.code)) return self.returnHome(.app_hotkey);
                         } else self.noteUp(k.code);
                         self.out.keyEvent(k.code, k.pressed);
                     },
@@ -956,7 +956,7 @@ pub const Capture = struct {
         };
     }
 
-    fn chordDone(self: *const Capture, c: Chord, last: u32) bool {
+    fn chordCompleted(self: *const Capture, c: Chord, last: u32) bool {
         var has_last = false;
         for (c.slice()) |code| {
             if (code == last) has_last = true;
@@ -1040,7 +1040,7 @@ pub const Capture = struct {
         const b = self.unionBounds() orelse return null;
         const fx: f64 = @floatFromInt(@min(x, packet.max_cross_coord));
         const fy: f64 = @floatFromInt(@min(y, packet.max_cross_coord));
-        return self.onEdgeScreen(switch (self.cfg.edge) {
+        return self.clampToBarrierScreen(switch (self.cfg.edge) {
             .right => .{ .x = b.x1 - 1 - peer_entry_inset_px, .y = b.y0 + fy * (b.y1 - b.y0) / cross_span },
             .left => .{ .x = b.x0 + peer_entry_inset_px, .y = b.y0 + fy * (b.y1 - b.y0) / cross_span },
             .bottom => .{ .x = b.x0 + fx * (b.x1 - b.x0) / cross_span, .y = b.y1 - 1 - peer_entry_inset_px },
@@ -1063,8 +1063,8 @@ pub const Capture = struct {
         self.watch_mark = self.drained;
         self.watch_since = now;
         self.out.reset();
-        self.virt = null;
-        self.back_push = 0;
+        self.peer_edge_dist = null;
+        self.peer_back_push = 0;
         const size: u32 = switch (self.cfg.edge) {
             .right, .left => self.cfg.peer_w,
             .bottom, .top => self.cfg.peer_h,
@@ -1078,9 +1078,9 @@ pub const Capture = struct {
                 .bottom => self.out.motionRaw(0, slam),
                 .top => self.out.motionRaw(0, -slam),
             }
-            self.virt = 0;
+            self.peer_edge_dist = 0;
         }
-        const extra = self.pushed - self.cfg.edge_resistance;
+        const extra = self.edge_push - self.cfg.edge_resistance;
         if (extra > 0) switch (self.cfg.edge) {
             .right => self.forwardMotion(extra, 0),
             .left => self.forwardMotion(-extra, 0),
@@ -1092,7 +1092,7 @@ pub const Capture = struct {
 
     fn forwardMotion(self: *Capture, dx: f64, dy: f64) void {
         self.out.motion(dx, dy);
-        const v = self.virt orelse return;
+        const v = self.peer_edge_dist orelse return;
         const size: f64 = @floatFromInt(switch (self.cfg.edge) {
             .right, .left => self.cfg.peer_w,
             .bottom, .top => self.cfg.peer_h,
@@ -1107,16 +1107,16 @@ pub const Capture = struct {
         if (!std.math.isFinite(d)) return;
         var nv = v + d;
         if (nv < 0) {
-            self.back_push += -nv;
+            self.peer_back_push += -nv;
             nv = 0;
-            if (self.back_push >= @max(self.cfg.edge_resistance, 1)) {
-                self.virt = 0;
+            if (self.peer_back_push >= @max(self.cfg.edge_resistance, 1)) {
+                self.peer_edge_dist = 0;
                 self.log(.mouse_cursor_returned, .{});
                 self.returnHome(.edge_return);
                 return;
             }
-        } else if (d > 0) self.back_push = 0;
-        self.virt = @min(nv, size);
+        } else if (d > 0) self.peer_back_push = 0;
+        self.peer_edge_dist = @min(nv, size);
     }
 
     /// The hover guard saw a press on its overlay: the compositor no longer captures. Forwarding
@@ -1244,7 +1244,7 @@ pub const Capture = struct {
         }
         switch (self.state) {
             .pending => {
-                if (self.pushed >= self.cfg.edge_resistance and now >= self.cross_not_before) {
+                if (self.edge_push >= self.cfg.edge_resistance and now >= self.cross_not_before) {
                     self.beginCross(now);
                     return now + timing.capture_cross_soon_ms;
                 }
@@ -1322,7 +1322,7 @@ pub const Capture = struct {
         return b;
     }
 
-    fn sanePoint(self: *const Capture, p: ?Point) ?Point {
+    fn plausiblePoint(self: *const Capture, p: ?Point) ?Point {
         const q = p orelse return null;
         if (!std.math.isFinite(q.x) or !std.math.isFinite(q.y)) return null;
         const b = self.unionBounds() orelse return null;
@@ -1343,10 +1343,10 @@ pub const Capture = struct {
             .bottom => p.y = b.y1 - 1 - inset,
             .top => p.y = b.y0 + inset,
         }
-        return self.onEdgeScreen(p);
+        return self.clampToBarrierScreen(p);
     }
 
-    fn onEdgeScreen(self: *const Capture, p: Point) Point {
+    fn clampToBarrierScreen(self: *const Capture, p: Point) Point {
         if (self.n_barriers == 0) return p;
         const vertical = self.cfg.edge == .right or self.cfg.edge == .left;
         const along = if (vertical) p.y else p.x;
@@ -2315,7 +2315,7 @@ test "capture (M5): unlinked with PeerScreen: the peer cursor is put on its entr
     r.fs.drain();
     // Slam left by the peer width + 254, then the 10 px push.
     try testing.expectEqual(@as(i64, -(1920 + 254) + 10), sumDx(&r.fs, 0));
-    try testing.expectEqual(@as(f64, 10), r.cap.virt.?);
+    try testing.expectEqual(@as(f64, 10), r.cap.peer_edge_dist.?);
     // Into the peer and back to its edge: still there.
     r.cap.onEvent(3, .{ .motion = .{ .dx = 500, .dy = 0 } });
     r.cap.onEvent(4, .{ .motion = .{ .dx = -510, .dy = 0 } });
@@ -2332,7 +2332,7 @@ test "capture (M5): unlinked with PeerScreen: the peer cursor is put on its entr
     // Clamped at the far side: moving 5000 right then 1920 left reaches the edge again.
     try r.crossRight(5000, 2);
     r.cap.onEvent(5001, .{ .motion = .{ .dx = 5000, .dy = 0 } });
-    try testing.expectEqual(@as(f64, 1920), r.cap.virt.?);
+    try testing.expectEqual(@as(f64, 1920), r.cap.peer_edge_dist.?);
     r.cap.onEvent(5002, .{ .motion = .{ .dx = -1920 - 41, .dy = 0 } });
     try testing.expectEqual(Reason.edge_return, r.cap.last_return);
 }
@@ -2343,7 +2343,7 @@ test "capture (M5): tracking uses PointerScale and the peer gain; vertical edges
     r.cap.out.pointer_scale = 0.5;
     try r.crossRight(1, 1);
     r.cap.onEvent(2, .{ .motion = .{ .dx = 100, .dy = 0 } });
-    try testing.expectEqual(@as(f64, (10 + 100) * 0.5 * 3.0), r.cap.virt.?);
+    try testing.expectEqual(@as(f64, (10 + 100) * 0.5 * 3.0), r.cap.peer_edge_dist.?);
     var t = Rig{};
     try unlinkedRig(&t, .{ .edge = .top, .peer_w = 1920, .peer_h = 1080 });
     t.cap.onEvent(1, .{ .activated = .{ .activation_id = 1, .cursor = null, .barrier_id = 1 } });
@@ -2360,13 +2360,13 @@ test "capture (M5): no tracking when linked or without PeerScreen" {
     var r = Rig{};
     try r.arm(.{ .peer_w = 1920, .peer_h = 1080 });
     try r.crossRight(1, 1);
-    try testing.expect(r.cap.virt == null);
+    try testing.expect(r.cap.peer_edge_dist == null);
     r.fs.drain();
     try testing.expectEqual(@as(i64, 10), sumDx(&r.fs, 0));
     var u = Rig{};
     try unlinkedRig(&u, .{});
     try u.crossRight(1, 1);
-    try testing.expect(u.cap.virt == null);
+    try testing.expect(u.cap.peer_edge_dist == null);
 }
 
 test "capture (M5): two screens of different height: the cursor never lands in the gap beside the smaller one" {
@@ -2564,7 +2564,7 @@ test "capture (gate E2): user motion during the slam goes out after it and is tr
     }
     try testing.expectEqual(@as(i64, -(1920 + 254)), slam);
     try testing.expectEqual(@as(i64, 100), user);
-    try testing.expectEqual(@as(f64, 100), r.cap.virt.?);
+    try testing.expectEqual(@as(f64, 100), r.cap.peer_edge_dist.?);
 }
 
 
