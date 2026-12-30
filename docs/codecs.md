@@ -145,3 +145,81 @@ a received DIB. `bmpFileDib` takes the DIB out of a BMP file only when its pixel
 the header (and the masks), as `decodeDib` expects (gate P3 r3 finding G3-I7). A BMP with a color
 table (biClrUsed) at 24/32 bpp is not taken: the table would shift the pixels `decodeDib` reads
 (gate P3 r4 finding G4-I1).
+
+## D-Bus client (`dbus`)
+
+The InputCapture portal client (`portal`) talks to the session bus through `dbus`, a
+small non-blocking client built from the D-Bus specification ("Message Protocol",
+"Authentication Protocol", "Type System", "Server Addresses", "Valid Object Paths"). It runs in
+the daemon's single-threaded poll loop; `TestServer` plays the bus daemon and a service on a
+socket pair for tests.
+
+**Addresses.** `sessionAddress` takes the values of `$DBUS_SESSION_BUS_ADDRESS` and
+`$XDG_RUNTIME_DIR` as arguments (they are read once in `env.Env`, which also keeps it testable): the
+variable when set and non-empty, else `$XDG_RUNTIME_DIR/bus` (`runtime_bus_socket`).
+`parseAddress` takes the first `unix:path=` or `unix:abstract=` entry of the `;`-separated list
+(`address_syntax`); values may be %-escaped (`%` and two hex digits stand for one byte). The path
+must fit `sockaddr_un.sun_path`. Abstract names are length-delimited: trailing zeros would be part
+of the name, so `Address.sockaddrLen` passes the exact length.
+
+**SASL (`sasl`).** The client sends one NUL byte, then `AUTH EXTERNAL` with its uid as hex digits of
+its decimal text (`uid_text_len`, `auth_line_len`, `hex_digits_per_byte`), waits for `OK <guid>`
+(a 32-hex-digit server GUID), sends `NEGOTIATE_UNIX_FD`, takes `AGREE_UNIX_FD` (or `ERROR`: no fd
+passing), then `BEGIN` and the `Hello` call. `REJECTED EXTERNAL` fails the connection.
+`TestServer` answers with a fixed GUID (`test_guid`).
+
+**Messages.** The fixed header (`fixed_header`): the endianness mark (`l` or `B`), the message
+type (0 is invalid), flags, the major protocol version (1), the body length, the serial, and the
+length of the header fields array `a(yv)` that follows; the header is padded to 8 bytes and the
+body starts there (`body_align`). Header field code 0 is invalid. `encodeMessage` writes
+little-endian and the fields in code order; `Message.parse` reads both byte orders, validates the
+whole message and skips unknown header fields; messages of unknown types are ignored by `Conn`,
+as the specification requires. The bus's own methods (`bus_method`) and the automatic replies
+(`Peer.Ping`, and the `UnknownMethod` error, "No such method", to any other incoming call) are
+handled by `Conn.dispatch`.
+
+**Signatures and values.** `type_code` and `type_sig` name the type codes and the compound
+signatures this module writes or reads (`vardict` `a{sv}`, `header_fields` `a(yv)`, ...).
+Structs and dict entries start on an 8-byte boundary (`struct_align`); an array starts with its
+u32 length in bytes, then padding to its element's alignment, which is present even when the
+array is empty; the length excludes that padding. A dict entry `{..}` is accepted only directly as
+an array element, and an empty struct `()` is invalid. A signature is at most 255 bytes. Object
+paths are `/`-separated elements of `[A-Za-z0-9_]`. `Reader.skip` does not check an array of
+bytes element by element. The `Reader`'s bounds checks avoid `n + 1`, which overflows a 32-bit
+usize for n = 0xffffffff. `Builder` copies the expected signature before it grows its store,
+because the expected type may point into that store.
+
+**Fd passing.** A control message carries SCM_RIGHTS (`buildRights`, `collectFds`; a cmsghdr is
+`size_t cmsg_len; int cmsg_level; int cmsg_type`). Senders attach the fds to the first byte of
+their message and the kernel delivers them with that byte, so `Conn` keeps each received fd with
+the stream range of the read that delivered it (`InFd`) and gives a message only the fds of the
+read that delivered its first byte (`claimFds`). Fds whose read lies entirely before the next
+message start are closed (`closeFdsBefore`): every message starting in that read has been handled.
+The receive control buffer holds SCM_MAX_FD (253, `max_fds_per_read`) fds, the most one sendmsg
+carries, so the kernel never truncates the fds of one send; a truncated control message
+(MSG_CTRUNC) means fds were dropped and fails the connection. So does a message that declares
+more fds than arrived with its first byte (fds travel with the first byte of their message), and
+any fd during the handshake or without negotiation.
+
+**Fail-soft limits.** A bus peer must not be able to end our connection, so these drop instead of
+failing (counted in `Conn.dropped_messages` and `Conn.dropped_replies`):
+
+- A message longer than `Options.max_message` (16 MiB) is skipped by its declared length, its bytes
+  discarded as they arrive. The declared length must still be within the protocol maximum of
+  128 MiB (`max_message_size`): a longer one cannot be skipped safely, the header itself being
+  suspect, so it fails the connection.
+- A message with more than `max_fds` (16) fds is dropped and its fds closed; the bus may allow more
+  than we do, and the portals pass at most one. A read with more than `max_fds` fds has them
+  closed on arrival and leaves a marker (`InFd.fd` = -1), so the message they came with is dropped.
+- Automatic replies stop while the unsent output is at or above half of `Options.max_out`
+  (`auto_reply_out_divisor`): a call flood must not fill the output (`OutputFull` there would fail
+  the connection), and the other half keeps room for our own calls.
+- `onReadable` reads at most `Options.max_read_per_call` (256 KiB) per call; the rest waits in the
+  socket for the next poll round, so one busy peer cannot hold the loop.
+
+Missing fds, fds during the handshake or without negotiation, and more than `max_pending_fds`
+waiting fds stay fatal: they are framing errors of the bus itself.
+
+**Tests.** `pump` runs a client and a `TestServer` for `pump_rounds` (8) rounds, enough for the
+handshake and a call with its reply; all I/O is non-blocking. Every well-known name is owned by
+the fake service.

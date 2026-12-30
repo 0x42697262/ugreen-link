@@ -3,7 +3,6 @@
 //! negotiation, message marshalling (little-endian out, both byte orders in), a value `Reader`
 //! and `Builder`, and a connection (`Conn`) driven by a single-threaded poll loop. `TestServer`
 //! is a fake bus daemon plus fake service on a socketpair, for tests.
-//! Reference: the D-Bus specification, "Message Protocol" and "Authentication Protocol".
 //!
 //! Poll loop usage:
 //!   var conn = try Conn.connect(gpa, &try sessionAddress(e.dbus_session_bus_address, e.xdg_runtime_dir), .{});
@@ -16,28 +15,26 @@
 //! Any error returned by `flush`, `onReadable` or `nextMessage` is fatal: the state becomes
 //! `.failed` and the connection must be dropped.
 //!
-//! Fail-soft limits (a bus peer must not be able to end our connection):
+//! Fail-soft limits:
 //! - An incoming message longer than `Options.max_message` is skipped by its declared length
 //!   (which must be within the protocol maximum of 128 MiB, else the connection fails); its
 //!   bytes are discarded as they arrive, never buffered, and fds that came with them are closed.
 //! - A message with more than `max_fds` fds is dropped and its fds are closed; a single read
 //!   with more than `max_fds` fds (up to SCM_MAX_FD) has them closed on arrival.
 //! - Automatic replies to incoming method calls are dropped (not queued) while the unsent
-//!   output is at or above half of `Options.max_out`, so a call flood cannot fill the output.
+//!   output is at or above half of `Options.max_out`.
 //! - `onReadable` reads at most `Options.max_read_per_call` bytes; the rest stays in the
 //!   socket (which stays readable) for the next poll round.
 //! Dropped messages are counted in `Conn.dropped_messages`, dropped replies in
 //! `Conn.dropped_replies`. If a dropped message was a reply to one of our calls, that call
 //! never completes (callers needing a bound must time out). Missing fds, fds during the
-//! handshake or without negotiation, and more than `max_pending_fds` waiting fds stay fatal:
-//! they are framing errors of the bus itself.
+//! handshake or without negotiation, and more than `max_pending_fds` waiting fds stay fatal.
 //!
 //! Fds: `Builder.fd` borrows the caller's fd; `Conn.send` duplicates it (F_DUPFD_CLOEXEC) and
 //! closes the duplicate once sent. Received fds (MSG_CMSG_CLOEXEC) belong to their `Message`;
-//! `takeFd` transfers one to the caller, `Message.deinit` closes the rest. Senders attach the
-//! fds to the first byte of their message and the kernel delivers them with that byte, so a
-//! message only gets fds that arrived in the read that delivered its first byte; fds whose
-//! bytes were all consumed without a message claiming them are closed.
+//! `takeFd` transfers one to the caller, `Message.deinit` closes the rest. A message only gets
+//! fds that arrived in the read that delivered its first byte; fds whose bytes were all
+//! consumed without a message claiming them are closed.
 //! Memory: buffers come from the caller's allocator and are bounded by `Options`.
 
 const std = @import("std");
@@ -59,29 +56,21 @@ pub const max_name_len = 255;
 pub const max_depth = 64;
 pub const max_array_depth = 32;
 pub const max_struct_depth = 32;
-/// Unix fds per message (the bus allows more; portals pass at most one).
+/// Unix fds per message.
 pub const max_fds = 16;
 /// Received fds not yet claimed by a complete message.
 pub const max_pending_fds = 64;
-/// SCM_MAX_FD: the most fds one sendmsg carries. The receive control buffer holds that many,
-/// so the kernel never truncates the fds of one send.
 const max_fds_per_read = 253;
 const max_auth_line = 512;
-/// Room for the decimal text of a uid.
 const uid_text_len = 16;
-/// Room for the client's AUTH line: NUL, `AUTH EXTERNAL `, the uid text in hex, line end.
 const auth_line_len = 64;
-/// Hex digits that encode one byte.
 const hex_digits_per_byte = 2;
 const recv_chunk = 64 * kib;
 
-/// Words of the SASL handshake (specification, "Authentication Protocol").
 const sasl = struct {
-    /// The client sends one NUL byte before its first line.
     const initial_nul: u8 = 0;
     const line_end = "\r\n";
     const auth_external = "AUTH EXTERNAL ";
-    /// What the client sends first: the NUL byte and the start of its AUTH line.
     const client_start = [_]u8{initial_nul} ++ auth_external;
     const ok = "OK ";
     const rejected_external = "REJECTED EXTERNAL";
@@ -89,9 +78,7 @@ const sasl = struct {
     const agree_unix_fd = "AGREE_UNIX_FD";
     const err = "ERROR";
     const begin = "BEGIN";
-    /// Length of the server GUID (hex digits).
     const guid_len = 32;
-    /// The server GUID `TestServer` sends.
     const test_guid = "0123456789abcdef0123456789abcdef";
 };
 
@@ -110,7 +97,6 @@ pub const bus_method = struct {
 };
 /// The method of `peer_interface` that gets an automatic reply.
 pub const peer_ping = "Ping";
-/// Text of the error reply to any other incoming method call.
 const unknown_method_text = "No such method";
 /// StartServiceByName result DBUS_START_REPLY_ALREADY_RUNNING.
 pub const start_reply_already_running: u32 = 2;
@@ -151,12 +137,8 @@ pub const ConnError = Error || error{
     BadFd,
 };
 
-// ---------------------------------------------------------------------------------------------
-// Addresses
-
 pub const AddressError = error{ NoUnixAddress, NameTooLong, InvalidAddress };
 
-/// Syntax of a D-Bus server address list (specification, "Server Addresses").
 const address_syntax = struct {
     const entry_sep = ';';
     const unix_prefix = "unix:";
@@ -164,14 +146,11 @@ const address_syntax = struct {
     const key_sep = '=';
     const key_path = "path";
     const key_abstract = "abstract";
-    /// `%` and two hex digits stand for one byte.
     const escape = '%';
     const escape_len = 3;
     const escape_base = 16;
 };
-/// The session bus socket inside $XDG_RUNTIME_DIR.
 const runtime_bus_socket = "bus";
-/// Length of `sockaddr_un.sun_path`.
 const sun_path_len = @typeInfo(@FieldType(posix.sockaddr.un, "path")).array.len;
 
 /// A unix socket address. `abstract` sockets have a leading NUL in `path`.
@@ -231,8 +210,8 @@ pub fn parseAddress(s: []const u8) AddressError!Address {
     return error.NoUnixAddress;
 }
 
-/// Session bus address from the values of $DBUS_SESSION_BUS_ADDRESS and $XDG_RUNTIME_DIR
-/// (passed in, so it is testable): the variable when set and non-empty, else `<runtime>/bus`.
+/// Session bus address from the values of $DBUS_SESSION_BUS_ADDRESS and $XDG_RUNTIME_DIR: the
+/// variable when set and non-empty, else `<runtime>/bus`.
 pub fn sessionAddress(bus_address: ?[]const u8, runtime_dir: ?[]const u8) AddressError!Address {
     if (bus_address) |s| if (s.len > 0) return parseAddress(s);
     const dir = runtime_dir orelse return error.NoUnixAddress;
@@ -243,10 +222,7 @@ pub fn sessionAddress(bus_address: ?[]const u8, runtime_dir: ?[]const u8) Addres
     return a;
 }
 
-// ---------------------------------------------------------------------------------------------
-// Signatures
-
-/// Type codes of the D-Bus type system (specification, "Type System").
+/// Type codes of the D-Bus type system.
 pub const type_code = struct {
     pub const byte: u8 = 'y';
     pub const boolean: u8 = 'b';
@@ -296,9 +272,7 @@ pub const type_sig = struct {
     pub const header_fields = "a(yv)";
 };
 
-/// Structs and dict entries start on an 8-byte boundary.
 const struct_align = 8;
-/// An array starts with its length in bytes.
 const array_len_size = @sizeOf(u32);
 
 fn isBasic(c: u8) bool {
@@ -318,12 +292,10 @@ pub fn alignOf(c: u8) usize {
         type_code.string, type_code.object_path, type_code.array => array_len_size,
         type_code.int64, type_code.uint64, type_code.double => @sizeOf(u64),
         type_code.struct_open, type_code.dict_open => struct_align,
-        else => 1, // y g v
+        else => 1,
     };
 }
 
-/// Index just past the single complete type at `sig[i]`. A dict entry `{..}` is only accepted
-/// where `dict_ok` (directly as an array element). `arrays`/`structs` count enclosing containers.
 fn parseType(sig: []const u8, i: usize, arrays: u32, structs: u32, dict_ok: bool) Error!usize {
     if (i >= sig.len) return error.InvalidSignature;
     switch (sig[i]) {
@@ -346,7 +318,7 @@ fn parseType(sig: []const u8, i: usize, arrays: u32, structs: u32, dict_ok: bool
         type_code.struct_open => {
             if (structs + 1 > max_struct_depth) return error.TooDeep;
             var j = i + 1;
-            if (j < sig.len and sig[j] == type_code.struct_close) return error.InvalidSignature; // empty struct
+            if (j < sig.len and sig[j] == type_code.struct_close) return error.InvalidSignature;
             while (true) {
                 if (j >= sig.len) return error.InvalidSignature;
                 if (sig[j] == type_code.struct_close) return j + 1;
@@ -357,7 +329,6 @@ fn parseType(sig: []const u8, i: usize, arrays: u32, structs: u32, dict_ok: bool
     }
 }
 
-/// End of the complete type at `sig[i]` of an already validated signature (or element signature).
 fn typeEnd(sig: []const u8, i: usize) Error!usize {
     return parseType(sig, i, 0, 0, true);
 }
@@ -369,13 +340,11 @@ pub fn validateSignature(sig: []const u8) Error!void {
     while (i < sig.len) i = try parseType(sig, i, 0, 0, false);
 }
 
-/// Exactly one complete type (a variant's signature). Dict entries only when `dict_ok`.
 fn validateSingle(sig: []const u8, dict_ok: bool) Error!void {
     if (sig.len == 0 or sig.len > max_signature_len) return error.InvalidSignature;
     if (try parseType(sig, 0, 0, 0, dict_ok) != sig.len) return error.InvalidSignature;
 }
 
-/// Object paths are `/`-separated elements of `[A-Za-z0-9_]` (specification, "Valid Object Paths").
 const object_path_sep = '/';
 const object_path_extra_char = '_';
 
@@ -395,9 +364,6 @@ pub fn validObjectPath(p: []const u8) bool {
 fn validString(s: []const u8) bool {
     return std.mem.indexOfScalar(u8, s, 0) == null and std.unicode.utf8ValidateSlice(s);
 }
-
-// ---------------------------------------------------------------------------------------------
-// Reader
 
 /// Walks marshalled values. Alignment is relative to `data[0]` (the message start or the body
 /// start, which is 8-aligned in a message). Every read checks the signature and the bounds; after
@@ -453,7 +419,6 @@ pub const Reader = struct {
         return self.sig[start..try typeEnd(self.sig, start)];
     }
 
-    /// Consume the next complete type, which must start with `code`.
     fn takeSig(self: *Reader, code: u8) Error![]const u8 {
         const t = try self.peekSig();
         if (t[0] != code) return error.SignatureMismatch;
@@ -527,7 +492,6 @@ pub const Reader = struct {
 
     fn rawString(self: *Reader) Error![]const u8 {
         const n = try self.rawInt(u32);
-        // Not `n + 1`: that overflows a 32-bit usize for n = 0xffffffff.
         if (n >= self.end - self.pos) return error.Truncated;
         const b = try self.bytes(@as(usize, n) + 1);
         if (b[n] != 0 or !validString(b[0..n])) return error.InvalidString;
@@ -587,7 +551,7 @@ pub const Reader = struct {
         const elem = t[1..];
         const n = try self.rawInt(u32);
         if (n > max_array_size) return error.TooLarge;
-        try self.alignTo(alignOf(elem[0])); // present even when the array is empty
+        try self.alignTo(alignOf(elem[0]));
         if (n > self.end - self.pos) return error.Truncated;
         var sub = try self.child(.array, elem);
         sub.end = self.pos + n;
@@ -641,7 +605,7 @@ pub const Reader = struct {
             type_code.signature => _ = try self.readSignature(),
             type_code.array => {
                 var sub = try self.enterArray();
-                if (std.mem.eql(u8, sub.sig, type_sig.byte)) return; // bytes need no per-element check
+                if (std.mem.eql(u8, sub.sig, type_sig.byte)) return;
                 while (!sub.atEnd()) try sub.skip();
             },
             type_code.struct_open => _ = try self.enterStruct(),
@@ -721,13 +685,9 @@ pub const Vardict = struct {
     }
 };
 
-// ---------------------------------------------------------------------------------------------
-// Builder
-
 /// Writes a message body (little-endian) and its signature. Top-level values append to the
 /// signature; values inside an array, variant or dict entry are checked against the declared
-/// type. Fds written with `fd` are borrowed (never closed by the Builder or `Conn`; `Conn.send`
-/// duplicates them). After an error the Builder content is unspecified; `reset` or `deinit` it.
+/// type. Fds written with `fd` are borrowed. After an error, `reset` or `deinit` it.
 pub const Builder = struct {
     gpa: Allocator,
     buf: std.ArrayList(u8) = .empty,
@@ -740,7 +700,6 @@ pub const Builder = struct {
     const Kind = enum { array, structure, dict_entry, variant };
     const Frame = struct {
         kind: Kind,
-        /// false: a struct at the top level, whose members append to the signature.
         check: bool,
         exp_start: usize = 0,
         exp_len: usize = 0,
@@ -795,7 +754,6 @@ pub const Builder = struct {
         return !f.check;
     }
 
-    /// Account for the complete type `t` in the signature.
     fn consume(self: *Builder, t: []const u8) Error!void {
         if (self.appendMode()) {
             if (self.sig.items.len + t.len > max_signature_len) return error.InvalidSignature;
@@ -819,7 +777,6 @@ pub const Builder = struct {
             .variant => {},
         };
         if (arrays > max_array_depth or structs > max_struct_depth) return error.TooDeep;
-        // `exp` may point into expect_store, which may move while growing.
         var tmp: [max_signature_len]u8 = undefined;
         @memcpy(tmp[0..exp.len], exp);
         var f = frame;
@@ -933,14 +890,14 @@ pub const Builder = struct {
         try self.pad(array_len_size);
         const len_pos = self.buf.items.len;
         try self.buf.appendNTimes(self.gpa, 0, array_len_size);
-        try self.pad(alignOf(elem[0])); // even for an empty array
+        try self.pad(alignOf(elem[0]));
         try self.push(.{ .kind = .array, .check = true, .len_pos = len_pos, .data_start = self.buf.items.len }, elem);
     }
 
     pub fn endArray(self: *Builder) Error!void {
         const f = try self.topKind(.array);
         if (f.cursor != 0 and f.cursor != f.exp_len) return error.Unbalanced;
-        const n = self.buf.items.len - f.data_start; // excludes the padding after the length
+        const n = self.buf.items.len - f.data_start;
         if (n > max_array_size) return error.TooLarge;
         std.mem.writeInt(u32, self.buf.items[f.len_pos..][0..array_len_size], @intCast(n), .little);
         self.pop();
@@ -948,7 +905,7 @@ pub const Builder = struct {
 
     fn beginGroup(self: *Builder, kind: Kind, open: u8) Error!void {
         if (self.appendMode()) {
-            if (kind == .dict_entry) return error.SignatureMismatch; // only as an array element
+            if (kind == .dict_entry) return error.SignatureMismatch;
             try self.consume(type_sig.struct_open);
             try self.pad(struct_align);
             try self.push(.{ .kind = kind, .check = false, .sig_start = self.sig.items.len }, "");
@@ -970,7 +927,7 @@ pub const Builder = struct {
         if (f.check) {
             if (f.cursor != f.exp_len) return error.Unbalanced;
         } else {
-            if (self.sig.items.len == f.sig_start) return error.InvalidSignature; // empty struct
+            if (self.sig.items.len == f.sig_start) return error.InvalidSignature;
             self.pop();
             return self.consume(type_sig.struct_close);
         }
@@ -1125,9 +1082,6 @@ pub const Builder = struct {
     }
 };
 
-// ---------------------------------------------------------------------------------------------
-// Messages
-
 pub const MessageType = enum(u8) {
     method_call = 1,
     method_return = 2,
@@ -1140,7 +1094,6 @@ pub const flag_no_reply_expected: u8 = 0x1;
 pub const flag_no_auto_start: u8 = 0x2;
 pub const flag_allow_interactive_authorization: u8 = 0x4;
 
-/// Byte offsets in the fixed part of the message header (specification, "Message Format").
 const fixed_header = struct {
     const endianness = 0;
     const message_type = 1;
@@ -1148,29 +1101,21 @@ const fixed_header = struct {
     const version = 3;
     const body_len = 4;
     const serial = 8;
-    /// Length of the header fields array, which follows the fixed part.
     const fields_len = 12;
-    /// Length of the fixed part.
     const len = 16;
 };
 
-/// Endianness marks of the fixed header.
 const endian_little: u8 = 'l';
 const endian_big: u8 = 'B';
-/// The major protocol version this codec speaks.
 const protocol_version: u8 = 1;
-/// The message type no message may have.
 const message_type_invalid: u8 = 0;
-/// The header ends with padding to this boundary; the body starts there.
 const body_align = 8;
 
-/// A u32 of the fixed header at offset `off`.
 fn fixedU32(head: []const u8, off: usize, endian: Endian) u32 {
     return std.mem.readInt(u32, head[off..][0..@sizeOf(u32)], endian);
 }
 
 const FieldCode = enum(u8) {
-    /// Not a field; never valid.
     invalid = 0,
     path = 1,
     interface = 2,
@@ -1314,7 +1259,6 @@ pub const Message = struct {
         return m;
     }
 
-    /// `parse` without the `max_fds` bound (the caller must check `unix_fds`).
     fn parseAnyFds(data: []const u8) Error!Message {
         const total = (try messageLength(data, max_message_size)) orelse return error.Truncated;
         if (data.len < total) return error.Truncated;
@@ -1358,7 +1302,7 @@ pub const Message = struct {
             .method_return => m.reply_serial != null,
             .@"error" => m.error_name != null and m.reply_serial != null,
             .signal => m.path != null and m.interface != null and m.member != null,
-            _ => true, // unknown types are ignored by Conn
+            _ => true,
         };
         if (!ok) return error.MissingField;
 
@@ -1415,17 +1359,12 @@ pub const Message = struct {
     }
 };
 
-// ---------------------------------------------------------------------------------------------
-// Fd passing
-
 const SCM_RIGHTS: i32 = 1;
 const F_DUPFD_CLOEXEC: i32 = 1030;
 const cmsg_align = @sizeOf(usize);
-/// struct cmsghdr { size_t cmsg_len; int cmsg_level; int cmsg_type; }
 const cmsg_level_off = @sizeOf(usize);
 const cmsg_type_off = cmsg_level_off + @sizeOf(i32);
 const cmsg_hdr_len = std.mem.alignForward(usize, cmsg_type_off + @sizeOf(i32), cmsg_align);
-/// Bytes of one fd in an SCM_RIGHTS payload.
 const fd_size = @sizeOf(i32);
 
 fn cmsgSpace(n: usize) usize {
@@ -1442,7 +1381,6 @@ fn dupFd(f: posix.fd_t) error{BadFd}!posix.fd_t {
     return @intCast(rc);
 }
 
-/// Build an SCM_RIGHTS control message for `fds` into `buf`; returns its length.
 fn buildRights(buf: []u8, fds: []const posix.fd_t) usize {
     const space = cmsgSpace(fds.len * fd_size);
     @memset(buf[0..space], 0);
@@ -1481,7 +1419,6 @@ pub fn collectFds(control: []const u8, out: []posix.fd_t) usize {
     return n;
 }
 
-/// sendmsg with MSG_NOSIGNAL; null when the socket is full.
 fn sendChunk(fd: posix.fd_t, data: []const u8, fds: []const posix.fd_t) ConnError!?usize {
     var iov = [1]posix.iovec_const{.{ .base = data.ptr, .len = data.len }};
     var cbuf: [cmsgSpace(max_fds * fd_size)]u8 align(@alignOf(usize)) = undefined;
@@ -1501,9 +1438,6 @@ fn sendChunk(fd: posix.fd_t, data: []const u8, fds: []const posix.fd_t) ConnErro
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// Connection
-
 pub const Options = struct {
     /// Largest incoming message accepted; longer ones (up to the protocol maximum of 128 MiB)
     /// are skipped.
@@ -1517,15 +1451,12 @@ pub const Options = struct {
     max_inbox_bytes: usize = 16 * mib,
 };
 
-/// Automatic replies stop while the unsent output is at or above `max_out` divided by this.
 const auto_reply_out_divisor = 2;
 
 pub const State = enum { auth, hello, ready, failed };
 pub const Role = enum { client, server };
 
 const FdBatch = struct { at: u64, fds: [max_fds]posix.fd_t, n: u8 };
-/// A received fd and the stream range [at, end) of the read that delivered it. `fd` is -1 for
-/// a read whose fds (more than `max_fds`) were closed on arrival.
 const InFd = struct { at: u64, end: u64, fd: posix.fd_t };
 
 /// A D-Bus connection over a non-blocking unix socket, driven by `onReadable`/`flush`.
@@ -1782,7 +1713,6 @@ pub const Conn = struct {
         return self.inbox.items.len >= self.opts.max_inbox or self.inbox_bytes >= self.opts.max_inbox_bytes;
     }
 
-    /// One recvmsg of at most `limit` bytes; the byte count, or null when nothing is pending.
     fn recvSome(self: *Conn, limit: usize) ConnError!?usize {
         if (self.in_head > 0) {
             const rest = self.in.items.len - self.in_head;
@@ -1809,14 +1739,12 @@ pub const Conn = struct {
         const nf = collectFds(cbuf[0..@min(mh.controllen, cbuf.len)], &got);
         var kept: usize = 0;
         defer for (got[kept..nf]) |f| closeFd(f);
-        if (mh.flags & linux.MSG.CTRUNC != 0) return error.ProtocolError; // fds were dropped
+        if (mh.flags & linux.MSG.CTRUNC != 0) return error.ProtocolError;
         if (rc == 0) return error.Disconnected;
         if (nf > 0) {
             if (!self.unix_fds or self.state == .auth) return error.ProtocolError;
             const at = self.in_base + self.in.items.len;
             if (nf > max_fds) {
-                // No message we accept carries this many: close them now (the defer does), and
-                // leave a marker so the message they came with is dropped.
                 if (self.in_fds.items.len + 1 > max_pending_fds) return error.ProtocolError;
                 try self.in_fds.append(self.gpa, .{ .at = at, .end = at + rc, .fd = -1 });
             } else {
@@ -1830,8 +1758,6 @@ pub const Conn = struct {
         return rc;
     }
 
-    /// Close the received fds whose read lies entirely before stream offset `off`: every message
-    /// starting in that read has been handled, so nothing can claim them any more.
     fn closeFdsBefore(self: *Conn, off: u64) void {
         var n: usize = 0;
         while (n < self.in_fds.items.len and self.in_fds.items[n].end <= off) : (n += 1) {
@@ -1843,13 +1769,9 @@ pub const Conn = struct {
         self.in_fds.shrinkRetainingCapacity(rest);
     }
 
-    /// Move up to `want` fds that arrived in the read that delivered stream offset `start` (the
-    /// first byte of a message) into `out` (null: close them). Returns how many were found and
-    /// whether a marker (fds closed on arrival) was among them.
     fn claimFds(self: *Conn, start: u64, want: u32, out: ?[]posix.fd_t) struct { n: u32, lost: bool } {
         var n: u32 = 0;
         var lost = false;
-        // In stream order, so the candidates are a prefix.
         while (n < want and self.in_fds.items.len > 0 and self.in_fds.items[0].at <= start) {
             const e = self.in_fds.orderedRemove(0);
             if (e.end <= start) {
@@ -1866,7 +1788,6 @@ pub const Conn = struct {
         return .{ .n = n, .lost = lost };
     }
 
-    /// Discard buffered bytes of a skipped message; true once it is gone.
     fn skipSome(self: *Conn) bool {
         const n: usize = @intCast(@min(self.skip_left, self.in.items.len - self.in_head));
         self.in_head += n;
@@ -1943,12 +1864,9 @@ pub const Conn = struct {
         if (self.skip_left > 0) return self.skipSome();
         if (self.inboxFull()) return false;
         const avail = self.in.items[self.in_head..];
-        // The declared length must be within the protocol maximum; a longer one cannot be
-        // skipped safely (the header itself is suspect), so it fails the connection.
         const total = (try messageLength(avail, max_message_size)) orelse return false;
         const start = self.in_base + self.in_head;
         if (total > self.opts.max_message) {
-            // Fail-soft: skip it by its declared length without buffering it.
             self.dropped_messages += 1;
             self.skip_left = total;
             return self.skipSome();
@@ -1963,7 +1881,6 @@ pub const Conn = struct {
         self.in_head += total;
         defer self.closeFdsBefore(start + total);
         if (msg.unix_fds > max_fds) {
-            // Fail-soft: drop the message and close its fds (the bus may allow more than we do).
             _ = self.claimFds(start, msg.unix_fds, null);
             msg.deinit();
             self.dropped_messages += 1;
@@ -1972,26 +1889,24 @@ pub const Conn = struct {
         const got = self.claimFds(start, msg.unix_fds, &msg.fds);
         msg.n_fds = @intCast(got.n);
         if (got.lost) {
-            // Its fds were more than max_fds and closed on arrival: drop it like above.
             msg.deinit();
             self.dropped_messages += 1;
             return true;
         }
         if (got.n < msg.unix_fds) {
             msg.deinit();
-            return error.ProtocolError; // fds travel with the first byte of their message
+            return error.ProtocolError;
         }
         try self.dispatch(&msg);
         return true;
     }
 
-    /// Hello reply and incoming method calls are handled here; the rest goes to the inbox.
     fn dispatch(self: *Conn, msg: *Message) ConnError!void {
         var keep = false;
         defer if (!keep) msg.deinit();
         switch (msg.type) {
             .method_call, .method_return, .@"error", .signal => {},
-            _ => return, // ignored, as the spec requires
+            _ => return,
         }
         if (self.role == .client) {
             if (self.state == .hello and msg.isReplyTo(self.hello_serial)) {
@@ -2006,9 +1921,6 @@ pub const Conn = struct {
             }
             if (msg.type == .method_call) {
                 if (msg.flags & flag_no_reply_expected != 0) return;
-                // Fail-soft: a call flood must not fill the output (OutputFull here would fail
-                // the connection). Drop the reply while the unsent output is at or above the
-                // high-water mark (half of max_out), which keeps room for our own calls.
                 if (self.out.items.len - self.out_head >= self.opts.max_out / auto_reply_out_divisor) {
                     self.dropped_replies += 1;
                     return;
@@ -2051,9 +1963,6 @@ fn hexIsUid(hex: []const u8) bool {
     return std.mem.eql(u8, raw, uid);
 }
 
-// ---------------------------------------------------------------------------------------------
-// Test helpers
-
 /// Connected non-blocking, close-on-exec unix stream socket pair.
 pub fn socketPair() error{SystemResources}![2]posix.fd_t {
     var fds: [2]i32 = undefined;
@@ -2062,11 +1971,9 @@ pub fn socketPair() error{SystemResources}![2]posix.fd_t {
     return fds;
 }
 
-/// Fake bus daemon and fake service on one end of a socket pair. Accepts the SASL handshake
-/// (with NEGOTIATE_UNIX_FD), answers Hello with `unique_name`, records and answers AddMatch /
-/// RemoveMatch; every other message from the client is queued for `nextMessage`. Replies and
-/// signals come from `service_name`. Single-threaded: `serve` (or `pump`) processes whatever is
-/// readable and flushes.
+/// Fake bus daemon and fake service on one end of a socket pair: accepts the SASL handshake,
+/// answers Hello and AddMatch / RemoveMatch, and queues every other client message for
+/// `nextMessage`. Replies and signals come from `service_name`; `serve` / `pump` drive it.
 pub const TestServer = struct {
     conn: Conn,
     unique_name: []const u8 = ":1.42",
@@ -2119,7 +2026,6 @@ pub const TestServer = struct {
                 try b.uint32(start_reply_already_running);
                 _ = try self.conn.send(.{ .type = .method_return, .reply_serial = msg.serial, .destination = self.unique_name, .sender = bus_name }, &b);
             } else if (std.mem.eql(u8, m, bus_method.get_name_owner)) {
-                // Every well-known name is owned by the fake service.
                 var b = Builder.init(gpa);
                 defer b.deinit();
                 try b.string(self.service_name);
@@ -2182,7 +2088,6 @@ pub const TestServer = struct {
     }
 };
 
-/// Rounds of `pump`: enough for the handshake and a call with its reply.
 const pump_rounds = 8;
 
 /// Run client and server until both are idle (a fixed number of rounds; all I/O is non-blocking).
@@ -2194,8 +2099,6 @@ pub fn pump(client: *Conn, server: *TestServer) ConnError!void {
         try client.flush();
     }
 }
-
-// ---------------------------------------------------------------------------------------------
 
 const testing = std.testing;
 
