@@ -514,8 +514,8 @@ file transfer code is in [facts/files.md](facts/files.md).
 - **Shared state.** The fields from `mu` to `efd` are shared with the writer thread and used under
   `mu`; `dropQueued` and `drainingLocked` run under `mu`. `receiver`, `ioprio` and the test hooks
   are the writer's own (the thread's; the caller's in the inline mode), from `start` to the
-  result. In `push`, a free slot belongs to the daemon thread until `order_count` covers it, so the
-  copy into it runs without the lock.
+  result. In `push`, the free slot at the pool's tail (`Pool.tail`) belongs to the daemon thread
+  until `Pool.count` is raised to cover it, so the copy into it runs without the lock.
 - **`handle`** treats each packet as the daemon did before the thread: parse it, then a 0x87 or
   0x86 is an entry, a 0x88 data, a 0x07 the end. A last flag on anything but the 0x07 means the
   sender canceled and this was its last packet.
@@ -671,7 +671,8 @@ file transfer code is in [facts/files.md](facts/files.md).
 
 ### System calls (`files.zig`)
 
-- **`openBeneath`.** `openat2` with `RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH` (`OpenHow` is its
+- **`openBeneath`.** `openat2` with `RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH |
+  RESOLVE_NO_MAGICLINKS`, plus `O_NOFOLLOW` and `O_CLOEXEC` (`OpenHow` is its
   `struct open_how`). Where `openat2` is missing (ENOSYS, before Linux 5.6), refused by a seccomp
   filter (EPERM) or does not know a flag (EINVAL), the fallback opens one `O_NOFOLLOW` component at
   a time, every directory and then the last component, with `.` and `..` refused (EXDEV) like

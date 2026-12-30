@@ -109,8 +109,9 @@ Values sent: `capabilities` = 3 (keyboard 1 | pointer 2); `persist_until_revoked
 
 ### 2.5 The event queue (`push`, `nextEvent`)
 
-- Control events are never lost: when the queue is full, the oldest event is dropped instead. Input
-  events are dropped and counted in `dropped`.
+- A new control event is always queued: when the queue is full, `push` drops the oldest queued
+  event to make room, whatever its kind (a control event too; this drop is not counted). A new
+  input event that finds the queue full is dropped itself and counted in `dropped`.
 - EIS events stay in the receiver's own queue, which stops reading the socket when it is full, so
   nothing is lost; `nextEvent` hands them out one by one (gate finding K1, mouse-crossing.md
   15.4). When the receiver's queue is empty, `nextEvent` flushes its pongs.

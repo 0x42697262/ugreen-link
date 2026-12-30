@@ -292,8 +292,10 @@ closed as soon as the bytes carrying it were sent. For a `send` event the receiv
 non-blocking and written from `dispatch`. Writes use send(MSG_NOSIGNAL) on sockets and write() on
 pipes; Zig's start code ignores SIGPIPE, and an EPIPE means the reader is gone. Delivered image
 results are freed at the next dispatch like text results; otherwise their slots would never be
-freed (gate P3 r3 finding G3-C1). Every read and write has a deadline, `hint_deadline_ms`, so a source or paste target that
-never closes its pipe cannot hold a slot (gate P3 finding C-1; `expire`).
+freed (gate P3 r3 finding G3-C1). Every read and write has a deadline (`startRead`:
+`hint_deadline_ms`, 2 s, for a hint read and `text_deadline_ms`, 10 s, for a text or image read;
+`write_deadline_ms`, 10 s, for a write to a paste target), so a source or paste target that never
+closes its pipe cannot hold a slot (gate P3 finding C-1; `expire`).
 
 **Limits.** `max_text` is the peer's largest text, 4 MiB of UTF-16, in UTF-8: up to 3 bytes per
 BMP unit, so 6 MiB (gate P3 finding C-6). `max_image` is image.zig's PNG cap, which holds our own

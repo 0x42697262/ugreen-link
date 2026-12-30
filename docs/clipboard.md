@@ -45,7 +45,8 @@ work).
 - Secret-marked items are never sent; the daemon log notes it ("an item marked secret was not
   shared"), never the content.
 - The daemon never logs clipboard contents, nor text lengths (only the size and dimensions of
-  images). A `--trace` file does contain the text and image bytes (in the 0x88 packets); it is
+  images). A `--trace` file redacts the text and image bytes of the clipboard packets
+  (`Tracer.userData`: the length and a salted hash stay) unless `--trace-payloads` is given; it is
   created 0600.
 - Gate widening: docs/safety.md "Phase 3b widening: the clipboard text stream".
 
@@ -101,7 +102,8 @@ returns. App facts: [facts/daemon.md](facts/daemon.md) FD-003, FD-004 and FD-010
   and not `secret` in any case (gate P3 C-2: fail closed). Only the current selection's text is
   used (`clip_sel`; gate P3 C-3): a new selection drops the results of older reads, so a late read
   of an old item cannot go out over the new one (gate P3 r2 C2-1). A failed read (timeout, too
-  big) counts as a read error (`read_errors`; gate P3 r2 C2-3).
+  big) counts as a read error (`Daemon.clip_read_errors`, shown as `read_errors`; gate P3 r2
+  C2-3).
 - **Echo protection** (`Clipboard.last_hash`): the hash of the last text that crossed the link in
   either direction. An explicit `clipboard send` is never an echo (it clears the hash). For images
   the hash is over the pixels: the same picture coming back is our canonical DIB of it, whatever
