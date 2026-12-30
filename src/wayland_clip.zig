@@ -65,7 +65,7 @@ pub const max_read_per_dispatch = 64 * 1024;
 const in_buf_len = 2 * max_message_len;
 const out_buf_len = 16 * 1024;
 const event_capacity = 32;
-const event_reserve = 2;
+const min_free_event_slots = 2;
 const read_chunk = 64 * 1024;
 
 pub const display_id: u32 = 1;
@@ -460,19 +460,19 @@ pub fn socketPath(buf: *[socket_path_len]u8, display: ?[]const u8, runtime_dir: 
     return path;
 }
 
-const Shared = struct {
+const SharedText = struct {
     refs: usize,
     bytes: []u8,
 
-    fn create(gpa: Allocator, text: []const u8) error{OutOfMemory}!*Shared {
-        const s = try gpa.create(Shared);
+    fn create(gpa: Allocator, text: []const u8) error{OutOfMemory}!*SharedText {
+        const s = try gpa.create(SharedText);
         s.* = .{ .refs = 1, .bytes = gpa.dupe(u8, text) catch {
             gpa.destroy(s);
             return error.OutOfMemory;
         } };
         return s;
     }
-    fn unref(s: *Shared, gpa: Allocator) void {
+    fn unref(s: *SharedText, gpa: Allocator) void {
         s.refs -= 1;
         if (s.refs == 0) {
             gpa.free(s.bytes);
@@ -492,7 +492,7 @@ const Object = struct {
     image_mask: u8 = 0,
     hint: bool = false,
     marker: bool = false,
-    seq: u32 = 0,
+    offer_order: u32 = 0,
 };
 
 const Job = struct {
@@ -504,7 +504,7 @@ const Job = struct {
     limit: usize = 0,
     buf: std.ArrayList(u8) = .empty,
     delivered: bool = false,
-    text: ?*Shared = null,
+    text: ?*SharedText = null,
     off: usize = 0,
     use_write: bool = false,
     deadline: u64 = 0,
@@ -540,7 +540,7 @@ pub const Client = struct {
     gen_counter: u32 = 0,
     /// Our live data source (0 = none) and its text.
     source: u32 = 0,
-    source_text: ?*Shared = null,
+    source_text: ?*SharedText = null,
     /// Our source offers an image (`setImage`, image/png) instead of text.
     source_image: bool = false,
     pending_image: bool = false,
@@ -805,7 +805,7 @@ pub const Client = struct {
         if (self.dead) return error.Closed;
         if (!self.ready) return error.NotReady;
         if (text.len > limit) return error.TooBig;
-        const shared = try Shared.create(self.gpa, text);
+        const shared = try SharedText.create(self.gpa, text);
         const id = self.newObject(.source) catch {
             shared.unref(self.gpa);
             return error.TooManyObjects;
@@ -970,7 +970,7 @@ pub const Client = struct {
             self.parseBuffered();
             if (self.dead) return;
             self.wire.flush() catch return self.fail(.io_error);
-            if (self.room() < event_reserve or budget == 0) return;
+            if (self.room() < min_free_event_slots or budget == 0) return;
             switch (self.wire.recv(budget)) {
                 .data => |n| budget -= n,
                 .again => return,
@@ -984,7 +984,7 @@ pub const Client = struct {
     fn parseBuffered(self: *Client) void {
         var pos: usize = 0;
         defer if (!self.dead) self.wire.consume(pos);
-        while (!self.dead and self.room() >= event_reserve) {
+        while (!self.dead and self.room() >= min_free_event_slots) {
             const h = (peekHeader(self.wire.in_buf[pos..self.wire.in_len]) catch return self.fail(.protocol_error)) orelse return;
             if (self.wire.in_len - pos < h.size) return;
             const payload = self.wire.in_buf[pos + header_len .. pos + h.size];
@@ -1124,7 +1124,7 @@ pub const Client = struct {
                     if (!o.live) break i;
                 } else return error.Protocol;
                 self.offer_seq +%= 1;
-                self.objects[slot] = .{ .live = true, .id = id, .kind = .offer, .seq = self.offer_seq };
+                self.objects[slot] = .{ .live = true, .id = id, .kind = .offer, .offer_order = self.offer_seq };
             },
             op.device.ev_selection => {
                 const id = try r.getU32();
@@ -1146,9 +1146,9 @@ pub const Client = struct {
     }
 
     fn onSelection(self: *Client, idx: ?usize) HandleError!void {
-        const keep_seq: u32 = if (idx) |i| self.objects[i].seq else self.offer_seq +% 1;
+        const keep_seq: u32 = if (idx) |i| self.objects[i].offer_order else self.offer_seq +% 1;
         for (&self.objects, 0..) |*o, i| {
-            if (o.live and o.kind == .offer and (idx == null or i != idx.?) and o.seq < keep_seq) try self.destroyOffer(i);
+            if (o.live and o.kind == .offer and (idx == null or i != idx.?) and o.offer_order < keep_seq) try self.destroyOffer(i);
         }
         self.sel_gen = 0;
         self.dropStaleReads();
@@ -1217,7 +1217,7 @@ pub const Client = struct {
 
     fn runRead(self: *Client, j: *Job) void {
         while (true) {
-            if (self.room() < event_reserve) return;
+            if (self.room() < min_free_event_slots) return;
             if (j.buf.items.len > j.limit) return self.finishRead(j, false);
             const want = @min(read_chunk, j.limit + 1 - j.buf.items.len);
             j.buf.ensureUnusedCapacity(self.gpa, want) catch return self.finishRead(j, false);

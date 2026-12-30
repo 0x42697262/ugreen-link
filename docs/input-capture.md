@@ -173,7 +173,7 @@ follow FM-012; the wire format is FM-013.
 - `onReadable` reads at most `max_read_per_call` bytes (the socket stays readable for the rest)
   and writes the automatic answers (pongs, sync, bind, ready) between reads, so a flood of pings
   cannot overflow the output buffer while the peer keeps reading.
-- Parsing pauses while fewer queue slots than `event_reserve` are free: one message can emit at
+- Parsing pauses while fewer queue slots than `min_free_event_slots` are free: one message can emit at
   most one event per live device (a seat destroyed while emulating) plus `.ready`. The last queue
   slot is reserved for `.disconnected`.
 - Versions: the version of each interface is min(ours, the server's `interface_version` event). A

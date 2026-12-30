@@ -30,7 +30,7 @@ const in_buf_len = 2 * max_message_len;
 pub const max_read_per_call = 64 * 1024;
 const out_buf_len = 8192;
 const event_capacity = 256;
-const event_reserve = max_objects + 2;
+const min_free_event_slots = max_objects + 2;
 
 /// First id of the server's object id range.
 pub const server_id_base: u64 = 0xff00000000000000;
@@ -517,7 +517,7 @@ pub const Receiver = struct {
             self.parseBuffered();
             if (self.dead) return;
             if (self.out_len > 0) self.writeOut() catch return self.fail(.transport);
-            if (self.eventRoom() < event_reserve or budget == 0) return;
+            if (self.eventRoom() < min_free_event_slots or budget == 0) return;
             if (self.in_len == self.in_buf.len) return self.fail(.bad_length);
             switch (self.readSome(budget)) {
                 .data => |n| budget -= n,
@@ -596,7 +596,7 @@ pub const Receiver = struct {
                 self.in_base += pos;
             }
         }
-        while (!self.dead and self.in_len - pos >= header_len and self.eventRoom() >= event_reserve) {
+        while (!self.dead and self.in_len - pos >= header_len and self.eventRoom() >= min_free_event_slots) {
             const head = self.in_buf[pos..][0..header_len];
             const id = std.mem.bytesToValue(u64, head[header_off.object_id..][0..@sizeOf(u64)]);
             const len = std.mem.bytesToValue(u32, head[header_off.length..][0..@sizeOf(u32)]);

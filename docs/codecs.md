@@ -303,7 +303,7 @@ closes its pipe cannot hold a slot (gate P3 finding C-1; `expire`). When the con
 **Limits.** `max_text` is the peer's largest text, 4 MiB of UTF-16, in UTF-8: up to 3 bytes per
 BMP unit, so 6 MiB (gate P3 finding C-6). `max_image` is image.zig's PNG cap, which holds our own
 worst-case PNG at the pixel limit (gate P3 r3 finding G3-I5). The event queue keeps its last slot
-for `.closed`, so handling a message needs two free slots (`event_reserve`).
+for `.closed`, so handling a message needs two free slots (`min_free_event_slots`).
 
 **The fake compositor (`FakeCompositor`).** Its globals are 1 = wl_seat, 2 =
 zwlr_data_control_manager_v1 (when `wlr`) and 3 = ext_data_control_manager_v1 (when `ext`). Like
