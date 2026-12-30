@@ -96,6 +96,13 @@ What it does (sudo only for the paths you cannot write; `PREFIX` defaults to `/u
 | `tests/golden_test.zig` | golden-vector tests over `tests/fixtures/*.hex` |
 | `tests/fixtures/` | hex text extracted from the real-app capture, protocol.md and the device descriptors |
 
+## The version
+
+`.version` in `build.zig.zon` is the one place to set it. `build.zig` hands it to the code
+(`@import("build_info").version`, as `daemon.version`), and `flake.nix` reads it from the same file
+for the package version. The DpConnect pair that `version` prints comes from `packet.version_a`
+and `version_b` (`daemon.protocol_version`).
+
 ## Tests
 
 `zig build test` runs three test binaries: the library unit tests (`src/`), the CLI tests

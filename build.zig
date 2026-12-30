@@ -1,5 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 const std = @import("std");
+const zon: struct {
+    name: @Type(.enum_literal),
+    version: []const u8,
+    fingerprint: u64,
+    minimum_zig_version: []const u8,
+    dependencies: struct {},
+    paths: []const []const u8,
+} = @import("build.zig.zon");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -11,6 +19,9 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     lib_mod.addOptions("lint_files", lintFiles(b));
+    const build_info = b.addOptions();
+    build_info.addOption([]const u8, "version", zon.version);
+    lib_mod.addOptions("build_info", build_info);
     lib_mod.addAnonymousImport("flags_md", .{ .root_source_file = b.path("docs/flags.md") });
     lib_mod.addAnonymousImport("cli_spec_md", .{ .root_source_file = b.path("docs/cli-spec.md") });
 

@@ -1050,7 +1050,7 @@ fn cmdVersion(alloc: std.mem.Allocator, g: Global, out: *std.Io.Writer, err: *st
             try out.print("{s}\n", .{r.raw_body});
             return Exit.ok;
         };
-        try out.print("{{\"version\":\"{s}\",\"protocol\":\"0x0300/0x0102\",\"app\":\"{s}\",\"device\":{s}}}\n", .{ daemon.version, "1.0.001 (\\\"1.0.005\\\")", dev_json });
+        try out.print("{{\"version\":{f},\"protocol\":{f},\"app\":{f},\"device\":{s}}}\n", .{ std.json.fmt(daemon.version, .{}), std.json.fmt(daemon.protocol_version, .{}), std.json.fmt(daemon.app_version, .{}), dev_json });
         return Exit.ok;
     }
     try out.print("ugreen-link {s}\n", .{daemon.version});
@@ -1090,6 +1090,20 @@ test "status human output from a daemon reply" {
     try testing.expect(std.mem.indexOf(u8, o, "last GetState 0x02") != null);
     try testing.expect(std.mem.indexOf(u8, o, "grants 3, timeouts 0, packets out 3 / in 2") != null);
     try testing.expect(std.mem.indexOf(u8, o, "trace       : /tmp/t.log\n") != null);
+}
+
+test "version without a daemon: the JSON line is unchanged (the version from build.zig.zon, the protocol from packet)" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmp.dir.realpath(".", &pb);
+    var sb: [std.fs.max_path_bytes]u8 = undefined;
+    const g = Global{ .socket = try std.fmt.bufPrint(&sb, "{s}/none.sock", .{root}), .json = true };
+    var ob: [1024]u8 = undefined;
+    var o = std.Io.Writer.fixed(&ob);
+    var e = std.Io.Writer.fixed(&.{});
+    try testing.expectEqual(Exit.ok, try run(testing.allocator, g, .version, &.{}, &o, &e));
+    try testing.expectEqualStrings("{\"version\":\"" ++ daemon.version ++ "\",\"protocol\":\"0x0300/0x0102\",\"app\":\"1.0.001 (\\\"1.0.005\\\")\",\"device\":null}\n", o.buffered());
 }
 
 test "client commands without a daemon: exit 3; config works offline" {

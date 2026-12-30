@@ -35,7 +35,9 @@ const evdev = @import("evdev.zig");
 const Inq = protocol.InquiryInfo;
 const timing = @import("timing.zig");
 
-pub const version = "0.2.1";
+pub const version = @import("build_info").version;
+/// The DpConnect version pair as `version` shows it (`packet.version_a`/`version_b`).
+pub const protocol_version = std.fmt.comptimePrint("0x{x:0>4}/0x{x:0>4}", .{ packet.version_a, packet.version_b });
 pub const app_version = "1.0.001 (\"1.0.005\")";
 
 pub const Options = struct {
@@ -1358,7 +1360,7 @@ pub fn Daemon(comptime Provider: type) type {
             try s.objectField("version");
             try s.write(version);
             try s.objectField("protocol");
-            try s.write("0x0300/0x0102");
+            try s.write(protocol_version);
             try s.objectField("app");
             try s.write(app_version);
             try s.objectField("device");

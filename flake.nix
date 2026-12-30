@@ -10,6 +10,12 @@
       pkgs = nixpkgs.legacyPackages.${system};
       # Pinned toolchain: Zig 0.15.2.
       zig = pkgs.zig_0_15;
+      # The one source of the version: `.version` in build.zig.zon (build.zig reads it too).
+      version = builtins.head (
+        builtins.match ''.*[.]version = "([^"]+)".*'' (
+          builtins.replaceStrings [ "\n" ] [ " " ] (builtins.readFile ./build.zig.zon)
+        )
+      );
     in
     {
       packages.${system} = {
@@ -18,7 +24,7 @@
         # Static x86_64-linux-musl binary: copy bin/ugreen-link to any x86_64 Linux machine.
         ugreen-link = pkgs.stdenvNoCC.mkDerivation {
           pname = "ugreen-link";
-          version = "0.2.1";
+          inherit version;
           src = pkgs.lib.fileset.toSource {
             root = ./.;
             fileset = pkgs.lib.fileset.unions [
