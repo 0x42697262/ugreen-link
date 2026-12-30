@@ -7,8 +7,7 @@
 //!   - CSW STALL                  -> clear halt on bulk-in, read the CSW once more
 //!   - phase error / bad CSW / CBW failure / timeout -> Reset Recovery
 //!     (Bulk-Only Mass Storage Reset + clear halt on bulk-in and bulk-out)
-//! The device stalls bulk-in after a short INQUIRY data phase (55 of 72 bytes, seen in the
-//! real-app capture); that path returns the 55 bytes and the CSW normally.
+//! A data-in STALL after a short data phase returns the bytes received and the CSW normally.
 
 const std = @import("std");
 const posix = std.posix;
@@ -20,7 +19,6 @@ const gate = @import("gate.zig");
 const packet = @import("packet.zig");
 const limits = @import("limits.zig");
 
-/// The driver name of an interface claimed through usbfs (another process holds the bridge).
 const usbfs_driver = "usbfs";
 
 pub const Error = usbfs.Error || gate.Error || protocol.EncodeError || error{
@@ -30,12 +28,12 @@ pub const Error = usbfs.Error || gate.Error || protocol.EncodeError || error{
     CbwFailed,
     /// CSW missing, malformed, stalled twice, or with the wrong tag.
     InvalidCsw,
-    /// CSW status 1. No REQUEST SENSE follows: it is not in the app's command set.
+    /// CSW status 1.
     CommandFailed,
     /// CSW status 2.
     PhaseError,
     /// A Reset Recovery is owed (the pipes are in an unknown phase) and the rate limit holds it:
-    /// no CBW goes out until it has run (gate P3 r6 G6-T1).
+    /// no CBW goes out until it has run.
     RecoveryPending,
     /// The command passed but returned fewer data bytes than the response needs.
     ShortData,
@@ -75,7 +73,6 @@ pub const Trace = struct {
     }
 };
 
-/// The gate refused the bytes (nothing reached the bus).
 fn isRefusal(e: anyerror) bool {
     inline for (@typeInfo(gate.Error).error_set.?) |x| {
         if (e == @field(anyerror, x.name)) return true;
@@ -83,12 +80,9 @@ fn isRefusal(e: anyerror) bool {
     return false;
 }
 
-/// HID piggyback (protocol.md 3.4, `GlIssueScsiCommand` @0x8d22..0x8dfd): before a type 0, 1 or 4
-/// command is encoded into its CBW, `take` may hand over a report to ride in the CDB (byte 3 = 8,
-/// bytes 8..15). `done` is called exactly once for every report taken, after the command:
-/// `cbw_sent` false when nothing reached the bus (the report must be offered again), `ok` true when
-/// the command completed without error. If the gate refuses the CDB with the report, the command
-/// goes without it.
+/// HID piggyback: before a type 0, 1 or 4 command is encoded, `take` may hand over a report to
+/// ride in the CDB. `done` runs exactly once per report taken, after the command (`cbw_sent`
+/// false: nothing reached the bus; `ok`: no error). A gate refusal sends the command without it.
 pub const Piggyback = struct {
     ctx: *anyopaque,
     take: *const fn (ctx: *anyopaque, ty: protocol.CommandType) ?protocol.HidReport,
@@ -111,11 +105,9 @@ pub fn monotonicMs() u64 {
     return @as(u64, @intCast(ts.sec)) * std.time.ms_per_s + @as(u64, @intCast(ts.nsec)) / std.time.ns_per_ms;
 }
 
-/// At most one Bulk-Only Reset Recovery per this many ms per transport (filetest-1: a reset
-/// storm, every few seconds on both PCs, after the bridge firmware wedged; the macOS app never
-/// resets the bridge itself, jobpace-findings 5).
+/// At most one Bulk-Only Reset Recovery per this many ms per transport.
 pub const reset_min_gap_ms: u64 = 10_000;
-/// The owed reset before a key release (G7-T2): this long after the last reset, once per episode.
+/// The owed reset before a key release: this long after the last reset, once per episode.
 pub const release_reset_gap_ms: u64 = 500;
 /// Reads of a CSW: a stalled first read clears the halt and reads once more.
 pub const csw_read_attempts: usize = 2;
@@ -135,8 +127,8 @@ pub fn Transport(comptime Bus: type) type {
         /// Allowlist opt-ins (default: exactly the macOS app's command set).
         policy: protocol.Policy = .{},
         trace: ?Trace = null,
-        /// Bulk-Only Reset Recoveries sent (Mass Storage Reset + clear halts), and why the last one
-        /// was: they can race a hardware switch, so the session logs them (bridge-vanish incident).
+        /// Bulk-Only Reset Recoveries sent (Mass Storage Reset + clear halts); `recovery_cause`
+        /// says why the last one was.
         recoveries: u64 = 0,
         recovery_cause: ?anyerror = null,
         /// Reset Recoveries not sent: one went out less than `reset_min_gap_ms` ago, or the last
@@ -144,14 +136,11 @@ pub fn Transport(comptime Bus: type) type {
         resets_skipped: u64 = 0,
         last_reset_at: ?u64 = null,
         /// A Reset Recovery is owed: one was skipped by the rate limit, or failed. Until it has run
-        /// (at most one per `reset_min_gap_ms`), no CBW goes out: the next one could be taken as
-        /// the tail of a half-sent data stage (G6-T1).
+        /// (at most one per `reset_min_gap_ms`), no CBW goes out.
         owed_reset: bool = false,
         /// A key or button is held on the other PC and its release waits for the owed reset: the
-        /// reset may run after `release_reset_gap_ms` instead of `reset_min_gap_ms` (gate P3 r7
-        /// G7-T2: the other PC auto-repeats a held key). Only for the release itself
-        /// (`sendHidRelease`), and at most once per `reset_min_gap_ms` (gate P3 r8 G8-T1: a wedged
-        /// bridge must not get a reset storm).
+        /// reset may run after `release_reset_gap_ms` instead of `reset_min_gap_ms`, for the release
+        /// itself (`sendHidRelease`) and at most once per `reset_min_gap_ms`.
         release_waiting: bool = false,
         /// The command running now is that release (`sendHidRelease`).
         release_call: bool = false,
@@ -159,13 +148,11 @@ pub fn Transport(comptime Bus: type) type {
         last_early_at: ?u64 = null,
         /// Owed resets run early for a release (within `reset_min_gap_ms` of the last one).
         early_resets: u64 = 0,
-        /// Owed resets that ran at the top of a command (I4: logged by the session).
+        /// Owed resets that ran at the top of a command.
         owed_resets_run: u64 = 0,
         /// Time source for the rate limit (tests); null = CLOCK_MONOTONIC.
         clock: ?Clock = null,
-        /// Our last type 5 passed and no 0x85 code 0 or 2 went out since: one 0x85 code 0 may go
-        /// (docs/safety.md "Receiver pacing: 0x85 code 0": the app sends code 0 only after its
-        /// `GlAbortTransfer`, @0x542c -> @0x4cbe, @0x5034 -> @0x19b1d, @0x12dec -> @0x12e0e).
+        /// Our last type 5 passed and no 0x85 code 0 or 2 went out since: one 0x85 code 0 may go.
         resume_armed: bool = false,
         /// Asked for a HID report before every type 0, 1 and 4 command (null: none ride).
         piggy: ?Piggyback = null,
@@ -183,10 +170,7 @@ pub fn Transport(comptime Bus: type) type {
             return c;
         }
 
-        /// Send an encoded request. `gate.checkCbw` on the final CBW bytes and the data-out
-        /// slice is the last check before the wire; the data phases use what it returns.
         fn runInner(self: *Self, req: *const protocol.Request, io: Io) Error!Completion {
-            // The pipes may be out of phase: run the owed Reset Recovery first, or send nothing.
             if (self.owed_reset) {
                 const now = self.nowMs();
                 const early_ok = if (self.last_early_at) |e| now -| e >= reset_min_gap_ms else true;
@@ -206,8 +190,6 @@ pub fn Transport(comptime Bus: type) type {
                 self.owed_reset = false;
                 self.release_waiting = false;
             }
-            // After the owed-reset check (nothing is taken while no CBW can go out), before the CBW
-            // is built and gated.
             const p = self.piggy orelse return self.runWire(req, io, null);
             const ty = protocol.piggybackSlot(req) orelse return self.runWire(req, io, null);
             const r = p.take(p.ctx, ty) orelse return self.runWire(req, io, null);
@@ -216,7 +198,6 @@ pub fn Transport(comptime Bus: type) type {
             var cbw_sent = false;
             const c = self.runWire(&with, io, &cbw_sent) catch |e| {
                 p.done(p.ctx, r, cbw_sent, false);
-                // A report the gate refuses never fails the command itself: it goes without it.
                 if (!cbw_sent and isRefusal(e)) return self.runWire(req, io, null);
                 return e;
             };
@@ -224,8 +205,6 @@ pub fn Transport(comptime Bus: type) type {
             return c;
         }
 
-        /// The CBW, data and status phases of `req`. `cbw_sent` is set once the CBW is handed to the
-        /// bus (it may have reached the device from then on, whatever the result).
         fn runWire(self: *Self, req: *const protocol.Request, io: Io, cbw_sent: ?*bool) Error!Completion {
             const out: ?[]const u8 = if (req.direction == .out)
                 (req.fixedOut() orelse io.out orelse return error.BufferTooSmall)
@@ -246,10 +225,7 @@ pub fn Transport(comptime Bus: type) type {
                 .cb = req.cdb(),
             }) catch return error.CbwNotAllowed;
 
-            // Final gate on the exact bytes that go out.
             const chk = try gate.checkCbwWith(self.policy, &cbw, out);
-            // The order on top of the shape: an 0x85 code 0 only right after our own type 5 that
-            // passed, one per type 5; an 0x85 code 0 or 2 (the abort's answer) uses it up.
             const cb = cbw[bot.cbw_cb_offset..][0..cbw[bot.cbw_cb_len_offset]];
             const ty = protocol.cdb_type_offset;
             const is_abort = cb[0] == protocol.vendor_opcode and cb[ty] == @intFromEnum(protocol.CommandType.abort_transfer);
@@ -270,7 +246,6 @@ pub fn Transport(comptime Bus: type) type {
                 in_buf = b[0..chk.data_len];
             }
 
-            // Command phase.
             if (cbw_sent) |f| f.* = true;
             const c = self.bus.bulk(self.ep_out, &cbw, t) catch |e| return self.recoverAfter(e);
             if (c.stalled or c.actual != bot.cbw_len) {
@@ -278,7 +253,6 @@ pub fn Transport(comptime Bus: type) type {
                 return error.CbwFailed;
             }
 
-            // Data phase.
             var actual_in: usize = 0;
             switch (chk.direction) {
                 .none => {},
@@ -290,16 +264,13 @@ pub fn Transport(comptime Bus: type) type {
                 },
                 .out => {
                     Trace.emit(self.trace, .{ .data_out = out.? });
-                    // usbfs only reads an OUT buffer; the cast does not lead to a write.
                     const d = self.bus.bulk(self.ep_out, @constCast(out.?), t) catch |e| return self.recoverAfter(e);
                     if (d.stalled) try self.clearHaltOrRecover(self.ep_out);
                 },
             }
 
-            // Status phase.
             const csw = try self.readCsw(t);
             Trace.emit(self.trace, .{ .csw = .{ .status = @intFromEnum(csw.status), .residue = csw.residue } });
-            // Valid: tag matches. Meaningful (BOT 6.3): phase error, or residue <= dCBWDataTransferLength.
             if (csw.tag != tag or (csw.status != .phase_error and csw.residue > chk.data_len)) {
                 try self.recover(error.InvalidCsw);
                 return error.InvalidCsw;
@@ -333,13 +304,10 @@ pub fn Transport(comptime Bus: type) type {
             return error.InvalidCsw;
         }
 
-        /// A clear-halt that fails leaves the endpoint state unknown: Reset Recovery.
         fn clearHaltOrRecover(self: *Self, ep: u8) Error!void {
             self.bus.clearHalt(ep) catch |e| return self.recoverAfter(e);
         }
 
-        /// Timeouts and bus errors leave the device in an unknown phase: reset it, then report
-        /// the original error. A lost device is reported as is.
         fn recoverAfter(self: *Self, e: usbfs.Error) Error {
             switch (e) {
                 error.DeviceLost, error.PermissionDenied, error.Busy, error.Poisoned => return e,
@@ -354,9 +322,6 @@ pub fn Transport(comptime Bus: type) type {
             return if (self.clock) |c| c.now() else monotonicMs();
         }
 
-        /// Reset Recovery, rate-limited (T1): at most one per `reset_min_gap_ms`. A skipped or failed
-        /// one is owed: the next command runs it first once the gap has passed, and sends nothing
-        /// before (G6-T1). The caller returns the command's own error.
         fn recover(self: *Self, cause: anyerror) usbfs.Error!void {
             const now = self.nowMs();
             self.recovery_cause = cause;
@@ -380,8 +345,6 @@ pub fn Transport(comptime Bus: type) type {
             try self.bus.clearHalt(self.ep_in);
             try self.bus.clearHalt(self.ep_out);
         }
-
-        // ---- Commands -------------------------------------------------------------------
 
         pub const Inquiry = struct {
             buf: [protocol.vendor_inquiry_len]u8,
@@ -415,8 +378,8 @@ pub fn Transport(comptime Bus: type) type {
             _ = try self.execute(.flush_cmd_req, .{});
         }
 
-        /// Type 5 GlAbortTransfer (@0x19689): the peer's packet now on its way fails, so it
-        /// waits for our 0x85 (cancel of a received file job).
+        /// Type 5 GlAbortTransfer: the peer's packet now on its way fails, and the peer waits for our
+        /// 0x85.
         pub fn abortTransfer(self: *Self) Error!void {
             _ = try self.execute(.abort_transfer, .{});
         }
@@ -429,7 +392,7 @@ pub fn Transport(comptime Bus: type) type {
             _ = try self.execute(.{ .switch_km_key = key }, .{});
         }
 
-        /// GetState with the HID report `00 01 00..` piggybacked in the CDB (protocol.md 3.4).
+        /// GetState with the HID report `00 01 00..` piggybacked in the CDB.
         pub fn getStateHid(self: *Self) Error!protocol.State {
             var b = [_]u8{0};
             const c = try self.execute(.get_state_hid, .{ .in = &b });
@@ -475,10 +438,6 @@ pub fn Transport(comptime Bus: type) type {
     };
 }
 
-// ---------------------------------------------------------------------------------------------
-// usbfs-backed device
-// ---------------------------------------------------------------------------------------------
-
 pub const OpenError = device.FindError || device.DescriptorError || usbfs.Error || error{
     /// Another process (another ugreen-link, or anything using usbfs) owns interface 0.
     InterfaceBusy,
@@ -513,14 +472,12 @@ pub const Device = struct {
         const path = loc.devPath(&pbuf) catch return error.OpenFailed;
         const fd = posix.openZ(path, .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0) catch |e| return switch (e) {
             error.AccessDenied, error.PermissionDenied => error.PermissionDenied,
-            // The node vanished between the sysfs walk and open(): re-enumeration.
             error.FileNotFound, error.NoDevice => error.DeviceLost,
             else => error.OpenFailed,
         };
         var p = usbfs.Port.init(fd, path, &usbfs.real_sys);
         errdefer p.close();
 
-        // usbfs read() returns the device descriptor plus all configuration descriptors.
         var blob: [limits.usb_descriptors_max_bytes]u8 = undefined;
         var n: usize = 0;
         while (n < blob.len) {
@@ -550,13 +507,11 @@ pub const Device = struct {
         const pt = dev.port();
         errdefer pt.close();
         errdefer usbfs.crash_port = null;
-        // Any failure after this point re-attaches the kernel driver (EBUSY if still bound).
         errdefer reattach(pt) catch {};
 
         var gd: usbfs.GetDriver = undefined;
         if (try pt.getDriver(&gd)) |name| {
             if (std.mem.eql(u8, name, usbfs_driver)) return error.InterfaceBusy;
-            // From here on a panic re-attaches the driver (see panicReattach).
             usbfs.crash_port = pt.*;
             if (try pt.disconnectDriver()) {
                 @memcpy(dev.detached_driver_buf[0..name.len], name);
@@ -572,11 +527,9 @@ pub const Device = struct {
         return dev;
     }
 
-    /// Release interface 0 and ask the kernel to bind its driver (usb-storage) again.
-    /// CONNECT is sent even when this process detached nothing: another process may have
-    /// detached it and lost the claim race to us (it then leaves re-attaching to the owner).
-    /// EBUSY (a driver is already bound) and a lost device count as success. The fd is closed
-    /// either way. A poisoned port (fd already closed) is reopened just to re-attach.
+    /// Release interface 0 and ask the kernel to bind its driver (usb-storage) again, also when
+    /// this process detached nothing. EBUSY (a driver is already bound) and a lost device count as
+    /// success. The fd is closed either way; a poisoned port is reopened just to re-attach.
     pub fn close(self: *Device) usbfs.Error!void {
         const pt = self.port();
         defer pt.close();
@@ -586,7 +539,7 @@ pub const Device = struct {
     }
 
     /// `daemon --no-reattach`: release interface 0 and close the fd, leaving usb-storage
-    /// unbound (cli-spec.md 3.1). The crash handler no longer re-attaches either.
+    /// unbound. The crash handler no longer re-attaches either.
     pub fn closeKeepDetached(self: *Device) void {
         const pt = self.port();
         defer pt.close();
@@ -604,14 +557,12 @@ pub fn panicReattach() void {
     p.connectDriver() catch |e| switch (e) {
         error.Busy, error.DeviceLost => {},
         else => {
-            // fd closed (poisoned) or otherwise unusable: reopen just to re-attach.
             p.poisoned = true;
             reattach(&p) catch {};
         },
     };
 }
 
-/// CONNECT on interface 0. Uses a fresh fd when the port was poisoned.
 fn reattach(pt: *usbfs.Port) usbfs.Error!void {
     var target = pt;
     var fresh: usbfs.Port = undefined;
@@ -619,7 +570,7 @@ fn reattach(pt: *usbfs.Port) usbfs.Error!void {
         const rc = pt.sys.open(pt.sys.ctx, pt.path().ptr);
         switch (std.os.linux.E.init(rc)) {
             .SUCCESS => {},
-            .NOENT, .NODEV, .NXIO => return, // re-enumerated: the new device gets its drivers
+            .NOENT, .NODEV, .NXIO => return,
             else => return error.Unexpected,
         }
         fresh = usbfs.Port.init(@intCast(rc), pt.path(), pt.sys);
@@ -631,10 +582,6 @@ fn reattach(pt: *usbfs.Port) usbfs.Error!void {
         else => return e,
     };
 }
-
-// ---------------------------------------------------------------------------------------------
-// Tests: scripted fake bus
-// ---------------------------------------------------------------------------------------------
 
 const testing = std.testing;
 

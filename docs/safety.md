@@ -248,7 +248,7 @@ release sequences and Ctrl+Alt+Delete are never piggybacked; the mouse-crossing 
   vendor INQUIRY first and refuses (exit 9) unless the app's check passes ("GENE" at 0x28,
   byte 0x2F = 2), so a bridge that fails it gets nothing but the INQUIRY, as in the daemon (F1).
   The phase-1 `debug` commands (probe, state, flush, switch, kmkey) do not run this check.
-- Moves larger than 127 are split into steps. A held button is released with a final
+- Moves larger than 127 are split into steps (`protocol.mouseMove`; the app truncates, FW-014). A held button is released with a final
   `01 00 00…`. A key is pressed, then released with `02 00 00…`.
 
 **When the app sends them (I1, for phase 3).** `HidCmdProc` drains the HID queue only while
@@ -265,7 +265,8 @@ for a command typed on purpose. Phase-3 mouse crossing must mirror the `MousePos
 bytes 8..15 = a report that passes the type-2 rule above with the same policy
 (`isAllowedHidReportWith`: the app's mouse and keyboard shapes, and up to 6 keys only with
 `KeyRollover`), on command types 0 (transmit), 1 (receive) and 4 (GetState) only. The DpConnect
-report stays on GetState only. Refused: every other type, byte 3 other than 8 with a non-zero
+report stays on GetState only (narrower than the app, which may put it on types 0 and 1 too;
+docs/facts/wire.md FW-007). Refused: every other type, byte 3 other than 8 with a non-zero
 tail, byte 3 = 8 with a zero tail, a report the type-2 rule refuses. The data phase is checked as
 before (a type 0 still carries only a packet `packet.checkOutbound` allows; type 1 only the app's
 read lengths).
@@ -491,6 +492,18 @@ there is never followed. The 4 GiB limit on FAT targets and the free-space check
 - **Ctrl+Alt+Delete (W-1, W-3):** typed only with `AllowPeerCtrlAltDel=1` (default 0), at most one
   sequence per 2 s, never while stopping; a stop mid-sequence releases what it holds first.
 
+### Packet rule details (`packet.checkOutbound`)
+
+- `checkJobName` also refuses the bidi embeddings U+202A..U+202E and isolates U+2066..U+2069: a
+  name that looks different in a file manager (gate P3 r2 W2-11). A folder's trailing separator
+  ends the last component; nothing may follow it.
+- A format-2 header needs a total of at least `packet.min_dib_bytes` (a 40-byte header and a
+  pixel): the Mac receiver reads biSize unchecked (gate P3 r3 G3-W3; facts FW-036).
+- RespCode is non-zero only in an 0x85, and there only 0 (resume), 2 (cancel) or 4 (ack); the
+  transport adds the order of code 0 (`Transport.resume_armed`).
+- `packet.filetime` saturates a far-future time (a file dated year 60000) at the largest
+  whole-second FILETIME: the multiplication overflowed before (gate P3 r2 F2-6).
+
 ### Clipboard images: format 2 (phase 3b images)
 
 The 0x41 header may now carry format 2 (a DIB) besides 7 (text): same shape (0x800, flags 0x02,
@@ -545,3 +558,83 @@ either: when its ring of 8 packets has fewer than 3 free slots, the next 0x88 is
 same pause (type 5, then the 0x85 code 0 only once the ring is half free again), counted in
 `backlog_pauses`. That is the app's own reason (`GlReceiveAndWriteFile` @0x53e8, @0x543e..0x5473).
 The `packet.checkOutbound` and transport `resume_armed` rules are unchanged.
+
+## Reset Recovery: rate limit and the owed reset (`transport.Transport`)
+
+- **Rate limit.** At most one Reset Recovery per `reset_min_gap_ms` (10 s) per transport: after the
+  bridge firmware wedged in filetest-1, a reset storm hit both PCs every few seconds, and the macOS
+  app never resets the bridge itself (facts FW-048).
+- **The owed reset.** A recovery the rate limit skipped, or one that failed, is owed
+  (`owed_reset`). The next command runs it first once the gap has passed and sends no CBW before:
+  with the pipes out of phase, the next CBW could be taken as the tail of a half-sent data stage
+  (gate P3 r6 G6-T1). Until then a command fails with `RecoveryPending`; a skipped recovery returns
+  the command's own error (`resets_skipped`).
+- **The early reset for a release.** While a key or button is held on the other PC, its release
+  (`sendHidRelease`, `release_call`) may run the owed reset `release_reset_gap_ms` (500 ms) after
+  the last one instead of 10 s, because the other PC auto-repeats the held key (gate P3 r7 G7-T2,
+  facts FW-049). It runs at most once per `reset_min_gap_ms` (`last_early_at`, `early_resets`), so
+  a wedged bridge gets no reset storm (gate P3 r8 G8-T1).
+- **Logged.** `recoveries` and `recovery_cause` are logged by the session because a recovery can
+  race a hardware switch (bridge-vanish incident, facts FW-050); so is `owed_resets_run` (I4).
+- **Which errors recover.** A failed clear-halt leaves the endpoint state unknown, so it leads to a
+  Reset Recovery (`clearHaltOrRecover`). Timeouts and bus errors leave the device in an unknown
+  phase: reset it, then report the original error (`recoverAfter`); a lost device is reported as
+  is.
+- **CSW checks (BOT 6.3).** A CSW is valid when its tag matches, and meaningful when it is a phase
+  error or its residue is at most dCBWDataTransferLength. A CSW with status 1 (`CommandFailed`)
+  gets no REQUEST SENSE: it is not in the app's command set.
+
+## The order inside one command (`Transport.runInner`, `Transport.runWire`)
+
+1. An owed Reset Recovery runs first, or nothing is sent.
+2. Then the HID piggyback is offered (`Piggyback.take`): after the owed-reset check, so nothing is
+   taken while no CBW can go out, and before the CBW is built and gated. A report the gate refuses
+   never fails the command: the command goes without it. `cbw_sent` is set once the CBW is handed
+   to the bus; from then on the command may have reached the device, whatever the result.
+3. `gate.checkCbwWith` runs on the exact CBW bytes and data-out slice; the data phases use the
+   direction and length it returns.
+4. The order on top of the shape: an 0x85 code 0 goes out only right after our own type 5 that
+   passed, one per type 5; an 0x85 code 0 or 2 (the abort's answer) uses it up
+   (`resume_armed`, "Receiver pacing: 0x85 code 0" above).
+5. The data-out slice is passed to `bus.bulk` through `@constCast`: usbfs only reads an OUT
+   buffer, so nothing writes to it.
+
+## usbfs details (`usbfs.Port`)
+
+- The struct layouts and ioctl numbers follow `<linux/usbdevice_fs.h>`; the tests pin the x86_64
+  values, taken from the kernel UAPI header with `zig cc`. `Urb.number_of_packets` shares its
+  place with stream_id, unused for plain bulk; the iso_frame_desc flexible array is left out.
+- `Port.bulk` submits one URB instead of using USBDEVFS_BULK, because USBDEVFS_BULK drops the
+  bytes that arrived before a STALL (the INQUIRY's 55 bytes, facts FW-002).
+- A failed submit leaves nothing in flight. A reaped URB that is not ours is impossible while the
+  one-URB rule holds; if it happens anyway, the port is poisoned.
+- `abandon` discards the URB (EINVAL when it already completed) and reaps it with the blocking
+  USBDEVFS_REAPURB. If the URB completed normally before the discard (status 0 or a stall) and the
+  reason was a timeout, its result is still valid and returned. A discarded URB reports -ENOENT
+  or -ECONNRESET, mapped to `Timeout`. If it cannot be reaped, the port is poisoned.
+- `poison` closes the fd: closing a usbfs fd kills every URB of that file synchronously.
+- `crash_port` holds the one port whose interface 0 is detached (one device per process).
+  `Port.close` marks that copy closed and `Port.take` moves the fd's ownership, so neither a crash
+  handler nor a second close ever uses a stale fd number that may have been reused.
+- `FakeSys` records a close as an event, so tests can assert that no ioctl hits a closed fd. A
+  poll that sees nothing complete sleeps a little (`poll_sleep_max_ms`) so timeout tests run on
+  real monotonic time; closing the fake fd drops the pending URB as the kernel does.
+
+## Opening and closing the bridge (`device`, `transport.Device`)
+
+- `device.findIn` looks the bridge up by VID:PID in sysfs at every open, because every hardware
+  switch gives it a new bus address (facts FW-051). Entries with a colon are interfaces
+  ("4-2:1.0") and are skipped; devices and root hubs ("usb4") have none. sysfs writes `idVendor`
+  and `idProduct` in hex, the other numbers in decimal.
+- Endpoints are never hard-coded: `device.parseStorageEndpoints` takes them from the descriptor
+  blob that usbfs read() returns (the device descriptor and every configuration descriptor),
+  alternate setting 0 of interface 0 only.
+- `Device.open` maps a node that vanished between the sysfs walk and open() to `DeviceLost`: the
+  bridge re-enumerated. An interface claimed through usbfs by another process (driver name
+  `usbfs`) is `InterfaceBusy`.
+- `Device.attach`: once usb-storage is detached, every failure re-attaches it (EBUSY if it is
+  still bound); once interface 0 is claimed, `usbfs.crash_port` is set, so a panic re-attaches.
+- `Device.close` sends CONNECT even when this process detached nothing: another process may have
+  detached usb-storage and lost the claim race to us, and it then leaves re-attaching to the
+  owner. ENOENT, ENODEV and ENXIO on CONNECT mean the bridge re-enumerated: the new device gets
+  its drivers from the kernel.

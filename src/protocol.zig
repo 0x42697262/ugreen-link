@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! UGREEN CM691 host-bridge (05e3:0627) vendor command set.
-//!
-//! Reference: $RE/notes/protocol.md (static analysis of the macOS app) and the
-//! real-app capture in tests/fixtures. Every command the transport may send is listed here;
-//! `checkAllowed` is the single gate that raw CDB bytes must pass before they reach the wire.
+//! UGREEN CM691 host-bridge (05e3:0627) vendor command set: the encoder for every command the
+//! transport may send, and `checkAllowed`, the allowlist raw CDB bytes pass before the wire.
 //!
 //! Vendor CDB layout (16 bytes):
 //!   [0] 0xF2   [1] checksum   [2] command type   [3] argument
@@ -24,31 +21,27 @@ pub const cdb_arg_offset = 3;
 pub const cdb_len_offset = 4;
 pub const cdb_report_offset = 8;
 
-/// Standard-opcode vendor INQUIRY sent once by the app at device open (`createInterface`).
+/// The vendor INQUIRY CDB (standard opcode 0x12), sent once at device open.
 pub const vendor_inquiry_cdb = [6]u8{ 0x12, 0x00, 0x00, 0x55, 0x48, 0x00 };
 pub const vendor_inquiry_len: u32 = 0x48;
 /// The INQUIRY CDB's allocation length byte (0x48).
 pub const inquiry_alloc_len_offset = 4;
 
-/// Timeouts used by the app (`SetTimeoutDuration`).
+/// Vendor command timeouts.
 pub const vendor_timeout_ms: u32 = 6000;
 pub const inquiry_timeout_ms: u32 = 1000;
 
 /// Length of a HID report sent with IssueHidCmd (type 2).
 pub const hid_report_len: u32 = 8;
 
-/// The only HID report with evidence: queued after a DpConnect transmit (protocol.md section 5).
-/// Arbitrary reports would be keyboard/mouse injection into the other PC; Phase 2/3 widens this
-/// deliberately, with evidence.
+/// The DpConnect HID report, queued after a DpConnect transmit.
 pub const hid_report_dp_connect = [hid_report_len]u8{ 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
 
 pub const HidReport = [hid_report_len]u8;
 
-/// Report ID 1: relative mouse, `[01, buttons, wheel, dX, dY, 00, 00, 00]`
-/// (`SlaveMouseMoveCommand` @0xe6a6..0xe6c6; buttons from `monitorStruct`).
+/// Report ID 1: relative mouse, `[01, buttons, wheel, dX, dY, 00, 00, 00]`.
 pub const hid_report_id_mouse: u8 = 0x01;
-/// Report ID 2: boot keyboard, one key slot, `[02, modifiers, usage, 00 x 5]`
-/// (`SendKeyboardCommand` @0x10bb2..0x10bc5; key-up has usage 0, @0x10bff).
+/// Report ID 2: boot keyboard, `[02, modifiers, usage, 00 x 5]`; key-up has usage 0.
 pub const hid_report_id_keyboard: u8 = 0x02;
 /// Report bytes: [0] the report ID; mouse [1] buttons, bytes from [5] zero; keyboard [1] modifiers,
 /// [2..8] the key slots (the app fills only [2]).
@@ -59,16 +52,14 @@ pub const hid_modifiers_offset = 1;
 pub const hid_slot_offset = 2;
 pub const hid_second_slot_offset = hid_slot_offset + 1;
 
-/// Mouse button byte: one value at a time, never ORed (`SlaveMouseButtonCommand`
-/// @0x107ac..0x10831 stores 1, 2 or 4 in `monitorStruct`, 0 on release).
+/// Mouse button byte values: one at a time, never ORed; 0 on release.
 pub const mouse_button_left: u8 = 0x01;
 pub const mouse_button_right: u8 = 0x02;
 pub const mouse_button_middle: u8 = 0x04;
 pub const mouse_buttons = [_]u8{ 0x00, mouse_button_left, mouse_button_right, mouse_button_middle };
 
-/// Every HID usage in the app's `KeyCodeTable` @0x1b6e0 (108 entries of {macOS keycode,
-/// usage}, byte 4 of each; 106 distinct values). The only usages the app can put in a keyboard
-/// report besides 0 (key-up).
+/// Every HID usage the app can put in a keyboard report besides 0 (key-up): the usages of its
+/// `KeyCodeTable` (106 distinct values).
 pub const key_usages = [_]u8{
     0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13,
     0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20, 0x21, 0x22, 0x23,
@@ -83,8 +74,7 @@ pub fn isAppKeyUsage(u: u8) bool {
     return std.mem.indexOfScalar(u8, &key_usages, u) != null;
 }
 
-/// Key slots of the bridge's boot keyboard report (its HID descriptor, interface 1: 6 x u8 usages,
-/// logical max 0x65; OBSERVED, docs/safety.md "6-key rollover"). The app fills only the first.
+/// Key slots of the bridge's boot keyboard report. The app fills only the first.
 pub const key_slots = 6;
 /// Highest usage the descriptor allows in a slot.
 pub const key_slot_max_usage: u8 = 0x65;
@@ -92,16 +82,15 @@ pub const key_slot_max_usage: u8 = 0x65;
 pub const app_key_rollover: u8 = 1;
 
 /// The type-2 report rule: the DpConnect report, or a mouse / keyboard report in exactly the
-/// shape the app builds. Mouse: buttons one of `mouse_buttons`, wheel/dX/dY any int8, bytes 5..7
-/// zero. Keyboard: any modifier mask, usage 0 or one of `key_usages`, bytes 3..7 zero.
+/// app's shape (`mouse_buttons`, int8 wheel/dX/dY, bytes 5..7 zero; any modifier mask, usage 0
+/// or one of `key_usages`, bytes 3..7 zero).
 pub fn isAllowedHidReport(r: []const u8) bool {
     return isAllowedHidReportWith(.{}, r);
 }
 
-/// `isAllowedHidReport` with a policy: `key_rollover` > 1 (the daemon's default 6, `KeyRollover`)
-/// also allows keyboard reports with 2..key_rollover keys held. Not app-evidenced; descriptor
-/// shape, OBSERVED forwarded by the CM691 on the hardware (docs/safety.md "6-key rollover", reports/p3-6kro.md):
-/// the usages packed from slot 1, distinct, each in `key_usages` and at most 0x65, the rest zero.
+/// `isAllowedHidReport` with a policy: `key_rollover` > 1 also allows keyboard reports with
+/// 2..key_rollover keys held, packed from slot 1, distinct, each in `key_usages` and at most
+/// `key_slot_max_usage`, the rest zero.
 pub fn isAllowedHidReportWith(policy: Policy, r: []const u8) bool {
     if (r.len == hid_report_len and r[hid_id_offset] == hid_report_id_keyboard and r[hid_second_slot_offset] != 0) {
         if (policy.key_rollover <= app_key_rollover) return false;
@@ -172,9 +161,7 @@ pub fn keyReportMulti(modifiers: u8, usages: []const u8) HidReport {
 pub const MouseError = error{ ButtonsNotAllowed, TooManyReports };
 
 /// What this PC holds down on the other PC through the bridge, from the reports already sent.
-/// Any abort replaces the rest of a sequence with `releases()`, like the app's release-all path
-/// (`HidCmdProc` @0x17d76..0x17de8: `ReleaseSlaveMouseButton` @0xe590 sends `01 00..`,
-/// `ReleaseOtherSideKey` @0xe5e5 sends `02 00..`).
+/// `releases()` gives the reports that release it.
 pub const HidHeld = struct {
     key: bool = false,
     button: bool = false,
@@ -185,7 +172,6 @@ pub const HidHeld = struct {
     /// Update after a report reached the device (CSW passed).
     pub fn noteSent(self: *HidHeld, r: HidReport) void {
         switch (r[hid_id_offset]) {
-            // Any modifier or any of the 6 slots (6-key rollover: one all-up `02 00..` releases all).
             hid_report_id_keyboard => self.key = !std.mem.allEqual(u8, r[hid_modifiers_offset..], 0),
             hid_report_id_mouse => self.button = r[hid_buttons_offset] != 0,
             else => {},
@@ -259,9 +245,9 @@ pub const HidRequest = union(enum) {
     }
 };
 
-/// Reports for a relative move of (dx, dy) with an optional button held and a wheel step:
-/// deltas are split into steps of at most 127 (int8, protocol.md 9.1: the app truncates; we
-/// split). With a button, a final release report `01 00 00..` follows.
+/// Reports for a relative move of (dx, dy) with an optional button held and a wheel step,
+/// split into steps of at most `mouse_step_max`. With a button, a final release report
+/// `01 00 00..` follows.
 pub fn mouseMove(dx: i32, dy: i32, buttons: u8, wheel: i8, out: []HidReport) MouseError![]HidReport {
     if (std.mem.indexOfScalar(u8, &mouse_buttons, buttons) == null) return error.ButtonsNotAllowed;
     var n: usize = 0;
@@ -287,10 +273,8 @@ pub fn mouseMove(dx: i32, dy: i32, buttons: u8, wheel: i8, out: []HidReport) Mou
     return out[0..n];
 }
 
-/// Command types the app has but no phase uses yet. The allowlist rejects them
-/// (error.CommandNotEnabled) until a phase needs them: file transfer (9). Abort (5) is enabled in
-/// phase 3c (`GlAbortTransfer` @0x19689: cancel of a received file job).
-/// Phase 2 enables packet transmit (0) and receive (1), each restricted further below.
+/// Whether the allowlist accepts a command type at all; the others fail with
+/// error.CommandNotEnabled (type 9, file transfer).
 pub fn typeEnabled(ty: CommandType) bool {
     return switch (ty) {
         .cmd_file_transfer => false,
@@ -322,9 +306,9 @@ pub const CommandType = enum(u8) {
 
 pub const Direction = enum { none, in, out };
 
-/// GlSwitchUFP argument. Only these two values appear in the app.
+/// GlSwitchUFP argument.
 pub const SwitchUfpArg = enum(u8) {
-    /// Sent 400 ms after first init and 10 s after every re-appearance.
+    /// Sent after the first init and after every re-appearance.
     init = 0x01,
     /// "Invoke Port-Switching" (user action).
     invoke = 0x80,
@@ -334,13 +318,13 @@ pub const SwitchUfpArg = enum(u8) {
     }
 };
 
-/// SendCmd argument: the only caller passes 0x10 (request to transmit).
+/// SendCmd argument: request to transmit.
 pub const send_cmd_request_transmit: u8 = 0x10;
 /// The request byte of the SendCmd payload.
 pub const send_cmd_request_offset = 0;
 
-/// KM hotkey selection, as indexed by `GlSetKmKey(index)` (jump table @0x16cb0).
-/// Index 8 sends nothing in the app, so it has no entry here.
+/// KM hotkey selection, as indexed by `GlSetKmKey(index)`. Index 8 (`none_index`) sends
+/// nothing and has no entry.
 pub const KmKey = enum(u8) {
     L_CTRL = 0,
     L_SHIFT = 1,
@@ -370,14 +354,13 @@ pub const KmKey = enum(u8) {
     END = 26,
     PAGE_DOWN = 27,
 
-    /// App default when the ini has no KmKey= (mKmkey initial value 1).
+    /// Default when the config has no KmKey=.
     pub const default: KmKey = .L_SHIFT;
     /// The index that sends nothing ("none").
     pub const none_index: u8 = 8;
-    /// `parse` also takes the index in decimal.
     const index_radix = 10;
 
-    /// The six keys the macOS settings UI offers (`mKmKeyGroup`).
+    /// The six keys the macOS settings UI offers.
     pub const ui_choices = [_]KmKey{ .L_CTRL, .L_SHIFT, .L_ALT, .R_CTRL, .R_SHIFT, .R_ALT };
 
     pub fn index(self: KmKey) u8 {
@@ -398,12 +381,10 @@ pub const KmKey = enum(u8) {
             },
             .CAPS_LOCK => .{ .modifier = 0, .keycode = hid_usage_caps_lock },
             .INSERT => .{ .modifier = 0, .keycode = hid_usage_insert },
-            // F1..F12 = 0x3A..0x45
             .F1, .F2, .F3, .F4, .F5, .F6, .F7, .F8, .F9, .F10, .F11, .F12 => .{
                 .modifier = 0,
                 .keycode = hid_usage_f1 + (i - @intFromEnum(KmKey.F1)),
             },
-            // Home, PgUp, Delete, End, PgDn = 0x4A..0x4E
             .HOME, .PAGE_UP, .DELETE, .END, .PAGE_DOWN => .{
                 .modifier = 0,
                 .keycode = hid_usage_home + (i - @intFromEnum(KmKey.HOME)),
@@ -451,18 +432,18 @@ pub const Command = union(enum) {
     send_cmd,
     /// Type 4: GetState, 1 byte in (the app always reads 1 byte).
     get_state,
-    /// Type 4 carrying the queued HID report `00 01 00 00 00 00 00 00` in the CDB (piggyback,
-    /// `GlIssueScsiCommand` @0x8d09..0x8d74): byte 3 = 8, bytes 8..15 = the report.
+    /// Type 4 carrying the queued HID report `00 01 00 00 00 00 00 00` in the CDB (piggyback):
+    /// byte 3 = 8, bytes 8..15 = the report.
     get_state_hid,
     /// Type 0: transmit one Data Link packet of 0x800 bytes. The payload comes from the caller
     /// (`Io.out`) and must pass `packet.checkOutbound`.
     transmit_packet,
-    /// Type 0 with a longer packet (a clipboard data packet: a multiple of 0x800 up to 0x80000,
-    /// `GlTransmitPacket` @0x18aa5 sends the rounded Length). Also checked by `checkOutbound`.
+    /// Type 0 with a longer packet (a clipboard data packet: a multiple of 0x800 up to 0x80000).
+    /// Also checked by `checkOutbound`.
     transmit_long: u32,
     /// Type 1: read `len` bytes of peer packet data (0x800, or a stream's announced size).
     receive_data: u32,
-    /// Type 5: GlAbortTransfer (@0x19689), no data (`F2 09 05 00..`, @0x1973f..0x19760).
+    /// Type 5: GlAbortTransfer, no data (`F2 09 05 00..`).
     abort_transfer,
     /// Type 6.
     flush_cmd_req,
@@ -505,7 +486,7 @@ pub fn byteSum(bytes: []const u8) u8 {
 }
 
 /// Checksum for byte 1: the value that makes the 16 bytes sum to 0 mod 256, computed with
-/// byte 1 treated as 0 (as `GlIssueScsiCommand` does).
+/// byte 1 treated as 0.
 pub fn checksum(cdb: *const [vendor_cdb_len]u8) u8 {
     var tmp = cdb.*;
     tmp[cdb_checksum_offset] = 0;
@@ -518,7 +499,6 @@ fn vendorCdb(ty: CommandType, arg: u8, len: u32) [vendor_cdb_len]u8 {
     c[cdb_type_offset] = @intFromEnum(ty);
     c[cdb_arg_offset] = arg;
     std.mem.writeInt(u32, c[cdb_len_offset..][0..@sizeOf(u32)], len, .big);
-    // Bytes 8..15 stay zero: byte 8 is forced to 0 by the app, and no HID piggyback.
     c[cdb_checksum_offset] = checksum(&c);
     return c;
 }
@@ -551,8 +531,8 @@ pub fn encode(cmd: Command) EncodeError!Request {
     }
 }
 
-/// The type of an encoded request that can carry a piggybacked HID report: a vendor CDB of type 0, 1
-/// or 4 whose byte 3 and bytes 8..15 are still zero (so not a GetState with the DpConnect report).
+/// The type of an encoded request that can carry a piggybacked HID report: a vendor CDB of type
+/// 0, 1 or 4 whose byte 3 and bytes 8..15 are still zero.
 pub fn piggybackSlot(req: *const Request) ?CommandType {
     if (req.cdb_len != vendor_cdb_len or req.cdb_buf[cdb_opcode_offset] != vendor_opcode) return null;
     const ty = std.meta.intToEnum(CommandType, req.cdb_buf[cdb_type_offset]) catch return null;
@@ -561,9 +541,8 @@ pub fn piggybackSlot(req: *const Request) ?CommandType {
     return ty;
 }
 
-/// Put `r` into the CDB as the app does (`GlIssueScsiCommand` @0x8d4b, @0x8d57): byte 3 = the
-/// report length, bytes 8..15 = the report, then the checksum again (@0x8d79..0x8d9a). Only for a
-/// request `piggybackSlot` accepts; the gate checks the result like any other CDB.
+/// Put `r` into the CDB: byte 3 = the report length, bytes 8..15 = the report, then the
+/// checksum again. Only for a request `piggybackSlot` accepts.
 pub fn attachPiggyback(req: *Request, r: HidReport) void {
     std.debug.assert(piggybackSlot(req) != null);
     req.cdb_buf[cdb_arg_offset] = hid_report_len;
@@ -584,17 +563,11 @@ fn simple(ty: CommandType, arg: u8, dir: Direction, len: u32, fixed: []const u8)
     return r;
 }
 
-// ---------------------------------------------------------------------------------------------
-// Allowlist
-// ---------------------------------------------------------------------------------------------
-
 /// Opt-in widening of the allowlist. The default is the macOS app's behavior.
 pub const Policy = struct {
     /// Allow all 27 KM hotkeys of the GlSetKmKey table, not only the 6 the macOS UI offers.
-    /// Enabled by `[ugreen-link] AllowExtendedKmKeys=1` or `debug kmkey --extended`.
     extended_km_keys: bool = false,
-    /// Keys per keyboard report: 1 (the app) or up to 6 (`[ugreen-link] KeyRollover=6`, or
-    /// `debug hid key --multi-key`). Not app-evidenced; OBSERVED on the hardware (docs/safety.md).
+    /// Keys per keyboard report: 1 (the app's shape) up to `key_slots`.
     key_rollover: u8 = app_key_rollover,
 };
 
@@ -609,7 +582,7 @@ pub const AllowError = error{
     BadChecksum,
     /// Command type byte outside 0..9.
     UnknownCommandType,
-    /// A type the app has but no phase uses yet (0, 1, 5, 9); see `typeEnabled`.
+    /// A command type `typeEnabled` refuses.
     CommandNotEnabled,
     /// Byte 3 (argument) not one the app uses for this type.
     ArgumentNotAllowed,
@@ -628,15 +601,11 @@ pub const AllowError = error{
 };
 
 /// The command types that may carry a HID report in their CDB: transmit (0), receive (1) and
-/// GetState (4), mask 0x13 (`GlIssueScsiCommand` @0x8d22).
+/// GetState (4).
 pub fn piggybackType(ty: CommandType) bool {
     return ty == .transmit_packet or ty == .receive_data or ty == .get_state;
 }
 
-/// HID piggyback as the app does it (protocol.md 3.4, docs/safety.md "HID piggyback"): byte 3 = 8
-/// and bytes 8..15 = the report, on types 0, 1 and 4 only. A mouse or keyboard report must pass the
-/// type-2 rule (`isAllowedHidReportWith`); the DpConnect report rides on GetState only (narrower
-/// than the app, which may put it on 0/1 too).
 fn isAllowedPiggyback(policy: Policy, ty: CommandType, cdb: []const u8) bool {
     if (!piggybackType(ty) or cdb[cdb_arg_offset] != hid_report_len) return false;
     const r = cdb[cdb_report_offset..][0..hid_report_len];
@@ -645,7 +614,7 @@ fn isAllowedPiggyback(policy: Policy, ty: CommandType, cdb: []const u8) bool {
 }
 
 /// Gate for raw bytes about to be sent. `data_out` must be the exact payload for data-out
-/// commands and null otherwise. Accepts only the app's command set (protocol.md section 2).
+/// commands and null otherwise. Accepts only the app's command set.
 pub fn checkAllowed(cdb: []const u8, direction: Direction, data_len: u32, data_out: ?[]const u8) AllowError!void {
     return checkAllowedWith(.{}, cdb, direction, data_len, data_out);
 }
@@ -678,9 +647,8 @@ pub fn checkAllowedWith(policy: Policy, cdb: []const u8, direction: Direction, d
     } else if (arg != 0 and !piggyback) return error.ArgumentNotAllowed;
 
     const want: struct { dir: Direction, len_ok: bool } = switch (ty) {
-        .cmd_file_transfer => unreachable, // typeEnabled
+        .cmd_file_transfer => unreachable,
         .abort_transfer => .{ .dir = .none, .len_ok = len == 0 },
-        // 0x800-byte link packets; longer ones only as clipboard data (checkOutbound decides).
         .transmit_packet => .{ .dir = .out, .len_ok = packet.validReadLength(len) },
         .receive_data => .{ .dir = .in, .len_ok = packet.validReadLength(len) },
         .hid_cmd => .{ .dir = .out, .len_ok = len == hid_report_len },
@@ -714,10 +682,6 @@ pub fn checkRequestWith(policy: Policy, req: *const Request, data_out: ?[]const 
     return checkAllowedWith(policy, req.cdb(), req.direction, req.data_len, if (req.direction == .out) out else null);
 }
 
-// ---------------------------------------------------------------------------------------------
-// Response decoding
-// ---------------------------------------------------------------------------------------------
-
 pub const Role = enum(u8) {
     /// 'H': this host owns the KM ("Master").
     master = 'H',
@@ -731,9 +695,9 @@ pub const Role = enum(u8) {
 };
 
 pub const InquiryInfo = struct {
-    /// Number of valid bytes (the device returns 55 of 72).
+    /// Number of valid bytes.
     len: usize,
-    /// Offset of "GENE" in the data, if found (0x28 in the capture).
+    /// Offset of "GENE" in the data, if found.
     gene_offset: ?usize,
     /// Byte 0x2e, when present.
     role: ?Role,
@@ -763,7 +727,7 @@ pub const InquiryInfo = struct {
     }
 };
 
-/// The link status code (`GlGetHbConnectionStatus` @0x16664), as `code` in `status` and `watch`.
+/// The link status code, as `code` in `status` and `watch`.
 pub const LinkCode = enum(u8) {
     disconnected = 0,
     /// Linked; this side is the slave.
@@ -782,7 +746,7 @@ pub const LinkCode = enum(u8) {
     }
 };
 
-/// `ConnectError` bits: the INQUIRY check failed (`checkFwContent` @0xa299).
+/// `ConnectError` bits: the INQUIRY check failed.
 pub const connect_error_device: u8 = 1;
 /// `ConnectError` bits: the peer's DpConnect versions do not match.
 pub const connect_error_peer: u8 = 2;
@@ -821,10 +785,6 @@ pub const State = struct {
 pub const led_num: u3 = 1;
 pub const led_caps: u3 = 2;
 pub const led_scroll: u3 = 4;
-
-// ---------------------------------------------------------------------------------------------
-// Tests (golden vectors from files live in tests/golden_test.zig)
-// ---------------------------------------------------------------------------------------------
 
 const testing = std.testing;
 

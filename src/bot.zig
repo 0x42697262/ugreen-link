@@ -6,8 +6,8 @@ const std = @import("std");
 
 pub const cbw_len = 31;
 pub const csw_len = 13;
-pub const cbw_signature: u32 = 0x43425355; // "USBC"
-pub const csw_signature: u32 = 0x53425355; // "USBS"
+pub const cbw_signature: u32 = 0x43425355;
+pub const csw_signature: u32 = 0x53425355;
 pub const max_cb_len = 16;
 
 /// bmCBWFlags bit 7: data-in; clear: data-out, or no data.

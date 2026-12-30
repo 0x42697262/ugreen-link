@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Finding the host bridge: sysfs lookup by vendor/product ID (the bus address changes after
-//! every hardware switch) and USB descriptor parsing (endpoints are never hard-coded).
+//! Finding the host bridge: sysfs lookup by vendor/product ID and USB descriptor parsing of
+//! the storage interface's bulk endpoints.
 
 const std = @import("std");
 
 pub const vendor_id: u16 = 0x05e3;
 pub const product_id: u16 = 0x0627;
 
-/// Interface that carries the vendor SCSI commands (Mass Storage, Bulk-Only).
-/// Interface 1 (HID) must never be touched: the other PC's input arrives through it.
+/// Interface that carries the vendor SCSI commands (Mass Storage, Bulk-Only); the only one
+/// ugreen-link touches.
 pub const storage_interface: u8 = 0;
 
 pub const sysfs_usb_devices = "/sys/bus/usb/devices";
@@ -41,9 +41,7 @@ pub const Location = struct {
 
 pub const FindError = error{ DeviceNotFound, MultipleDevices, SysfsUnreadable };
 
-/// A buffer for one sysfs attribute (`idVendor`, `busnum`, ...).
 const sysfs_attr_buf_len = 16;
-/// sysfs writes `idVendor` and `idProduct` in hex, the other numbers in decimal.
 const sysfs_id_radix = 16;
 const sysfs_number_radix = 10;
 
@@ -64,7 +62,6 @@ pub fn findIn(root: []const u8, vid: u16, pid: u16) FindError!Location {
     var found: ?Location = null;
     var count: usize = 0;
     while (it.next() catch return error.SysfsUnreadable) |entry| {
-        // Interfaces ("4-2:1.0") have a colon; devices and root hubs ("usb4") do not.
         if (std.mem.indexOfScalar(u8, entry.name, ':') != null) continue;
         if (entry.name.len > Location.max_name_len) continue;
         var sub = dir.openDir(entry.name, .{}) catch continue;
@@ -89,10 +86,6 @@ pub fn findIn(root: []const u8, vid: u16, pid: u16) FindError!Location {
     return found.?;
 }
 
-// ---------------------------------------------------------------------------------------------
-// Descriptors
-// ---------------------------------------------------------------------------------------------
-
 const desc_device = 1;
 const desc_config = 2;
 const desc_interface = 4;
@@ -101,28 +94,21 @@ const desc_endpoint = 5;
 pub const class_mass_storage = 0x08;
 pub const protocol_bulk_only = 0x50;
 
-/// Descriptor layouts (USB 2.0 section 9.6). Every descriptor starts with bLength and
-/// bDescriptorType.
 const desc = struct {
     const length_offset = 0;
     const type_offset = 1;
     const header_len = 2;
-    /// Device: idVendor, idProduct.
     const device_len = 18;
     const device_vendor_offset = 8;
     const device_product_offset = 10;
-    /// Configuration: wTotalLength, bConfigurationValue.
     const config_len = 9;
     const config_total_offset = 2;
     const config_value_offset = 5;
-    /// Interface: bInterfaceNumber, bAlternateSetting, bInterfaceClass, bInterfaceProtocol.
     const interface_len = 9;
     const interface_number_offset = 2;
     const interface_alt_offset = 3;
     const interface_class_offset = 5;
     const interface_protocol_offset = 7;
-    /// Endpoint: bEndpointAddress (bit 7 IN), bmAttributes (bits 0..1 the transfer type),
-    /// wMaxPacketSize (bits 0..10 the size).
     const endpoint_len = 7;
     const endpoint_address_offset = 2;
     const endpoint_attributes_offset = 3;
@@ -162,7 +148,6 @@ pub fn parseStorageEndpoints(blob: []const u8, vid: u16, pid: u16, configuration
         return error.WrongDevice;
 
     var pos: usize = desc.device_len;
-    // Find the configuration.
     var cfg_end: usize = 0;
     while (pos + desc.config_len <= blob.len) {
         const len = blob[pos + desc.length_offset];
@@ -189,7 +174,6 @@ pub fn parseStorageEndpoints(blob: []const u8, vid: u16, pid: u16, configuration
         switch (ty) {
             desc_interface => {
                 if (len < desc.interface_len) return error.MalformedDescriptors;
-                // Alternate setting 0 only.
                 in_iface = d[desc.interface_number_offset] == iface and d[desc.interface_alt_offset] == 0;
                 if (in_iface) {
                     seen_iface = true;

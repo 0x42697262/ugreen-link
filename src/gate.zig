@@ -21,8 +21,6 @@ pub const Checked = struct {
     data_len: u32,
 };
 
-/// Transfer length declared by an allowed CDB: INQUIRY allocation length (byte 4) or the
-/// big-endian length in bytes 4..7 of a vendor CDB.
 fn declaredLength(cb: []const u8) ?u32 {
     return switch (cb.len) {
         protocol.vendor_inquiry_cdb.len => cb[protocol.inquiry_alloc_len_offset],
@@ -40,7 +38,7 @@ pub fn checkCbwWith(policy: protocol.Policy, cbw: *const [bot.cbw_len]u8, data_o
     if (std.mem.readInt(u32, cbw[bot.signature_offset..][0..@sizeOf(u32)], .little) != bot.cbw_signature) return error.CbwNotAllowed;
     const data_len = std.mem.readInt(u32, cbw[bot.cbw_data_len_offset..][0..@sizeOf(u32)], .little);
     const flags = cbw[bot.cbw_flags_offset];
-    if (cbw[bot.cbw_lun_offset] != 0) return error.CbwNotAllowed; // LUN 0, reserved bits clear
+    if (cbw[bot.cbw_lun_offset] != 0) return error.CbwNotAllowed;
     const cb_len = cbw[bot.cbw_cb_len_offset];
     if (cb_len != protocol.vendor_inquiry_cdb.len and cb_len != protocol.vendor_cdb_len) return error.CbwNotAllowed;
     for (cbw[bot.cbw_cb_offset + cb_len ..]) |b| if (b != 0) return error.CbwNotAllowed;

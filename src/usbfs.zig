@@ -1,12 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Minimal Linux usbfs (/dev/bus/usb/BBB/DDD) bindings. No libusb, no libc.
-//! Struct layouts and ioctl numbers follow <linux/usbdevice_fs.h>; the tests pin the x86_64
-//! values (taken from the kernel UAPI header with `zig cc`).
+//! Minimal Linux usbfs (/dev/bus/usb/BBB/DDD) bindings. No libusb, no libc. Struct layouts and
+//! ioctl numbers follow <linux/usbdevice_fs.h>.
 //!
-//! The public surface is deliberately narrow: `Port` exposes only what the Bulk-Only transport
-//! and the driver detach/re-attach logic need, and every interface-level operation is hard-wired
-//! to interface 0 (`storage_interface`). Interface 1 (HID: the other PC's input) cannot be named
-//! through this module. Raw ioctl and control-transfer helpers are file-private.
+//! `Port` exposes only what the Bulk-Only transport and the driver detach/re-attach logic need,
+//! and every interface-level operation is hard-wired to interface 0 (`storage_interface`).
+//! Raw ioctl and control-transfer helpers are file-private.
 //!
 //! URB rule: `Port.bulk` never returns while its URB is still owned by the kernel. A URB that is
 //! not reaped normally is discarded and reaped with the blocking USBDEVFS_REAPURB; if even that
@@ -46,7 +44,6 @@ pub const Urb = extern struct {
     error_count: i32 = 0,
     signr: u32 = 0,
     usercontext: ?*anyopaque = null,
-    // iso_frame_desc[] flexible array omitted: not used.
 };
 
 pub const IoctlReq = extern struct {
@@ -143,10 +140,6 @@ fn mapErrno(e: linux.E) Error {
     };
 }
 
-// ---------------------------------------------------------------------------------------------
-// System call indirection
-// ---------------------------------------------------------------------------------------------
-
 pub const Sys = struct {
     ctx: ?*anyopaque = null,
     /// Raw ioctl: returns the kernel result (negative errno encoded as in linux.ioctl).
@@ -177,10 +170,6 @@ fn realClose(_: ?*anyopaque, fd: posix.fd_t) void {
 pub const real_sys = Sys{ .ioctl = realIoctl, .poll = realPoll, .open = realOpen, .close = realClose };
 
 const IoctlResult = union(enum) { ok: usize, err: linux.E };
-
-// ---------------------------------------------------------------------------------------------
-// Port: one open usbfs node
-// ---------------------------------------------------------------------------------------------
 
 /// The port whose interface 0 is detached right now (one device per process), for crash-time
 /// re-attach (`transport.panicReattach`). `Port.close` marks it closed, so the stale fd number
@@ -296,7 +285,7 @@ pub const Port = struct {
     }
 
     /// Close the fd (idempotent; a poisoned port is already closed). If this is the port in
-    /// `crash_port`, mark that copy closed too, so a crash handler never uses the stale fd number.
+    /// `crash_port`, mark that copy closed too.
     pub fn close(self: *Port) void {
         if (self.poisoned) return;
         if (crash_port) |*c| {
@@ -307,21 +296,20 @@ pub const Port = struct {
     }
 
     /// Move ownership of the fd out of this value: the returned copy owns it, and closing this
-    /// one afterwards is a no-op (prevents a double close of a reused fd number).
+    /// one afterwards is a no-op.
     pub fn take(self: *Port) Port {
         const owned = self.*;
         self.poisoned = true;
         return owned;
     }
 
-    /// Close the fd so the kernel kills every URB of this file synchronously.
     fn poison(self: *Port) void {
         self.close();
     }
 
-    /// One bulk transfer as a single URB, so a STALL still reports the bytes that arrived before
-    /// it (USBDEVFS_BULK drops them). Waits with poll() against a monotonic deadline.
-    /// Never returns while the URB is still owned by the kernel.
+    /// One bulk transfer as a single URB; a STALL still reports the bytes that arrived before it.
+    /// Waits with poll() against a monotonic deadline. Never returns while the URB is still owned
+    /// by the kernel.
     pub fn bulk(self: *Port, endpoint: u8, buf: []u8, timeout_ms: u32) Error!BulkResult {
         if (self.poisoned) return error.Poisoned;
         var urb = Urb{
@@ -330,7 +318,6 @@ pub const Port = struct {
             .buffer = if (buf.len > 0) buf.ptr else null,
             .buffer_length = std.math.cast(i32, buf.len) orelse return error.Unexpected,
         };
-        // A failed submit leaves nothing in flight.
         _ = try self.ioctl(SUBMITURB, @intFromPtr(&urb));
 
         const start = std.time.Instant.now() catch return self.abandon(&urb, error.Unexpected);
@@ -340,7 +327,6 @@ pub const Port = struct {
             switch (self.ioctlRaw(REAPURBNDELAY, @intFromPtr(&reaped))) {
                 .ok => {
                     if (reaped != &urb) {
-                        // Not ours: impossible while the one-URB invariant holds. Kill everything.
                         self.poison();
                         return error.Poisoned;
                     }
@@ -359,12 +345,8 @@ pub const Port = struct {
         }
     }
 
-    /// Discard the in-flight URB and reap it with the blocking USBDEVFS_REAPURB. If the URB
-    /// completed normally before the discard (status 0 or a stall) and the reason was a
-    /// timeout, its result is still valid and returned. If it cannot be reaped, the port is
-    /// poisoned (fd closed). Either way the URB is no longer in flight when this returns.
     fn abandon(self: *Port, urb: *Urb, reason: Error) Error!BulkResult {
-        _ = self.ioctlRaw(DISCARDURB, @intFromPtr(urb)); // EINVAL if it already completed
+        _ = self.ioctlRaw(DISCARDURB, @intFromPtr(urb));
         var reaped: ?*Urb = null;
         switch (self.ioctlRaw(REAPURB, @intFromPtr(&reaped))) {
             .ok => if (reaped != urb) {
@@ -389,14 +371,10 @@ fn finish(urb: *const Urb) Error!BulkResult {
     const e: linux.E = @enumFromInt(@as(u16, @intCast(-urb.status)));
     return switch (e) {
         .PIPE => .{ .actual = actual, .stalled = true },
-        .NOENT, .CONNRESET => error.Timeout, // discarded
+        .NOENT, .CONNRESET => error.Timeout,
         else => mapErrno(e),
     };
 }
-
-// ---------------------------------------------------------------------------------------------
-// FakeSys: scripted kernel side for tests (also used by tests in other files)
-// ---------------------------------------------------------------------------------------------
 
 pub const FakeSys = struct {
     pub const Kind = enum { claim, release, getdriver, disconnect, connect, clear_halt, control, submit, discard, reap, reap_block, open, close, other };
@@ -447,7 +425,6 @@ pub const FakeSys = struct {
     closed: bool = false,
     stale_urb: Urb = .{ .type = urb_type_bulk, .endpoint = 0, .buffer = null, .buffer_length = 0 },
 
-    // Knobs (errno values; .SUCCESS = no error).
     driver: ?[]const u8 = "usb-storage",
     claim_err: linux.E = .SUCCESS,
     release_err: linux.E = .SUCCESS,
@@ -501,7 +478,6 @@ pub const FakeSys = struct {
     fn fakeIoctl(ctx: ?*anyopaque, fd: posix.fd_t, req: u32, arg: usize) usize {
         const self: *FakeSys = @ptrCast(@alignCast(ctx.?));
         if (self.closed) {
-            // Recorded, so tests can assert that no ioctl ever hits a closed fd.
             self.record(.{ .kind = .other, .fd = fd });
             return errno(.BADF);
         }
@@ -617,7 +593,6 @@ pub const FakeSys = struct {
         _ = fd;
         const self: *FakeSys = @ptrCast(@alignCast(ctx.?));
         if (self.pending != null and self.pending_reply.when == .now) return posix.POLL.OUT;
-        // Nothing will complete: sleep a little so timeout tests use real (monotonic) time.
         std.Thread.sleep(@as(u64, @intCast(@min(timeout_ms, poll_sleep_max_ms))) * std.time.ns_per_ms);
         return 0;
     }
@@ -633,15 +608,10 @@ pub const FakeSys = struct {
     fn fakeClose(ctx: ?*anyopaque, fd: posix.fd_t) void {
         const self: *FakeSys = @ptrCast(@alignCast(ctx.?));
         self.record(.{ .kind = .close, .fd = fd });
-        // Closing a usbfs fd kills every URB of that file synchronously.
         self.pending = null;
         self.closed = true;
     }
 };
-
-// ---------------------------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------------------------
 
 const testing = std.testing;
 
