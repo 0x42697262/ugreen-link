@@ -331,7 +331,9 @@ Maps to: **Share Clipboard** and the framework's pasteboard polling (`PollPasteb
 
 Output: `sent 42 bytes (text)` / the text itself for `recv`. JSON: `{"kind":"text","bytes":42}`.
 Exit codes: 0, 6 (not linked), 2, 9 (clipboard sharing off: `send` refused unless `--force`), 7 (a
-send in progress). `send` and `recv` carry text only (`--image` comes later); automatic sharing
+send in progress), 1 (`send --stdin` could not read standard input: `clipboard send: cannot read
+standard input (ERRNO); nothing sent`, and nothing is sent; before 0.2.1 the text read so far was
+sent). `send` and `recv` carry text only (`--image` comes later); automatic sharing
 also carries images.
 
 ### 3.10 `files` (phase 3)

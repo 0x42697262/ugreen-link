@@ -29,6 +29,8 @@ pub const Global = struct {
     config_path: ?[]const u8 = null,
     /// The environment, read once by main (the control socket without `--socket`).
     env: ugreen.env.Env = .{},
+    /// What `clipboard send --stdin` reads.
+    stdin: std.fs.File = std.fs.File.stdin(),
 };
 
 /// Exit codes.
@@ -752,8 +754,15 @@ fn cmdClipboard(alloc: std.mem.Allocator, g: Global, args: []const []const u8, o
         try s.objectField("text");
         const text: []const u8 = if (flagValue(args, .text)) |t| t else if (hasFlag(args, .stdin)) blk: {
             var rb: [limits.stdin_buf_bytes]u8 = undefined;
-            var fr = std.fs.File.stdin().reader(&rb);
-            fr.interface.appendRemaining(alloc, &stdin_buf, .limited(limits.max_text_json + 1)) catch {};
+            var fr = g.stdin.reader(&rb);
+            fr.interface.appendRemaining(alloc, &stdin_buf, .limited(limits.max_text_json + 1)) catch |e| switch (e) {
+                error.StreamTooLong => {},
+                error.OutOfMemory => return e,
+                error.ReadFailed => {
+                    try err.print("clipboard send: cannot read standard input ({s}); nothing sent\n", .{@errorName(fr.err orelse e)});
+                    return Exit.failed;
+                },
+            };
             break :blk stdin_buf.items;
         } else "";
         if (!std.unicode.utf8ValidateSlice(text)) {
@@ -1493,6 +1502,38 @@ test "clipboard command: share writes ClipboardMode offline; usage errors; no da
     try testing.expectEqual(Exit.usage, try run(testing.allocator, g, .clipboard, &.{ "send", "--text", &bad }, &o, &e));
     const ok = [_]u8{'a'} ** (7 * 1024);
     try testing.expectEqual(Exit.no_daemon, try run(testing.allocator, g, .clipboard, &.{ "send", "--text", &ok }, &o, &e));
+}
+
+test "clipboard send --stdin: a read error sends nothing (exit 1, the errno on stderr); a short or an oversized input is read as before" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmp.dir.realpath(".", &pb);
+    var sb: [std.fs.max_path_bytes]u8 = undefined;
+    var g = Global{ .socket = try std.fmt.bufPrint(&sb, "{s}/none.sock", .{root}) };
+    var ob: [1024]u8 = undefined;
+    var eb: [1024]u8 = undefined;
+    var o = std.Io.Writer.fixed(&ob);
+    var e = std.Io.Writer.fixed(&eb);
+    try tmp.dir.makeDir("d");
+    var dir_file = try tmp.dir.openFile("d", .{});
+    defer dir_file.close();
+    g.stdin = dir_file;
+    try testing.expectEqual(Exit.failed, try run(testing.allocator, g, .clipboard, &.{ "send", "--stdin" }, &o, &e));
+    try testing.expect(std.mem.indexOf(u8, e.buffered(), "clipboard send: cannot read standard input (IsDir); nothing sent\n") != null);
+    try tmp.dir.writeFile(.{ .sub_path = "short", .data = "hello" });
+    var short = try tmp.dir.openFile("short", .{});
+    defer short.close();
+    g.stdin = short;
+    try testing.expectEqual(Exit.no_daemon, try run(testing.allocator, g, .clipboard, &.{ "send", "--stdin" }, &o, &e));
+    const big = [_]u8{'a'} ** (13 * 1024);
+    try tmp.dir.writeFile(.{ .sub_path = "big", .data = &big });
+    var big_file = try tmp.dir.openFile("big", .{});
+    defer big_file.close();
+    g.stdin = big_file;
+    e.end = 0;
+    try testing.expectEqual(Exit.usage, try run(testing.allocator, g, .clipboard, &.{ "send", "--stdin" }, &o, &e));
+    try testing.expect(std.mem.indexOf(u8, e.buffered(), "at most 12 KiB") != null);
 }
 
 test "files command: policy writes FileMode offline; usage errors; missing paths; no daemon" {
