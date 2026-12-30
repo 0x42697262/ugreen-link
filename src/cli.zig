@@ -442,14 +442,29 @@ fn cmdHotkey(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out:
     return Exit.ok;
 }
 
-fn notifyReload(alloc: std.mem.Allocator, g: Global) void {
-    var pb: [std.fs.max_path_bytes]u8 = undefined;
-    const fd = ipc.connectWithin(sockPath(&pb, g), g.reply_timeout_ms) catch return;
-    posix.close(fd);
-    var dummy: [limits.discard_reply_bytes]u8 = undefined;
-    var w = std.Io.Writer.fixed(&dummy);
-    var r = call(alloc, g, "{\"id\":1,\"cmd\":\"config_reload\"}", &w) catch return;
-    r.deinit();
+fn notifyReload(alloc: std.mem.Allocator, g: Global, err: *std.Io.Writer) !void {
+    var nb: [limits.call_note_bytes]u8 = undefined;
+    var note = std.Io.Writer.fixed(&nb);
+    var r = call(alloc, g, "{\"id\":1,\"cmd\":\"config_reload\"}", &note) catch |e| {
+        if (e == error.NoDaemon) return;
+        try err.writeAll(note.buffered());
+        try err.print(reload_warning ++ "({s})" ++ reload_warning_end, .{reloadFailure(e)});
+        return;
+    };
+    defer r.deinit();
+    if (r.ok) return;
+    try err.print(reload_warning ++ "({s}: {s})" ++ reload_warning_end, .{ @tagName(r.errCode()), r.errMessage() });
+}
+
+const reload_warning = "warning: the config file was written, but the running daemon did not reload it ";
+const reload_warning_end = "; it reads the file at its next start or reload\n";
+
+fn reloadFailure(e: anyerror) []const u8 {
+    return switch (e) {
+        error.NoReply => "no reply in time",
+        error.ProtocolMismatch => "another control protocol",
+        else => "no valid reply",
+    };
 }
 
 fn cmdConfig(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
@@ -536,7 +551,7 @@ fn cmdConfig(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out:
             try after.report(err, config.problem_prefix);
             try err.writeAll("config: the daemon will not start or reload with this file until the `config problem` lines are fixed (`config warning` lines do not stop it)\n");
         }
-        notifyReload(alloc, g);
+        try notifyReload(alloc, g, err);
         if (g.json) {
             try out.print("{{\"{s}\":{{\"value\":", .{@tagName(k)});
             try std.json.Stringify.value(v.file(), .{}, out);
@@ -1960,4 +1975,47 @@ test "V-6: watch keeps waiting for events after its first line, longer than the 
     th.join();
     try testing.expectEqual(Exit.ok, code);
     try testing.expect(std.mem.indexOf(u8, o.buffered(), "2026-01-01T00:00:00.000Z link status=Connected\n") != null);
+}
+
+test "V-5: config set reports a daemon that refuses the reload or answers garbage (a warning, exit 0, the file written); no daemon stays silent" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmp.dir.realpath(".", &pb);
+    var cb: [std.fs.max_path_bytes]u8 = undefined;
+    const cfg = try std.fmt.bufPrint(&cb, "{s}/config.ini", .{root});
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "{\"id\":1,\"ok\":false,\"error\":{\"code\":\"config\",\"message\":\"the config file has problems\"},\"socket_protocol\":1}\n", "warning: the config file was written, but the running daemon did not reload it (config: the config file has problems); it reads the file at its next start or reload\n" },
+        .{ "not json\n", "warning: the config file was written, but the running daemon did not reload it (no valid reply); it reads the file at its next start or reload\n" },
+        .{ "{\"id\":1,\"ok\":true,\"result\":{\"reloaded\":true},\"socket_protocol\":2}\n", "speaks control protocol 2" },
+        .{ "{\"id\":1,\"ok\":true,\"result\":{\"reloaded\":true},\"socket_protocol\":1}\n", "" },
+    };
+    for (cases, 0..) |c, k| {
+        var sb: [std.fs.max_path_bytes]u8 = undefined;
+        const sock = try std.fmt.bufPrint(&sb, "{s}/run{d}/control.sock", .{ root, k });
+        var srv = OneShot{ .fd = try ipc.listen(sock), .reply = c[0] };
+        defer posix.close(srv.fd);
+        const th = try std.Thread.spawn(.{}, OneShot.serve, .{&srv});
+        var ob: [512]u8 = undefined;
+        var o = std.Io.Writer.fixed(&ob);
+        var eb: [1024]u8 = undefined;
+        var e = std.Io.Writer.fixed(&eb);
+        const code = try run(testing.allocator, .{ .socket = sock, .config_path = cfg }, .config, &.{ "set", "KmKey", "R_ALT" }, &o, &e);
+        th.join();
+        errdefer std.debug.print("case {d}: {s}\n", .{ k, e.buffered() });
+        try testing.expectEqual(Exit.ok, code);
+        if (c[1].len > 0) {
+            try testing.expect(std.mem.indexOf(u8, e.buffered(), c[1]) != null);
+        } else try testing.expectEqualStrings("", e.buffered());
+        var fb: [256]u8 = undefined;
+        try testing.expect(std.mem.indexOf(u8, try tmp.dir.readFile("config.ini", &fb), "KmKey=6") != null);
+        try tmp.dir.deleteFile("config.ini");
+    }
+    var sb: [std.fs.max_path_bytes]u8 = undefined;
+    var ob: [512]u8 = undefined;
+    var o = std.Io.Writer.fixed(&ob);
+    var eb: [1024]u8 = undefined;
+    var e = std.Io.Writer.fixed(&eb);
+    try testing.expectEqual(Exit.ok, try run(testing.allocator, .{ .socket = try std.fmt.bufPrint(&sb, "{s}/none.sock", .{root}), .config_path = cfg }, .config, &.{ "set", "KmKey", "R_ALT" }, &o, &e));
+    try testing.expectEqualStrings("", e.buffered());
 }

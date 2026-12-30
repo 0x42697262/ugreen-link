@@ -274,6 +274,16 @@ calls `updateSetupIni`.
 Output: `KEY=VALUE (name)` lines. JSON: `{"BoundaryMode":{"value":0,"name":"left"},…}`.
 Exit codes: 0, 2 (unknown key or value), 1 (file not writable).
 
+The live apply is a `config_reload` request. No daemon: nothing is said (the file is the change).
+A daemon that refuses the reload (for example code `config` for a file with problems), answers
+nothing within the reply timeout, or answers something that is not a valid reply: stderr gets
+`warning: the config file was written, but the running daemon did not reload it (REASON); it
+reads the file at its next start or reload`, after the CLI's own error line for a timeout or a
+protocol mismatch, and the exit code stays 0. The command's job, writing the file, succeeded, and
+a file with problems already exits 0 (section 4) so that it can be fixed one key at a time; the
+shortcut commands below, `mouse enable` and `mouse disable` behave the same. Before 0.2.1 a
+failed reload was not reported.
+
 Shortcut commands with the app's menu names (each is `config set` + live apply):
 
 | Command | Same as | App menu |

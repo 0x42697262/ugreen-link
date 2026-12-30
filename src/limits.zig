@@ -28,6 +28,8 @@ pub const json_long_bytes = 512;
 pub const config_reply_bytes = 4096;
 /// A reply the CLI reads only for its exit code.
 pub const discard_reply_bytes = 256;
+/// What the CLI says about a failed call it reports as a warning (`config set`'s reload).
+pub const call_note_bytes = 1024;
 /// The `mouse` command's quiet config write (its output is dropped).
 pub const discard_config_out_bytes = 512;
 /// The `debug hid` request line.
