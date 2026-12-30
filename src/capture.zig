@@ -719,6 +719,7 @@ pub const Capture = struct {
                 self.disabled_capturing = capturing;
             },
             .closed => |why| {
+                const was_watching = self.watching_zones;
                 self.endForwarding(.session_closed, false);
                 self.backend.stop();
                 const r: Reason = switch (why) {
@@ -731,7 +732,10 @@ pub const Capture = struct {
                 const d = self.backend.detail();
                 if (d.len > 0) self.log(.mouse_close_detail, .{d});
                 if (r == .unavailable) self.log(.mouse_unavailable, .{self.backend.name()});
-                if (self.wanted and (r == .session_closed or r == .io_error)) self.retry_at = now + timing.capture_retry_ms;
+                const retry = self.wanted and (r == .session_closed or r == .io_error);
+                if (retry and was_watching and !self.permission_remembered) {
+                    self.log(.mouse_not_rearmed, .{});
+                } else if (retry) self.retry_at = now + timing.capture_retry_ms;
                 if (r == .denied or r == .unavailable) self.wanted = false;
                 if (r == .denied) self.log(.mouse_permission_denied, .{});
             },
@@ -1944,6 +1948,32 @@ test "capture: a closed session is retried after 5 s; a denial is final" {
     _ = r.cap.tick(20_000);
     try testing.expectEqual(State.off, r.cap.state);
     try testing.expect(!r.cap.wanted);
+}
+
+test "capture (no_barrier): a watching session that closes is not replaced by a new one unless its permission was remembered (no unprompted dialog)" {
+    for ([_]bool{ false, true }) |remembered| {
+        var r = Rig{};
+        try r.arm(.{});
+        r.cap.permission_remembered = remembered;
+        LogSink.len = 0;
+        r.cap.log_fn = LogSink.f;
+        r.cap.onEvent(10, .{ .zones = &no_zones });
+        try testing.expect(r.cap.watching_zones);
+        r.cap.onEvent(20, .{ .closed = .closed });
+        try testing.expectEqual(State.off, r.cap.state);
+        try testing.expect(!r.cap.watching_zones);
+        _ = r.cap.tick(100_000);
+        const not_rearmed = std.mem.indexOf(u8, LogSink.text(), "crossing is not re-armed by itself") != null;
+        if (remembered) {
+            try testing.expectEqual(State.starting, r.cap.state);
+            try testing.expectEqual(@as(usize, 2), r.fb.count(.start));
+            try testing.expect(!not_rearmed);
+        } else {
+            try testing.expectEqual(State.off, r.cap.state);
+            try testing.expectEqual(@as(usize, 1), r.fb.count(.start));
+            try testing.expect(not_rearmed);
+        }
+    }
 }
 
 test "capture: zones change: barriers again; all refused: off" {

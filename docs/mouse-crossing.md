@@ -969,7 +969,10 @@ logged as `re-arming crossing: it was off (<reason>) for N s; <trigger>`):
   `mouse enable`). A Disable that could not be sent closes it too, since the compositor may still
   hold the barriers while the session lives; crossing then comes back only as after any other off
   (a new session at the next relink, when the permission was remembered). `mouse enable` closes
-  the watching session and opens a new one;
+  the watching session and opens a new one. A watching session that the compositor closes (or
+  whose EIS socket drops, around an output hotplug for example) is replaced by a new session 5 s
+  later only when its permission was remembered; otherwise crossing stays off until
+  `mouse enable` (logged as "crossing is not re-armed by itself");
 - never after `mouse disable`, `MouseCrossing=0`, `denied` or `unavailable`, and never when the last
   session's permission was not remembered (a new session could show KDE's dialog; the log says so);
 - a re-armed session that goes off again within `RearmAfterEscapeS` of arming (or before it armed)
