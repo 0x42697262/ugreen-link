@@ -917,38 +917,49 @@ pub fn Daemon(comptime Provider: type) type {
                 cl.closing = true;
                 return;
             }
-            cl.out.appendSlice(self.alloc, line) catch return;
-            cl.out.append(self.alloc, '\n') catch return;
+            cl.out.ensureUnusedCapacity(self.alloc, line.len + 1) catch return self.replyLost(cl);
+            cl.out.appendSliceAssumeCapacity(line);
+            cl.out.appendAssumeCapacity('\n');
             self.flushClient(cl);
+        }
+
+        fn replyLost(self: *Self, cl: *Client) void {
+            self.log(.socket_reply_dropped, .{});
+            cl.closing = true;
         }
 
         fn replyOk(self: *Self, cl: *Client, id: i64, result: []const u8) void {
             var b: std.Io.Writer.Allocating = .init(self.alloc);
             defer b.deinit();
-            b.writer.print("{{\"id\":{d},\"ok\":true,\"result\":{s}" ++ protocol_field ++ "}}", .{ id, result }) catch return;
+            b.writer.print("{{\"id\":{d},\"ok\":true,\"result\":{s}" ++ protocol_field ++ "}}", .{ id, result }) catch return self.replyLost(cl);
             self.send(cl, b.written());
         }
 
         fn replyErr(self: *Self, cl: *Client, id: i64, code: ipc.ErrorCode, msg: []const u8) void {
             var b: std.Io.Writer.Allocating = .init(self.alloc);
             defer b.deinit();
-            b.writer.print("{{\"id\":{d},\"ok\":false,\"error\":", .{id}) catch return;
-            var s: std.json.Stringify = .{ .writer = &b.writer };
-            s.beginObject() catch return;
-            s.objectField("code") catch return;
-            s.write(@tagName(code)) catch return;
-            s.objectField("message") catch return;
-            s.write(msg) catch return;
-            s.endObject() catch return;
-            b.writer.writeAll(protocol_field ++ "}") catch return;
+            writeErrReply(&b.writer, id, code, msg) catch return self.replyLost(cl);
             self.send(cl, b.written());
+        }
+
+        fn writeErrReply(w: *std.Io.Writer, id: i64, code: ipc.ErrorCode, msg: []const u8) std.Io.Writer.Error!void {
+            try w.print("{{\"id\":{d},\"ok\":false,\"error\":", .{id});
+            var s: std.json.Stringify = .{ .writer = w };
+            try s.beginObject();
+            try s.objectField("code");
+            try s.write(@tagName(code));
+            try s.objectField("message");
+            try s.write(msg);
+            try s.endObject();
+            try w.writeAll(protocol_field ++ "}");
         }
 
         fn handleLine(self: *Self, cl: *Client, line: []const u8) void {
             var arena = std.heap.ArenaAllocator.init(self.alloc);
             defer arena.deinit();
             const a = arena.allocator();
-            const parsed = std.json.parseFromSliceLeaky(std.json.Value, a, line, .{}) catch {
+            const parsed = std.json.parseFromSliceLeaky(std.json.Value, a, line, .{}) catch |e| {
+                if (e == error.OutOfMemory) return self.replyLost(cl);
                 self.replyErr(cl, 0, .usage, "request is not valid JSON");
                 return;
             };
@@ -1006,7 +1017,7 @@ pub fn Daemon(comptime Provider: type) type {
             var b: std.Io.Writer.Allocating = .init(self.alloc);
             defer b.deinit();
             var s: std.json.Stringify = .{ .writer = &b.writer };
-            f(self, &s) catch return;
+            f(self, &s) catch return self.replyLost(cl);
             self.replyOk(cl, id, b.written());
         }
 
@@ -1274,7 +1285,7 @@ pub fn Daemon(comptime Provider: type) type {
         fn sendEvent(self: *Self, cl: *Client, _: Kind, e: session.Event) void {
             var b: std.Io.Writer.Allocating = .init(self.alloc);
             defer b.deinit();
-            self.eventJson(&b.writer, e) catch return;
+            self.eventJson(&b.writer, e) catch return self.replyLost(cl);
             self.send(cl, b.written());
         }
 
@@ -1297,24 +1308,35 @@ pub fn Daemon(comptime Provider: type) type {
                 const bit: u16 = @as(u16, 1) << @intFromEnum(k);
                 var b: std.Io.Writer.Allocating = .init(self.alloc);
                 defer b.deinit();
-                self.eventJson(&b.writer, e) catch continue;
+                self.eventJson(&b.writer, e) catch {
+                    self.watchersLost(bit);
+                    continue;
+                };
                 for (self.clients) |c| if (c) |cl| if (cl.watch & bit != 0) self.send(cl, b.written());
                 if (self.opts.json_log) self.rawLog(b.written());
             }
         }
 
+        fn watchersLost(self: *Self, bit: u16) void {
+            for (self.clients) |c| if (c) |cl| if (cl.watch & bit != 0) self.replyLost(cl);
+        }
+
+        fn writeConfigEvent(w: *std.Io.Writer, cfg: config.Config) std.Io.Writer.Error!void {
+            var tb: [limits.timestamp_bytes]u8 = undefined;
+            var s: std.json.Stringify = .{ .writer = w };
+            try s.beginObject();
+            try s.objectField(event_time_field);
+            try s.write(isoNow(&tb));
+            try s.objectField(event_name_field);
+            try s.write("config");
+            try writeConfigFields(&s, cfg);
+            try s.endObject();
+        }
+
         fn broadcastConfig(self: *Self) void {
             var b: std.Io.Writer.Allocating = .init(self.alloc);
             defer b.deinit();
-            var tb: [limits.timestamp_bytes]u8 = undefined;
-            var s: std.json.Stringify = .{ .writer = &b.writer };
-            s.beginObject() catch return;
-            s.objectField(event_time_field) catch return;
-            s.write(isoNow(&tb)) catch return;
-            s.objectField(event_name_field) catch return;
-            s.write("config") catch return;
-            writeConfigFields(&s, self.cfg) catch return;
-            s.endObject() catch return;
+            writeConfigEvent(&b.writer, self.cfg) catch return self.watchersLost(EventMask.config);
             for (self.clients) |c| if (c) |cl| if (cl.watch & EventMask.config != 0) self.send(cl, b.written());
             if (self.opts.json_log) self.rawLog(b.written());
         }
@@ -2845,6 +2867,76 @@ test "control socket (HR-4): a client past the limit gets the busy reply, with t
     try testing.expect(has(line, "\"code\":\"busy\",\"message\":\"too many clients\""));
     try testing.expect(std.mem.endsWith(u8, line, "\"socket_protocol\":1}"));
 }
+
+test "V-5: out of memory while answering: the reply is dropped with an error line and the client is closed, never left waiting" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    r.runUntil(600);
+    var logbuf: [64 * 1024]u8 = undefined;
+    var lw = std.Io.Writer.fixed(&logbuf);
+    r.d[0].opts.quiet = false;
+    r.d[0].log_out = &lw;
+    defer r.d[0].log_out = null;
+    const real = r.d[0].alloc;
+    defer r.d[0].alloc = real;
+    var buf: [16 * 1024]u8 = undefined;
+    var dropped: usize = 0;
+    var answered = false;
+    var k: usize = 0;
+    while (!answered) : (k += 1) {
+        try testing.expect(k < oom_reply_max_steps);
+        const fd = try ipc.connect(r.path(0));
+        defer posix.close(fd);
+        r.runUntil(r.bridge.now + 5);
+        var fa = FailOnce{ .real = real, .fail_at = k };
+        r.d[0].alloc = fa.allocator();
+        try ipc.writeAll(fd, "{\"id\":1,\"cmd\":\"status\"}\n");
+        const got = r.readLine(fd, 200, &buf);
+        r.d[0].alloc = real;
+        if (got) |line| {
+            try testing.expect(has(line, "\"ok\":true"));
+            answered = true;
+        } else |e| {
+            try testing.expect(e == error.EndOfStream or e == error.ConnectionResetByPeer);
+            dropped += 1;
+        }
+    }
+    try testing.expect(dropped > 0);
+    try testing.expectEqual(dropped, std.mem.count(u8, lw.buffered(), "control socket: out of memory; a reply or an event for a client was dropped and that client is closed"));
+}
+
+/// `V-5: out of memory while answering` fails the k-th allocation, for each k up to this, until
+/// the reply gets through.
+const oom_reply_max_steps = 64;
+
+/// An allocator whose allocation number `fail_at` (from 0) fails; every other one succeeds.
+const FailOnce = struct {
+    real: std.mem.Allocator,
+    fail_at: usize,
+    n: usize = 0,
+
+    fn allocator(self: *FailOnce) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn alloc(ctx: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *FailOnce = @ptrCast(@alignCast(ctx));
+        defer self.n += 1;
+        if (self.n == self.fail_at) return null;
+        return self.real.rawAlloc(len, a, ra);
+    }
+    fn resize(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, new_len: usize, ra: usize) bool {
+        const self: *FailOnce = @ptrCast(@alignCast(ctx));
+        return self.real.rawResize(m, a, new_len, ra);
+    }
+    fn remap(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+        const self: *FailOnce = @ptrCast(@alignCast(ctx));
+        return self.real.rawRemap(m, a, new_len, ra);
+    }
+    fn free(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, ra: usize) void {
+        const self: *FailOnce = @ptrCast(@alignCast(ctx));
+        self.real.rawFree(m, a, ra);
+    }
+};
 
 /// The daemon closed the connection without a reply.
 fn expectRefused(res: anyerror![]const u8) !void {

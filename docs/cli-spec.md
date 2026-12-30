@@ -49,6 +49,10 @@ delivers it:
   `{"id":1,"cmd":"switch","args":{}}` → `{"id":1,"ok":true,"result":{…}}` or
   `{"id":1,"ok":false,"error":{"code":"not_linked","message":"…"}}`.
   `watch` keeps the connection open and streams events, one JSON object per line.
+  A reply or an event the daemon cannot build or queue for lack of memory is not dropped
+  silently (since 0.2.1): the daemon logs `control socket: out of memory; a reply or an event for
+  a client was dropped and that client is closed` (error) and closes that connection, so the
+  client sees the end of the connection instead of waiting (exit 1).
 - Versioned (guidelines 4.4): every reply ends with `"socket_protocol":1`
   (`constants.socket_protocol`). Only replies carry it: `watch`'s first line (its reply) does, the
   event lines that follow on that connection do not. Within one number, changes are additive only (new fields, new

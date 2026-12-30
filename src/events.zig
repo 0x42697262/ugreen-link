@@ -49,6 +49,7 @@ const Catalog = struct {
     hover_guard_connect_failed: Spec = warn("hover guard: cannot connect to the compositor ({s}); crossing works without it"),
     socket_refused_uid: Spec = warn("control socket: refused a client running as uid {d} (not this user)"),
     socket_refused_unknown_uid: Spec = warn("control socket: refused a client whose uid is unknown"),
+    socket_reply_dropped: Spec = err("control socket: out of memory; a reply or an event for a client was dropped and that client is closed"),
     switch_requested: Spec = info("switch requested (link: {s})"),
     config_reload_refused: Spec = err("{s}"),
     config_warning: Spec = warn("config warning: {f}"),
