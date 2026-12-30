@@ -201,7 +201,8 @@ interface contract and the portal backend's rules are in input-capture.md.
 When `disable` fails (the portal's Disable call could not be sent), the state machine still goes
 idle, and the daemon logs the warning `mouse: disabling capture failed: ERROR` (since 0.2.1;
 before, the failure was dropped): the compositor may then still hold the barriers until the
-session ends or the next enable.
+session ends or the next enable (INFERRED from the portal's Enable/Disable contract; UNVERIFIED on
+hardware).
 
 ### 3a.2 Who implements the InputCapture portal today
 
