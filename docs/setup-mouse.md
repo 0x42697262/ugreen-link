@@ -110,7 +110,7 @@ In this order:
 | `off (reason: denied)` | Deny was pressed, or the dialog was closed (Escape, or it went unnoticed at a daemon start) | `ugreen-link mouse enable`, then Allow with "without asking next time" ticked |
 | `permission: this run only` | allowed without "without asking next time" | allow once more with the box ticked (`ugreen-link mouse disable`, then `enable`) |
 | `off (reason: escaped)` | the compositor's escape was used (the log line `capturing disabled (escape)` says why it was read as one) | wait for the re-arm (`RearmAfterEscapeS`, 60 s), or `ugreen-link mouse enable` |
-| `off (reason: no_barrier)` | no screen edge on the configured side | check `arrangement` |
+| `off (reason: no_barrier)` | no screen edge on the configured side can take a barrier, or the compositor refused them (often right after a monitor was added, removed or rearranged) | nothing, if the layout comes back: crossing comes back by itself about 5 s after the screens change to a layout with an edge on that side (log: `re-arming crossing: it was off (no_barrier) ...; a usable edge came back`). Otherwise check `arrangement`; a changed arrangement re-arms too |
 | `off (reason: capture_stuck)` | input kept arriving after a release | reopens by itself after 5 s; send the log |
 | `last return: capture_lost` | a press reached the hover-guard overlay: the compositor had stopped capturing without telling us | nothing; the cursor is back; send the log if it repeats |
 | `idle` | no device, or not linked and `MouseCrossingUnlinked=0` | check `ugreen-link status` |

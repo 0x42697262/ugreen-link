@@ -947,17 +947,32 @@ change stays the escape. The compositor is detected from `XDG_CURRENT_DESKTOP` /
 capturing by themselves.
 
 **Re-arm** (`RearmAfterEscapeS`, default 60; 0 = never, the old behavior): after an off that is not
-the user's, crossing comes back by itself (a new capture session, logged as `re-arming crossing: it
-was off (<reason>) for N s; <trigger>`):
+the user's, crossing comes back by itself (a new capture session, or for `no_barrier` the same one;
+logged as `re-arming crossing: it was off (<reason>) for N s; <trigger>`):
 - `escaped`: 60 s after the off, or 5 s after a device reopen or relink (counted from the reopen
   or relink; the backend is stopped while off, so no input can arrive meanwhile);
-- `activation_loop` (the third within a minute) and `no_barrier`: only at a device reopen or relink
-  (a timer would only repeat them);
+- `activation_loop` (the third within a minute): only at a device reopen or relink (a timer would
+  only repeat it);
+- `no_barrier` (no screen edge on the configured side can take a barrier, or the compositor refused
+  every barrier; often after a monitor was added, removed or rearranged): the capture session stays
+  open (capturing disabled, no new barriers) so its `ZonesChanged` signals keep coming. When the
+  zones change (or the edge setting changes) to a layout where `barriersFor` finds at least one
+  barrier on the configured side, crossing comes back 5 s later in the same session (logged as
+  `re-arming crossing: it was off (no_barrier) for N s; a usable edge came back`). The 5 s let a
+  burst of layout signals settle; if the edge goes away again within them, nothing is tried. The
+  same zones again (xdph sends a zones signal for every `wl_output.done`) are not a change, so
+  refused barriers are not retried until the layout really changes. A device reopen or relink does
+  not re-arm it (the open session already has the current zones). Events, not a timer: a timer
+  would have to open new sessions to read the zones, and a new session can show a permission
+  dialog. Since no new session is opened, this re-arm also works when the permission was not
+  remembered. With `RearmAfterEscapeS=0` the session is closed as before (off until
+  `mouse enable`); `mouse enable` closes the watching session and opens a new one;
 - never after `mouse disable`, `MouseCrossing=0`, `denied` or `unavailable`, and never when the last
   session's permission was not remembered (a new session could show KDE's dialog; the log says so);
 - a re-armed session that goes off again within `RearmAfterEscapeS` of arming (or before it armed)
   doubles the cooldown and the 5 s early re-arm (at most 64x); a session that stays armed longer
-  resets it;
+  resets it. For `no_barrier` this bounds a compositor that keeps refusing the barriers on changing
+  layouts: tries after 5, 10, 20, ... s, then at most one per 320 s;
 - a `mouse disable` while a Disabled is still being decided (the 1 s window) wins: no escape, no
   re-arm (gate P3 r8 G8-R1);
 - on KWin and other compositors a zones signal counts as a screen change only when the zones
@@ -1119,9 +1134,16 @@ once.
 
 The rules are in section 15.8. In the code:
 - `scheduleRearm` runs for an off that is not the user's. The escape re-arms after the cooldown or
-  at a device reopen or relink; an activation loop or no barrier only at a reopen or relink (a
-  timer would only repeat them). It never re-arms when a new session could show a permission
-  dialog (`permission_remembered` is false).
+  at a device reopen or relink; an activation loop only at a reopen or relink (a timer would only
+  repeat it). It never re-arms when a new session could show a permission dialog
+  (`permission_remembered` is false), except for `no_barrier`, which keeps its session.
+- `offNoBarrier`: disables capturing if it was enabled, keeps the session (`watching_zones`) unless
+  `rearm_after_ms` is 0, and schedules the re-arm. `noteEdge` (from a zones signal while off, and
+  from `setEdge`) sets the re-arm's trigger when the zones changed and `usableEdge` holds, and
+  clears it when no usable edge is left. `tick` then calls `resumeWatched` (barriers again in the
+  same session) instead of `startBackend`. A Disabled while watching is ignored; `goOff`,
+  `disable`, `startBackend` and `RearmAfterEscapeS=0` end the watching (`stopWatching` closes the
+  session).
 - A re-armed session that went off again before it armed (or within `rearm_after_ms` of arming)
   doubles the cooldown (`rearm_backoff`); `rearmDelay` is `rearm_after_ms` shifted by it.
 - `disable` clears a Disabled still being decided, so the user's own disable never turns into an

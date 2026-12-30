@@ -585,8 +585,9 @@ PointerScale=1.0
 ScrollStep=15
 # return after this many seconds without input while on the other PC (0 = never)
 IdleReleaseS=0
-# after the compositor's escape (or an activation loop / no barrier), crossing comes back on by
-# itself this many seconds after the off, or 5 s after a device reopen or relink
+# after the compositor's escape (or an activation loop), crossing comes back on by itself this
+# many seconds after the off, or 5 s after a device reopen or relink; after no barrier, 5 s after
+# the screens change to a layout with a usable edge
 # (0..86400; 0 = never: off until `mouse enable`; mouse-crossing.md "Disabled and the re-arm")
 RearmAfterEscapeS=60
 # while crossed, one mouse/keyboard report per this many milliseconds (4..20; the app's pace is its

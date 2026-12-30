@@ -204,3 +204,11 @@ Unlinked edge return (CachyOS **without** its daemon; NixOS with the KM):
 Several screens (only if you have an external monitor on the PC you cross from): attach it on the
 exit side, cross, come back with the hotkey and from the peer; the cursor must always reappear on a
 screen, never in empty space.
+
+Layout change (`no_barrier` re-arm, only if a layout without an edge on the exit side can be made,
+e.g. by turning the only screen off and on, or by placing an external monitor so the compositor
+refuses the barrier): make that layout. Expected: `ugreen-link mouse` → `off (... reason:
+no_barrier)`, log `mouse: crossing comes back on by itself when a screen edge on the right side can
+take a barrier again`. Restore the layout. Expected about 5 s later: log `mouse: re-arming crossing:
+it was off (no_barrier) for N s; a usable edge came back`, no permission dialog, `ugreen-link mouse`
+→ `armed`, and crossing works (T1). UNVERIFIED on hardware: tested only with the fake backend.
