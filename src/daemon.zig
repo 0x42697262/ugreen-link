@@ -34,6 +34,7 @@ const limits = @import("limits.zig");
 const evdev = @import("evdev.zig");
 const Inq = protocol.InquiryInfo;
 const timing = @import("timing.zig");
+const text = @import("text.zig");
 
 pub const version = @import("build_info").version;
 /// The DpConnect version pair as `version` shows it (`packet.version_a`/`version_b`).
@@ -970,22 +971,22 @@ pub fn Daemon(comptime Provider: type) type {
             const a = arena.allocator();
             const parsed = std.json.parseFromSliceLeaky(std.json.Value, a, line, .{}) catch |e| {
                 if (e == error.OutOfMemory) return self.replyLost(cl);
-                self.replyErr(cl, 0, .usage, "request is not valid JSON");
+                self.replyErr(cl, 0, .usage, text.daemon.request_not_json);
                 return;
             };
-            if (parsed != .object) return self.replyErr(cl, 0, .usage, "request must be a JSON object");
+            if (parsed != .object) return self.replyErr(cl, 0, .usage, text.daemon.request_not_object);
             const obj = parsed.object;
             const id: i64 = integerOf(obj.get("id")) orelse 0;
-            const cmd_v = obj.get("cmd") orelse return self.replyErr(cl, id, .usage, "missing \"cmd\"");
-            if (cmd_v != .string) return self.replyErr(cl, id, .usage, "\"cmd\" must be a string");
+            const cmd_v = obj.get("cmd") orelse return self.replyErr(cl, id, .usage, text.daemon.request_missing_cmd);
+            if (cmd_v != .string) return self.replyErr(cl, id, .usage, text.daemon.request_cmd_not_string);
             const args: ?std.json.ObjectMap = objectOf(obj.get("args"));
             const cmd = cmd_v.string;
 
-            const c = std.meta.stringToEnum(Command, cmd) orelse return self.replyErr(cl, id, .usage, "unknown command");
+            const c = std.meta.stringToEnum(Command, cmd) orelse return self.replyErr(cl, id, .usage, text.daemon.unknown_command);
             switch (commandPolicy(c).gate) {
                 .none => {},
                 .allow_socket_hid => if (!self.cfg.allow_socket_hid)
-                    return self.replyErr(cl, id, .refused, "the hid socket command is off: it types on the other PC. Set [ugreen-link] AllowSocketHid=1 in the config (then `ugreen-link config set AllowSocketHid 1`), or stop the daemon and use `debug hid` directly"),
+                    return self.replyErr(cl, id, .refused, text.daemon.hid_socket_off),
             }
             switch (c) {
                 .status => self.replyJson(cl, id, writeStatus),
@@ -1038,14 +1039,14 @@ pub fn Daemon(comptime Provider: type) type {
 
         fn cmdSwitch(self: *Self, cl: *Client, id: i64, args: ?std.json.ObjectMap) void {
             const wait_ms = switchWaitMs(argNum(args, "wait")) orelse
-                return self.replyErr(cl, id, .usage, "\"wait\" must be a finite number of seconds");
-            if (self.stopping) return self.replyErr(cl, id, .busy, "the daemon is stopping");
-            if (!self.sess.hasDevice()) return self.replyErr(cl, id, .no_device, "05e3:0627 is not open (not present, or between re-enumerations)");
+                return self.replyErr(cl, id, .usage, text.daemon.switch_bad_wait);
+            if (self.stopping) return self.replyErr(cl, id, .busy, text.daemon.daemon_stopping);
+            if (!self.sess.hasDevice()) return self.replyErr(cl, id, .no_device, text.daemon.device_not_open_detail);
             const st = self.sess.status();
             if (argBool(args, "require_link") and st != .connected)
-                return self.replyErr(cl, id, .not_linked, "no Data Link session with the peer (link is not Connected)");
-            if (self.anyPending(.switch_ufp)) return self.replyErr(cl, id, .busy, "a switch is already pending");
-            self.sess.requestSwitch() catch return self.replyErr(cl, id, .no_device, "no device");
+                return self.replyErr(cl, id, .not_linked, text.daemon.switch_not_linked);
+            if (self.anyPending(.switch_ufp)) return self.replyErr(cl, id, .busy, text.daemon.switch_pending);
+            self.sess.requestSwitch() catch return self.replyErr(cl, id, .no_device, text.daemon.no_device);
             cl.pending = .{ .id = id, .kind = .switch_ufp, .wait_ms = wait_ms, .link_at_request = st };
             self.log(.switch_requested, .{st.name()});
         }
@@ -1056,33 +1057,33 @@ pub fn Daemon(comptime Provider: type) type {
                 const v = a.get("key") orelse break :blk "";
                 break :blk if (v == .string) v.string else "";
             };
-            const key = protocol.KmKey.parse(name) orelse return self.replyErr(cl, id, .usage, "unknown key (L_CTRL, L_SHIFT, L_ALT, R_CTRL, R_SHIFT, R_ALT)");
+            const key = protocol.KmKey.parse(name) orelse return self.replyErr(cl, id, .usage, text.daemon.hotkey_unknown_key);
             const extended = argBool(args, "extended");
             if (!key.isUiChoice() and !extended and !self.cfg.allow_extended_km_keys)
-                return self.replyErr(cl, id, .refused, "extended KM key: pass --extended or set [ugreen-link] AllowExtendedKmKeys=1");
+                return self.replyErr(cl, id, .refused, text.daemon.hotkey_extended_refused);
             if (argBool(args, "require_link") and self.sess.linkCode() != .connected_master)
-                return self.replyErr(cl, id, .not_linked, "the link is not Connected with this PC as Master");
-            if (!self.sess.hasDevice()) return self.replyErr(cl, id, .no_device, "05e3:0627 is not open");
-            if (self.anyPending(.hotkey)) return self.replyErr(cl, id, .busy, "a hotkey change is already pending");
-            self.sess.requestKmKey(key, extended) catch return self.replyErr(cl, id, .no_device, "no device");
+                return self.replyErr(cl, id, .not_linked, text.daemon.hotkey_not_master);
+            if (!self.sess.hasDevice()) return self.replyErr(cl, id, .no_device, text.daemon.device_not_open);
+            if (self.anyPending(.hotkey)) return self.replyErr(cl, id, .busy, text.daemon.hotkey_pending);
+            self.sess.requestKmKey(key, extended) catch return self.replyErr(cl, id, .no_device, text.daemon.no_device);
             cl.pending = .{ .id = id, .kind = .hotkey, .key = key };
         }
 
         fn cmdHid(self: *Self, cl: *Client, id: i64, args: ?std.json.ObjectMap) void {
-            const req = hidRequestFromArgs(args) orelse return self.replyErr(cl, id, .usage, "hid: kind mouse (dx, dy, buttons 0|1|2|4, wheel -127..127) or key (usage 0..255, mod 0..255)");
+            const req = hidRequestFromArgs(args) orelse return self.replyErr(cl, id, .usage, text.daemon.hid_usage);
             var buf: [protocol.max_request_reports]protocol.HidReport = undefined;
             const reports = req.reports(&buf) catch |e| return switch (e) {
-                error.UsageNotAllowed => self.replyErr(cl, id, .refused, "usage not in the app's KeyCodeTable (refused by the allowlist)"),
-                error.ButtonsNotAllowed => self.replyErr(cl, id, .usage, "buttons must be 0, 1, 2 or 4"),
-                error.TooManyReports => self.replyErr(cl, id, .usage, "move too large (at most 31 steps of 127)"),
+                error.UsageNotAllowed => self.replyErr(cl, id, .refused, text.daemon.hid_usage_not_allowed),
+                error.ButtonsNotAllowed => self.replyErr(cl, id, .usage, text.daemon.hid_bad_buttons),
+                error.TooManyReports => self.replyErr(cl, id, .usage, text.daemon.hid_move_too_large),
             };
-            if (self.stopping) return self.replyErr(cl, id, .busy, "the daemon is stopping");
-            if (self.anyPending(.hid)) return self.replyErr(cl, id, .busy, "a hid request is already pending");
+            if (self.stopping) return self.replyErr(cl, id, .busy, text.daemon.daemon_stopping);
+            if (self.anyPending(.hid)) return self.replyErr(cl, id, .busy, text.daemon.hid_pending);
             const multi = req == .key and req.key.n_more > 0;
             (if (multi) self.sess.requestHidMulti(reports) else self.sess.requestHid(reports)) catch |e| return switch (e) {
-                error.NoDevice => self.replyErr(cl, id, .no_device, "05e3:0627 is not open"),
-                error.Busy => self.replyErr(cl, id, .busy, "a hid request is already pending"),
-                error.TooManyReports => self.replyErr(cl, id, .usage, "too many reports"),
+                error.NoDevice => self.replyErr(cl, id, .no_device, text.daemon.device_not_open),
+                error.Busy => self.replyErr(cl, id, .busy, text.daemon.hid_pending),
+                error.TooManyReports => self.replyErr(cl, id, .usage, text.daemon.hid_too_many_reports),
             };
             cl.pending = .{ .id = id, .kind = .hid, .link_at_request = self.sess.status() };
         }
@@ -1093,9 +1094,9 @@ pub fn Daemon(comptime Provider: type) type {
             if (!p.ok()) {
                 var mb: [limits.config_reply_bytes]u8 = undefined;
                 var mw = std.Io.Writer.fixed(&mb);
-                mw.writeAll("the config file has problems; the running settings stay. ") catch {};
+                mw.writeAll(text.daemon.reload_refused) catch {};
                 for (p.list(), 0..) |pr, i| mw.print("{s}{f}", .{ if (i > 0) "; " else "", pr }) catch break;
-                if (p.more > 0) mw.print("; ... and {d} more", .{p.more}) catch {};
+                if (p.more > 0) mw.print(text.daemon.reload_more_problems, .{p.more}) catch {};
                 self.log(.config_reload_refused, .{mw.buffered()});
                 return self.replyErr(cl, id, .config, mw.buffered());
             }
@@ -1114,10 +1115,10 @@ pub fn Daemon(comptime Provider: type) type {
             var mask: u16 = 0;
             const list: ?std.json.Value = if (args) |a| a.get("events") else null;
             if (list) |l| {
-                if (l != .array) return self.replyErr(cl, id, .usage, "\"events\" must be an array of names");
+                if (l != .array) return self.replyErr(cl, id, .usage, text.daemon.watch_events_not_array);
                 for (l.array.items) |v| {
-                    if (v != .string) return self.replyErr(cl, id, .usage, "event names are strings");
-                    mask |= EventMask.parse(v.string) orelse return self.replyErr(cl, id, .usage, "unknown event name (device, link, leds, transfer, clipboard, config, switch, hotkey, mouse)");
+                    if (v != .string) return self.replyErr(cl, id, .usage, text.daemon.watch_event_not_string);
+                    mask |= EventMask.parse(v.string) orelse return self.replyErr(cl, id, .usage, text.daemon.watch_unknown_event);
                 }
             } else mask = EventMask.all;
             cl.watch = mask;
@@ -1860,8 +1861,8 @@ pub fn Daemon(comptime Provider: type) type {
             if (action == .status) return self.replyJson(cl, id, writeFilesFields);
             if (action == .auto) {
                 const on = argBool(args, "on");
-                if (on and self.cfg.autoPasteDir() == null) return self.replyErr(cl, id, .usage, "set [ugreen-link] AutoPasteDir first (an absolute folder)");
-                if (on and self.sess.status() != .connected) return self.replyErr(cl, id, .not_linked, "the link is not Connected (auto paste lasts while one link does)");
+                if (on and self.cfg.autoPasteDir() == null) return self.replyErr(cl, id, .usage, text.daemon.auto_paste_no_dir);
+                if (on and self.sess.status() != .connected) return self.replyErr(cl, id, .not_linked, text.daemon.auto_paste_not_linked);
                 self.auto_armed = on;
                 self.auto_count = 0;
                 self.auto_bytes = 0;
@@ -1870,7 +1871,7 @@ pub fn Daemon(comptime Provider: type) type {
             }
             if (action == .cancel) {
                 if (self.writer.state == .closing) {
-                    return self.replyErr(cl, id, .busy, "the received job is over; its last data is being written");
+                    return self.replyErr(cl, id, .busy, text.daemon.files_cancel_closing);
                 } else if (self.receiving()) {
                     self.sess.cancelIncoming();
                 } else if (self.sender != null) {
@@ -1878,28 +1879,28 @@ pub fn Daemon(comptime Provider: type) type {
                 } else if (self.xfer.state == .waiting) {
                     self.sess.cancelPaste();
                     self.xferEnd(.canceled, "paste canceled", .{});
-                } else return self.replyErr(cl, id, .usage, "no file transfer is running");
+                } else return self.replyErr(cl, id, .usage, text.daemon.files_cancel_nothing);
                 return self.replyOk(cl, id, "{\"canceled\":true}");
             }
-            if (self.sess.status() != .connected) return self.replyErr(cl, id, .not_linked, "the link is not Connected");
+            if (self.sess.status() != .connected) return self.replyErr(cl, id, .not_linked, text.daemon.not_linked);
             if (action == .send) {
-                const pv = a.get("paths") orelse return self.replyErr(cl, id, .usage, "files send: no paths");
-                if (pv != .array or pv.array.items.len == 0) return self.replyErr(cl, id, .usage, "files send: no paths");
-                if (self.sender != null) return self.replyErr(cl, id, .busy, "a file send is running");
-                if (!self.reader.offerFree()) return self.replyErr(cl, id, .busy, "the last file send is still closing; try again");
+                const pv = a.get("paths") orelse return self.replyErr(cl, id, .usage, text.daemon.files_send_no_paths);
+                if (pv != .array or pv.array.items.len == 0) return self.replyErr(cl, id, .usage, text.daemon.files_send_no_paths);
+                if (self.sender != null) return self.replyErr(cl, id, .busy, text.daemon.files_send_running);
+                if (!self.reader.offerFree()) return self.replyErr(cl, id, .busy, text.daemon.files_send_closing);
                 var paths: std.ArrayList([]const u8) = .empty;
                 defer paths.deinit(self.alloc);
                 for (pv.array.items) |p| {
-                    if (p != .string) return self.replyErr(cl, id, .usage, "files send: paths must be strings");
-                    paths.append(self.alloc, p.string) catch return self.replyErr(cl, id, .@"error", "out of memory");
+                    if (p != .string) return self.replyErr(cl, id, .usage, text.daemon.files_send_paths_not_strings);
+                    paths.append(self.alloc, p.string) catch return self.replyErr(cl, id, .@"error", text.daemon.out_of_memory);
                 }
                 var o = files.Offer.init(self.alloc, paths.items) catch |e| {
                     var mb: [limits.json_bytes]u8 = undefined;
-                    return self.replyErr(cl, id, .@"error", std.fmt.bufPrint(&mb, "File(s) not found or not readable: {s}", .{@errorName(e)}) catch "File(s) not found");
+                    return self.replyErr(cl, id, .@"error", std.fmt.bufPrint(&mb, text.daemon.files_not_readable, .{@errorName(e)}) catch text.daemon.files_not_found);
                 };
                 if (o.files == 0 and o.entries.items.len == 0) {
                     o.deinit();
-                    return self.replyErr(cl, id, .@"error", "File(s) not found (nothing readable to offer)");
+                    return self.replyErr(cl, id, .@"error", text.daemon.files_nothing_readable);
                 }
                 if (self.offer) |*old| old.deinit();
                 self.offer = o;
@@ -1910,19 +1911,19 @@ pub fn Daemon(comptime Provider: type) type {
             }
             if (action == .paste) {
                 const dv = a.get("dir") orelse return self.pasteFresh(cl, id, a);
-                if (dv != .string) return self.replyErr(cl, id, .usage, "files paste: no directory");
+                if (dv != .string) return self.replyErr(cl, id, .usage, text.daemon.files_paste_no_dir);
                 var policy: files.Policy = @enumFromInt(self.cfg.filePolicy());
                 if (a.get("policy")) |pv| if (pv == .string) {
-                    policy = std.meta.stringToEnum(files.Policy, pv.string) orelse return self.replyErr(cl, id, .usage, "policy: ignore, overwrite or rename");
+                    policy = std.meta.stringToEnum(files.Policy, pv.string) orelse return self.replyErr(cl, id, .usage, text.daemon.files_bad_policy);
                 };
                 self.startPaste(dv.string, policy) catch |e| return switch (e) {
-                    error.Busy => self.replyErr(cl, id, .busy, "a file transfer is running"),
-                    error.BadPath => self.replyErr(cl, id, .usage, "files paste: the directory must be an absolute path"),
+                    error.Busy => self.replyErr(cl, id, .busy, text.daemon.files_transfer_running),
+                    error.BadPath => self.replyErr(cl, id, .usage, text.daemon.files_paste_not_absolute),
                     else => self.replyErr(cl, id, errorCodeFor(e), @errorName(e)),
                 };
                 return self.replyOk(cl, id, "{\"pasting\":true}");
             }
-            self.replyErr(cl, id, .usage, "files: action send, paste, cancel or status");
+            self.replyErr(cl, id, .usage, text.daemon.files_bad_action);
         }
 
         fn readDownloadEnv(e: Env, ub: []u8) config.DownloadEnv {
@@ -1935,23 +1936,23 @@ pub fn Daemon(comptime Provider: type) type {
 
         fn pasteFresh(self: *Self, cl: *Client, id: i64, a: std.json.ObjectMap) void {
             if (a.get("policy")) |pv| if (pv != .string or std.meta.stringToEnum(files.Policy, pv.string) != .rename)
-                return self.replyErr(cl, id, .usage, "files paste without a directory always uses the rename policy (a new folder per paste)");
-            if (self.receiving() or self.sender != null or self.xfer.state == .waiting) return self.replyErr(cl, id, .busy, "a file transfer is running");
+                return self.replyErr(cl, id, .usage, text.daemon.paste_fresh_needs_rename);
+            if (self.receiving() or self.sender != null or self.xfer.state == .waiting) return self.replyErr(cl, id, .busy, text.daemon.files_transfer_running);
             var bb: [std.fs.max_path_bytes]u8 = undefined;
             const base = self.pasteBase(&bb) catch |e| return switch (e) {
-                error.NoHome => self.replyErr(cl, id, .usage, "no PasteDir: set [ugreen-link] PasteDir to an absolute folder, or pass a directory"),
-                error.Volatile => self.replyErr(cl, id, .refused, "PasteDir is under /tmp, /run or /dev/shm (RAM, lost at reboot); set AllowVolatilePasteDir=1 to use it anyway, or choose another PasteDir"),
-                else => self.replyErr(cl, id, .@"error", "cannot create PasteDir"),
+                error.NoHome => self.replyErr(cl, id, .usage, text.daemon.paste_no_paste_dir),
+                error.Volatile => self.replyErr(cl, id, .refused, text.daemon.paste_dir_volatile),
+                else => self.replyErr(cl, id, .@"error", text.daemon.paste_dir_create_failed),
             };
             var pb: [std.fs.max_path_bytes]u8 = undefined;
             const dir = freshFolder(base, &pb, self.opts.env.tz) catch |e| {
                 self.log(.files_mkdir_failed, .{ base, @errorName(e) });
-                return self.replyErr(cl, id, errorCodeFor(e), "cannot make a new folder in PasteDir");
+                return self.replyErr(cl, id, errorCodeFor(e), text.daemon.paste_new_folder_failed);
             };
             self.startPaste(dir, .rename) catch |e| {
                 posix.rmdir(dir) catch {};
                 return switch (e) {
-                    error.Busy => self.replyErr(cl, id, .busy, "a file transfer is running"),
+                    error.Busy => self.replyErr(cl, id, .busy, text.daemon.files_transfer_running),
                     else => self.replyErr(cl, id, errorCodeFor(e), @errorName(e)),
                 };
             };
@@ -2041,7 +2042,7 @@ pub fn Daemon(comptime Provider: type) type {
         fn clipData(ctx: *anyopaque, stream: u32, bytes: []const u8, last: bool) void {
             const self = clipSelf(ctx);
             const got = self.clip.peerData(stream, bytes, last, self.sess.clipboard) orelse return;
-            const text = switch (got) {
+            const clip_text = switch (got) {
                 .text => |t| t,
                 .image => |im| return self.applyImage(im.format, im.bytes),
             };
@@ -2049,7 +2050,7 @@ pub fn Daemon(comptime Provider: type) type {
                 self.log(.clipboard_text_no_connection, .{});
                 return;
             };
-            w.setText(text) catch |e| {
+            w.setText(clip_text) catch |e| {
                 self.log(.clipboard_text_set_failed, .{@errorName(e)});
                 return;
             };
@@ -2172,14 +2173,14 @@ pub fn Daemon(comptime Provider: type) type {
             self.log(.clipboard_item_read_failed, .{@errorName(e)});
         }
 
-        fn localClip(self: *Self, text: []const u8) void {
+        fn localClip(self: *Self, clip_text: []const u8) void {
             if (!self.sess.clipboard or self.sess.status() != .connected or !self.ownsCursor()) return;
             if (self.sess.clip_req == .pending) {
                 if (self.clip_waiting) |old| self.alloc.free(old);
-                self.clip_waiting = self.alloc.dupe(u8, text) catch null;
+                self.clip_waiting = self.alloc.dupe(u8, clip_text) catch null;
                 return;
             }
-            const wire = self.clip.localText(text, false, true) orelse return;
+            const wire = self.clip.localText(clip_text, false, true) orelse return;
             self.sess.requestClipboard(wire) catch |e| {
                 self.log(.clipboard_text_send_failed, .{@errorName(e)});
                 self.clip.sendDone();
@@ -2220,7 +2221,7 @@ pub fn Daemon(comptime Provider: type) type {
             const action = actionArg(ClipboardAction, args);
             if (action == .status) return self.replyJson(cl, id, writeClipFields);
             if (action == .recv) {
-                if (ipc.jsonStringLen(self.clip.applied) > limits.max_text_json) return self.replyErr(cl, id, .usage, std.fmt.comptimePrint("the received text is larger than the command socket carries ({d} KiB as JSON); paste it from the desktop clipboard", .{limits.max_text_json / 1024}));
+                if (ipc.jsonStringLen(self.clip.applied) > limits.max_text_json) return self.replyErr(cl, id, .usage, std.fmt.comptimePrint(text.daemon.clipboard_recv_too_large, .{limits.max_text_json / 1024}));
                 var b: std.Io.Writer.Allocating = .init(self.alloc);
                 defer b.deinit();
                 var s: std.json.Stringify = .{ .writer = &b.writer };
@@ -2232,24 +2233,24 @@ pub fn Daemon(comptime Provider: type) type {
                 s.endObject() catch return;
                 return self.replyOk(cl, id, b.written());
             }
-            if (action != .send) return self.replyErr(cl, id, .usage, "clipboard: action status, send or recv");
-            const text: []const u8 = blk: {
+            if (action != .send) return self.replyErr(cl, id, .usage, text.daemon.clipboard_bad_action);
+            const send_text: []const u8 = blk: {
                 const a = args orelse break :blk "";
                 const v = a.get("text") orelse break :blk "";
                 break :blk if (v == .string) v.string else "";
             };
-            if (text.len == 0) return self.replyErr(cl, id, .usage, "clipboard send: no text");
-            if (self.sess.status() != .connected) return self.replyErr(cl, id, .not_linked, "the link is not Connected");
-            if (!self.sess.clipboard and !argBool(args, "force")) return self.replyErr(cl, id, .refused, "clipboard sharing is off (ClipboardMode=0, or the peer turned it off); use --force to send anyway");
-            if (self.sess.clip_req == .pending) return self.replyErr(cl, id, .busy, "a clipboard send is in progress");
+            if (send_text.len == 0) return self.replyErr(cl, id, .usage, text.daemon.clipboard_send_empty);
+            if (self.sess.status() != .connected) return self.replyErr(cl, id, .not_linked, text.daemon.not_linked);
+            if (!self.sess.clipboard and !argBool(args, "force")) return self.replyErr(cl, id, .refused, text.daemon.clipboard_sharing_off);
+            if (self.sess.clip_req == .pending) return self.replyErr(cl, id, .busy, text.daemon.clipboard_send_pending);
             self.clip.last_hash = null;
-            const wire = self.clip.localText(text, false, true) orelse return self.replyErr(cl, id, .usage, "not valid UTF-8 text, or larger than 4 MiB of UTF-16");
+            const wire = self.clip.localText(send_text, false, true) orelse return self.replyErr(cl, id, .usage, text.daemon.clipboard_not_utf8);
             self.sess.requestClipboard(wire) catch |e| {
                 self.clip.sendDone();
                 return self.replyErr(cl, id, errorCodeFor(e), @errorName(e));
             };
             var b: [limits.json_short_bytes]u8 = undefined;
-            self.replyOk(cl, id, std.fmt.bufPrint(&b, "{{\"kind\":\"text\",\"bytes\":{d},\"queued\":true}}", .{text.len}) catch "{}");
+            self.replyOk(cl, id, std.fmt.bufPrint(&b, "{{\"kind\":\"text\",\"bytes\":{d},\"queued\":true}}", .{send_text.len}) catch "{}");
         }
 
         fn writeClipFields(self: *Self, s: *std.json.Stringify) std.Io.Writer.Error!void {
@@ -2316,15 +2317,15 @@ pub fn Daemon(comptime Provider: type) type {
 
         fn cmdMouse(self: *Self, cl: *Client, id: i64, args: ?std.json.ObjectMap) void {
             const action = actionArg(MouseAction, args);
-            const m = if (self.mouse) |*x| x else return self.replyErr(cl, id, .refused, "mouse crossing is not available in this daemon (no input-capture backend)");
+            const m = if (self.mouse) |*x| x else return self.replyErr(cl, id, .refused, text.daemon.mouse_unavailable);
             const now = self.clock.now();
             if (action == .enable) {
-                if (self.stopping) return self.replyErr(cl, id, .busy, "the daemon is stopping");
+                if (self.stopping) return self.replyErr(cl, id, .busy, text.daemon.daemon_stopping);
                 m.enable(now);
             } else if (action == .disable) {
                 m.disable(now, .disabled);
             } else if (action != .status) {
-                return self.replyErr(cl, id, .usage, "mouse: action status, enable or disable");
+                return self.replyErr(cl, id, .usage, text.daemon.mouse_bad_action);
             }
             self.replyJson(cl, id, writeMouse);
         }
@@ -2498,10 +2499,10 @@ pub const ProcIo = struct {
     const read_key = "read_bytes";
     const write_key = "write_bytes";
 
-    pub fn parse(text: []const u8) ?ProcIo {
+    pub fn parse(io_text: []const u8) ?ProcIo {
         var r: ?u64 = null;
         var w: ?u64 = null;
-        var it = std.mem.splitScalar(u8, text, '\n');
+        var it = std.mem.splitScalar(u8, io_text, '\n');
         while (it.next()) |line| {
             const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
             const v = std.fmt.parseInt(u64, std.mem.trim(u8, line[colon + 1 ..], " \t"), 10) catch continue;
@@ -2514,8 +2515,8 @@ pub const ProcIo = struct {
 
     pub fn now() ?ProcIo {
         var buf: [limits.proc_io_max_bytes]u8 = undefined;
-        const text = std.fs.cwd().readFile("/proc/self/io", &buf) catch return null;
-        return parse(text);
+        const io_text = std.fs.cwd().readFile("/proc/self/io", &buf) catch return null;
+        return parse(io_text);
     }
 };
 
@@ -3209,13 +3210,13 @@ test "trace lines: CBW, data and CSW with trailing zeros elided" {
     tr.flush();
     f.close();
     var rb: [4096]u8 = undefined;
-    const text = try tmp.dir.readFile("t.log", &rb);
-    try testing.expect(std.mem.startsWith(u8, text, "# ugreen-link trace 1 (ugreen-link " ++ version ++ ", payloads redacted)\n"));
-    try testing.expect(has(text, "CBW tag=00000001 len=1 dir=in cdb=f2090400000000010000000000000000"));
-    try testing.expect(has(text, "IN  1: 80"));
-    try testing.expect(has(text, "CSW status=0 residue=0"));
-    try testing.expect(has(text, "OUT 2048: 00080000 00000000 03000000 c3000100 (+2032 zero)"));
-    try testing.expect(has(text, "# [debug] hello"));
+    const trace_text = try tmp.dir.readFile("t.log", &rb);
+    try testing.expect(std.mem.startsWith(u8, trace_text, "# ugreen-link trace 1 (ugreen-link " ++ version ++ ", payloads redacted)\n"));
+    try testing.expect(has(trace_text, "CBW tag=00000001 len=1 dir=in cdb=f2090400000000010000000000000000"));
+    try testing.expect(has(trace_text, "IN  1: 80"));
+    try testing.expect(has(trace_text, "CSW status=0 residue=0"));
+    try testing.expect(has(trace_text, "OUT 2048: 00080000 00000000 03000000 c3000100 (+2032 zero)"));
+    try testing.expect(has(trace_text, "# [debug] hello"));
 }
 
 /// Hands the trace test its reports to piggyback, one per command.
@@ -3274,7 +3275,7 @@ test "trace (4.6): clipboard and file payloads and typed keys are redacted unles
         tr.flush();
         f.close();
         var rb: [8192]u8 = undefined;
-        const text = try tmp.dir.readFile("t.log", &rb);
+        const trace_text = try tmp.dir.readFile("t.log", &rb);
         // "secret-clip" in the trace's hex grouping, the typed 'a' (usage 0x04), "ec" of the
         // UTF-16 name and "DATA" of the file data.
         const clip_hex = "73656372";
@@ -3282,32 +3283,32 @@ test "trace (4.6): clipboard and file payloads and typed keys are redacted unles
         const data_hex = "44415441";
         const folder_hex = "7a007800";
         const files_hex = "68245713";
-        try testing.expectEqual(payloads, has(text, folder_hex));
-        try testing.expectEqual(payloads, has(text, files_hex));
+        try testing.expectEqual(payloads, has(trace_text, folder_hex));
+        try testing.expectEqual(payloads, has(trace_text, files_hex));
         if (payloads) {
-            try testing.expect(has(text, clip_hex));
-            try testing.expect(has(text, name_hex));
-            try testing.expect(has(text, data_hex));
-            try testing.expect(has(text, "OUT 8: 020204 (+5 zero)"));
-            try testing.expect(has(text, "0408000000010202050000000000"));
-            try testing.expect(!has(text, "redacted"));
+            try testing.expect(has(trace_text, clip_hex));
+            try testing.expect(has(trace_text, name_hex));
+            try testing.expect(has(trace_text, data_hex));
+            try testing.expect(has(trace_text, "OUT 8: 020204 (+5 zero)"));
+            try testing.expect(has(trace_text, "0408000000010202050000000000"));
+            try testing.expect(!has(trace_text, "redacted"));
         } else {
-            try testing.expect(!has(text, clip_hex));
-            try testing.expect(!has(text, name_hex));
-            try testing.expect(!has(text, data_hex));
-            try testing.expect(has(text, "OUT 8: 0202 (keys redacted: 1 held)"));
+            try testing.expect(!has(trace_text, clip_hex));
+            try testing.expect(!has(trace_text, name_hex));
+            try testing.expect(!has(trace_text, data_hex));
+            try testing.expect(has(trace_text, "OUT 8: 0202 (keys redacted: 1 held)"));
             // The piggybacked key: id and modifiers only (no usage 0x05 after them).
-            try testing.expect(has(text, "0408000000010202 (keys redacted: 1 held)"));
-            try testing.expect(!has(text, "040800000001020205"));
-            try testing.expect(has(text, "(+40 bytes redacted, wyhash "));
+            try testing.expect(has(trace_text, "0408000000010202 (keys redacted: 1 held)"));
+            try testing.expect(!has(trace_text, "040800000001020205"));
+            try testing.expect(has(trace_text, "(+40 bytes redacted, wyhash "));
             // The 0x86 and the 0x88 keep their first 0x18 bytes (header, size) and their length.
-            try testing.expect(has(text, "IN  2048: 00080000 00080000 09000000 86000202 08 (+7 zero) (+2024 bytes redacted, wyhash "));
-            try testing.expect(has(text, "IN  2048: 00080000 00080000 09000000 88000203 08 (+7 zero) (+2024 bytes redacted, wyhash "));
+            try testing.expect(has(trace_text, "IN  2048: 00080000 00080000 09000000 86000202 08 (+7 zero) (+2024 bytes redacted, wyhash "));
+            try testing.expect(has(trace_text, "IN  2048: 00080000 00080000 09000000 88000203 08 (+7 zero) (+2024 bytes redacted, wyhash "));
         }
         // Mouse reports and other packets stay in full, piggybacked too.
-        try testing.expect(has(text, "OUT 8: 01010005 fd"));
-        try testing.expect(has(text, "0408000000010100000700000000"));
-        try testing.expect(has(text, "5a"));
+        try testing.expect(has(trace_text, "OUT 8: 01010005 fd"));
+        try testing.expect(has(trace_text, "0408000000010100000700000000"));
+        try testing.expect(has(trace_text, "5a"));
     }
 }
 
@@ -3329,16 +3330,16 @@ test "trace (HR-16): the hash of a redacted payload is salted per trace file (th
         tr.flush();
         f.close();
         var rb: [4096]u8 = undefined;
-        const text = try tmp.dir.readFile("t.log", &rb);
-        const at = std.mem.indexOf(u8, text, "wyhash ") orelse return error.TestNoHash;
-        @memcpy(&hashes[k], text[at + 7 ..][0..8]);
+        const trace_text = try tmp.dir.readFile("t.log", &rb);
+        const at = std.mem.indexOf(u8, trace_text, "wyhash ") orelse return error.TestNoHash;
+        @memcpy(&hashes[k], trace_text[at + 7 ..][0..8]);
         // Neither the salt nor the unsalted hash is in the file.
         var plain: [8]u8 = undefined;
         _ = try std.fmt.bufPrint(&plain, "{x:0>8}", .{@as(u32, @truncate(std.hash.Wyhash.hash(0, clip[packet.data_offset..])))});
-        try testing.expect(!has(text, &plain));
+        try testing.expect(!has(trace_text, &plain));
         var salt: [16]u8 = undefined;
         _ = try std.fmt.bufPrint(&salt, "{x:0>16}", .{tr.salt});
-        try testing.expect(!has(text, &salt));
+        try testing.expect(!has(trace_text, &salt));
     }
     try testing.expect(!std.mem.eql(u8, &hashes[0], &hashes[1]));
 }
@@ -3668,9 +3669,9 @@ test "log levels: at warn (the default) a warn and an error line are written, in
     try testing.expect(has(lw.buffered(), "\"event\":\"log\",\"level\":\"error\",\"message\":\"line-e3\"}\n"));
     try testing.expect(has(lw.buffered(), "\"event\":\"log\",\"level\":\"info\",\"message\":\"line-i3\"}\n"));
     try testing.expect(!has(lw.buffered(), "line-d3"));
-    const text = try traceText(r, &tr);
-    defer testing.allocator.free(text);
-    for ([_][]const u8{ "# [error] line-e1\n", "# [warn] line-w1\n", "# [info] line-i1\n", "# [debug] line-d1\n", "# [debug] line-d2\n", "# [debug] line-d3\n" }) |l| try testing.expect(has(text, l));
+    const trace_text = try traceText(r, &tr);
+    defer testing.allocator.free(trace_text);
+    for ([_][]const u8{ "# [error] line-e1\n", "# [warn] line-w1\n", "# [info] line-i1\n", "# [debug] line-d1\n", "# [debug] line-d2\n", "# [debug] line-d3\n" }) |l| try testing.expect(has(trace_text, l));
 }
 
 test "log levels: config_reload applies LogLevel; --log-level wins over the file and survives a reload; status shows the effective level; the trace gets every line" {
@@ -3716,9 +3717,9 @@ test "log levels: config_reload applies LogLevel; --log-level wins over the file
     try testing.expect(!has(lw.buffered(), "warn-under-flag"));
     try testing.expect(has(lw.buffered(), "error: error-under-flag"));
     try testing.expect(has(try r.request(0, "{\"id\":5,\"cmd\":\"status\"}", 100, &buf), "\"log_level\":\"error\""));
-    const text = try traceText(r, &tr);
-    defer testing.allocator.free(text);
-    for ([_][]const u8{ "# [debug] debug-before\n", "# [debug] debug-after\n", "# [warn] warn-under-flag\n", "# [error] error-under-flag\n" }) |l| try testing.expect(has(text, l));
+    const trace_text = try traceText(r, &tr);
+    defer testing.allocator.free(trace_text);
+    for ([_][]const u8{ "# [debug] debug-before\n", "# [debug] debug-after\n", "# [warn] warn-under-flag\n", "# [error] error-under-flag\n" }) |l| try testing.expect(has(trace_text, l));
 }
 
 test "log levels: a linked idle run at the default warn writes no `sent 0xc3` keep-alive line (nor any info or debug line); at debug it does; the trace has them" {
@@ -3750,10 +3751,10 @@ test "log levels: a linked idle run at the default warn writes no `sent 0xc3` ke
         try testing.expect(!has(w.buffered(), " info: "));
         try testing.expect(!has(w.buffered(), " debug: "));
     }
-    const text = try traceText(r, &tr);
-    defer testing.allocator.free(text);
-    try testing.expect(has(text, "# [debug] sent 0xc3"));
-    try testing.expect(has(text, "# [info] link: Connected"));
+    const trace_text = try traceText(r, &tr);
+    defer testing.allocator.free(trace_text);
+    try testing.expect(has(trace_text, "# [debug] sent 0xc3"));
+    try testing.expect(has(trace_text, "# [info] link: Connected"));
     r.d[0].opts.log_level = .debug;
     r.runUntil(40_000);
     try testing.expect(has(lw0.buffered(), "Z debug: sent 0xc3 (stream "));

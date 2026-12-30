@@ -273,7 +273,67 @@ pub const main = struct {
 };
 
 /// `daemon.zig`: socket reply messages, transfer end texts, status texts.
-pub const daemon = struct {};
+pub const daemon = struct {
+    pub const request_not_json = "request is not valid JSON";
+    pub const request_not_object = "request must be a JSON object";
+    pub const request_missing_cmd = "missing \"cmd\"";
+    pub const request_cmd_not_string = "\"cmd\" must be a string";
+    pub const unknown_command = "unknown command";
+    pub const hid_socket_off = "the hid socket command is off: it types on the other PC. Set [ugreen-link] AllowSocketHid=1 in the config (then `ugreen-link config set AllowSocketHid 1`), or stop the daemon and use `debug hid` directly";
+    pub const switch_bad_wait = "\"wait\" must be a finite number of seconds";
+    pub const daemon_stopping = "the daemon is stopping";
+    pub const device_not_open_detail = "05e3:0627 is not open (not present, or between re-enumerations)";
+    pub const switch_not_linked = "no Data Link session with the peer (link is not Connected)";
+    pub const switch_pending = "a switch is already pending";
+    pub const no_device = "no device";
+    pub const hotkey_unknown_key = "unknown key (L_CTRL, L_SHIFT, L_ALT, R_CTRL, R_SHIFT, R_ALT)";
+    pub const hotkey_extended_refused = "extended KM key: pass --extended or set [ugreen-link] AllowExtendedKmKeys=1";
+    pub const hotkey_not_master = "the link is not Connected with this PC as Master";
+    pub const device_not_open = "05e3:0627 is not open";
+    pub const hotkey_pending = "a hotkey change is already pending";
+    pub const hid_usage = "hid: kind mouse (dx, dy, buttons 0|1|2|4, wheel -127..127) or key (usage 0..255, mod 0..255)";
+    pub const hid_usage_not_allowed = "usage not in the app's KeyCodeTable (refused by the allowlist)";
+    pub const hid_bad_buttons = "buttons must be 0, 1, 2 or 4";
+    pub const hid_move_too_large = "move too large (at most 31 steps of 127)";
+    pub const hid_pending = "a hid request is already pending";
+    pub const hid_too_many_reports = "too many reports";
+    pub const reload_refused = "the config file has problems; the running settings stay. ";
+    pub const reload_more_problems = "; ... and {d} more";
+    pub const watch_events_not_array = "\"events\" must be an array of names";
+    pub const watch_event_not_string = "event names are strings";
+    pub const watch_unknown_event = "unknown event name (device, link, leds, transfer, clipboard, config, switch, hotkey, mouse)";
+    pub const auto_paste_no_dir = "set [ugreen-link] AutoPasteDir first (an absolute folder)";
+    pub const auto_paste_not_linked = "the link is not Connected (auto paste lasts while one link does)";
+    pub const files_cancel_closing = "the received job is over; its last data is being written";
+    pub const files_cancel_nothing = "no file transfer is running";
+    pub const not_linked = "the link is not Connected";
+    pub const files_send_no_paths = "files send: no paths";
+    pub const files_send_running = "a file send is running";
+    pub const files_send_closing = "the last file send is still closing; try again";
+    pub const files_send_paths_not_strings = "files send: paths must be strings";
+    pub const out_of_memory = "out of memory";
+    pub const files_not_readable = "File(s) not found or not readable: {s}";
+    pub const files_not_found = "File(s) not found";
+    pub const files_nothing_readable = "File(s) not found (nothing readable to offer)";
+    pub const files_paste_no_dir = "files paste: no directory";
+    pub const files_bad_policy = "policy: ignore, overwrite or rename";
+    pub const files_transfer_running = "a file transfer is running";
+    pub const files_paste_not_absolute = "files paste: the directory must be an absolute path";
+    pub const files_bad_action = "files: action send, paste, cancel or status";
+    pub const paste_fresh_needs_rename = "files paste without a directory always uses the rename policy (a new folder per paste)";
+    pub const paste_no_paste_dir = "no PasteDir: set [ugreen-link] PasteDir to an absolute folder, or pass a directory";
+    pub const paste_dir_volatile = "PasteDir is under /tmp, /run or /dev/shm (RAM, lost at reboot); set AllowVolatilePasteDir=1 to use it anyway, or choose another PasteDir";
+    pub const paste_dir_create_failed = "cannot create PasteDir";
+    pub const paste_new_folder_failed = "cannot make a new folder in PasteDir";
+    pub const clipboard_recv_too_large = "the received text is larger than the command socket carries ({d} KiB as JSON); paste it from the desktop clipboard";
+    pub const clipboard_bad_action = "clipboard: action status, send or recv";
+    pub const clipboard_send_empty = "clipboard send: no text";
+    pub const clipboard_sharing_off = "clipboard sharing is off (ClipboardMode=0, or the peer turned it off); use --force to send anyway";
+    pub const clipboard_send_pending = "a clipboard send is in progress";
+    pub const clipboard_not_utf8 = "not valid UTF-8 text, or larger than 4 MiB of UTF-16";
+    pub const mouse_unavailable = "mouse crossing is not available in this daemon (no input-capture backend)";
+    pub const mouse_bad_action = "mouse: action status, enable or disable";
+};
 
 /// `config.zig`: config problems, warnings and the allowed values.
 pub const config = struct {
