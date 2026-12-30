@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.0 (unreleased)
+## 0.2.0 (2026-12-31)
 
 A refactor-only release: the code now follows the engineering guidelines' rules on comments
 (4.1) and magic values (4.2). The daemon behaves as in 0.1.0: the same USB commands and packets,
