@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.2.0 (unreleased)
+
+A refactor-only release: the code now follows the engineering guidelines' rules on comments
+(4.1) and magic values (4.2). The daemon behaves as in 0.1.0: the same USB commands and packets,
+the same command-line output, config and log texts, and the same timing. One addition to the
+socket protocol is listed under **Socket protocol** below.
+
+**Socket protocol**
+- The transfer object in `files` replies has a new field, `"timed_out"` (additive; the socket
+  protocol stays version 1). `files paste` now takes its exit code 8 (timed out) from this field
+  instead of matching the message text. A 0.2.0 CLI talking to a 0.1.0 daemon exits 1 instead of
+  8 on a paste timeout.
+
+**Code (no behavior change)**
+- Named values instead of inline numbers and strings: `limits.zig`, `timing.zig`, `exit.zig` (the
+  one exit-code table), `evdev.zig`, `keys.zig` (commands, subcommands and flags as enums), one
+  per-key spec table for config defaults and ranges, and named wire tables in the codec and
+  vendor modules.
+- Every log line is an event in `events.zig`, with its level and its text unchanged.
+- The code carries no explanatory comments; the reasons moved to the docs.
+- New rule tests: no string-literal comparisons, no production code in a test section, every log
+  call names an event (with its level checked at compile time), and no explanatory comments.
+
+**Docs**
+- New docs on how the code works: `daemon.md`, `session.md`, `input-capture.md`,
+  `hover-guard.md`, `codecs.md`, `lints.md`, and fact tables in `docs/facts/` (215 facts, each
+  tagged OBSERVED or INFERRED, with its source).
+- Fixed: paste folders are named in local time; the clipboard shares images; the panic re-attach
+  window in `safety.md`; several stale statements.
+- `docs/roadmap.md`: the plan for 0.2.x.
+
 ## 0.1.0 (2026-12-30)
 
 First release, for the owner's two machines (NixOS and CachyOS).

@@ -15,6 +15,7 @@ Start with the project [README](../README.md). Tags used in these docs: **OBSERV
 | [clipboard.md](clipboard.md) | Clipboard sharing: text and images, privacy rules, limits |
 | [flags.md](flags.md) | Every config key and risk flag, with defaults, owners and review dates |
 | [known-issues.md](known-issues.md) | Known issues with causes, recoveries and what logs to keep |
+| [roadmap.md](roadmap.md) | What comes after this release: the 0.2.x plan and later items |
 
 ## Design and safety
 
