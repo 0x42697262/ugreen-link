@@ -581,6 +581,30 @@ LogLevel=warn
 The macOS app falls back to the defaults (0, 1, 1, and KmKey unchanged = 1) and rewrites the file when
 any line is missing or out of order; ugreen-link only fills in missing keys.
 
+### Notes on the config code (`config.zig`)
+
+- `config.spec` is the one place for a key's default and range: `Config{}`, `Key.default`,
+  `normalize`, `allowed` and `parse` derive from it.
+- The file is read into a buffer of `max_file_bytes + 1` bytes, and a file that fills it is a
+  problem: Zig 0.15's `readFile` returns the first bytes of a larger file without an error, and a
+  cut-off file written back by `config set` would lose keys (gate P3 r9 HR-1).
+- `AutoPasteDir` and `PasteDir` are absolute and whole, or refused with a warning (gate P3 F-9): a
+  value cut to the buffer could name another folder.
+- `FileRateLimit` is at least 10 MB/s (`config.min_rate_limit`; gate P3 r8 G8-P3): below that the
+  sender's wait between two 512 KiB packets of one stream (52 ms at 10 MB/s) holds up the
+  receiver's chained read, and with it the HID reports the receiver forwards.
+- `ReceiverPacing=0` exists to turn the app-exact pacing off if it misbehaves.
+- `config.migrate` takes a config from an older file version to `constants.config_version`; a
+  later default change adds its step there.
+
+### Notes on the client code (`cli.zig`)
+
+- `printStatus` shows the config default for a field a daemon leaves out (`config.Config`).
+- `mouse enable` and `mouse disable` write `MouseCrossing` first (quietly, like `config set`);
+  the running daemon then reloads and applies it.
+- `files send` above `cli.large_job_warn_bytes` (64 MiB) prints a note while large transfers are
+  re-tested after a bridge hang (docs/known-issues.md).
+
 ## 5. Feature map (app → CLI)
 
 | App feature (exact label) | CLI | Phase |

@@ -1,14 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! ~/.config/ugreen-link/config.ini (or $XDG_CONFIG_HOME/ugreen-link/config.ini).
-//!
-//! The four app keys sit at the top level with the app's names and numeric values
-//! (`BoundaryMode=%d\nClipboardMode=%d\nFileMode=%d\nKmKey=%d`, `updateSetupIni`
-//! app:0x100005ac0), so a file copied from macOS works. ugreen-link-only keys live in a
-//! `[ugreen-link]` section. Keys are accepted in any order; unknown keys are ignored and kept
-//! when the file is edited.
-//!
-//! Versioned (guidelines 4.4): `ConfigVersion` in `[ugreen-link]` (`constants.config_version`).
-//! A file without it is version 0 and is migrated on read (`migrate`); a newer one is refused.
+//! The config file (`paths.configFile`): the four app keys at the top level with the app's names
+//! and numeric values, ugreen-link's keys in a `[ugreen-link]` section with `ConfigVersion`.
+//! Parsing, validation, migration on read, and editing one key in place.
 
 const std = @import("std");
 const protocol = @import("protocol.zig");
@@ -28,27 +21,25 @@ pub const Config = struct {
     clipboard_mode: bool = defaultFlag(.ClipboardMode),
     /// FileMode: 0 Ignore, 1 Overwrite, 2 Rename (app default 1).
     file_mode: u32 = defaultNumber(.FileMode),
-    /// KmKey: GlSetKmKey index (app default 1 = L_SHIFT); null = 8 ("none", nothing is sent).
+    /// KmKey: the firmware's KM hotkey index (app default 1 = L_SHIFT); null = 8 ("none", nothing
+    /// is sent).
     km_key: ?protocol.KmKey = protocol.KmKey.default,
     /// Allow all 27 KM hotkeys, not only the 6 the macOS UI offers. Default off.
     allow_extended_km_keys: bool = defaultFlag(.AllowExtendedKmKeys),
     /// Allow the daemon's `hid` socket command (keyboard / mouse reports into the other PC).
-    /// Default off: any process of this user could otherwise type on the other PC through a
-    /// running daemon. Direct `debug hid` (no daemon) does not need it.
+    /// Default off.
     allow_socket_hid: bool = defaultFlag(.AllowSocketHid),
-    /// Type Ctrl+Alt+Delete to the other PC when it sends 0x52 (the app's Windows build does).
-    /// Default off (gate P3 W-3): a Linux peer never needs it.
+    /// Type Ctrl+Alt+Delete to the other PC when it sends 0x52. Default off.
     allow_peer_cad: bool = defaultFlag(.AllowPeerCtrlAltDel),
-    /// ClipboardBackend: auto | wayland | none. (No X11 backend is built: `x11` is refused with
-    /// that hint instead of quietly meaning none; guidelines 4.5.)
+    /// ClipboardBackend: auto | wayland | none (`x11` is refused with a hint).
     clipboard_backend: ClipboardBackend = defaultEnum(ClipboardBackend, .ClipboardBackend),
-    /// Mouse crossing (docs/mouse-crossing.md). Default off (D3): `ugreen-link mouse enable`.
+    /// Mouse crossing. Default off: `ugreen-link mouse enable`.
     mouse_crossing: bool = defaultFlag(.MouseCrossing),
-    /// Cross into a peer that is not linked (no ugreen-link there). Default off (D4).
+    /// Cross into a peer that is not linked (no ugreen-link there). Default off.
     mouse_crossing_unlinked: bool = defaultFlag(.MouseCrossingUnlinked),
     /// The return chord (default RSHIFT+RALT); null = "none".
     return_hotkey: ?capture.Chord = capture.Chord.parse(spec(.ReturnHotkey).default).?,
-    /// Also accept the app's LSHIFT+LALT. Default off: Left Shift is the switch's KM hotkey.
+    /// Also accept the app's LSHIFT+LALT. Default off.
     app_return_hotkey: bool = defaultFlag(.AppReturnHotkey),
     /// Pixels pushed past the edge before crossing.
     edge_resistance: u32 = defaultNumber(.EdgeResistance),
@@ -62,27 +53,23 @@ pub const Config = struct {
     /// on by itself this many seconds after the off, or earlier at a device reopen or relink
     /// (0 = never: off until `mouse enable`).
     rearm_after_escape_s: u32 = defaultNumber(.RearmAfterEscapeS),
-    /// Crossing: one mouse/keyboard report per this many ms (the app's pace is the poll interval,
-    /// about 10 ms; 4..20 allowed). Lower = smoother remote cursor, more USB commands.
+    /// Crossing: one mouse/keyboard report per this many ms (4..20).
     mouse_report_ms: u32 = defaultNumber(.MouseReportMs),
-    /// Keys per keyboard report while crossed: 6 (default, user decision; the descriptor's six slots,
-    /// OBSERVED forwarded by the CM691) or 1 (the app's one slot). Not app-evidenced; docs/safety.md
-    /// "6-key rollover".
+    /// Keys per keyboard report while crossed: 6 (default, the descriptor's six slots) or 1 (the
+    /// app's one slot).
     key_rollover: u8 = defaultNumber(.KeyRollover),
     /// KDE: while the cursor is on the other PC, a transparent overlay with the pointer locked keeps
-    /// the hidden local pointer from hovering windows (docs/kwin-hover-re.md option d). On by default
-    /// (user decision; OBSERVED working on KWin 6.8.2); used only in a KDE session, 0 = off.
+    /// the hidden local pointer from hovering windows. On by default; used only in a KDE session.
     hover_guard: bool = defaultFlag(.HoverGuard),
     /// HidPiggyback: while crossed, each mouse/keyboard report rides in the CDB of the next transmit,
-    /// receive or GetState command when one goes out at its slot, as the app does
-    /// (`GlIssueScsiCommand` @0x8d22; docs/safety.md "HID piggyback on types 0, 1 and 4"), else it
-    /// goes as type 2. Default on (the app's behavior); 0 = type 2 only.
+    /// receive or GetState command when one goes out at its slot, else it goes as type 2. Default
+    /// on; 0 = type 2 only.
     hid_piggyback: bool = defaultFlag(.HidPiggyback),
-    /// Receiver pacing (user decision R5 (a)): pause the sender of a file job we receive about every
-    /// 0.4 s with type 5 + 0x85 code 0, as the app does. Default on; 0 turns it off if it misbehaves.
+    /// ReceiverPacing: pause the sender of a file job we receive about every 0.4 s with type 5 +
+    /// 0x85 code 0. Default on.
     receiver_pacing: bool = defaultFlag(.ReceiverPacing),
-    /// FileIoPriority: the disk I/O priority of the receiving side's writer thread while a job is
-    /// received (idle | low | normal; docs/files.md "Throttling"). Default idle.
+    /// FileIoPriority: the disk I/O priority of the file writer and reader threads (idle | low |
+    /// normal). Default idle.
     file_io_priority: throttle.IoLevel = defaultEnum(throttle.IoLevel, .FileIoPriority),
     /// FileRateLimit: file jobs at most this many MB (10^6 bytes) per second, both directions
     /// (0 = unlimited; 10..10000). Default 50. The receive side needs ReceiverPacing.
@@ -127,8 +114,8 @@ pub const Warning = struct {
     message: []const u8,
 };
 
-/// Something in the config file that cannot be used (guidelines 4.3: the daemon does not start
-/// with any). `key` and `value` are slices of the file text (empty when not about one line's key).
+/// Something in the config file that cannot be used. `key` and `value` are slices of the file text
+/// (empty when not about one line's key).
 pub const Problem = struct {
     line: usize,
     key: []const u8 = "",
@@ -246,7 +233,7 @@ pub fn allowed(key: Key) []const u8 {
 }
 
 /// Bring a config read from an older file version up to `constants.config_version`. Version 0
-/// (no `ConfigVersion`) means the same as version 1; later default changes add their step here.
+/// (no `ConfigVersion`) means the same as version 1.
 pub fn migrate(from: u32, cfg: Config) Config {
     _ = from;
     return cfg;
@@ -262,9 +249,8 @@ pub const Migration = struct {
 
 const rate_limit_floor_text = std.fmt.comptimePrint("{d}", .{min_rate_limit});
 
-/// Migrate one value on read (guidelines 4.4, user decision G9-C1), in any file version: the value
-/// is used as `Migration.value` with a warning, and the file is not rewritten. FileRateLimit 1..9
-/// (accepted before the 10 MB/s minimum) reads as 10.
+/// Migrate one value on read, in any file version: the value is used as `Migration.value` with a
+/// warning, and the file is not rewritten. FileRateLimit 1..9 reads as 10.
 pub fn migrateValue(key: Key, raw: []const u8) ?Migration {
     switch (key) {
         .FileRateLimit => {
@@ -332,8 +318,7 @@ pub const Key = enum {
 };
 
 /// A key's default, as written in the file, and for a number its range (inclusive; hundredths
-/// for PointerScale and PeerPointerGain, each side for PeerScreen). The one place for both:
-/// `Config{}`, `Key.default`, `normalize`, `allowed` and `parse` derive from it.
+/// for PointerScale and PeerPointerGain, each side for PeerScreen).
 pub const Spec = struct {
     default: []const u8,
     min: u32 = 0,
@@ -379,21 +364,17 @@ fn decimal(comptime n: anytype) []const u8 {
     return std.fmt.comptimePrint("{d}", .{n});
 }
 
-/// "MIN..MAX" of a number key.
 fn rangeDigits(comptime key: Key) []const u8 {
     const r = comptime spec(key);
     return std.fmt.comptimePrint("{d}..{d}", .{ r.min, r.max });
 }
 
-/// "allowed MIN..MAX" and a unit.
 fn rangeText(comptime key: Key, comptime unit: []const u8) []const u8 {
     return comptime "allowed " ++ rangeDigits(key) ++ unit;
 }
 
-/// The unit of IdleReleaseS and RearmAfterEscapeS in their problem message.
 const seconds_unit = " (seconds; 0 = never)";
 
-/// "allowed 0.10..10.00 (at most two decimals)", from the key's range in hundredths.
 fn scaleText(comptime key: Key) []const u8 {
     const r = comptime spec(key);
     return comptime std.fmt.comptimePrint("allowed {d}.{d:0>2}..{d}.{d:0>2} (at most two decimals)", .{ r.min / hundredths, r.min % hundredths, r.max / hundredths, r.max % hundredths });
@@ -401,7 +382,6 @@ fn scaleText(comptime key: Key) []const u8 {
 
 /// PointerScale and PeerPointerGain are kept in hundredths (100 = 1.0).
 pub const hundredths = 100;
-/// Their digits: at most this many before and after the point.
 const scale_max_digits = 2;
 
 /// KeyRollover: the app's one slot, or every slot of the descriptor.
@@ -410,14 +390,11 @@ const rollover_single_text = decimal(rollover_single);
 const rollover_full_text = decimal(protocol.key_slots);
 const km_none_text = decimal(protocol.KmKey.none_index);
 
-/// The words some keys take instead of a number or a name (any case).
 const word_none = "none";
 const word_off = "off";
 const word_unlimited = "unlimited";
-/// The number that means off (FileRateLimit, PeerScreen).
 const off_number_text = decimal(0);
 
-/// Our section of the file (`[ugreen-link]`; any case).
 const section_name = "ugreen-link";
 
 fn isOurSection(name: []const u8) bool {
@@ -442,7 +419,6 @@ fn defaultEnum(comptime E: type, comptime key: Key) E {
 
 pub const ClipboardBackend = enum { auto, wayland, none };
 
-/// The defaults, for a value that cannot be read (`parse`).
 const defaults = Config{};
 
 pub const boundary_names = [_][]const u8{ "left", "right", "top", "down" };
@@ -454,8 +430,7 @@ const backend_names = [_][]const u8{ "auto", "wayland", "none" };
 const io_names = [_][]const u8{ "idle", "low", "normal" };
 /// FileRateLimit's largest value (MB/s).
 pub const max_rate_limit: u32 = spec(.FileRateLimit).max;
-/// Below this the sender's wait between two 512 KiB packets of one stream (52 ms at 10 MB/s)
-/// holds up the receiver's chained read, and with it the HID it forwards (gate P3 r8 G8-P3).
+/// FileRateLimit's smallest value other than 0 (MB/s).
 pub const min_rate_limit: u32 = spec(.FileRateLimit).min;
 
 fn indexOfName(names: []const []const u8, v: []const u8) ?usize {
@@ -489,7 +464,7 @@ pub const Value = struct {
     }
 };
 
-/// Parse a CLI or file value: the CLI name or the ini number (cli-spec.md "Value names").
+/// Parse a CLI or file value: the CLI name or the ini number.
 pub fn normalize(key: Key, v: []const u8) ?Value {
     var out = Value{};
     const t = std.mem.trim(u8, v, " \t");
@@ -585,8 +560,6 @@ pub fn normalize(key: Key, v: []const u8) ?Value {
             out.name_is_file = true;
         },
         .AutoPasteDir, .PasteDir => {
-            // Absolute and whole, or refused with a warning (gate P3 F-9): a cut value could name
-            // another folder.
             if (t.len >= out.buf.len or std.mem.indexOfAny(u8, t, line_breaks) != null) return null;
             if (t.len > 0 and t[0] != '/') return null;
             out.set(t, "");
@@ -596,12 +569,9 @@ pub fn normalize(key: Key, v: []const u8) ?Value {
     return out;
 }
 
-/// The line breaks a path value may not hold.
 const line_breaks = "\r\n";
-/// What separates the width from the height in a PeerScreen value.
 const screen_separators = "xX";
 
-/// "1920x1080" -> {1920, 1080}; each side in PeerScreen's range (16..65535).
 fn parseScreen(v: []const u8) ?[2]u32 {
     const x = std.mem.indexOfAny(u8, v, screen_separators) orelse return null;
     const w = std.fmt.parseInt(u32, std.mem.trim(u8, v[0..x], " "), 10) catch return null;
@@ -611,8 +581,6 @@ fn parseScreen(v: []const u8) ?[2]u32 {
     return .{ w, h };
 }
 
-/// "1", "1.0", "0.75", "2.5" -> hundredths, in `key`'s range (PointerScale, PeerPointerGain:
-/// 10..1000, 0.1 .. 10.0). At most two decimals.
 fn parseScalePct(key: Key, v: []const u8) ?u32 {
     const dot = std.mem.indexOfScalar(u8, v, '.');
     const whole_s = if (dot) |d| v[0..d] else v;
@@ -637,7 +605,6 @@ fn parseBool(v: []const u8) ?bool {
     return null;
 }
 
-/// Iterate `key=value` lines with their section.
 const LineIter = struct {
     lines: std.mem.SplitIterator(u8, .scalar),
     section: ?Section = .top,
@@ -645,11 +612,8 @@ const LineIter = struct {
 
     const Kind = enum {
         key_value,
-        /// `[name` without the closing `]`.
         header_error,
-        /// A header other than `[ugreen-link]` (`key` holds the whole `[...]`).
         unknown_section,
-        /// A line without `=` inside `[ugreen-link]` (`key` holds the line).
         no_equals,
     };
     const Entry = struct { line: usize, section: ?Section, key: []const u8, value: []const u8, kind: Kind = .key_value };
@@ -721,8 +685,6 @@ pub fn parse(text: []const u8) Parsed {
             if (out.version_error) |ve| out.add(.{ .line = ve.line, .key = e.key, .value = e.value, .message = ve.message });
             continue;
         }
-        // Unknown keys: refused in [ugreen-link] (a typo must not pass silently); tolerated at the
-        // top level, which the macOS app owns.
         const key = Key.parse(e.key) orelse {
             if (sec == .ugreen_link) out.add(.{ .line = e.line, .key = e.key, .value = e.value, .message = "unknown key (see `ugreen-link config get` for the keys)" });
             continue;
@@ -811,13 +773,11 @@ pub fn withKey(out: *std.Io.Writer, text: []const u8, key: Key, value: []const u
     return withName(out, text, @tagName(key), key.section(), value);
 }
 
-/// `withKey` for any key name in `want` (also `version_key`).
 fn withName(out: *std.Io.Writer, text: []const u8, key_name: []const u8, want: Section, value: []const u8) std.Io.Writer.Error!void {
-    // Pass 1: where to insert if the key is missing.
     var lines = std.mem.splitScalar(u8, text, '\n');
     var section: ?Section = .top;
     var present = false;
-    var last_in_section: ?usize = null; // line index after which to insert
+    var last_in_section: ?usize = null;
     var section_seen = want == .top;
     var idx: usize = 0;
     var n_lines: usize = 0;
@@ -840,7 +800,6 @@ fn withName(out: *std.Io.Writer, text: []const u8, key_name: []const u8, want: S
         last_in_section = idx;
         if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, line[0..eq], " \t"), key_name)) present = true;
     }
-    // A trailing newline gives one empty last element; do not emit an extra line for it.
     const ends_nl = text.len > 0 and text[text.len - 1] == '\n';
     const emit_lines = if (text.len == 0) 0 else if (ends_nl) n_lines - 1 else n_lines;
 
@@ -878,9 +837,8 @@ fn withName(out: *std.Io.Writer, text: []const u8, key_name: []const u8, want: S
 }
 
 /// The largest config file read; its readers use `max_file_bytes + 1`-byte buffers. A larger file
-/// is a problem, never cut off (a cut-off file written back would lose keys).
+/// is a problem.
 pub const max_file_bytes = 64 * 1024 - 1;
-/// Room for what one `save` adds to a file (the ConfigVersion line, then the key's line).
 const edit_headroom_bytes = 8 * 1024;
 
 pub const too_large_message = std.fmt.comptimePrint("the config file is too large ({d} bytes at most)", .{max_file_bytes});
@@ -894,8 +852,7 @@ pub const ReadFailure = std.fs.File.OpenError || std.fs.File.ReadError;
 pub const ReadError = error{TooLarge} || ReadFailure;
 
 /// The text of the file at `p` ("" when it does not exist). `buf` holds at most `buf.len - 1`
-/// bytes of text: a file that fills it is `TooLarge` (Zig 0.15's readFile returns the first
-/// `buf.len` bytes of a larger file without an error).
+/// bytes of text: a file that fills it is `TooLarge`.
 pub fn readText(p: []const u8, buf: []u8) ReadError![]const u8 {
     const text = std.fs.cwd().readFile(p, buf) catch |e| switch (e) {
         error.FileNotFound => return "",
@@ -925,8 +882,7 @@ pub fn load(p_opt: ?[]const u8, file_buf: []u8) Loaded {
     return .{ .parsed = parse(text), .text = text };
 }
 
-/// Read and parse the config file at `p` (`--config`, else `paths.configFile`, resolved once by
-/// main). A missing file, or no path at all (neither XDG_CONFIG_HOME nor HOME), gives the defaults.
+/// Read and parse the config file at `p`. A missing file, or no path at all, gives the defaults.
 /// A file that cannot be read or is larger than `max_file_bytes` is a problem.
 pub fn loadFrom(p_opt: ?[]const u8, file_buf: []u8) Parsed {
     return load(p_opt, file_buf).parsed;
@@ -934,18 +890,15 @@ pub fn loadFrom(p_opt: ?[]const u8, file_buf: []u8) Parsed {
 
 pub const SaveError = error{ NoPath, WriteFailed, TooLarge, ResultTooLarge, NewerVersion } || ReadFailure;
 
-/// Set one key in the file at `p` (null: no config path could be found, `NoPath`), creating the
-/// file and its directory when needed. Written through a temporary file and rename. A file that
-/// cannot be read returns its errno (a `ReadFailure`) and is left as it is. `TooLarge`: the file is
-/// over `max_file_bytes` already; `ResultTooLarge`: it would be after this change.
+/// Set one key in the file at `p` (null: `NoPath`), creating the file and its directory when
+/// needed, through a temporary file and rename. Errors: a `ReadFailure` errno; `TooLarge` (the file
+/// is over `max_file_bytes`); `ResultTooLarge` (it would be after this change).
 pub fn save(p_opt: ?[]const u8, key: Key, value: []const u8) SaveError!void {
     const p = p_opt orelse return error.NoPath;
     var in_buf: [max_file_bytes + 1]u8 = undefined;
     const text = try readText(p, &in_buf);
-    // Never rewrite a file this build cannot read (a newer or broken ConfigVersion).
     const parsed = parse(text);
     if (parsed.version_error != null) return error.NewerVersion;
-    // A file without ConfigVersion gets it with this edit (migrated: it means the same).
     var ver_buf: [max_file_bytes + 1 + edit_headroom_bytes]u8 = undefined;
     var vw = std.Io.Writer.fixed(&ver_buf);
     const base = if (parsed.version == 0) blk: {
@@ -963,7 +916,6 @@ pub fn save(p_opt: ?[]const u8, key: Key, value: []const u8) SaveError!void {
     std.fs.cwd().rename(tmp, p) catch return error.WriteFailed;
 }
 
-/// The roots of RAM-backed or per-boot storage (lost at reboot).
 const volatile_roots = [_][]const u8{ "/tmp", "/run", "/dev/shm" };
 
 /// A path in RAM-backed or per-boot storage (lost at reboot): /tmp, /run, /dev/shm.
@@ -983,13 +935,9 @@ pub const DownloadEnv = struct {
     user_dirs: ?[]const u8 = null,
 };
 
-/// The folder of the default PasteDir inside the download folder.
 const paste_folder = "ugreen-link";
-/// The download folder under $HOME without an XDG setting.
 const download_fallback = "Downloads";
-/// The line of user-dirs.dirs that names the download folder.
 const user_dirs_download_key = "XDG_DOWNLOAD_DIR=";
-/// How user-dirs.dirs writes a folder under the home ("$HOME/Downloads"); alone it means disabled.
 const user_dirs_home_prefix = "$HOME/";
 
 pub fn defaultPasteBase(buf: []u8, env: DownloadEnv) ?[]const u8 {
@@ -1003,7 +951,6 @@ pub fn defaultPasteBase(buf: []u8, env: DownloadEnv) ?[]const u8 {
             if (!std.mem.startsWith(u8, line, user_dirs_download_key)) continue;
             var v = std.mem.trim(u8, line[user_dirs_download_key.len..], " \t");
             if (v.len >= 2 and v[0] == '"' and v[v.len - 1] == '"') v = v[1 .. v.len - 1];
-            // xdg-user-dirs: "$HOME/..." or an absolute path; "$HOME/" alone means disabled.
             if (std.mem.startsWith(u8, v, user_dirs_home_prefix) and v.len > user_dirs_home_prefix.len) {
                 return std.fmt.bufPrint(buf, "{s}/{s}/" ++ paste_folder, .{ std.mem.trimRight(u8, home, "/"), std.mem.trimRight(u8, v[user_dirs_home_prefix.len..], "/") }) catch null;
             }

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Client commands (docs/cli-spec.md section 3): each sends one request over the control
+//! Client commands: each sends one request over the control
 //! socket and prints the reply. `config` and `arrangement` edit the file and work without a
 //! daemon; they ask a running daemon to reload.
 
@@ -31,7 +31,7 @@ pub const Global = struct {
     env: ugreen.env.Env = .{},
 };
 
-/// Exit codes (docs/cli-spec.md).
+/// Exit codes.
 pub const Exit = struct {
     const Code = ugreen.exit.Code;
     pub const ok: u8 = Code.ok.int();
@@ -77,29 +77,25 @@ fn sockPath(buf: []u8, g: Global) []const u8 {
 pub fn parseReply(alloc: std.mem.Allocator, line: []const u8) !Reply {
     var arena = std.heap.ArenaAllocator.init(alloc);
     errdefer arena.deinit();
-    // Lenient on duplicate keys: a newer daemon must not make every command fail (509216d).
     const v = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), line, .{ .duplicate_field_behavior = .use_last });
     if (v != .object) return error.BadReply;
     const ok_v = v.object.get("ok") orelse return error.BadReply;
     const ok = ok_v == .bool and ok_v.bool;
     const body = v.object.get(if (ok) "result" else "error") orelse .null;
     const proto = protocolOf(v.object.get("socket_protocol"));
-    // Re-serialize the body for --json output.
     var w: std.Io.Writer.Allocating = .init(arena.allocator());
     std.json.Stringify.value(body, .{}, &w.writer) catch return error.BadReply;
     return .{ .arena = arena, .ok = ok, .protocol = proto, .body = body, .raw_body = w.written() };
 }
 
-/// `socket_protocol` of a reply: null when missing (a daemon from before versioning), -1 when not
-/// a whole number.
 fn protocolOf(field: ?std.json.Value) ?i64 {
     const p = field orelse return null;
     if (p != .integer) return -1;
     return p.integer;
 }
 
-/// A daemon that speaks another control protocol (an upgrade with the old daemon still running):
-/// a clear error instead of misread replies (guidelines 4.4).
+/// `ProtocolMismatch` (the error and its fix written to `err`) unless the reply's
+/// `socket_protocol` is ours.
 pub fn checkProtocol(r: *Reply, err: *std.Io.Writer) !void {
     if (r.protocol) |p| if (p == constants.socket_protocol) return;
     try err.print("error: the running daemon speaks control protocol {d}, this ugreen-link speaks {d} (an upgrade with the old daemon still running): run `ugreen-link stop`, then start the daemon again\n", .{ r.protocol orelse 0, constants.socket_protocol });
@@ -107,7 +103,6 @@ pub fn checkProtocol(r: *Reply, err: *std.Io.Writer) !void {
     return error.ProtocolMismatch;
 }
 
-/// One request, one reply. NoDaemon -> exit 3 (printed here).
 fn call(alloc: std.mem.Allocator, g: Global, req: []const u8, err: *std.Io.Writer) !Reply {
     var pb: [std.fs.max_path_bytes]u8 = undefined;
     const fd = ipc.connect(sockPath(&pb, g)) catch |e| {
@@ -134,7 +129,6 @@ fn callExit(e: anyerror) u8 {
     return if (e == error.NoDaemon) Exit.no_daemon else Exit.failed;
 }
 
-/// With --json, errors also go to stdout as {"ok":false,"error":{...}} (cli-spec.md section 2).
 fn callExitJson(g: Global, out: *std.Io.Writer, e: anyerror) u8 {
     if (g.json) {
         const code: []const u8 = if (e == error.NoDaemon) "no_daemon" else "error";
@@ -143,7 +137,6 @@ fn callExitJson(g: Global, out: *std.Io.Writer, e: anyerror) u8 {
     return callExit(e);
 }
 
-/// Print an error reply; returns its exit code.
 fn failReply(r: *const Reply, g: Global, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
     if (g.json) try out.print("{{\"ok\":false,\"error\":{s}}}\n", .{r.raw_body});
     try err.print("error: {s} ({s})\n", .{ r.errMessage(), @tagName(r.errCode()) });
@@ -159,7 +152,6 @@ fn get(v: std.json.Value, path: []const []const u8) ?std.json.Value {
     return cur;
 }
 
-/// What `str` returns for a field that is missing or not a string.
 const absent = "-";
 
 fn str(v: std.json.Value, path: []const []const u8) []const u8 {
@@ -170,7 +162,6 @@ fn str(v: std.json.Value, path: []const []const u8) []const u8 {
     };
 }
 
-/// A string field as the enum `E` the daemon wrote it from (null: missing, or not one of its names).
 fn enumField(comptime E: type, v: std.json.Value, path: []const []const u8) ?E {
     return std.meta.stringToEnum(E, str(v, path));
 }
@@ -194,7 +185,6 @@ fn kmName(idx: i64) []const u8 {
     return @tagName(k);
 }
 
-/// The note after the role in `status`.
 fn roleNote(role: []const u8) []const u8 {
     return switch (daemon.roleFromName(role) orelse return "") {
         .master => " (H)            # this PC has the keyboard and mouse",
@@ -203,14 +193,12 @@ fn roleNote(role: []const u8) []const u8 {
     };
 }
 
-/// The mouse button part of the `HID held` line.
 fn heldButtonText(key: bool, button: bool) []const u8 {
     if (!button) return "";
     if (key) return " and a mouse button";
     return "a mouse button";
 }
 
-/// What `files` prints for a request the daemon accepted.
 fn filesAck(sub: keys.FilesCommand) []const u8 {
     return switch (sub) {
         .cancel => "canceled\n",
@@ -219,7 +207,7 @@ fn filesAck(sub: keys.FilesCommand) []const u8 {
     };
 }
 
-/// Human `status` output (cli-spec.md 3.2) plus the phase-2 diagnostics.
+/// Human `status` output, with the diagnostics.
 pub fn printStatus(out: *std.Io.Writer, s: std.json.Value) !void {
     if (boolean(s, &.{ "device", "present" })) {
         try out.print("device      : 05e3:0627 at {s} (bus {d}, dev {d}), firmware bcd {s}\n", .{
@@ -244,7 +232,6 @@ pub fn printStatus(out: *std.Io.Writer, s: std.json.Value) !void {
         if (boolean(s, &.{ "leds", "num" })) "on" else "off", if (boolean(s, &.{ "leds", "caps" })) "on" else "off", if (boolean(s, &.{ "leds", "scroll" })) "on" else "off",
     });
     try out.writeAll("transfer    : idle\n");
-    // A daemon that leaves a field out: the config default (config.Config).
     const def = config.Config{};
     const def_km: i64 = if (def.km_key) |k| k.index() else protocol.KmKey.none_index;
     const bm = int(s, &.{ "config", "BoundaryMode" }) orelse def.boundary_mode;
@@ -305,7 +292,6 @@ pub fn run(alloc: std.mem.Allocator, g: Global, cmd: keys.Command, args: []const
         .watch => cmdWatch(alloc, g, args, out, err),
         .stop => cmdStop(alloc, g, out, err),
         .version => cmdVersion(alloc, g, out, err),
-        // main's own commands, not sent to a daemon.
         .daemon, .debug => Exit.usage,
     };
 }
@@ -361,7 +347,6 @@ fn cmdSwitch(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out:
 
 fn cmdHotkey(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
     if (args.len == 0) {
-        // Show: the daemon's current key, or the config file when no daemon runs.
         var pb: [std.fs.max_path_bytes]u8 = undefined;
         if (ipc.connect(sockPath(&pb, g))) |fd| {
             posix.close(fd);
@@ -411,7 +396,6 @@ fn cmdHotkey(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out:
     return Exit.ok;
 }
 
-/// Ask a running daemon to re-read the config; silent when none runs.
 fn notifyReload(alloc: std.mem.Allocator, g: Global) void {
     var pb: [std.fs.max_path_bytes]u8 = undefined;
     const fd = ipc.connect(sockPath(&pb, g)) catch return;
@@ -433,7 +417,6 @@ fn cmdConfig(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out:
         return Exit.ok;
     }
     var buf: [config.max_file_bytes + 1]u8 = undefined;
-    // As the daemon reads it: an unreadable or too large file is a problem (exit 12), not the defaults.
     const loaded = config.load(path, &buf);
     const text = loaded.text;
     if (args.len == 0 or (args.len == 2 and action == .get)) {
@@ -461,7 +444,6 @@ fn cmdConfig(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out:
             } else try out.print("{s}={s}\n", .{ @tagName(k), v.file() });
         }
         if (g.json) try out.writeAll("}\n");
-        // An invalid value shows its default above; the problems say what to fix (exit 12).
         const parsed = loaded.parsed;
         try parsed.reportWarnings(err, config.warning_prefix);
         if (!parsed.ok()) {
@@ -501,7 +483,6 @@ fn cmdConfig(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out:
                 return Exit.config;
             },
         };
-        // The other problems of the file (the daemon will not start or reload until they are fixed).
         var after_buf: [config.max_file_bytes + 1]u8 = undefined;
         const after = config.loadFrom(path, &after_buf);
         try after.reportWarnings(err, config.warning_prefix);
@@ -527,16 +508,12 @@ fn cmdConfig(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out:
     return Exit.usage;
 }
 
-/// `files [status] | send PATH.. | paste [DIR] [--policy P] [--no-wait] | cancel | policy P`
-/// (paste without DIR: a new private folder per paste under PasteDir, rename forced)
-/// (cli-spec 3.10).
 fn cmdFiles(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
     const usage = "usage: ugreen-link files [status | send PATH... | paste [DIR] [--policy ignore|overwrite|rename] [--no-wait] | cancel | auto on|off | policy ignore|overwrite|rename | limit [MBps|off]]\n";
     const sub: keys.FilesCommand = if (args.len == 0) .status else std.meta.stringToEnum(keys.FilesCommand, args[0]) orelse {
         try err.writeAll(usage);
         return Exit.usage;
     };
-    // `files limit [MBps|off]` = config get / set FileRateLimit (off = 0 = unlimited).
     if (sub == .limit) {
         if (args.len > 2) {
             try err.writeAll(usage);
@@ -563,7 +540,6 @@ fn cmdFiles(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out: 
     try s.objectField("args");
     try s.beginObject();
     try s.objectField("action");
-    // The rest go to the daemon.
     const action: daemon.FilesAction = switch (sub) {
         .status => .status,
         .send => .send,
@@ -607,7 +583,6 @@ fn cmdFiles(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out: 
         try s.endArray();
     } else if (sub == .paste) {
         try s.write(@tagName(action));
-        // No DIR: the daemon makes a new private folder under PasteDir (user decision G3-F4).
         var dir: ?[]const u8 = null;
         var i: usize = 1;
         wait = true;
@@ -660,7 +635,6 @@ fn cmdFiles(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out: 
     if (sub == .paste and !g.quiet and !g.json) if (get(r.body, &.{"dir"})) |d| if (d == .string) try out.print("pasting into a new folder: {s}\n", .{d.string});
     if (sub == .send) {
         if (!g.quiet) try out.print("offered {d} file(s), {d} bytes ({d} skipped); paste them on the other PC\n", .{ int(r.body, &.{"files"}) orelse 0, int(r.body, &.{"bytes"}) orelse 0, int(r.body, &.{"skipped"}) orelse 0 });
-        // Until the large-job fix is confirmed on hardware (filetest-1: a 200 MB job hung the bridge).
         if ((int(r.body, &.{"bytes"}) orelse 0) > large_job_warn_bytes) try err.writeAll("note: large transfers are being re-tested after a bridge hang (docs/known-issues.md); if the bridge stops answering, unplug and replug it\n");
         return Exit.ok;
     }
@@ -671,7 +645,6 @@ fn cmdFiles(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out: 
     return waitFiles(alloc, g, out, err);
 }
 
-/// Follow a paste until it ends, one progress line per change (cli-spec 3.10).
 fn waitFiles(alloc: std.mem.Allocator, g: Global, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
     var last_done: i64 = -1;
     var last_bytes: i64 = -1;
@@ -730,14 +703,12 @@ fn printFilesStatus(body: std.json.Value, out: *std.Io.Writer) !void {
     if (msg.len > 0 and !std.mem.eql(u8, msg, absent)) try out.print("{s}\n", .{msg});
 }
 
-/// `files send` above this many bytes prints a note (large jobs are being re-tested on hardware).
+/// `files send` above this many bytes prints a note.
 pub const large_job_warn_bytes: i64 = 64 << 20;
 
-/// Largest text `clipboard send` puts on the command socket, measured as JSON (`ipc.jsonStringLen`;
-/// lines are at most 16 KiB).
+/// Largest text `clipboard send` puts on the command socket, measured as JSON (`ipc.jsonStringLen`).
 pub const max_socket_text: usize = limits.max_text_json;
 
-/// `clipboard [status] | share on|off | send --text TEXT | send --stdin | recv` (cli-spec 3.9).
 fn cmdClipboard(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
     const usage = "usage: ugreen-link clipboard [status | share on|off | send --text TEXT [--force] | send --stdin [--force] | recv]\n";
     const sub: keys.ClipboardCommand = if (args.len == 0) .status else std.meta.stringToEnum(keys.ClipboardCommand, args[0]) orelse {
@@ -762,7 +733,6 @@ fn cmdClipboard(alloc: std.mem.Allocator, g: Global, args: []const []const u8, o
     try s.objectField("args");
     try s.beginObject();
     try s.objectField("action");
-    // The rest go to the daemon.
     const action: daemon.ClipboardAction = switch (sub) {
         .status => .status,
         .send => .send,
@@ -780,20 +750,16 @@ fn cmdClipboard(alloc: std.mem.Allocator, g: Global, args: []const []const u8, o
     } else if (sub == .send) {
         try s.write(@tagName(action));
         try s.objectField("text");
-        // The command socket carries lines of at most 16 KiB (gate P3 C-5): larger texts go
-        // through the desktop clipboard.
         const text: []const u8 = if (flagValue(args, .text)) |t| t else if (hasFlag(args, .stdin)) blk: {
             var rb: [limits.stdin_buf_bytes]u8 = undefined;
             var fr = std.fs.File.stdin().reader(&rb);
             fr.interface.appendRemaining(alloc, &stdin_buf, .limited(limits.max_text_json + 1)) catch {};
             break :blk stdin_buf.items;
         } else "";
-        // Text only (gate P3 r3 G3-C2: std.json writes other bytes as a number array).
         if (!std.unicode.utf8ValidateSlice(text)) {
             try err.writeAll("clipboard send: the text is not valid UTF-8\n");
             return Exit.usage;
         }
-        // Counted as JSON: control bytes take 6 (gate P3 r2 C2-2).
         if (ipc.jsonStringLen(text) > limits.max_text_json) {
             try err.print("clipboard send: at most {d} KiB (as JSON) through the command; copy larger texts on the desktop\n", .{limits.max_text_json / 1024});
             return Exit.usage;
@@ -835,8 +801,6 @@ fn cmdClipboard(alloc: std.mem.Allocator, g: Global, args: []const []const u8, o
     return Exit.ok;
 }
 
-/// `mouse [status] | enable | disable | hotkey [CHORD|none]` (cli-spec 3.12). enable / disable
-/// write MouseCrossing (like `config set`) and apply it in a running daemon.
 fn cmdMouse(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
     const mouse_usage = "usage: ugreen-link mouse [status | enable | disable | hotkey [CHORD|none]]\n";
     const sub: keys.MouseCommand = if (args.len == 0) .status else std.meta.stringToEnum(keys.MouseCommand, args[0]) orelse {
@@ -860,7 +824,6 @@ fn cmdMouse(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out: 
         return Exit.usage;
     }
     if (action != .status) {
-        // Persist first (quietly): the daemon reloads and applies it.
         var dummy: [limits.discard_config_out_bytes]u8 = undefined;
         var w = std.Io.Writer.fixed(&dummy);
         var q = g;
