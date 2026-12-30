@@ -20,7 +20,9 @@ in [facts/daemon.md](facts/daemon.md).
   after a re-enumeration. `readUevents` looks for the bridge's `PRODUCT=` key
   (`uevent_bridge_product`: vendor and product in hex without leading zeros, then the bcdDevice,
   for example `PRODUCT=5e3/627/7802`): the bridge appeared or went away. A rescan every
-  `rescan_ms` is the fallback when there are no uevents.
+  `rescan_ms` is the fallback when there are no uevents. When the socket cannot be opened (at
+  start, once) the daemon logs the warning `device: no kernel uevents (ERROR); a bridge that comes
+  back is found by the rescan every 1 s` (since 0.2.1; before, nothing was logged).
 - The daemon is generic over the device provider (`Daemon(Provider)`): `UsbProvider` is the real
   device, and the tests run the same code against the bridge simulator. `Daemon.iterate` is one
   loop step for the tests: `work` at a given time, then I/O without blocking.

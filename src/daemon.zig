@@ -345,6 +345,14 @@ const password_hint_secret = "secret";
 pub const reopen_delay_ms: u64 = 300;
 /// Fallback rescan while there is no device.
 pub const rescan_ms: u64 = 1000;
+
+fn openUeventSocket() !posix.fd_t {
+    const fd = try posix.socket(linux.AF.NETLINK, posix.SOCK.DGRAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK, linux.NETLINK.KOBJECT_UEVENT);
+    errdefer posix.close(fd);
+    var addr = linux.sockaddr.nl{ .pid = 0, .groups = 1 };
+    try posix.bind(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.nl));
+    return fd;
+}
 /// Longest a `stop` waits for the DpDisconnect.
 pub const stop_timeout_ms: u64 = 5000;
 
@@ -409,6 +417,8 @@ pub fn Daemon(comptime Provider: type) type {
         refused_logged: bool = false,
         signal_fd: ?posix.fd_t = null,
         uevent_fd: ?posix.fd_t = null,
+        /// Opens the kernel uevent socket (tests replace it).
+        uevent_open: *const fn () anyerror!posix.fd_t = openUeventSocket,
         clients: [limits.max_clients]?*Client = [_]?*Client{null} ** limits.max_clients,
         next_open: u64 = 0,
         open_err: ?anyerror = null,
@@ -547,15 +557,13 @@ pub fn Daemon(comptime Provider: type) type {
             self.listen_fd = try ipc.listen(self.opts.socket_path);
         }
 
-        /// Kernel uevents (NETLINK_KOBJECT_UEVENT, group 1); best effort.
+        /// Kernel uevents (NETLINK_KOBJECT_UEVENT, group 1); best effort: without them a warning
+        /// is logged and the rescan finds the bridge.
         pub fn openUevents(self: *Self) void {
-            const fd = posix.socket(linux.AF.NETLINK, posix.SOCK.DGRAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK, linux.NETLINK.KOBJECT_UEVENT) catch return;
-            var addr = linux.sockaddr.nl{ .pid = 0, .groups = 1 };
-            posix.bind(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.nl)) catch {
-                posix.close(fd);
+            self.uevent_fd = self.uevent_open() catch |e| {
+                self.log(.device_uevents_unavailable, .{ @errorName(e), rescan_ms / std.time.ms_per_s });
                 return;
             };
-            self.uevent_fd = fd;
         }
 
         /// First open at start. Without --wait a missing device is an error for the caller.
@@ -2937,6 +2945,24 @@ const FailOnce = struct {
         self.real.rawFree(m, a, ra);
     }
 };
+
+fn noUevents() anyerror!posix.fd_t {
+    return error.AccessDenied;
+}
+
+test "V-5: without kernel uevents the daemon logs a warning (the rescan finds the bridge)" {
+    const r = try TestRig.create();
+    defer r.destroy();
+    var logbuf: [4096]u8 = undefined;
+    var lw = std.Io.Writer.fixed(&logbuf);
+    r.d[0].opts.quiet = false;
+    r.d[0].log_out = &lw;
+    defer r.d[0].log_out = null;
+    r.d[0].uevent_open = noUevents;
+    r.d[0].openUevents();
+    try testing.expectEqual(@as(?posix.fd_t, null), r.d[0].uevent_fd);
+    try testing.expect(has(lw.buffered(), "device: no kernel uevents (AccessDenied); a bridge that comes back is found by the rescan every 1 s"));
+}
 
 /// The daemon closed the connection without a reply.
 fn expectRefused(res: anyerror![]const u8) !void {

@@ -45,6 +45,7 @@ const Catalog = struct {
     device_open_failed: Spec = err("device: open failed ({s}); retrying"),
     device_gone: Spec = info("device: gone (re-enumeration or unplug); reopening"),
     device_released: Spec = info("device: released interface 0{s}"),
+    device_uevents_unavailable: Spec = warn("device: no kernel uevents ({s}); a bridge that comes back is found by the rescan every {d} s"),
     hover_guard_not_kde: Spec = info("hover guard: not a KDE session (XDG_CURRENT_DESKTOP={s}); not used"),
     hover_guard_connect_failed: Spec = warn("hover guard: cannot connect to the compositor ({s}); crossing works without it"),
     socket_refused_uid: Spec = warn("control socket: refused a client running as uid {d} (not this user)"),
