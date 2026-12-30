@@ -417,7 +417,7 @@ fn cmdHotkey(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out:
             if (!r.ok) return failReply(&r, g, out, err);
             if (g.json) try out.print("{s}\n", .{r.raw_body}) else try out.print("hotkey: {s}\n", .{str(r.body, &.{"name"})});
             return Exit.ok;
-        } else |_| {}
+        } else |e| if (e == error.Timeout) return callExitJson(g, out, noReplyOr(e, "", g.reply_timeout_ms, err));
         var buf: [config.max_file_bytes + 1]u8 = undefined;
         const parsed = config.loadFrom(g.config_path, &buf);
         try parsed.reportWarnings(err, config.warning_prefix);
@@ -1970,6 +1970,14 @@ test "V-6: a daemon whose listen backlog is full (it accepts nothing): the conne
     defer sd.stop();
     try sd.fillBacklog();
     try expectGivesUp(.{ .socket = sd.path(), .reply_timeout_ms = stuck_test_timeout_ms }, .stop, &.{}, "");
+}
+
+test "F3: hotkey without arguments gives up on a stuck daemon (exit 13) instead of reading the config file as if no daemon ran" {
+    var sd: StuckDaemon = undefined;
+    try sd.start();
+    defer sd.stop();
+    try sd.fillBacklog();
+    try expectGivesUp(.{ .socket = sd.path(), .reply_timeout_ms = stuck_test_timeout_ms }, .hotkey, &.{}, "");
 }
 
 test "V-6: switch --wait waits the reply timeout plus the wait" {

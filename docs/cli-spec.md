@@ -265,6 +265,10 @@ combo box with exactly these six items) → `ChangeKmkey:` app:0x100003a9a → `
 Output: `hotkey: L_SHIFT (sent)`. JSON: `{"KmKey":1,"name":"L_SHIFT","sent":true}`.
 Exit codes: 0, 2 (unknown key), 9 (extended key without opt-in), 6, 3, 4.
 
+`hotkey` without arguments asks the daemon; with no daemon it reads the config file and prints
+`hotkey: KEY (config file; daemon not running)`. A daemon that does not take the connection within
+the reply timeout is exit 13, not "not running" (since 0.2.1).
+
 ### 3.5 `config` (phase 2)
 
 ```
@@ -332,6 +336,8 @@ Maps to: **About** window, title "About(Version:" + "1.0.005" + ")" (`AboutWindo
 Prints the ugreen-link version, the protocol version we announce in DpConnect (0x0300 / 0x0102, the
 values `GlGetHbVersion` @0x1696b reports for framework 1.03), the app version we mirror (1.0.001 /
 "1.0.005"), and the device's INQUIRY identity (vendor "GENE", VID/PID, bcd) if the daemon has it.
+Without a daemon, or when the daemon does not answer within the reply timeout (section 1), it
+prints the same lines without the device identity, after that wait, and exits 0.
 
 ### 3.8 `stop` (phase 2)
 
