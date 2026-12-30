@@ -7,8 +7,9 @@ Bug fixes. The wire to the device is unchanged.
 **Command line**
 - A command no longer waits forever for a stuck daemon: after 30 s without an answer it prints
   `error: the daemon did not answer within 30 s; it may be stuck` and exits **13** (`no_reply`,
-  new). `switch --wait N` waits 30 s plus N; `watch` limits only its first line
-  (docs/known-issues.md "The daemon does not answer").
+  new). `switch --wait N` waits 30 s plus N; `files send` waits 10 min, since the daemon walks
+  the paths before it replies; `watch` limits only its first line (docs/known-issues.md "The
+  daemon does not answer").
 - `clipboard send --stdin` sends nothing and exits 1 when standard input cannot be read (before,
   it sent the text read so far).
 - `config set` (and the shortcuts that write the config) warns when the running daemon refuses

@@ -216,7 +216,12 @@ threads are joined at exit). The bridge and input are not affected; kill the pro
 **Symptom:** a command prints `error: the daemon did not answer within 30 s; it may be stuck` and
 exits 13 (since 0.2.1; before, it waited forever). The daemon took the connection, or did not even
 take it, but sent no reply within `timing.cli_reply_ms` (docs/cli-spec.md section 1, "Reply
-timeout").
+timeout"). `files send` waits 10 min instead (`timing.cli_files_send_reply_ms`), since the
+daemon walks the paths before it replies.
+
+**First check for a `files send` in progress:** while the daemon walks a large tree (a slow disk,
+a network mount), it answers no other command, so other commands can give up after 30 s although
+the daemon is healthy. Wait for that `files send` to return before you stop the daemon.
 
 **Causes (INFERRED):** the daemon's one thread is blocked. A bridge that stops answering holds it
 for each vendor command's 6 s timeout plus a Bulk-Only reset; a hung disk or file system under a

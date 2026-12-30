@@ -33,6 +33,8 @@ pub const Global = struct {
     stdin: std.fs.File = std.fs.File.stdin(),
     /// The longest a command waits for the daemon (`timing.cli_reply_ms`; tests shorten it).
     reply_timeout_ms: u64 = timing.cli_reply_ms,
+    /// The longest `files send` waits for its reply (`timing.cli_files_send_reply_ms`).
+    files_send_timeout_ms: u64 = timing.cli_files_send_reply_ms,
 };
 
 /// Exit codes.
@@ -692,7 +694,8 @@ fn cmdFiles(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out: 
     }
     try s.endObject();
     try s.endObject();
-    var r = call(alloc, g, req.written(), err) catch |e| return callExitJson(g, out, e);
+    const timeout_ms = if (sub == .send) g.files_send_timeout_ms else g.reply_timeout_ms;
+    var r = callWithin(alloc, g, req.written(), timeout_ms, err) catch |e| return callExitJson(g, out, e);
     defer r.deinit();
     if (!r.ok) return failReply(&r, g, out, err);
     if (sub == .status) {
@@ -2008,6 +2011,42 @@ test "V-6: watch keeps waiting for events after its first line, longer than the 
     th.join();
     try testing.expectEqual(Exit.ok, code);
     try testing.expect(std.mem.indexOf(u8, o.buffered(), "2026-01-01T00:00:00.000Z link status=Connected\n") != null);
+}
+
+/// The limit of `files send` in the test below: far above its daemon's late reply, so a slow
+/// machine passes, and it still ends a broken run.
+const late_send_limit_ms: u64 = 20_000;
+
+test "F1: files send waits its own limit for the reply (the daemon walks the paths first), not the reply timeout; it still gives up on a stuck daemon" {
+    var sd: StuckDaemon = undefined;
+    try sd.start();
+    defer sd.stop();
+    const Late = struct {
+        fd: posix.fd_t,
+        fn serve(self: *@This()) void {
+            const c = ipc.test_util.acceptWait(self.fd) catch return;
+            defer posix.close(c);
+            var lr = ipc.LineReader{ .fd = c };
+            _ = (lr.next() catch return) orelse return;
+            std.Thread.sleep(3 * stuck_test_timeout_ms * std.time.ns_per_ms);
+            ipc.writeAll(c, "{\"id\":1,\"ok\":true,\"result\":{\"files\":2,\"bytes\":5,\"skipped\":0},\"socket_protocol\":1}\n") catch return;
+        }
+    };
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try sd.tmp.dir.realpath(".", &pb);
+    var srv = Late{ .fd = sd.fd };
+    const th = try std.Thread.spawn(.{}, Late.serve, .{&srv});
+    var ob: [1024]u8 = undefined;
+    var eb: [1024]u8 = undefined;
+    var o = std.Io.Writer.fixed(&ob);
+    var e = std.Io.Writer.fixed(&eb);
+    const g = Global{ .socket = sd.path(), .reply_timeout_ms = stuck_test_timeout_ms, .files_send_timeout_ms = late_send_limit_ms };
+    const code = try run(testing.allocator, g, .files, &.{ "send", root }, &o, &e);
+    th.join();
+    try testing.expectEqualStrings("", e.buffered());
+    try testing.expectEqual(Exit.ok, code);
+    try testing.expectEqualStrings("offered 2 file(s), 5 bytes (0 skipped); paste them on the other PC\n", o.buffered());
+    try expectGivesUp(.{ .socket = sd.path(), .reply_timeout_ms = late_send_limit_ms, .files_send_timeout_ms = stuck_test_timeout_ms }, .files, &.{ "send", root }, "");
 }
 
 test "V-5: config set reports a daemon that refuses the reload or answers garbage (a warning, exit 0, the file written); no daemon stays silent" {

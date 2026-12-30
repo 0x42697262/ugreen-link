@@ -72,11 +72,13 @@ delivers it:
   `{"ok":false,"error":{"code":"no_reply","message":"the daemon did not answer in time"}}`).
   30 s leaves a margin over the slowest normal reply: the daemon answers between two bridge
   commands, and a failing vendor command can hold it for its 6 s bulk timeout plus a 5 s
-  Bulk-Only reset; a pending `switch` or `hotkey set` waits up to 4 s for its grant; `files send`
-  walks its paths before it replies. Commands that wait on purpose keep their own limits:
-  `switch --wait N` waits 30 s plus N; `files ... --wait` asks every 0.5 s and each ask has the
-  30 s limit; `watch` waits 30 s for its first line (the reply) only and then streams without a
-  limit. `config set`, `version` and `hotkey` (without arguments) check for a daemon with the same
+  Bulk-Only reset; a pending `switch` or `hotkey set` waits up to 4 s for its grant. Commands that
+  wait on purpose keep their own limits: `switch --wait N` waits 30 s plus N; `files send` waits
+  `timing.cli_files_send_reply_ms` (10 min), because the daemon walks its paths (a statx per
+  entry, up to 1,000,000 entries) before it replies, and a large tree on a slow disk or a network
+  mount can take minutes; `files ... --wait` asks every 0.5 s and each ask has the 30 s limit;
+  `watch` waits 30 s for its first line (the reply) only and then streams without a limit.
+  `config set`, `version` and `hotkey` (without arguments) check for a daemon with the same
   limit. Before 0.2.1 a stuck daemon kept the command waiting forever.
 
 ## 2. Global syntax
@@ -114,7 +116,7 @@ as `{"ok":false,"error":{…}}` on stdout so scripts need one parser.
 | 10 | canceled | A transfer was canceled (by this side or the peer) |
 | 11 | mismatch | Device reports MisMatch (INQUIRY check or peer version check failed) |
 | 12 | config | The config file cannot be used (written by a newer ugreen-link, or invalid); every problem is on stderr |
-| 13 | no_reply | The daemon took no connection or request, or sent no reply, within 30 s (section 1, "Reply timeout"); it may be stuck |
+| 13 | no_reply | The daemon took no connection or request, or sent no reply, within 30 s (`files send`: 10 min; section 1, "Reply timeout"); it may be stuck |
 
 ### Value names (from the app's UI strings)
 
@@ -394,7 +396,9 @@ Maps to the app's file copy between PCs: copy files in Finder on one PC and past
 Packets 0x42 PasteFiles, 0x43 AbortFiles, 0x44 SendFiles (protocol.md).
 
 - `send` offers the paths to the peer and streams them when the peer pastes (or immediately, if the
-  peer daemon runs `files paste` with auto-accept; see `[ugreen-link] AutoPasteDir`).
+  peer daemon runs `files paste` with auto-accept; see `[ugreen-link] AutoPasteDir`). The daemon
+  walks the paths before it replies, so `send` waits up to 10 min for the reply, not 30 s
+  (section 1, "Reply timeout").
 - `paste` asks the peer to send its currently copied files into DIR. Without DIR: a new private
   folder per paste, `<PasteDir>/<YYYYmmdd-HHMMSS>/` (0700, rename forced, 1 GiB reserve; printed;
   PasteDir default `$XDG_DOWNLOAD_DIR/ugreen-link`, fallback `~/Downloads/ugreen-link`).

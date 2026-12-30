@@ -37,6 +37,8 @@ pub const stray_release_gap_ms: u64 = 50;
 /// The longest a client command waits for the daemon to take its connection, its request and
 /// its reply (`switch --wait` adds the wait; `watch` waits this long for its first line only).
 pub const cli_reply_ms: u64 = 30_000;
+/// The longest `files send` waits for its reply: the daemon walks the paths first.
+pub const cli_files_send_reply_ms: u64 = 600_000;
 
 /// `files ... --wait`: how often the CLI asks for the transfer state.
 pub const transfer_poll_ms: u64 = 500;
