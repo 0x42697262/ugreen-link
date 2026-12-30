@@ -103,6 +103,12 @@ What it does (sudo only for the paths you cannot write; `PREFIX` defaults to `/u
 for the package version. The DpConnect pair that `version` prints comes from `packet.version_a`
 and `version_b` (`daemon.protocol_version`).
 
+## License
+
+GPL-3.0-or-later: `LICENSE`, the SPDX line at the top of each source file, `.license` in
+`build.zig.zon` (Zig 0.15 has no license field in its package schema and ignores unknown fields,
+so this one is for readers) and `meta.license` (`gpl3Plus`) in `flake.nix`.
+
 ## Tests
 
 `zig build test` runs three test binaries: the library unit tests (`src/`), the CLI tests

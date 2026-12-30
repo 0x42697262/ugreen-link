@@ -5,6 +5,7 @@ const zon: struct {
     version: []const u8,
     fingerprint: u64,
     minimum_zig_version: []const u8,
+    license: []const u8,
     dependencies: struct {},
     paths: []const []const u8,
 } = @import("build.zig.zon");

@@ -61,6 +61,8 @@
             description = "Linux driver/CLI for the UGREEN CM691 USB-C sharing switch host bridge";
             platforms = [ "x86_64-linux" ];
             mainProgram = "ugreen-link";
+            # The SPDX headers and LICENSE: GPL-3.0-or-later.
+            license = pkgs.lib.licenses.gpl3Plus;
           };
         };
       };
