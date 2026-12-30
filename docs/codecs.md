@@ -62,3 +62,86 @@ with February (11), so January and February belong to the next year (`mp_january
 400 years; `epoch_shift_days` is the day count from 0000-03-01 to 1970-01-01; the day of the year
 of month index `mp` is (153 * mp + 2) / 5, and back (5 * doy + 2) / 153. 1970-01-01 was a
 Thursday (`epoch_wday`, Sunday = 0).
+
+## Clipboard images: PNG, DIB and BMP (`image`)
+
+Background on the app's formats: [clip-img-re.md](clip-img-re.md) sections 1.3, 2.3 and 2.4.
+
+**What goes on the wire.** The app sends an image as clipboard format 2: a BMP file without its
+14-byte file header (a DIB). The Mac receiver rebuilds the file header with
+bfOffBits = 14 + biSize and hands the result to ImageIO, so `encodeDib` sends the one shape that
+rebuild gets right: a 40-byte BITMAPINFOHEADER, 32 bpp, BI_RGB, bottom-up, BGRA pixels right after
+the header, 72 dpi (`pels_per_meter_72dpi`). Format 5 is an image file of any type (PNG, JPEG, ...);
+`sniffMime` recognizes it by its magic bytes (`file_magic`; WebP's tag follows the RIFF tag and the
+4-byte RIFF size, `webp_at`). Locally, images go through PNG, the clipboard type every Wayland and
+X11 program offers, and RGBA.
+
+**Untrusted input.** Every input comes from another PC or another program, so no input may panic:
+lengths and offsets use checked arithmetic, every slice is bounds-checked, and the dimensions are
+checked against `max_side` and `max_pixels` (`rgbaLen`; both sides are at most 2^14, so their
+product cannot overflow) before anything is allocated for them. The decoders are fuzz-tested.
+
+**Size limits.**
+
+- `max_png_encoded` is `encodePng`'s output for the worst shape within the limits: 1024 x 16384
+  (the most rows, so the most filter bytes), 67 130 436 bytes. A comptime assertion checks that
+  `max_pixels` divides into `max_side` rows of at most `max_side` pixels, which that bound assumes.
+- `max_png_bytes` adds 1 MiB to it for other encoders' overhead (smaller stored blocks, split
+  IDATs, metadata chunks).
+- `max_raw_bytes` bounds the inflated stream: 16-bit RGBA at `max_pixels` plus one filter byte per
+  row.
+
+**PNG layout (as `image` names it).** The signature `png_sig`; then chunks (`chunk_layout`): a
+4-byte big-endian data length, the 4-byte type, the data, and a 4-byte CRC of the type and the
+data (an empty chunk is `overhead` bytes). Bit 5 of the first type byte (`ancillary_bit`) is set in
+ancillary chunks and clear in critical ones. IHDR (`ihdr_layout`) gives the size, bit depth, color
+type and interlace; each color type allows only its bit depths (`gray_depths` and the others). A
+PLTE entry is R, G, B, at most 256 entries; tRNS color keys are one 16-bit gray sample or 16-bit
+R, G, B. Every scanline starts with its filter type byte; the filters work on at least one byte
+per pixel, also below 8 bits per pixel.
+
+**Decoding PNG (`decodePng`).**
+
+- IDATs must be consecutive. An unknown critical chunk is `Unsupported`; an invalid tRNS chunk is
+  ignored, as libpng does. Without an IDAT the zlib stream is empty and refused.
+- The zlib header (RFC 1950, `zlib_format`) must say deflate with a window of at most 32 KiB,
+  pass FCHECK ((CMF << 8 | FLG) a multiple of 31) and have no preset dictionary.
+- The inflated stream is one filter byte and the packed samples per row; its length is bounded by
+  the pixel limit (at most 8 bytes per pixel) before it is allocated, and it must come out exactly
+  that long. The row before the first one is all zeros (for the Up, Average and Paeth filters).
+- 16-bit samples keep their high byte, but a tRNS color key compares the full samples.
+
+**Inflate in direct mode (`inflateExact`).** The decompressor (`std.compress.flate`) runs in
+direct mode, with no buffer of its own, writing into a fixed `Writer` over the output: matches are
+copied inside the output (the window is the output itself), and a write past its end fails with
+`error.WriteFailed` instead of calling `rebase`. Zig 0.15.2's buffered (indirect) mode is not used:
+its fixed-Huffman path writes a match without checking the space left and reaches `unreachable` in
+`Writer.rebase` on valid streams (review finding G3-I1; regression test "png: fixed Huffman ...").
+Re-check this on every Zig upgrade. The output has one spare byte (`inflate_spare`): a stream that
+fills it holds extra data, and it lets a final empty stored block (which asks the writer for one
+byte of room) pass when the output is complete. The decompressor reads the big-endian Adler-32 as
+a little-endian integer, so it is byte-swapped before the compare.
+
+**Encoding PNG (`encodePng`).** Color type 6, bit depth 8, filter 0 on every row, one IDAT holding
+a zlib stream of stored deflate blocks (RFC 1951 3.2.4: a BFINAL/BTYPE byte, LEN, NLEN, then at most
+65535 bytes; `stored_block`). The zlib header is `78 01`: deflate, 32 KiB window, no dictionary,
+"fastest", and 0x7801 is a multiple of 31 (FCHECK). `pngEncodedLen` gives the exact output size
+(signature, IHDR, the IDAT with 5 header bytes per stored block and the Adler-32, IEND).
+
+**DIB layout.** `dib_layout` is the BITMAPINFOHEADER (also the start of the V4 and V5 headers);
+the R, G, B, A masks sit inside a V4/V5 header or right after a 40-byte one (`masks`). biSize 40,
+108 and 124 (BITMAPINFOHEADER, V4, V5) are taken; the OS/2 and V2/V3 sizes (12, 16, 52, 56, 64) are
+`Unsupported`. biBitCount 0 (implied by JPEG/PNG), palettes and 16 bpp are unsupported. Color table
+entries (RGBQUAD) are 4 bytes; rows are padded to a multiple of 4 bytes.
+
+**Decoding a DIB (`decodeDib`).** 24 or 32 bpp; BI_RGB, BI_BITFIELDS or BI_ALPHABITFIELDS (RLE,
+JPEG and PNG compression are `Unsupported`); either row order. Masks must be contiguous; a channel
+with an empty mask is absent. 32-bit BI_RGB has BGRA bytes, and an all-zero alpha channel there
+means "no alpha". A color table is not expected at 24/32 bpp; biClrUsed entries are skipped only
+when that fits.
+
+**BMP files (`bmpFile`, `bmpFileDib`).** `bmpFile` puts the BITMAPFILEHEADER (`bmp_layout`) before
+a received DIB. `bmpFileDib` takes the DIB out of a BMP file only when its pixels start right after
+the header (and the masks), as `decodeDib` expects (gate P3 r3 finding G3-I7). A BMP with a color
+table (biClrUsed) at 24/32 bpp is not taken: the table would shift the pixels `decodeDib` reads
+(gate P3 r4 finding G4-I1).

@@ -1,20 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Clipboard images (docs: clip-img-re sections 1.3, 2.3, 2.4).
+//! Clipboard images: PNG, clipboard format 2 (a DIB: a BMP file without its 14-byte file
+//! header), BMP files, and the MIME type of format 5 image files by their magic bytes. We send
+//! format 2 as a 40-byte BITMAPINFOHEADER, 32 bpp, BI_RGB, bottom-up, pixels right after the
+//! header. Locally, images go through PNG and RGBA.
 //!
-//! The app sends an image as clipboard format 2: a BMP file without its 14-byte file header (a
-//! "DIB"). The receiver rebuilds the file header with bfOffBits = 14 + biSize and hands it to
-//! ImageIO, so what we send is the shape that rebuild gets right: a 40-byte BITMAPINFOHEADER,
-//! 32 bpp, BI_RGB, bottom-up, pixels right after the header. Format 5 is an image file of any
-//! type (PNG, JPEG, ...), recognized here by its magic bytes.
-//!
-//! Locally, images go through PNG (the Wayland/X11 clipboard type everyone offers) and RGBA.
-//!
-//! Every input is untrusted (it comes from another PC or another app): no input may panic.
-//! Lengths and offsets use checked arithmetic, every slice is bounds-checked, and image sizes
-//! are checked against `max_side` / `max_pixels` before anything is allocated for them.
-//!
-//! No libc: only `std` (inflate is `std.compress.flate`, used in direct mode only: see
-//! `inflateExact`).
+//! Every input is untrusted: no input may panic. Lengths and offsets use checked arithmetic,
+//! every slice is bounds-checked, and image sizes are checked against `max_side` /
+//! `max_pixels` before anything is allocated for them. No libc: only `std`.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -31,25 +23,20 @@ pub const max_pixels: u64 = 16 * 1024 * 1024;
 /// `max_png_bytes`) as the cap for PNG bytes we hand out or take in.
 pub const max_png_encoded: usize = pngEncodedLen(max_pixels / max_side, max_side);
 /// Largest PNG file accepted by `decodePng`: our own worst case plus 1 MiB for other encoders'
-/// overhead (smaller stored blocks, split IDATs, metadata chunks).
+/// overhead.
 pub const max_png_bytes: usize = max_png_encoded + 1024 * 1024;
-/// Largest inflated PNG stream: 16-bit RGBA at `max_pixels`, plus one filter byte per row.
 const max_raw_bytes: u64 = max_pixels * max_png_pixel_bytes + max_side * filter_byte_len;
 
-/// Channels of an RGBA and an RGB pixel; at 8 bits per sample, also their bytes.
 const rgba_channels = 4;
 const rgb_channels = 3;
 const gray_alpha_channels = 2;
-/// Bytes per pixel of `Rgba`.
 const rgba_bytes = rgba_channels;
 const bits_per_byte = 8;
-/// The largest 8-bit sample: an opaque alpha, the white of a scaled gray.
 const sample8_max = 255;
 const alpha_opaque = sample8_max;
 const alpha_clear = 0;
 
 comptime {
-    // `max_png_encoded` assumes the worst shape fills `max_pixels` with `max_side` rows.
     std.debug.assert(max_pixels % max_side == 0 and max_pixels / max_side <= max_side);
 }
 
@@ -67,11 +54,10 @@ pub const Rgba = struct {
 
 pub const Error = error{ OutOfMemory, BadImage, TooLarge, Unsupported };
 
-/// Checks the dimensions against the limits; returns the RGBA byte count.
 fn rgbaLen(w: u64, h: u64) Error!usize {
     if (w == 0 or h == 0) return error.BadImage;
     if (w > max_side or h > max_side) return error.TooLarge;
-    const n = w * h; // both <= 2^14: no overflow
+    const n = w * h;
     if (n > max_pixels) return error.TooLarge;
     return std.math.cast(usize, n * rgba_bytes) orelse error.TooLarge;
 }
@@ -95,22 +81,15 @@ fn put16le(b: []u8, off: usize, v: u16) void {
     std.mem.writeInt(u16, b[off..][0..2], v, .little);
 }
 
-// ---------------------------------------------------------------------------------------------
-// PNG
-
 const png_sig = [8]u8{ 0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n' };
 
-/// A chunk: a 4-byte big-endian data length, the 4-byte type, the data, then a 4-byte CRC of the
-/// type and the data.
 const chunk_layout = struct {
     const type_at = 4;
     const type_len = 4;
     const data_at = type_at + type_len;
     const crc_len = 4;
-    /// Length, type and CRC: the bytes of an empty chunk.
     const overhead = data_at + crc_len;
     const max_len = 0x7fff_ffff;
-    /// Bit 5 of the first type byte: set in ancillary chunks, clear in critical ones.
     const ancillary_bit = 0x20;
 };
 
@@ -122,7 +101,6 @@ const chunk_type = struct {
     const trns = "tRNS";
 };
 
-/// The IHDR chunk's data.
 const ihdr_layout = struct {
     const width = 0;
     const height = 4;
@@ -153,13 +131,10 @@ const bit_depth = struct {
     const eight = 8;
     const sixteen = 16;
 };
-/// The bit depths each color type allows.
 const gray_depths = [_]u8{ bit_depth.one, bit_depth.two, bit_depth.four, bit_depth.eight, bit_depth.sixteen };
 const palette_depths = [_]u8{ bit_depth.one, bit_depth.two, bit_depth.four, bit_depth.eight };
 const multi_channel_depths = [_]u8{ bit_depth.eight, bit_depth.sixteen };
-/// Bytes of one 16-bit sample.
 const sample16_bytes = 2;
-/// The most bytes one pixel takes: 16-bit RGBA.
 const max_png_pixel_bytes = rgba_channels * sample16_bytes;
 
 const filter_type = struct {
@@ -169,66 +144,50 @@ const filter_type = struct {
     const average = 3;
     const paeth = 4;
 };
-/// Every scanline starts with its filter type byte.
 const filter_byte_len = 1;
-/// The filters' bytes per pixel: at least one, also below 8 bits per pixel.
 const min_filter_bpp = 1;
 
-/// A PLTE entry is R, G, B; a palette holds at most 256 entries.
 const palette_entry_len = rgb_channels;
 const palette_max_entries = 256;
 const plte_max_len = palette_max_entries * palette_entry_len;
-/// tRNS color keys: one 16-bit gray sample, or 16-bit R, G, B.
 const trns_gray_len = sample16_bytes;
 const trns_rgb_len = rgb_channels * sample16_bytes;
 
-/// The zlib container (RFC 1950).
 const zlib_format = struct {
     const cmf_at = 0;
     const flg_at = 1;
     const header_len = 2;
     const adler_len = 4;
-    /// CMF: the compression method in the low nibble, log2(window size) - 8 in the high one.
     const method_mask = 0x0f;
     const method_deflate = 8;
     const info_shift = 4;
-    /// A 32 KiB window.
     const info_max = 7;
-    /// (CMF << 8 | FLG) is a multiple of this.
     const check_mod = 31;
-    /// FLG: a preset dictionary follows.
     const dict_bit = 0x20;
-    /// The header we write: deflate, 32 KiB window; FCHECK, no dictionary, fastest.
     const cmf_deflate_32k = 0x78;
     const flg_fastest = 0x01;
 };
 
-/// Stored deflate blocks (RFC 1951 3.2.4): a BFINAL/BTYPE byte, LEN, NLEN, then the bytes.
-/// `inflateExact`'s spare output byte.
 const inflate_spare = 1;
 
 const stored_block = struct {
     const len_at = 1;
     const nlen_at = 3;
     const header_len = 5;
-    /// BFINAL set, BTYPE 00 (stored).
     const last = 1;
     const not_last = 0;
 };
 
-/// Bytes of the zlib stream `encodePng` writes for `raw_len` bytes in `blocks` stored blocks.
 fn storedZlibLen(raw_len: u64, blocks: u64) u64 {
     return zlib_format.header_len + raw_len + stored_block.header_len * blocks + zlib_format.adler_len;
 }
 
-/// Bytes of the PNG `encodePng` writes around a `zlen`-byte zlib stream.
 fn encodedFileLen(zlen: u64) u64 {
     return png_sig.len + (chunk_layout.overhead + ihdr_layout.len) + (chunk_layout.overhead + zlen) + chunk_layout.overhead;
 }
 
 const Chunk = struct { kind: [chunk_layout.type_len]u8, data: []const u8 };
 
-/// Reads the chunk at `pos.*` (length, type, data, CRC), checks its CRC and advances `pos`.
 fn nextChunk(png: []const u8, pos: *usize) Error!Chunk {
     const p = pos.*;
     if (p > png.len or png.len - p < chunk_layout.overhead) return error.BadImage;
@@ -284,7 +243,6 @@ fn parseIhdr(d: []const u8) Error!Ihdr {
     return h;
 }
 
-/// Reverses the PNG filter of one scanline (`row` without the filter byte) in place.
 fn unfilter(filter: u8, row: []u8, prior: []const u8, bpp: usize) Error!void {
     switch (filter) {
         filter_type.none => {},
@@ -318,24 +276,20 @@ fn paeth(a: u8, b: u8, c: u8) u8 {
     return c;
 }
 
-/// The largest sample at a bit depth below 8.
 fn lowMax(depth: u8) u8 {
     return @intCast((@as(u16, 1) << @intCast(depth)) - 1);
 }
 
-/// Sample `x` of a row packed at `depth` < 8 bits (most significant bits first).
 fn lowSample(row: []const u8, x: usize, depth: u8) u8 {
     const bit = x * depth;
     const shift: u3 = @intCast(bits_per_byte - depth - bit % bits_per_byte);
     return (row[bit / bits_per_byte] >> shift) & lowMax(depth);
 }
 
-/// The high byte of 16-bit sample `i` of `p`.
 fn high8(p: []const u8, i: usize) u8 {
     return p[i * sample16_bytes];
 }
 
-/// 16-bit big-endian sample `i` of `p`.
 fn sample16(p: []const u8, i: usize) u16 {
     return std.mem.readInt(u16, p[i * sample16_bytes ..][0..sample16_bytes], .big);
 }
@@ -343,11 +297,9 @@ fn sample16(p: []const u8, i: usize) u16 {
 const Transparency = struct {
     palette: [palette_max_entries][rgba_channels]u8 = undefined,
     pal_len: usize = 0,
-    /// tRNS color key for types 0 (gray in [0]) and 2, in the image's sample depth.
     key: ?[rgb_channels]u16 = null,
 };
 
-/// Converts one unfiltered scanline to RGBA.
 fn convertRow(hdr: Ihdr, t: *const Transparency, row: []const u8, out: []u8) Error!void {
     const w: usize = hdr.w;
     var x: usize = 0;
@@ -393,7 +345,7 @@ fn convertRow(hdr: Ihdr, t: *const Transparency, row: []const u8, out: []u8) Err
                 },
                 else => o.* = row[x * rgba_channels ..][0..rgba_channels].*,
             },
-            else => { // 16: keep the high byte; the color key compares full samples
+            else => {
                 const n = channelsOf(hdr.ctype);
                 const p = row[x * sample16_bytes * n ..][0 .. sample16_bytes * n];
                 switch (hdr.ctype) {
@@ -420,9 +372,8 @@ fn convertRow(hdr: Ihdr, t: *const Transparency, row: []const u8, out: []u8) Err
 }
 
 /// PNG -> RGBA. Non-interlaced PNGs of every standard color type and bit depth (16-bit samples
-/// keep their high byte). Chunk CRCs, the zlib header and its Adler-32 are checked; the inflated
-/// data must be exactly `h * (1 + row_bytes)` bytes. Unknown ancillary chunks are ignored,
-/// unknown critical chunks and Adam7 interlace give `error.Unsupported`.
+/// keep their high byte); CRCs, the zlib header and Adler-32 are checked. Unknown ancillary
+/// chunks are ignored; unknown critical chunks and Adam7 interlace give `error.Unsupported`.
 pub fn decodePng(gpa: Allocator, png: []const u8) Error!Rgba {
     if (png.len > max_png_bytes) return error.TooLarge;
     if (png.len < png_sig.len or !std.mem.eql(u8, png[0..png_sig.len], &png_sig)) return error.BadImage;
@@ -445,7 +396,7 @@ pub fn decodePng(gpa: Allocator, png: []const u8) Error!Rgba {
         if (in_idat and !is_idat) idat_done = true;
         if (std.mem.eql(u8, k, chunk_type.iend)) break;
         if (is_idat) {
-            if (idat_done) return error.BadImage; // IDATs must be consecutive
+            if (idat_done) return error.BadImage;
             in_idat = true;
             try idat.appendSlice(gpa, ch.data);
         } else if (std.mem.eql(u8, k, chunk_type.plte)) {
@@ -460,7 +411,6 @@ pub fn decodePng(gpa: Allocator, png: []const u8) Error!Rgba {
                 }
             }
         } else if (std.mem.eql(u8, k, chunk_type.trns)) {
-            // Invalid tRNS chunks are ignored, as libpng does.
             if (in_idat) return error.BadImage;
             const d = ch.data;
             switch (hdr.ctype) {
@@ -478,13 +428,11 @@ pub fn decodePng(gpa: Allocator, png: []const u8) Error!Rgba {
         } else if (std.mem.eql(u8, k, chunk_type.ihdr)) {
             return error.BadImage;
         } else if (k[0] & chunk_layout.ancillary_bit == 0) {
-            return error.Unsupported; // unknown critical chunk
+            return error.Unsupported;
         }
     }
-    // No IDAT: `z` below is empty and refused.
     if (hdr.ctype == color_type.palette and !have_plte) return error.BadImage;
 
-    // zlib header (RFC 1950): deflate, window <= 32 KiB, FCHECK, no preset dictionary.
     const z = idat.items;
     if (z.len < zlib_format.header_len) return error.BadImage;
     const cmf = z[zlib_format.cmf_at];
@@ -497,19 +445,15 @@ pub fn decodePng(gpa: Allocator, png: []const u8) Error!Rgba {
     const row_bytes: usize = (@as(usize, hdr.w) * bits_pp + bits_per_byte - 1) / bits_per_byte;
     const bpp: usize = @max(min_filter_bpp, bits_pp / bits_per_byte);
     const out_len = try rgbaLen(hdr.w, hdr.h);
-    // The inflated stream: one filter byte, then the packed samples, per row. Bounded by the
-    // pixel limit (at most 8 bytes per pixel) before anything is allocated for it.
     const stride: usize = filter_byte_len + row_bytes;
     const raw_len = std.math.mul(usize, stride, hdr.h) catch return error.TooLarge;
     if (raw_len > max_raw_bytes) return error.TooLarge;
 
-    // One spare byte: a stream that fills it holds extra data.
     const raw = try gpa.alloc(u8, raw_len + inflate_spare);
     defer gpa.free(raw);
     try inflateExact(z, raw);
     idat.clearAndFree(gpa);
 
-    // The row before the first one is all zeros (for the Up, Average and Paeth filters).
     const zero = try gpa.alloc(u8, row_bytes);
     defer gpa.free(zero);
     @memset(zero, 0);
@@ -525,17 +469,6 @@ pub fn decodePng(gpa: Allocator, png: []const u8) Error!Rgba {
     return .{ .w = hdr.w, .h = hdr.h, .px = px };
 }
 
-/// Inflates the zlib stream `z` (header already checked) into `buf`. The stream must give
-/// exactly `buf.len - 1` bytes, end with its Adler-32 footer, and the checksum must match.
-/// The spare last byte catches extra data, and lets a final empty stored block (which asks
-/// the writer for one byte of room) pass when the output is complete.
-///
-/// The decompressor runs in direct mode (no buffer of its own), writing into a fixed `Writer`
-/// over `buf`: matches are copied inside `buf` (the window is the output itself), and a write
-/// past its end fails with `error.WriteFailed` instead of calling `rebase`. Zig 0.15.2's
-/// buffered (indirect) mode is not used: its fixed-Huffman path writes a match without
-/// checking the space left and reaches `unreachable` in `Writer.rebase` on valid streams
-/// (review G3-I1; regression test "png: fixed Huffman ..."). Re-check on every Zig upgrade.
 fn inflateExact(z: []const u8, buf: []u8) Error!void {
     std.debug.assert(buf.len >= inflate_spare);
     const want = buf.len - inflate_spare;
@@ -544,27 +477,20 @@ fn inflateExact(z: []const u8, buf: []u8) Error!void {
     var out: std.Io.Writer = .fixed(buf);
     _ = dec.reader.streamRemaining(&out) catch return error.BadImage;
     if (out.end != want) return error.BadImage;
-    // The decompressor reads the (big-endian) checksum as a little-endian integer.
     if (@byteSwap(dec.container_metadata.zlib.adler) != Adler32.hash(buf[0..out.end])) return error.BadImage;
 }
 
-/// Stored deflate blocks hold at most this many bytes.
 const stored_max: u64 = 65535;
 
-/// Byte count of `encodePng` output for a `w` x `h` image: signature, IHDR, one IDAT (zlib
-/// header, stored blocks of 5 header bytes each, Adler-32), IEND.
 fn pngEncodedLen(w: u64, h: u64) u64 {
     const raw_len: u64 = (w * rgba_bytes + filter_byte_len) * h;
     return encodedFileLen(storedZlibLen(raw_len, storedBlocks(raw_len)));
 }
 
-/// Stored blocks `encodePng` writes for `raw_len` bytes (at least one, also for no bytes).
 fn storedBlocks(raw_len: u64) u64 {
     return @max(1, (raw_len + stored_max - 1) / stored_max);
 }
 
-/// Copies bytes `[off, off + dst.len)` of the unfiltered PNG stream of `img` (each row is a 0
-/// filter byte, then `w * 4` RGBA bytes) into `dst`.
 fn rawCopy(img: Rgba, off: usize, dst: []u8) void {
     const stride: usize = @as(usize, img.w) * rgba_bytes + filter_byte_len;
     var o = off;
@@ -627,8 +553,8 @@ pub fn encodePng(gpa: Allocator, img: Rgba) Error![]u8 {
     put32be(out, chunk, @intCast(zlen));
     @memcpy(out[chunk + chunk_layout.type_at ..][0..chunk_layout.type_len], chunk_type.idat);
     var p = chunk + chunk_layout.data_at;
-    out[p + zlib_format.cmf_at] = zlib_format.cmf_deflate_32k; // deflate, 32 KiB window
-    out[p + zlib_format.flg_at] = zlib_format.flg_fastest; // FCHECK: 0x7801 % 31 == 0, no dictionary, fastest
+    out[p + zlib_format.cmf_at] = zlib_format.cmf_deflate_32k;
+    out[p + zlib_format.flg_at] = zlib_format.flg_fastest;
     p += zlib_format.header_len;
     var adler: Adler32 = .{};
     var off: usize = 0;
@@ -636,7 +562,7 @@ pub fn encodePng(gpa: Allocator, img: Rgba) Error![]u8 {
     var b: u64 = 0;
     while (b < blocks) : (b += 1) {
         const len: usize = @min(raw - off, stored_max);
-        out[p] = if (b + 1 == blocks) stored_block.last else stored_block.not_last; // BFINAL, BTYPE 00
+        out[p] = if (b + 1 == blocks) stored_block.last else stored_block.not_last;
         std.mem.writeInt(u16, out[p + stored_block.len_at ..][0..2], @intCast(len), .little);
         std.mem.writeInt(u16, out[p + stored_block.nlen_at ..][0..2], ~@as(u16, @intCast(len)), .little);
         p += stored_block.header_len;
@@ -654,9 +580,6 @@ pub fn encodePng(gpa: Allocator, img: Rgba) Error![]u8 {
     return out;
 }
 
-// ---------------------------------------------------------------------------------------------
-// DIB (clipboard format 2) and BMP
-
 const bi_rgb: u32 = 0;
 const bi_rle8: u32 = 1;
 const bi_rle4: u32 = 2;
@@ -665,7 +588,6 @@ const bi_jpeg: u32 = 4;
 const bi_png: u32 = 5;
 const bi_alphabitfields: u32 = 6;
 
-/// BITMAPINFOHEADER fields (also the start of the V4 and V5 headers).
 const dib_layout = struct {
     const size = 0;
     const size_len = 4;
@@ -679,18 +601,14 @@ const dib_layout = struct {
     const y_pels_per_meter = 28;
     const clr_used = 32;
     const clr_used_len = 4;
-    /// The R, G, B, A masks: inside a V4/V5 header, or right after a 40-byte one.
     const masks = 40;
     const mask_len = 4;
 };
 
-/// biSize values.
 const dib_size = struct {
-    /// BITMAPINFOHEADER, V4 and V5: taken.
     const info = 40;
     const v4 = 108;
     const v5 = 124;
-    /// OS/2 and V2/V3 headers.
     const core = 12;
     const os2_short = 16;
     const v2 = 52;
@@ -698,11 +616,9 @@ const dib_size = struct {
     const os2 = 64;
 };
 
-/// biBitCount values.
 const dib_bpp = struct {
     const bgr = 24;
     const bgra = 32;
-    /// Unsupported: implied by JPEG/PNG, palettes, 16 bpp.
     const implied = 0;
     const indexed1 = 1;
     const indexed2 = 2;
@@ -712,22 +628,14 @@ const dib_bpp = struct {
 };
 
 const dib_planes = 1;
-/// A color table entry (RGBQUAD).
 const clr_entry_len = 4;
-/// Rows are padded to a multiple of 4 bytes.
 const dib_row_align = 4;
-/// 72 dpi.
 const pels_per_meter_72dpi = 2835;
-/// The byte of alpha in a BGRA pixel.
 const bgra_alpha = 3;
-/// Masks (r, g, b, a) of 32-bit BI_RGB: BGRA bytes.
 const bgra_masks = [rgba_channels]u32{ 0x00ff_0000, 0x0000_ff00, 0x0000_00ff, 0xff00_0000 };
-/// A color whose mask is empty reads as this.
 const absent_color = 0;
-/// An empty mask: the channel is absent.
 const no_mask = 0;
 
-/// The BMP file header (BITMAPFILEHEADER) before the DIB.
 const bmp_layout = struct {
     const magic = "BM";
     const file_size = 2;
@@ -745,11 +653,10 @@ const Field = struct {
         if (mask == 0) return .{ .mask = 0, .shift = 0, .bits = 0 };
         const shift: u5 = @intCast(@ctz(mask));
         const m: u64 = mask >> shift;
-        if (m & (m + 1) != 0) return error.BadImage; // not contiguous
+        if (m & (m + 1) != 0) return error.BadImage;
         return .{ .mask = mask, .shift = shift, .bits = @intCast(@popCount(mask)) };
     }
 
-    /// The field of pixel `v`, scaled to 8 bits (`none` if the mask is empty).
     fn get(f: Field, v: u32, none: u8) u8 {
         if (f.bits == 0) return none;
         const x: u32 = (v & f.mask) >> f.shift;
@@ -764,14 +671,11 @@ const Dib = struct {
     h: u32,
     top_down: bool,
     bpp: u16,
-    /// Masks (r, g, b, a) for BI_BITFIELDS / BI_ALPHABITFIELDS, null for BI_RGB.
     masks: ?[rgba_channels]u32,
-    /// Offset of the pixel data in the DIB.
     off: usize,
     stride: usize,
 };
 
-/// Mask `i` (r, g, b, a) at `dib_layout.masks`.
 fn dibMask(dib: []const u8, i: usize) u32 {
     return le32(dib, dib_layout.masks + i * dib_layout.mask_len);
 }
@@ -781,7 +685,7 @@ fn parseDib(dib: []const u8) Error!Dib {
     const size = le32(dib, dib_layout.size);
     switch (size) {
         dib_size.info, dib_size.v4, dib_size.v5 => {},
-        dib_size.core, dib_size.os2_short, dib_size.v2, dib_size.v3, dib_size.os2 => return error.Unsupported, // OS/2 and V2/V3 headers
+        dib_size.core, dib_size.os2_short, dib_size.v2, dib_size.v3, dib_size.os2 => return error.Unsupported,
         else => return error.BadImage,
     }
     if (dib.len < size) return error.BadImage;
@@ -814,7 +718,7 @@ fn parseDib(dib: []const u8) Error!Dib {
             }
             for (masks.?) |m| _ = try Field.init(m);
         },
-        bi_rle8, bi_rle4, bi_jpeg, bi_png => return error.Unsupported, // RLE, JPEG, PNG
+        bi_rle8, bi_rle4, bi_jpeg, bi_png => return error.Unsupported,
         else => return error.BadImage,
     }
     _ = try rgbaLen(w, h);
@@ -825,7 +729,6 @@ fn parseDib(dib: []const u8) Error!Dib {
             return o <= len and len - o >= n;
         }
     }.f;
-    // A color table is not expected at 24/32 bpp; skip biClrUsed entries only if that fits.
     const clr_used = le32(dib, dib_layout.clr_used);
     if (clr_used != 0) {
         if (std.math.mul(usize, clr_used, clr_entry_len)) |skip| {
@@ -881,7 +784,6 @@ pub fn decodeDib(gpa: Allocator, dib: []const u8) Error!Rgba {
             for (&fields, m) |*f, mask| f.* = try Field.init(mask);
         } else {
             for (&fields, bgra_masks) |*f, mask| f.* = try Field.init(mask);
-            // 32-bit BI_RGB: an all-zero alpha channel means "no alpha".
             var any = false;
             var i: usize = bgra_alpha;
             while (i < data.len) : (i += rgba_bytes) {
@@ -930,12 +832,10 @@ pub fn bmpFile(gpa: Allocator, dib: []const u8) Error![]u8 {
 }
 
 /// The DIB of a BMP file, when its pixels start right after the header (and masks), as
-/// `decodeDib` expects; null for other BMPs (gate P3 r3 G3-I7).
+/// `decodeDib` expects; null for other BMPs.
 pub fn bmpFileDib(bytes: []const u8) ?[]const u8 {
     const clr_used_at = bmp_layout.len + dib_layout.clr_used;
     if (bytes.len < clr_used_at + dib_layout.clr_used_len or !std.mem.eql(u8, bytes[0..bmp_layout.magic.len], bmp_layout.magic)) return null;
-    // A color table (biClrUsed) at 24/32 bpp would shift the pixels `decodeDib` reads; such
-    // BMPs are not taken (gate P3 r4 G4-I1).
     if (le32(bytes, clr_used_at) != 0) return null;
     const off = le32(bytes, bmp_layout.off_bits);
     const bi = le32(bytes, bmp_layout.len + dib_layout.size);
@@ -944,8 +844,6 @@ pub fn bmpFileDib(bytes: []const u8) ?[]const u8 {
     return bytes[bmp_layout.len..];
 }
 
-/// Bytes of the masks that follow a DIB header of `size` bytes with compression `comp`: the
-/// 3 or 4 masks after a 40-byte BI_BITFIELDS or BI_ALPHABITFIELDS header, else none.
 fn masksAfterHeader(size: u32, comp: u32) u64 {
     if (size != dib_size.info) return 0;
     return switch (comp) {
@@ -955,10 +853,6 @@ fn masksAfterHeader(size: u32, comp: u32) u64 {
     };
 }
 
-// ---------------------------------------------------------------------------------------------
-// Format 5
-
-/// Magic bytes of the image files `sniffMime` knows (besides `png_sig` and `bmp_layout.magic`).
 const file_magic = struct {
     const jpeg = "\xff\xd8\xff";
     const gif87a = "GIF87a";
@@ -967,7 +861,6 @@ const file_magic = struct {
     const tiff_be = "MM\x00*";
     const riff = "RIFF";
     const webp = "WEBP";
-    /// `webp` follows the RIFF tag and the 4-byte RIFF size.
     const webp_at = 8;
 };
 
@@ -999,9 +892,6 @@ pub fn sniffMime(bytes: []const u8) ?[]const u8 {
     }
     return null;
 }
-
-// ---------------------------------------------------------------------------------------------
-// Tests
 
 const testing = std.testing;
 
