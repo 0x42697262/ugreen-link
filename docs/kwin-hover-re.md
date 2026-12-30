@@ -127,11 +127,11 @@ delivered.
 ### 1.5 Our side (src/portal.zig, src/capture.zig)
 
 Our side is correct. We make these calls:
-- `SetPointerBarriers` on the outer edges (portal.zig:260-287);
-- `Enable` (148-149);
-- `Release` with `cursor_position` (302-324);
+- `SetPointerBarriers` on the outer edges (`portal.PortalBackend.setBarriers`, `capture_backend.barriersFor`);
+- `Enable` (`portal.PortalBackend.simpleCall(.enable, "Enable")`);
+- `Release` with `cursor_position` (`portal.PortalBackend.release`);
 - on deactivation, the release point goes back to the activation point or the peer entry point
-  (capture.zig:553-605, 703-705, 812-834).
+  (`capture.Capture.releasePoint`, `entryFromPeer`, `endForwarding`).
 
 None of these can freeze the pointer. `Release(cursor_position)` only warps on deactivation
 (`deactivate` → `warp`), after the hover has already happened.
@@ -169,6 +169,8 @@ Not possible. `updatePosition` only clamps to the union of outputs (`confineToBo
 **Reject.**
 
 ### (d) Overlay + `zwp_locked_pointer_v1` (freezes the pointer; fullest fix)
+
+(Built as `src/hoverguard.zig`; how it works now: hover-guard.md.)
 
 **Evidence that it works in KWin 6.8.2 (source-level; not runtime-tested):**
 

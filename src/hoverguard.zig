@@ -1,55 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The KWin hover guard (docs/kwin-hover-re.md, section 2 option (d)).
-//!
-//! While an InputCapture is active, KWin keeps moving the hidden pointer and sends
-//! `wl_pointer.enter`/`leave` to the windows under it, so local windows show hover effects. The
-//! guard maps a transparent full-output layer-shell overlay on the overlay layer while a capture
-//! is active (every enter then goes to us) and, when it can, locks the pointer with
-//! `zwp_locked_pointer_v1`, which freezes KWin's pointer position (`updatePosition` returns early
-//! while `m_locked`) but still sends the deltas to the capture.
-//!
-//! The lock must be gone before the portal `Release`: KWin drops the release warp while the
-//! pointer is locked. `GuardedBackend` therefore sits between `capture.Capture` and the real
-//! backend: a Release while the overlay is up first destroys the lock and the overlay, sends a
-//! `wl_display.sync`, and forwards the Release when the sync's `done` arrives (or after
-//! `release_wait_ms`).
-//!
-//! Pure-Zig Wayland client (no libc): `Wire`, `Msg`, `Reader` from wayland_clip.zig. Opcodes are
-//! the position of the request (event) in its interface, from 0.
-//! Core (wayland.xml):
-//!   wl_display     req: sync=0 get_registry=1             ev: error=0 delete_id=1
-//!   wl_registry    req: bind=0                            ev: global=0 global_remove=1
-//!   wl_callback                                           ev: done=0
-//!   wl_compositor  req: create_surface=0
-//!   wl_shm         req: create_pool(new_id, fd, size)=0
-//!   wl_shm_pool    req: create_buffer(new_id, offset, w, h, stride, format)=0 destroy=1
-//!   wl_buffer      req: destroy=0                         ev: release=0
-//!   wl_surface     req: destroy=0 attach=1 damage=2 commit=6 damage_buffer=9 (v4)
-//!   wl_seat        req: get_pointer=0 get_keyboard=1      ev: capabilities=0 name=1
-//!   wl_pointer     ev: enter(serial, surface, x, y)=0 leave(serial, surface)=1 motion=2
-//!                      button(serial, time, button, state)=3 (state: released 0, pressed 1)
-//!   wl_keyboard    ev: keymap(format, fd, size)=0 enter=1 leave=2
-//!                      key(serial, time, key, state)=3 (state: released 0, pressed 1)
-//!
-//! Uncaptured input (gate P3 r6 G6-H1): while a capture is active KWin hands buttons and keys to
-//! EIS, never to a surface. A `wl_pointer.button` or `wl_keyboard.key` press that reaches us (our
-//! only surface is the overlay) therefore means the compositor is not capturing any more (a
-//! portal-side drop with no signal): the overlay goes at once and `takeUncaptured` tells the
-//! daemon, which ends forwarding so local input comes back.
-//! Layer shell (wlr-layer-shell-unstable-v1):
-//!   zwlr_layer_shell_v1   req: get_layer_surface(new_id, surface, output?, layer, namespace)=0
-//!   zwlr_layer_surface_v1 req: set_size=0 set_anchor=1 set_exclusive_zone=2
-//!                              set_keyboard_interactivity=4 ack_configure=6 destroy=7
-//!                         ev: configure(serial, w, h)=0 closed=1
-//!   layer overlay = 3; anchor top 1 | bottom 2 | left 4 | right 8;
-//!   keyboard_interactivity none 0, exclusive 1, on_demand 2 (v4+).
-//! Pointer constraints (pointer-constraints-unstable-v1, not on disk; from the spec):
-//!   zwp_pointer_constraints_v1 (v1) req: destroy=0
-//!       lock_pointer(new_id zwp_locked_pointer_v1, surface, pointer, region?, lifetime uint)=1
-//!       confine_pointer(...)=2; lifetime: oneshot 1, persistent 2
-//!   zwp_locked_pointer_v1      req: destroy=0 set_cursor_position_hint(fixed x, fixed y)=1
-//!                                   set_region(region?)=2
-//!                              ev: locked=0 unlocked=1
+//! The KWin hover guard: a Wayland client that maps a transparent overlay and locks the pointer
+//! while an InputCapture is active (`HoverGuard`), and a `CaptureBackend` wrapper that drives it
+//! and orders the portal Release after the overlay is gone (`GuardedBackend`).
 
 const std = @import("std");
 const linux = std.os.linux;
@@ -69,9 +21,7 @@ const closeFd = wl.closeFd;
 
 pub const namespace = "ugreen-link-hover-guard";
 const max_objs = 32;
-/// The longest log line (longer lines are cut).
 const log_line_max = 320;
-/// The largest overlay side accepted from a configure (16384 x 16384 x 4 bytes fits a u32).
 const max_overlay_side = 16384;
 
 /// The interfaces the guard binds.
@@ -96,12 +46,10 @@ pub const version = struct {
     pub const layer_shell_on_demand = 4;
 };
 
-/// wl_fixed: a signed 24.8 fixed-point number.
 const fixed = struct {
     const frac_bits = 8;
     const frac_mask = (1 << frac_bits) - 1;
     const one = 1 << frac_bits;
-    /// Printed with two decimals.
     const hundredths = 100;
 };
 
@@ -186,7 +134,7 @@ pub const op = struct {
         pub const keyboard_none = 0;
         pub const keyboard_on_demand = 2;
     };
-    /// zwp_pointer_constraints_v1 (see the header comment).
+    /// zwp_pointer_constraints_v1.
     pub const constraints = struct {
         pub const req_destroy = 0;
         pub const req_lock_pointer = 1;
@@ -203,7 +151,7 @@ pub const op = struct {
 
 pub const Options = struct {
     lock: bool = true,
-    /// Also log wl_pointer enter/leave (diagnostics; too chatty for the daemon).
+    /// Also log wl_pointer enter/leave.
     verbose: bool = false,
 };
 pub const LogFn = logging.Fn;
@@ -219,7 +167,7 @@ pub const Counters = struct {
     lock_refused: u64 = 0,
     /// Releases sent before the compositor confirmed the overlay and lock were gone.
     released_late: u64 = 0,
-    /// Button or key presses that reached the overlay: the compositor was not capturing (G6-H1).
+    /// Button or key presses that reached the overlay.
     uncaptured_input: u64 = 0,
 };
 
@@ -231,11 +179,9 @@ const Obj = struct {
     live: bool = false,
     id: u32 = 0,
     kind: Kind = .registry,
-    /// Destroyed by us (or a done callback), waiting for wl_display.delete_id.
     zombie: bool = false,
 };
 
-/// One wl_fixed as "123.45".
 const Fixed = struct {
     v: i32,
     pub fn format(self: Fixed, w: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -254,8 +200,7 @@ pub const HoverGuard = struct {
     state: State = .off,
     wire: Wire = .{},
     objs: [max_objs]Obj = @splat(.{}),
-    /// The next never-used client id; freed ids (after delete_id) are reused first, as
-    /// libwayland does, so the compositor's object map does not grow with every crossing.
+    /// The next never-used client id; freed ids in `free_ids` are reused first.
     next_id: u32 = wl.first_client_id,
     free_ids: [max_objs]u32 = undefined,
     n_free: usize = 0,
@@ -273,10 +218,9 @@ pub const HoverGuard = struct {
     pointer: u32 = 0,
     keyboard: u32 = 0,
     constraints: u32 = 0,
-    /// A press reached the overlay since the last `takeUncaptured` (G6-H1).
+    /// A press reached the overlay since the last `takeUncaptured`.
     uncaptured: bool = false,
 
-    // The overlay (one at a time).
     surface: u32 = 0,
     layer_surface: u32 = 0,
     buffer: u32 = 0,
@@ -294,7 +238,6 @@ pub const HoverGuard = struct {
     }
 
     pub fn deinit(self: *HoverGuard) void {
-        // Closing the connection destroys the overlay and the lock in the compositor.
         self.wire.close();
         self.reset();
     }
@@ -377,25 +320,20 @@ pub const HoverGuard = struct {
         var m = Msg.init(self.layer_shell, op.layer_shell.req_get_layer_surface);
         m.putU32(self.layer_surface);
         m.putU32(self.surface);
-        m.putU32(wl.null_id); // output: the compositor's active output (follows the pointer in KWin)
+        m.putU32(wl.null_id);
         m.putU32(op.layer_shell.layer_overlay);
         m.putString(namespace);
         self.send(&m, null);
         self.reqArgs(self.layer_surface, ls.req_set_size, &.{ ls.size_from_anchors, ls.size_from_anchors });
         self.reqArgs(self.layer_surface, ls.req_set_anchor, &.{ls.anchor_all});
-        // -1: over panels too (their exclusive zones are ignored).
         self.reqArgs(self.layer_surface, ls.req_set_exclusive_zone, &.{@as(u32, @bitCast(ls.exclusive_zone_ignore))});
-        // KWin activates a layer surface that accepts focus; only an active (focused) surface
-        // can hold a lock (pointer_input.cpp:711-715). on_demand needs layer shell v4.
         const kb: u32 = if (self.layer_shell_version >= version.layer_shell_on_demand) ls.keyboard_on_demand else ls.keyboard_none;
         self.reqArgs(self.layer_surface, ls.req_set_keyboard_interactivity, &.{kb});
-        // The default input region is the whole surface.
         self.reqArgs(self.surface, op.surface.req_commit, &.{});
         self.got_locked = false;
         self.is_locked = false;
         if (self.canLock()) {
             self.locked_pointer = self.newObj(.locked_pointer);
-            // null region: the whole surface; oneshot: an unlock (focus change) is final.
             self.reqArgs(self.constraints, op.constraints.req_lock_pointer, &.{ self.locked_pointer, self.surface, self.pointer, wl.null_id, op.constraints.lifetime_oneshot });
         }
         if (self.state == .failed) return;
@@ -412,7 +350,6 @@ pub const HoverGuard = struct {
             self.counters.lock_refused += 1;
             self.log(.hover_guard_lock_refused, .{});
         }
-        // The lock goes first: KWin drops the Release warp while the pointer is locked.
         self.destroy(self.locked_pointer, op.locked_pointer.req_destroy);
         self.destroy(self.layer_surface, op.layer_surface.req_destroy);
         self.destroy(self.surface, op.surface.req_destroy);
@@ -446,18 +383,14 @@ pub const HoverGuard = struct {
         return self.is_locked;
     }
 
-    /// True once after a button or key press reached the overlay (the compositor is not
-    /// capturing; the overlay is already gone). The daemon then ends forwarding (G6-H1).
+    /// True once after a button or key press reached the overlay, which means the compositor is
+    /// not capturing; the overlay is already gone.
     pub fn takeUncaptured(self: *HoverGuard) bool {
         const u = self.uncaptured;
         self.uncaptured = false;
         return u;
     }
 
-    /// A press on the overlay: during a real capture the compositor gives presses to EIS, so the
-    /// capture is gone. Overlay off at once (local input comes back), and the daemon is told.
-    /// Only while engaged: a press that crossed our destroy (unmapping) belongs to a capture that
-    /// is ending anyway.
     fn onUncaptured(self: *HoverGuard, what: []const u8) void {
         if (!self.engaged()) return;
         self.counters.uncaptured_input += 1;
@@ -466,13 +399,10 @@ pub const HoverGuard = struct {
         self.disengage();
     }
 
-    // --- internals ---
-
     fn canLock(self: *const HoverGuard) bool {
         return self.opts.lock and self.constraints != 0 and self.pointer != 0 and self.layer_shell_version >= version.layer_shell_on_demand;
     }
 
-    /// One line of `ev` (events.zig), at its level.
     fn log(self: *HoverGuard, comptime ev: events.Event, args: anytype) void {
         self.logEvent(ev, args);
     }
@@ -485,8 +415,6 @@ pub const HoverGuard = struct {
         f(self.log_ctx, events.level(ev), w.buffered());
     }
 
-    /// Compositor error, EOF, a full buffer: `ev` is logged, then everything off, the connection
-    /// closed.
     fn logFail(self: *HoverGuard, comptime ev: events.Event, args: anytype) void {
         self.logEvent(ev, args);
         self.wire.close();
@@ -494,7 +422,6 @@ pub const HoverGuard = struct {
         self.state = .failed;
     }
 
-    /// Forgets every object (the caller closed the connection); keeps logging, counters, state.
     fn reset(self: *HoverGuard) void {
         var fresh = HoverGuard.init(self.gpa, self.opts);
         fresh.log_ctx = self.log_ctx;
@@ -560,7 +487,6 @@ pub const HoverGuard = struct {
         self.send(&m, null);
     }
 
-    /// A destructor request; the id stays reserved until delete_id.
     fn destroy(self: *HoverGuard, id: u32, opcode: u16) void {
         if (id == 0) return;
         self.reqArgs(id, opcode, &.{});
@@ -601,7 +527,6 @@ pub const HoverGuard = struct {
     fn handle(self: *HoverGuard, id: u32, opcode: u16, r: *Reader) error{Truncated}!void {
         if (id == wl.display_id) return self.onDisplay(opcode, r);
         const o = self.find(id) orelse return;
-        // Events for objects we destroyed (a configure for a removed overlay, ...) are ignored.
         if (o.zombie) return;
         switch (o.kind) {
             .registry => if (opcode == op.registry.ev_global) {
@@ -634,7 +559,6 @@ pub const HoverGuard = struct {
                     self.reqArgs(self.seat, op.seat.req_get_keyboard, &.{self.keyboard});
                 }
             },
-            // Presses count whatever `verbose` says; only enter/leave logging is verbose.
             .pointer => switch (opcode) {
                 op.pointer.ev_button => {
                     _ = try r.getU32();
@@ -656,7 +580,6 @@ pub const HoverGuard = struct {
                 else => {},
             },
             .keyboard => switch (opcode) {
-                // The keymap's fd is not needed: closed at once (a kept fd would pile up).
                 op.keyboard.ev_keymap => if (self.wire.takeFd()) |f| closeFd(f),
                 op.keyboard.ev_key => {
                     _ = try r.getU32();
@@ -728,7 +651,6 @@ pub const HoverGuard = struct {
                 return self.logFail(.hover_guard_off_no_layer_shell, .{});
             if (self.compositor == 0 or self.shm == 0)
                 return self.logFail(.hover_guard_off_no_shm, .{});
-            // A second round trip: the seat's capabilities (and so the pointer) answer the binds.
             return self.startSync(.binds);
         }
         self.state = .ready;
@@ -791,7 +713,6 @@ pub const HoverGuard = struct {
         const rc = linux.memfd_create(namespace, linux.MFD.CLOEXEC);
         if (sysErr(rc) != .SUCCESS) return error.MemfdCreate;
         const fd: posix.fd_t = @intCast(rc);
-        // Zero-filled (never mapped): transparent ARGB8888.
         if (sysErr(linux.ftruncate(fd, size)) != .SUCCESS) {
             closeFd(fd);
             return error.Ftruncate;
@@ -886,7 +807,6 @@ pub const GuardedBackend = struct {
     fn stop(p: *anyopaque) void {
         const self = cast(p);
         self.guard.disengage();
-        // In the caller's order: a deferred Release goes before the stop.
         self.sendPending();
         self.inner.stop();
     }
@@ -916,7 +836,6 @@ pub const GuardedBackend = struct {
                 return;
             }
         }
-        // An older deferred Release is replaced by this one.
         self.pending = null;
         self.inner.release(id, cursor);
     }
@@ -936,8 +855,6 @@ pub const GuardedBackend = struct {
         const ev = self.inner.nextEvent() orelse return null;
         switch (ev) {
             .activated => if (self.enabled) self.guard.engage(),
-            // Every event that ends (or suspends) the capture removes the overlay, enabled or not:
-            // an overlay without a capture would eat the user's clicks.
             .deactivated, .disabled, .closed, .zones => self.guard.disengage(),
             else => {},
         }
@@ -965,16 +882,9 @@ pub const GuardedBackend = struct {
     };
 };
 
-// ---------------------------------------------------------------------------------------------
-// Test helper: the compositor side
-
-/// The compositor on the server end of a socket pair. Globals: 1 wl_compositor v6, 2 wl_shm v2,
-/// 3 zwlr_layer_shell_v1 (`layer_shell_version`, 0 = absent), 4 wl_seat v7 (pointer),
-/// 5 zwp_pointer_constraints_v1 v1 (if `constraints`), 6 wl_output. Every request is appended
-/// to `trace` as "kind.name args\n" (display requests too; fds as "fd"). New client ids follow
-/// libwayland's rule (a free id, or the next one). A layer surface gets configure(serial,
-/// `out_w` x `out_h`) on its first commit; a lock gets `locked` once its surface has a buffer
-/// committed (if `auto_lock`). `hold_sync`: done for wl_display.sync waits for `releaseSyncs`.
+/// Test helper: the compositor on the server end of a socket pair. Every request the client
+/// sends is appended to `trace` as "kind.name args\n"; `hold_sync` holds the answers to
+/// wl_display.sync until `releaseSyncs`.
 pub const TestCompositor = struct {
     pub const FKind = enum { registry, callback, compositor, shm, pool, buffer, surface, region, layer_shell, layer_surface, seat, pointer, keyboard, constraints, locked_pointer };
     const ReqSig = struct { kind: FKind, opcode: u16, name: []const u8, sig: []const u8 };
@@ -1008,20 +918,16 @@ pub const TestCompositor = struct {
         .{ .kind = .locked_pointer, .opcode = 2, .name = "set_region", .sig = "u" },
     };
     const FObj = struct { live: bool = false, id: u32 = 0, kind: FKind = .registry, data: u32 = 0 };
-    /// The argument types in a `sigs` signature (wayland.xml's): any other is an fd (`h`).
     const arg = struct {
         const uint = 'u';
         const new_id = 'n';
         const string = 's';
     };
-    /// The name of every destructor request in `sigs`.
     const destroy_request = "destroy";
-    /// The most arguments of a request in `sigs`.
     const max_args = 6;
     const max_held = 8;
     const max_fobjs = 64;
     const recv_limit = 8192;
-    /// The globals' versions (see the struct's doc comment).
     const global_version = struct {
         const compositor = 6;
         const shm = 2;
@@ -1029,15 +935,10 @@ pub const TestCompositor = struct {
         const constraints = 1;
         const output = 4;
     };
-    /// The objects a bind of the global with name `n` makes: `bindable[n - first_global]`
-    /// (wl_output is not bindable here).
     const first_global = 1;
     const bindable = [_]FKind{ .compositor, .shm, .layer_shell, .seat, .constraints };
-    /// The keymap fd sent to a new keyboard: its size.
     const keymap_len = 64;
-    /// The time argument of the input events sent.
     const event_time = 1234;
-    /// Where `pointerEnter` puts the pointer.
     const enter_x = 10;
     const enter_y = 20;
 
@@ -1122,7 +1023,6 @@ pub const TestCompositor = struct {
                 .data => {},
                 .again => break,
                 .eof => {
-                    // The client is gone: whatever we still had to say is dropped.
                     self.wire.out_len = 0;
                     break;
                 },
@@ -1243,7 +1143,6 @@ pub const TestCompositor = struct {
             .seat => if (opcode == op.seat.req_get_keyboard) {
                 try self.add(u[0], .keyboard);
                 self.keyboard = u[0];
-                // keymap(xkb_v1, fd, size): a small memfd, as a real compositor sends one.
                 const rc = linux.memfd_create("test-keymap", linux.MFD.CLOEXEC);
                 if (sysErr(rc) != .SUCCESS) return error.Io;
                 const kfd: posix.fd_t = @intCast(rc);
@@ -1305,8 +1204,7 @@ pub const TestCompositor = struct {
         try self.ev(self.pointer, op.pointer.ev_leave, &.{ self.serial, surface });
     }
 
-    /// wl_pointer.button(serial, time, button, state) to the client's pointer (the surface with
-    /// pointer focus gets it; the client's only surface is its overlay).
+    /// wl_pointer.button(serial, time, button, state) to the client's pointer.
     pub fn pointerButton(self: *TestCompositor, button: u32, pressed: bool) !void {
         self.serial += 1;
         try self.ev(self.pointer, op.pointer.ev_button, &.{ self.serial, event_time, button, @intFromBool(pressed) });
@@ -1326,9 +1224,6 @@ pub const TestCompositor = struct {
         return std.mem.count(u8, self.trace.items, needle);
     }
 };
-
-// ---------------------------------------------------------------------------------------------
-// Tests
 
 const testing = std.testing;
 
