@@ -1,18 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The xdg-desktop-portal InputCapture backend (docs/mouse-crossing.md 3.1, 3a).
-//!
-//! D-Bus side (`dbus.zig`): Registry.Register (best effort), CreateSession2, Start (permission;
-//! restore token), ConnectToEIS, GetZones, SetPointerBarriers, Enable, Disable, Release, and the
-//! signals Activated, Deactivated, Disabled, ZonesChanged, Session.Closed.
-//! EIS side (`eis.zig`): the input events while a capture is active.
-//!
-//! Works with the portal frontend 1.22 on KDE (impl version 2: CreateSession2 + Start, a permission
-//! dialog on Start, restore tokens) and on Hyprland (xdph 1.5.0, impl version 1). With an impl of
-//! version 1 the frontend (1.22.2 `input-capture.c`) leaves CreateSession2 and Start unhandled
-//! (`impl_version < 2` → UnknownMethod) although its introspection lists them, and exposes
-//! `version` 1: there the session comes from the legacy `CreateSession(parent_window, options)`,
-//! whose Request Response carries `session_handle` and `capabilities` (no Start, no restore
-//! token, no dialog). Everything is asynchronous: `dispatch` never blocks.
+//! The xdg-desktop-portal InputCapture backend: a `CaptureBackend` that drives the portal over
+//! D-Bus (`dbus.zig`) and receives the captured input over EIS (`eis.zig`). Impl versions 1
+//! (legacy CreateSession) and 2 (CreateSession2 + Start) are supported; `dispatch` never blocks.
 
 const std = @import("std");
 const posix = std.posix;
@@ -31,19 +20,15 @@ const request_iface = "org.freedesktop.portal.Request";
 const session_iface = "org.freedesktop.portal.Session";
 const registry_iface = "org.freedesktop.host.portal.Registry";
 
-/// The signals we take, besides the InputCapture ones (`IcSignal`).
 const response_member = "Response";
 const closed_member = "Closed";
 const name_owner_changed_member = "NameOwnerChanged";
 
-/// The InputCapture signals we act on, by member name.
 const IcSignal = enum { Activated, Deactivated, Disabled, ZonesChanged };
 
-/// The `response` of a Request's Response signal.
 const response_success: u32 = 0;
 const response_canceled: u32 = 1;
 
-/// D-Bus errors meaning the portal, its interface or the method is not there.
 const missing_errors = [_][]const u8{
     dbus.error_unknown_method,
     "org.freedesktop.DBus.Error.UnknownInterface",
@@ -51,42 +36,29 @@ const missing_errors = [_][]const u8{
     "org.freedesktop.DBus.Error.UnknownObject",
 };
 
-/// The app id we register (D6). Needs `<app_id>.desktop` in an applications dir; without it the
-/// registration fails and the portal names us by our process.
+/// The app id we register with the portal; it needs `<app_id>.desktop` in an applications dir.
 pub const default_app_id = "io.github.ugreen_link.UgreenLink";
 
-/// Capabilities we ask for: keyboard (1) | pointer (2).
 const capabilities: u32 = 3;
-/// `persist_mode` of Start: 2, the permission lasts until it is revoked (a restore token).
 const persist_until_revoked: u32 = 2;
 
-/// Bounds for a zone from the portal: larger values are dropped.
 const max_zone_size: u32 = 1 << 16;
 const max_zone_offset: u32 = 1 << 20;
 
-/// The token file's first line: this, then `constants.token_version`.
 const token_magic = "ugreen-link-token ";
-/// The token file's first line, formatted.
 const token_header_bytes = 32;
 
-/// Calls awaiting their reply.
 const max_pending = 16;
-/// An object path we keep (the session handle, a Request path).
 const object_path_bytes = 256;
-/// Why the session failed, for the log.
 const detail_bytes = 320;
-/// The portal's unique bus name.
 const bus_name_bytes = 64;
-/// The restore token.
 const restore_token_bytes = 512;
-/// Events queued for the daemon.
 const max_events = 256;
-/// A handle token we make (`newToken`).
 const handle_token_bytes = 32;
 
 pub const Options = struct {
     app_id: []const u8 = default_app_id,
-    /// Where the restore token lives (KDE: no dialog after the first time). null = none.
+    /// Where the restore token lives. null = none.
     token_path: ?[]const u8 = null,
     /// For tests: connect to this already connected socket instead of the session bus.
     test_fd: ?posix.fd_t = null,
@@ -138,8 +110,7 @@ pub const PortalBackend = struct {
     n_zones: usize = 0,
     /// Zones handed out with the last `.zones` event (stable until the next dispatch).
     zones_out: [cb.max_zones]cb.Zone = undefined,
-    /// We passed a restore token to Start (KDE then skips the dialog if it is still valid; the
-    /// portal does not say whether it did).
+    /// We passed a restore token to Start (whether the portal honored it is unknown).
     restored: bool = false,
     sent_token: bool = false,
     /// Start returned a restore token (saved for the next start).
@@ -149,14 +120,13 @@ pub const PortalBackend = struct {
     token_buf: [restore_token_bytes]u8 = undefined,
     token_len: usize = 0,
 
-    /// EIS devices currently emulating (KWin starts two: pointer and keyboard).
+    /// EIS devices currently emulating.
     emulating: u32 = 0,
 
     events: [max_events]cb.Event = undefined,
     ev_head: usize = 0,
     ev_len: usize = 0,
-    /// Events dropped because the queue was full (input only; control events are never dropped
-    /// silently: a full queue ends the session).
+    /// Input events dropped because the queue was full.
     dropped: u64 = 0,
 
     pub fn init(gpa: std.mem.Allocator, opts: Options) PortalBackend {
@@ -222,8 +192,6 @@ pub const PortalBackend = struct {
         return cast(p).detail();
     }
 
-    // ---- control ---------------------------------------------------------------------------
-
     pub fn start(self: *PortalBackend) !void {
         self.teardown();
         self.legacy = false;
@@ -240,17 +208,12 @@ pub const PortalBackend = struct {
         self.flushAll();
     }
 
-    /// The bus accepted us (SASL done, Hello sent): match rules, then the first portal call.
     fn begin(self: *PortalBackend) !void {
         const c = &self.conn.?;
-        // Match rules before any call (the Request documentation requires it for Response). The
-        // bus resolves the well-known sender to the portal's unique name; we also check it.
         _ = try c.addMatch("type='signal',sender='" ++ portal_dest ++ "',interface='" ++ request_iface ++ "',member='" ++ response_member ++ "'");
         _ = try c.addMatch("type='signal',sender='" ++ portal_dest ++ "',interface='" ++ ic_iface ++ "',path='" ++ portal_path ++ "'");
         _ = try c.addMatch("type='signal',sender='" ++ portal_dest ++ "',interface='" ++ session_iface ++ "',member='" ++ closed_member ++ "'");
         _ = try c.addMatch("type='signal',sender='" ++ dbus.bus_name ++ "',interface='" ++ dbus.bus_interface ++ "',member='" ++ name_owner_changed_member ++ "',arg0='" ++ portal_dest ++ "'");
-        // Start the portal if it is not running yet (D-Bus activation; GetNameOwner alone would
-        // not, gate N3), then ask who it is: signals from anyone else are dropped.
         var sb = dbus.Builder.init(self.gpa);
         defer sb.deinit();
         try sb.string(portal_dest);
@@ -270,7 +233,6 @@ pub const PortalBackend = struct {
         try self.track(serial, .name_owner);
     }
 
-    /// Registry.Register must be the first portal call; it may fail (no .desktop file).
     fn register(self: *PortalBackend) !void {
         var b = dbus.Builder.init(self.gpa);
         defer b.deinit();
@@ -355,7 +317,6 @@ pub const PortalBackend = struct {
 
     pub fn release(self: *PortalBackend, id: u32, cursor: ?cb.Point) void {
         if (self.phase != .running) return;
-        // On failure local input comes back anyway when the session closes: end it.
         self.releaseInner(id, cursor) catch self.fail(.io_error);
         self.flushAll();
     }
@@ -377,8 +338,6 @@ pub const PortalBackend = struct {
         try b.endVardict();
         try self.call(.release, portal_path, ic_iface, "Release", &b);
     }
-
-    // ---- poll ------------------------------------------------------------------------------
 
     pub fn pollFds(self: *PortalBackend, out: []posix.pollfd) usize {
         var n: usize = 0;
@@ -408,12 +367,9 @@ pub const PortalBackend = struct {
             }
             if (self.phase == .connecting) {
                 if (c.state == .failed) return self.fail(.io_error);
-                // Ready = Hello answered: the unique name (request paths) is known.
                 if (c.state == .ready) self.begin() catch return self.fail(.io_error);
             }
         }
-        // EIS events stay in the receiver's queue (it stops reading when that is full, so nothing
-        // is lost) and are handed out one by one in `nextEvent`.
         if (self.receiver) |*r| r.onReadable();
         self.flushAll();
     }
@@ -422,7 +378,7 @@ pub const PortalBackend = struct {
         while (self.ev_len == 0) {
             const r = if (self.receiver) |*x| x else return null;
             const ev = r.nextEvent() orelse {
-                r.flush(); // pongs
+                r.flush();
                 return null;
             };
             self.handleEis(ev);
@@ -438,8 +394,6 @@ pub const PortalBackend = struct {
         if (self.receiver) |*r| r.flush();
     }
 
-    // ---- helpers ---------------------------------------------------------------------------
-
     fn session(self: *const PortalBackend) []const u8 {
         return self.session_buf[0..self.session_len];
     }
@@ -449,7 +403,6 @@ pub const PortalBackend = struct {
         return std.fmt.bufPrint(buf, "ugl{d}_{d}", .{ linux.getpid(), self.token_n }) catch "ugl";
     }
 
-    /// /org/freedesktop/portal/desktop/request/<sender without ':' and '.' as '_'>/<token>
     fn requestPath(self: *const PortalBackend, out: []u8, token: []const u8) usize {
         return objPath(self, out, "request", token);
     }
@@ -496,7 +449,6 @@ pub const PortalBackend = struct {
                 },
                 else => {},
             }
-            // Never lose a control event: drop the oldest instead.
             self.ev_head = (self.ev_head + 1) % self.events.len;
             self.ev_len -= 1;
         }
@@ -504,9 +456,6 @@ pub const PortalBackend = struct {
         self.ev_len += 1;
     }
 
-    /// End the session: local input comes back (the compositor ends a capture whose session
-    /// closes), then report it.
-    /// Fail with a reason for the log (`detail`).
     fn failWith(self: *PortalBackend, why: cb.CloseReason, comptime fmt: []const u8, args: anytype) void {
         if (self.phase == .dead) return;
         self.setDetail(fmt, args);
@@ -532,8 +481,6 @@ pub const PortalBackend = struct {
         self.push(.{ .closed = why });
     }
 
-    // ---- D-Bus messages --------------------------------------------------------------------
-
     fn handleMessage(self: *PortalBackend, m: *dbus.Message) void {
         switch (m.type) {
             .method_return, .@"error" => {
@@ -543,8 +490,6 @@ pub const PortalBackend = struct {
                 self.onReturn(op, m) catch |e| self.failWith(.io_error, "unexpected answer to {s}: {s}", .{ opMethod(op), @errorName(e) });
             },
             .signal => self.onSignal(m) catch {
-                // Malformed (or a call we could not queue): ignore it; a broken connection is
-                // noticed by the next read or flush.
                 self.bad_signals += 1;
             },
             else => {},
@@ -557,19 +502,12 @@ pub const PortalBackend = struct {
         const text: []const u8 = if (m.signature.len > 0 and m.signature[0] == 's') (br.readString() catch "") else "";
         const why: cb.CloseReason = if (isMissing(name)) .unavailable else .io_error;
         switch (op) {
-            // Registration is optional (no .desktop file, or already registered).
             .register => self.createSession() catch self.fail(.io_error),
-            // Frontend 1.22 with an impl of version 1 (xdph 1.5.0): CreateSession2 is not handled
-            // there; use the legacy CreateSession.
             .create_session => if (std.mem.eql(u8, name, dbus.error_unknown_method)) {
                 self.createSessionV1() catch |e| self.failWith(.io_error, "CreateSession (version 1) could not be sent: {s}", .{@errorName(e)});
             } else self.failWith(why, "InputCapture.CreateSession2 failed: {s}: {s}", .{ name, text }),
             .create_session_v1 => self.failWith(why, "InputCapture.CreateSession (version 1) failed: {s}: {s}", .{ name, text }),
-            // A Release or Disable for a capture that is gone is harmless.
-            // A Release the portal refused leaves the capture on: close the session, which
-            // always releases.
             .release => self.failWith(.io_error, "InputCapture.Release failed: {s}: {s}", .{ name, text }),
-            // Started or not (already running, or no activation file): ask for the owner anyway.
             .start_service => self.askOwner() catch self.fail(.io_error),
             .name_owner => self.failWith(.unavailable, "no portal: GetNameOwner(" ++ portal_dest ++ ") failed: {s}: {s}", .{ name, text }),
             .disable, .close => {},
@@ -623,8 +561,6 @@ pub const PortalBackend = struct {
                 try self.startSession();
             },
             .start, .create_session_v1, .get_zones, .set_barriers => {
-                // The Request object path; the Response signal carries the result. The portal
-                // may use another path than the one we predicted (old frontends): follow it.
                 var r = m.body();
                 const p = try r.readObjectPath();
                 const slot: struct { *[object_path_bytes]u8, *usize } = switch (op) {
@@ -640,7 +576,6 @@ pub const PortalBackend = struct {
             .connect_eis => {
                 if (m.n_fds == 0) return error.NoFd;
                 const fd = m.takeFd(0) orelse return error.NoFd;
-                // A second answer replaces the first receiver (gate P3 r3 G3-X4: no fd leak).
                 if (self.receiver) |*old| old.deinit();
                 self.receiver = null;
                 setNonBlock(fd) catch {
@@ -668,7 +603,6 @@ pub const PortalBackend = struct {
         try self.call(.create_session, portal_path, ic_iface, "CreateSession2", &b);
     }
 
-    /// Session handle and capabilities from the legacy CreateSession's Response.
     fn legacySession(self: *PortalBackend, vd: anytype) !u32 {
         var shr = (try vd.find("session_handle")) orelse return error.NoSessionHandle;
         const sh = try shr.readObjectPath();
@@ -678,7 +612,6 @@ pub const PortalBackend = struct {
         return (try vd.get("capabilities", u32)) orelse return error.NoCapabilities;
     }
 
-    /// The legacy call for an impl of version 1: the session and the "start" in one Request.
     fn createSessionV1(self: *PortalBackend) !void {
         self.phase = .starting;
         self.legacy = true;
@@ -737,7 +670,6 @@ pub const PortalBackend = struct {
             var r = m.body();
             const name = try r.readString();
             if (!std.mem.eql(u8, name, portal_dest)) return;
-            // The portal went away or was replaced: our session is gone with it.
             if (self.owner_len > 0) self.fail(.closed);
             return;
         }
@@ -754,24 +686,17 @@ pub const PortalBackend = struct {
                 var vd = try r.enterVardict();
                 self.remembered = false;
                 if (self.legacy) {
-                    // A malformed answer ends the session with a reason (gate P3 X-4); it must not
-                    // leave it starting forever.
                     const caps = self.legacySession(&vd) catch |e| return self.failWith(.io_error, "InputCapture.CreateSession (version 1): malformed answer ({s})", .{@errorName(e)});
                     if (caps & capabilities != capabilities) return self.failWith(.unavailable, "InputCapture.CreateSession (version 1) granted capabilities {d}, need keyboard and pointer (3)", .{caps});
                     self.setDetail("InputCapture version 1 (legacy CreateSession; no restore token)", .{});
-                    // No dialog exists on this path, so nothing has to be remembered: no "may ask
-                    // again" hint.
                     self.remembered = true;
                 } else if (try vd.get("restore_token", []const u8)) |t| {
                     if (self.saveToken(t)) |_| {
                         self.remembered = true;
                     } else |e| {
-                        // Never the token itself in the log, only why it was not kept.
                         self.token_error = e;
                     }
                 } else {
-                    // No token: the user did not allow "without asking next time" (KDE), or the
-                    // portal does not persist (xdph). The stored one was single-use: forget it.
                     self.clearToken();
                 }
                 self.restored = self.sent_token;
@@ -793,7 +718,6 @@ pub const PortalBackend = struct {
                     var arr = try zr.enterArray();
                     while (!arr.atEnd()) {
                         const z = try arr.read(struct { w: u32, h: u32, x: i32, y: i32 });
-                        // Ignore zones no real screen has (and that would overflow later math).
                         const sane = z.w > 0 and z.h > 0 and z.w <= max_zone_size and z.h <= max_zone_size and @abs(z.x) <= max_zone_offset and @abs(z.y) <= max_zone_offset;
                         if (sane and self.n_zones < self.zones.len) {
                             self.zones[self.n_zones] = .{ .width = z.w, .height = z.h, .x = z.x, .y = z.y };
@@ -854,8 +778,6 @@ pub const PortalBackend = struct {
         }
     }
 
-    // ---- EIS -------------------------------------------------------------------------------
-
     fn handleEis(self: *PortalBackend, ev: eis.Event) void {
         switch (ev) {
             .ready, .frame => {},
@@ -877,18 +799,9 @@ pub const PortalBackend = struct {
         }
     }
 
-    // ---- restore token ---------------------------------------------------------------------
-
-    /// Read the restore token: `ugreen-link-token 1` then the token (`constants.token_version`),
-    /// or the token alone (version 0, before versioning; rewritten as version 1 at the next
-    /// save). A file from a newer version (`TokenFileFromNewerVersion`) or with a broken header
-    /// (`TokenFileBroken`) is deleted: that is the fix, the desktop asks for the permission once
-    /// more and a new token is saved. Reported in `token_error` and at once in `detail` (logged by
-    /// the capture at the start, also when the start fails or the session never becomes ready).
     fn loadToken(self: *PortalBackend) void {
         self.token_len = 0;
         const p = self.opts.token_path orelse return;
-        // Never through a symlink (gate N4).
         const fd = posix.open(p, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true }, 0) catch return;
         const f = std.fs.File{ .handle = fd };
         defer f.close();
@@ -921,16 +834,12 @@ pub const PortalBackend = struct {
         self.detail_is_note = true;
     }
 
-    /// Remove a used token that was not renewed (it would only fail next time).
     fn clearToken(self: *PortalBackend) void {
         self.token_len = 0;
         const p = self.opts.token_path orelse return;
         std.fs.cwd().deleteFile(p) catch {};
     }
 
-    /// Save the new single-use token (0600, in a directory we create 0700; a symlink is not
-    /// followed). Any failed step is an error (the permission is then not remembered); a token
-    /// that may not be private is removed.
     fn saveToken(self: *PortalBackend, t: []const u8) !void {
         if (t.len == 0 or t.len >= self.token_buf.len) return error.TokenTooLong;
         @memcpy(self.token_buf[0..t.len], t);
@@ -938,7 +847,6 @@ pub const PortalBackend = struct {
         const p = self.opts.token_path orelse return;
         if (std.fs.path.dirname(p)) |d| {
             try std.fs.cwd().makePath(d);
-            // The directory itself: 0700, but never through a symlink (gate N4).
             const dfd = try posix.open(d, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0);
             defer posix.close(dfd);
             try posix.fchmod(dfd, paths.dir_private);
@@ -946,7 +854,6 @@ pub const PortalBackend = struct {
         const fd = try posix.open(p, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .NOFOLLOW = true, .CLOEXEC = true }, paths.file_private);
         errdefer std.fs.cwd().deleteFile(p) catch {};
         defer posix.close(fd);
-        // An existing file keeps its mode on open: make it 0600.
         try posix.fchmod(fd, paths.file_private);
         const f = std.fs.File{ .handle = fd };
         var hb: [token_header_bytes]u8 = undefined;
@@ -961,8 +868,6 @@ fn setNonBlock(fd: posix.fd_t) !void {
     const nb: usize = @as(u32, @bitCast(posix.O{ .NONBLOCK = true }));
     _ = try posix.fcntl(fd, posix.F.SETFL, fl | nb);
 }
-
-// ---- tests: a fake portal on a fake bus, a fake EIS behind ConnectToEIS -----------------------
 
 const testing = std.testing;
 

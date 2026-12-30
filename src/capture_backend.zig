@@ -1,24 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The input-capture backend interface (docs/mouse-crossing.md, "Backends").
-//!
-//! The crossing state machine (`capture.zig`) only talks to this interface, so another way to
-//! capture input (an evdev hotkey-only mode, X11 pointer barriers, ...) can be added without
-//! touching it. Today the only implementation is the xdg-desktop-portal InputCapture backend
-//! (`portal.zig`).
-//!
-//! Contract:
-//! - Everything is non-blocking. The owner polls the descriptors from `pollFds`, then calls
-//!   `dispatch`, then drains `nextEvent` until it returns null.
-//! - `start` asks for a capture session (it may show a permission dialog). The answer comes as
-//!   an event: `.ready` (then `.zones`), or `.closed`.
-//! - Input events are delivered only while a capture is active (between `.activated` and
-//!   `.deactivated` / `.disabled` / `.closed`). The backend drops input that does not belong to
-//!   the current activation.
-//! - The compositor may end a capture at any time (its own escape key, a crash of ours): the
-//!   backend reports that as `.deactivated` or `.disabled`, never silently.
-//! - `release` gives the pointer and keyboard back to the local desktop. It must not block and
-//!   must not fail visibly: if the backend cannot reach the compositor, local input comes back
-//!   when the backend's connection closes (`stop`).
+//! The input-capture backend interface used by the crossing state machine (`capture.zig`), its
+//! events, and the barrier layout for an exit edge. Every call is non-blocking: poll `pollFds`,
+//! call `dispatch`, then drain `nextEvent` until it returns null.
 
 const std = @import("std");
 const posix = std.posix;
@@ -57,11 +40,9 @@ pub const CloseReason = enum {
 };
 
 pub const Event = union(enum) {
-    /// The capture session exists and is permitted. `restored`: no dialog was shown.
-    /// `restored`: a stored permission was presented (no dialog expected). `remembered`: the
-    /// permission will be remembered for the next start (the user allowed it to be).
-    /// `token_error`: the restore token could not be saved (so it is not remembered), or the
-    /// stored one came from a newer version (removed).
+    /// The capture session exists and is permitted. `restored`: a stored permission was
+    /// presented. `remembered`: the permission is kept for the next start. `token_error`: the
+    /// restore token could not be saved, or the stored one was removed.
     ready: struct { restored: bool, remembered: bool = false, token_error: ?anyerror = null },
     /// The current zones (after `ready` and after every change). The slice is valid until the
     /// next `dispatch`.
@@ -78,7 +59,6 @@ pub const Event = union(enum) {
     /// The session is gone. A new `start` is needed.
     closed: CloseReason,
 
-    // ---- input, only while activated -----------------------------------------------------
     /// Relative pointer motion in logical pixels (already accelerated by the compositor).
     motion: struct { dx: f64, dy: f64 },
     /// evdev button code (BTN_LEFT = 0x110, ...).
@@ -157,14 +137,13 @@ pub const CaptureBackend = struct {
     }
 };
 
-/// The barriers for an exit edge: one per zone whose edge lies on the outer boundary of the
-/// union of all zones (nothing can sit beyond it, so the portal accepts it).
-/// `exit_edge`: where the cursor leaves this PC. Ids are 1-based zone indexes.
+/// The side of the screens where the cursor leaves this PC.
 pub const Edge = enum { left, right, top, bottom };
 
+/// The barriers for `exit_edge`: one per zone whose edge lies on the outer boundary of the union
+/// of all zones, written to `out`. Ids are 1-based zone indexes.
 pub fn barriersFor(zones: []const Zone, exit_edge: Edge, out: []Barrier) []Barrier {
     if (zones.len == 0) return out[0..0];
-    // Union bounds.
     var min_x: i64 = std.math.maxInt(i64);
     var min_y: i64 = std.math.maxInt(i64);
     var max_x: i64 = std.math.minInt(i64);

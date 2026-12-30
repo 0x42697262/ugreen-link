@@ -1,66 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Receiver-side client of the libei / EIS wire protocol ("ei" protocol). Pure Zig, no libc.
-//!
-//! The InputCapture portal's ConnectToEIS hands us a Unix stream socket to the compositor's EIS
-//! implementation (KWin 6.8: libeis). On it we are a *receiver* context: the compositor creates a
-//! seat, we bind it, it creates a "capture pointer" device (ei_pointer + ei_button + ei_scroll)
-//! and a "capture keyboard" device (ei_keyboard, XKB keymap fd), and on portal activation it calls
-//! eis_device_start_emulating(dev, activation_id) and sends the captured input as events.
-//!
-//! Protocol source: libei 1.6.0, proto/protocol.xml. Interfaces and versions this client speaks:
-//! ei_handshake v1, ei_connection v1, ei_callback v1, ei_pingpong v1, ei_seat v2, ei_device v3,
-//! ei_pointer v1, ei_scroll v1, ei_button v1, ei_keyboard v1. ei_pointer_absolute, ei_touchscreen
-//! and ei_text are deliberately not announced and never bound (KWin would otherwise create its
-//! absolute device). Opcodes are assigned by proto/ei-scanner as `len(interface.requests)`
-//! (resp. `len(interface.events)`) at parse time, i.e. the position of the request (event) within
-//! its interface in document order, from 0; requests and events have separate ranges. Every
-//! message has a `since` version; the generated dispatcher (src/ei-proto.c.tmpl) rejects a message
-//! whose `since` exceeds the object's version. Interface "indices" (used by libeis for the seat
-//! capability masks, `bit(EIS_*_INTERFACE_INDEX)`) are the interface positions in protocol.xml.
-//!
-//! Wire format (doc/protocol/doc/overview.md, types.md): a 16-byte header
-//!   [0..8] u64 object id   [8..12] u32 length incl. header   [12..16] u32 opcode
-//! then the arguments, all in the EIS implementation's native byte order: u32/i32/f32 4 bytes,
-//! u64/new_id/object_id 8 bytes, string = u32 length incl. the NUL (0 = null string) followed by
-//! the bytes zero-padded to a multiple of 4, fd = no bytes (passed with SCM_RIGHTS).
-//! Client object ids start at 1 (0 is ei_handshake); server ids are >= 0xff00000000000000.
-//!
-//! Behavior follows the libei client (src/libei*.c) except where marked "Deviation":
-//! - Handshake: handshake_version(1), context_type(receiver), name, interface_version for each
-//!   interface above (libei order), finish. Deviation: libei waits for the server's
-//!   handshake_version event before sending; we queue it in `start()` because v1 is the only
-//!   version and every valid server version is >= 1.
-//! - On ei_handshake.connection we send ei_connection.sync like libei (the callback is dropped on
-//!   ei_callback.done). ei_connection.ping is answered at once with ei_pingpong.done(0).
-//! - On ei_seat.done we bind the OR of the advertised masks for ei_pointer, ei_button, ei_scroll
-//!   and ei_keyboard only, then emit `.ready` (once, for the first seat).
-//! - On ei_device.done of a device with version >= 3 we send ei_device.ready (libei does this when
-//!   the DEVICE_ADDED event is released; libeis does not resume a v3 device before it).
-//! - Received keymap fds are closed immediately; the keymap is not needed to forward evdev codes.
-//!   An fd is kept only until every message starting in the read that delivered it has been
-//!   handled (the sender attaches it to the first byte of its message): the fd of a skipped
-//!   message is closed then, so it can never be taken for a later message.
-//! - `onReadable` reads at most `max_read_per_call` bytes (the socket stays readable for the
-//!   rest) and writes the automatic answers (pongs, sync, bind, ready) between reads, so a
-//!   flood of pings cannot overflow the output buffer while the peer keeps reading.
-//! - Versions: the version of each interface is min(ours, the server's interface_version event).
-//!   A server-created object with version 0 or above that is a protocol error (libei:
-//!   DISCONNECT_IF_INVALID_VERSION), as is a known event whose `since` exceeds the object version.
-//! - Events for unknown or destroyed objects are skipped by length (libei: lookup ENOENT).
-//!   Deviation: an unknown opcode on a known object is skipped by length (libei disconnects).
-//! - Device state is checked like libei: start_emulating needs a resumed, non-emulating device;
-//!   stop_emulating, frame and input events need an emulating device; otherwise protocol error.
-//!   Deviation: if a device is paused or destroyed while emulating we emit `.stop_emulating`
-//!   (libei emits DEVICE_PAUSED / DEVICE_REMOVED, which this API does not have).
-//! - Deviation: ei_seat.capability and ei_device.interface for interfaces we do not use
-//!   (pointer_absolute, touchscreen, text, unknown names) are ignored rather than rejected; such
-//!   sub-objects are not registered, so their events are skipped as unknown objects.
-//! - Deviation: non-finite floats in motion/scroll events are replaced by 0.
-//! - Deviation (bounded memory): messages longer than `max_message_len` (libei: 1 MiB), more than
-//!   `max_objects` live objects, more than `max_fds` unconsumed fds, or more than
-//!   `out_buf_len` unsent bytes end the connection. Lengths that are not a multiple of 4 too.
-//! - On a protocol error detected here we send ei_connection.disconnect (best effort), like
-//!   ei_disconnect(); on EOF, transport errors or the server's disconnected event we do not.
+//! Receiver-side client of the libei / EIS wire protocol ("ei" protocol), pure Zig: the
+//! `Receiver` turns the compositor's captured input into `Event`s. Also the shared message codec
+//! (`Msg`, `Reader`) and a test peer that plays the compositor (`FakeEis`).
 
 const std = @import("std");
 const linux = std.os.linux;
@@ -68,19 +9,15 @@ const posix = std.posix;
 
 /// Size of the message header.
 pub const header_len = 16;
-/// Byte offsets in the header: object id (u64), length incl. header (u32), opcode (u32).
 const header_off = struct {
     const object_id = 0;
     const length = object_id + @sizeOf(u64);
     const opcode = length + @sizeOf(u32);
 };
-/// Message lengths and padded strings are multiples of this.
 const wire_align = 4;
-/// Length field of the null string.
 const null_string_len: u32 = 0;
-/// Raw system calls return -errno in (-errno_max, 0).
 const errno_max = 4096;
-/// Longest message accepted or produced. The largest real message is a seat or device name.
+/// Longest message accepted or produced.
 pub const max_message_len: u32 = 4096;
 /// Live protocol objects (connection, callbacks, seats, devices, device sub-interfaces).
 pub const max_objects = 64;
@@ -93,8 +30,6 @@ const in_buf_len = 2 * max_message_len;
 pub const max_read_per_call = 64 * 1024;
 const out_buf_len = 8192;
 const event_capacity = 256;
-/// Parsing pauses while fewer queue slots than this are free: one message can emit at most one
-/// event per live device (seat destroyed while emulating) plus `.ready`.
 const event_reserve = max_objects + 2;
 
 /// First id of the server's object id range.
@@ -250,10 +185,8 @@ fn interfaceFromName(name: []const u8) ?Interface {
     return null;
 }
 
-/// The version every event exists since, unless it names another `since`.
 const event_since_first: u32 = 1;
 
-/// `destroyed(serial)` has the same opcode on all four input sub-interfaces.
 const input_ev_destroyed: u32 = pointer_ev.destroyed;
 comptime {
     std.debug.assert(button_ev.destroyed == input_ev_destroyed);
@@ -261,15 +194,10 @@ comptime {
     std.debug.assert(keyboard_ev.destroyed == input_ev_destroyed);
 }
 
-/// ei_device.region(offset_x, offset_y, width, height, scale): four u32, then an f32.
 const region_u32_args = 4;
-/// ei_keyboard.modifiers(serial, depressed, locked, latched, group): the serial, then four u32.
 const modifiers_state_args = 4;
-/// callback_data of the ei_pingpong.done we send (libei sends 0 too).
 const pong_data: u64 = 0;
 
-/// `since` of a known event, or null for an opcode this client does not know. Event opcodes are
-/// dense from 0, so an interface has its last opcode + 1 events; ei_pingpong has none.
 fn eventSince(iface: Interface, opcode: u32) ?u32 {
     const count: u32 = switch (iface) {
         .connection => connection_ev.ping + 1,
@@ -302,7 +230,7 @@ pub const Event = union(enum) {
     scroll_discrete: struct { dx: i32, dy: i32 },
     /// ei_scroll.scroll_stop with is_cancel == 0: scrolling on the axis stopped (kinetic end).
     scroll_stop: struct { x: bool, y: bool },
-    /// ei_scroll.scroll_stop with is_cancel != 0: scrolling on the axis was cancelled.
+    /// ei_scroll.scroll_stop with is_cancel != 0: scrolling on the axis was canceled.
     scroll_cancel: struct { x: bool, y: bool },
     /// evdev key code (KEY_A = 30).
     key: struct { code: u32, pressed: bool },
@@ -451,25 +379,20 @@ const Object = struct {
     id: u64 = 0,
     iface: Interface = .connection,
     version: u32 = 0,
-    /// Seat of a device, device of a sub-interface, connection of a callback/seat.
     parent: u64 = 0,
-    // ei_seat
     seat_done: bool = false,
     cap_pointer: u64 = 0,
     cap_button: u64 = 0,
     cap_scroll: u64 = 0,
     cap_keyboard: u64 = 0,
-    // ei_device
     dev_done: bool = false,
     resumed: bool = false,
     emulating: bool = false,
 };
 
-/// struct cmsghdr { size_t cmsg_len; int cmsg_level; int cmsg_type; }, then the fds.
 const cmsg_level_off = @sizeOf(usize);
 const cmsg_type_off = cmsg_level_off + @sizeOf(i32);
 const cmsg_hdr_len = std.mem.alignForward(usize, cmsg_type_off + @sizeOf(i32), @sizeOf(usize));
-/// Bytes of one fd in an SCM_RIGHTS payload.
 const fd_size = @sizeOf(i32);
 const scm_rights: i32 = 1;
 
@@ -540,7 +463,6 @@ pub const Receiver = struct {
         m = Msg.init(0, handshake_req.name);
         m.putString(self.name_buf[0..self.name_len]);
         try self.queue(&m);
-        // libei's order (ei_handshake_initialize), minus the interfaces we do not use.
         const order = [_]Interface{ .connection, .callback, .pingpong, .seat, .device, .pointer, .scroll, .button, .keyboard };
         for (order) |iface| {
             m = Msg.init(0, handshake_req.interface_version);
@@ -586,12 +508,9 @@ pub const Receiver = struct {
         }
     }
 
-    /// Reads what is available (at most `max_read_per_call` bytes), parses it, sends the
-    /// automatic answers (pingpong, bind, sync, device ready) as they are produced and queues
-    /// the events. Errors end the connection with `.disconnected`. Stops early while the event
-    /// queue is nearly full or the read budget is used up; `nextEvent` resumes parsing buffered
-    /// bytes and the socket stays readable for the rest. Call `flush` after it as well (the
-    /// last answers may still be queued when the socket was full).
+    /// Reads at most `max_read_per_call` bytes, parses them, sends the automatic answers and
+    /// queues the events; stops early while the event queue is nearly full. Errors end the
+    /// connection with `.disconnected`. Call `flush` afterwards.
     pub fn onReadable(self: *Receiver) void {
         var budget: usize = max_read_per_call;
         while (!self.dead) {
@@ -599,7 +518,7 @@ pub const Receiver = struct {
             if (self.dead) return;
             if (self.out_len > 0) self.writeOut() catch return self.fail(.transport);
             if (self.eventRoom() < event_reserve or budget == 0) return;
-            if (self.in_len == self.in_buf.len) return self.fail(.bad_length); // unreachable: a full message fits
+            if (self.in_len == self.in_buf.len) return self.fail(.bad_length);
             switch (self.readSome(budget)) {
                 .data => |n| budget -= n,
                 .again => return,
@@ -628,13 +547,11 @@ pub const Receiver = struct {
                 .SUCCESS => break r,
                 .INTR => continue,
                 .AGAIN => return .again,
-                // A Unix socket closed with unread data reports ECONNRESET: still a close.
                 .CONNRESET => return .eof,
                 else => return .err,
             }
         };
         var fd_overflow = (msg.flags & linux.MSG.CTRUNC) != 0;
-        // Walk the control messages; keep SCM_RIGHTS fds, close the ones we cannot keep.
         var pos: usize = 0;
         const clen = @min(msg.controllen, cbuf.len);
         while (clen - pos >= cmsg_hdr_len) {
@@ -694,8 +611,6 @@ pub const Receiver = struct {
         }
     }
 
-    /// Closes the held fds whose read ended at or before stream offset `off`: every message
-    /// starting in that read has been handled, and none took them.
     fn closeFdsBefore(self: *Receiver, off: u64) void {
         var n: usize = 0;
         while (n < self.fd_count and self.fd_end[n] <= off) : (n += 1) closeFd(self.fds[n]);
@@ -762,7 +677,6 @@ pub const Receiver = struct {
         self.out_len = 0;
         self.in_len = 0;
         self.closeHeldFds();
-        // The last queue slot is reserved for this event.
         self.events[(self.ev_head + self.ev_count) % event_capacity] = .disconnected;
         self.ev_count += 1;
     }
@@ -811,7 +725,6 @@ pub const Receiver = struct {
         return self.addObject(id, iface, version, parent);
     }
 
-    /// Removes an object and everything created through it.
     fn removeTree(self: *Receiver, idx: usize) ParseError!void {
         const obj = self.objects[idx];
         if (obj.iface == .device and obj.emulating) try self.push(.stop_emulating);
@@ -825,21 +738,19 @@ pub const Receiver = struct {
     fn dispatch(self: *Receiver, id: u64, opcode: u32, payload: []const u8) ParseError!void {
         var r = Reader{ .data = payload };
         if (id == 0) {
-            // ei_handshake is destroyed by ei_handshake.connection; later messages are skipped.
             if (!self.handshake_alive) return;
-            if (opcode > handshake_ev.connection) return; // unknown opcode: skip
+            if (opcode > handshake_ev.connection) return;
             return self.onHandshake(opcode, &r);
         }
-        // Unknown or destroyed object: skip the message (libei: lookup_object ENOENT).
         const idx = self.find(id) orelse return;
         const iface = self.objects[idx].iface;
-        const since = eventSince(iface, opcode) orelse return; // unknown opcode: skip
+        const since = eventSince(iface, opcode) orelse return;
         if (self.objects[idx].version < since) return error.Version;
         switch (iface) {
             .connection => try self.onConnection(opcode, &r),
             .callback => {
-                _ = try r.getU64(); // callback_data
-                self.objects[idx].live = false; // destructor
+                _ = try r.getU64();
+                self.objects[idx].live = false;
             },
             .pingpong => {},
             .seat => try self.onSeat(idx, opcode, &r),
@@ -877,7 +788,6 @@ pub const Receiver = struct {
         }
     }
 
-    /// ei_connection.sync, as libei sends right after the connection event.
     fn sync(self: *Receiver) ParseError!void {
         const v = self.versions[@intFromEnum(Interface.callback)];
         if (v == 0) return;
@@ -894,7 +804,6 @@ pub const Receiver = struct {
     fn onConnection(self: *Receiver, opcode: u32, r: *Reader) ParseError!void {
         switch (opcode) {
             connection_ev.disconnected => {
-                // Disconnect even if the arguments are malformed.
                 if (r.getU32()) |serial| self.last_serial = serial else |_| {}
                 self.server_reason = r.getU32() catch null;
                 self.fail(.server_disconnected);
@@ -906,14 +815,13 @@ pub const Receiver = struct {
             },
             connection_ev.invalid_object => {
                 self.last_serial = try r.getU32();
-                _ = try r.getU64(); // we never use destroyed objects; nothing to unwind
+                _ = try r.getU64();
             },
             connection_ev.ping => {
                 const id = try r.getU64();
                 const v = try r.getU32();
                 if (id < server_id_base) return error.Protocol;
                 if (v == 0 or v > self.versions[@intFromEnum(Interface.pingpong)]) return error.Version;
-                // ei_pingpong.done is a destructor: the object is never registered.
                 var m = Msg.init(id, pingpong_req.done);
                 m.putU64(pong_data);
                 try self.queue(&m);
@@ -933,7 +841,7 @@ pub const Receiver = struct {
             seat_ev.capability => {
                 const mask = try r.getU64();
                 const name = (try r.getString()) orelse return error.Protocol;
-                const iface = interfaceFromName(name) orelse return; // not ours: ignore
+                const iface = interfaceFromName(name) orelse return;
                 switch (iface) {
                     .pointer => seat.cap_pointer = mask,
                     .button => seat.cap_button = mask,
@@ -983,7 +891,7 @@ pub const Receiver = struct {
                 const id = try r.getU64();
                 const name = (try r.getString()) orelse return error.Protocol;
                 const v = try r.getU32();
-                const iface = interfaceFromName(name) orelse return; // not ours: ignore
+                const iface = interfaceFromName(name) orelse return;
                 switch (iface) {
                     .pointer, .button, .scroll, .keyboard => {},
                     else => return error.Protocol,
@@ -1034,7 +942,6 @@ pub const Receiver = struct {
 
     fn onInput(self: *Receiver, idx: usize, opcode: u32, r: *Reader) ParseError!void {
         const obj = self.objects[idx];
-        // Opcode 0 is `destroyed(serial)` on all four sub-interfaces.
         if (opcode == input_ev_destroyed) {
             self.last_serial = try r.getU32();
             self.objects[idx].live = false;
@@ -1064,7 +971,7 @@ pub const Receiver = struct {
                     const y = try r.getI32();
                     break :blk .{ .scroll_discrete = .{ .dx = x, .dy = y } };
                 },
-                else => blk: { // scroll_stop(x, y, is_cancel)
+                else => blk: {
                     const x = (try r.getU32()) != 0;
                     const y = (try r.getU32()) != 0;
                     const is_cancel = (try r.getU32()) != 0;
@@ -1076,8 +983,8 @@ pub const Receiver = struct {
             },
             .keyboard => switch (opcode) {
                 keyboard_ev.keymap => {
-                    _ = try r.getU32(); // keymap_type
-                    _ = try r.getU32(); // size
+                    _ = try r.getU32();
+                    _ = try r.getU32();
                     if (self.takeFd()) |kfd| closeFd(kfd);
                     return;
                 },
@@ -1086,7 +993,7 @@ pub const Receiver = struct {
                     const state = try r.getU32();
                     break :blk .{ .key = .{ .code = code, .pressed = state != 0 } };
                 },
-                else => { // modifiers(serial, depressed, locked, latched, group)
+                else => {
                     self.last_serial = try r.getU32();
                     for (0..modifiers_state_args) |_| _ = try r.getU32();
                     return;
@@ -1113,24 +1020,20 @@ pub fn socketPair() ![2]posix.fd_t {
     return fds;
 }
 
-/// Test helper playing KWin's role on the server end of a socket pair (libeis behavior as
-/// used by KWin 6.8.2 eisinputcapture.cpp). Pump it with `serve()`; it never blocks.
-/// Differences from libeis: the seat advertises pointer_absolute and touchscreen even though
-/// the client did not announce those interfaces (worst case for the bind mask check), and
-/// client violations are returned as `error.ClientViolation` instead of a disconnect.
+/// Test helper playing the compositor's EIS side on the server end of a socket pair. Pump it
+/// with `serve()`; it never blocks. Client violations are returned as `error.ClientViolation`.
 pub const FakeEis = struct {
     sock: posix.fd_t,
     in_buf: [serve_buf_len]u8 = undefined,
     in_len: usize = 0,
-    /// Server ei_device version: 2 like KWin (libeis without EIS_FLAG_DEVICE_READY); 3 makes
-    /// devices wait for ei_device.ready before they are resumed.
+    /// Server ei_device version: 2 resumes devices at once; 3 makes them wait for
+    /// ei_device.ready.
     device_version: u32 = kwin_device_version,
     serial: u32 = 0,
     next_id: u64 = server_id_base,
     eof: bool = false,
     violation: []const u8 = "",
 
-    // What the client sent.
     handshake_version: ?u32 = null,
     context_type: ?u32 = null,
     name_buf: [max_name_len]u8 = undefined,
@@ -1145,7 +1048,6 @@ pub const FakeEis = struct {
     readies: u32 = 0,
     client_disconnected: bool = false,
 
-    // Server objects.
     connection_id: u64 = 0,
     seat_id: u64 = 0,
     pointer_dev: u64 = 0,
@@ -1163,24 +1065,16 @@ pub const FakeEis = struct {
     /// every copy of the sent fd is closed.
     keymap_peer: posix.fd_t = -1,
 
-    /// Room for the requests that one `serve` call reads.
     const serve_buf_len = 16384;
-    /// ei_device version of KWin (libeis without EIS_FLAG_DEVICE_READY).
     const kwin_device_version: u32 = 2;
-    /// The devices that may wait for ei_device.ready, one `awaiting_ready` slot each.
     const DeviceSlot = enum { pointer, keyboard, absolute };
     const device_slots = @typeInfo(DeviceSlot).@"enum".fields.len;
-    /// Pings that may be outstanding at once.
     const max_pings = 8;
-    /// Version of the device sub-interfaces and of the ping objects this server creates.
     const sub_interface_version: u32 = 1;
     const ping_version: u32 = 1;
-    /// callback_data of the ei_callback.done this server sends.
     const callback_data: u64 = 0;
-    /// Region and scale of the absolute device.
     const abs_region = [region_u32_args]u32{ 0, 0, 1920, 1080 };
     const abs_scale: f32 = 1.0;
-    /// Keymap size announced with the keymap fd.
     const keymap_size: u32 = 4096;
 
     pub const all_names = [_][]const u8{
@@ -1188,7 +1082,7 @@ pub const FakeEis = struct {
         iface_name.pointer,     iface_name.scroll,   iface_name.pointer_absolute, iface_name.button, iface_name.keyboard,
         iface_name.touchscreen, iface_name.text,
     };
-    /// KWin's allowed capabilities: everything (pointer, absolute, keyboard, touch, scroll, button).
+    /// The capabilities the seat advertises: pointer, absolute, keyboard, touch, scroll, button.
     pub const advertised: u64 = libeis_cap.pointer | libeis_cap.pointer_absolute | libeis_cap.scroll |
         libeis_cap.button | libeis_cap.keyboard | libeis_cap.touchscreen;
 
@@ -1205,7 +1099,7 @@ pub const FakeEis = struct {
         return @min(self.client_versions[i], self.serverVersion(i));
     }
 
-    /// Sends ei_handshake.handshake_version(1) at once, as libeis does on a new client.
+    /// Sends ei_handshake.handshake_version(1) at once.
     pub fn init(sock: posix.fd_t, device_version: u32) !FakeEis {
         var self = FakeEis{ .sock = sock, .device_version = device_version };
         var m = Msg.init(0, handshake_ev.handshake_version);
@@ -1412,7 +1306,6 @@ pub const FakeEis = struct {
         for ([_][]const u8{ iface_name.connection, iface_name.callback, iface_name.pingpong }) |n| {
             if (self.negotiated(n) == 0) return self.violate("missing required interface");
         }
-        // libeis order (client_msg_finish).
         const order = [_][]const u8{
             iface_name.callback, iface_name.connection, iface_name.pingpong,
             iface_name.seat, iface_name.device, iface_name.pointer,
@@ -1434,7 +1327,6 @@ pub const FakeEis = struct {
         m.putU32(self.negotiated(iface_name.connection));
         try self.send(&m);
         if (self.negotiated(iface_name.seat) == 0 or self.negotiated(iface_name.device) == 0) return self.disconnect();
-        // libeis forces a ping before it reports the client as connected.
         self.initial_ping = self.newId();
         m = Msg.init(self.connection_id, connection_ev.ping);
         m.putU64(self.initial_ping);
@@ -1442,7 +1334,6 @@ pub const FakeEis = struct {
         try self.send(&m);
     }
 
-    /// KWin: on EIS_EVENT_CLIENT_CONNECT it creates the seat with the allowed capabilities.
     fn connect(self: *FakeEis) !void {
         self.seat_id = self.newId();
         var m = Msg.init(self.connection_id, connection_ev.seat);
@@ -1495,7 +1386,6 @@ pub const FakeEis = struct {
         return id;
     }
 
-    /// ei_device.done, then resumed (v2) or wait for ei_device.ready (v3).
     fn deviceDone(self: *FakeEis, dev: u64, slot: DeviceSlot) !void {
         var m = Msg.init(dev, device_ev.done);
         try self.send(&m);
@@ -1508,7 +1398,6 @@ pub const FakeEis = struct {
         try self.send(&m);
     }
 
-    /// KWin EIS_EVENT_SEAT_BIND: createPointer, createAbsoluteDevice, createKeyboard.
     fn createDevices(self: *FakeEis, caps: u64) !void {
         if (caps & libeis_cap.pointer != 0) {
             self.pointer_dev = try self.deviceHeader("capture pointer");

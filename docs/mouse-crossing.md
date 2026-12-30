@@ -163,9 +163,10 @@ u32 length, u32 opcode), native byte order, 4-byte aligned arguments, strings le
 NUL-padded, fds through SCM_RIGHTS.
 
 - Handshake: `handshake_version(1)`, `context_type(receiver = 1)`, `name("ugreen-link")`,
-  `interface_version` for each interface we use (ei_connection 1, ei_callback 1, ei_pingpong 1, ei_seat 1,
-  ei_device 1, ei_pointer 1, ei_button 1, ei_scroll 1, ei_keyboard 1), then `finish`. Then the server's
-  `connection` event.
+  `interface_version` for each interface we use (`eis.client_versions`: ei_connection 1, ei_callback 1,
+  ei_pingpong 1, ei_seat 2, ei_device 3, ei_pointer 1, ei_scroll 1, ei_button 1, ei_keyboard 1), then
+  `finish`. Then the server's `connection` event. The client's behavior and its deviations from libei
+  are in input-capture.md section 3.
 - `ei_connection.seat` → `ei_seat.capability` (name → mask) → `done` → `bind(pointer|button|scroll|keyboard)`.
   Absolute pointer and touch are not bound, so KWin does not create its absolute device.
 - `ei_seat.device` → `ei_device.interface` (pointer, button, scroll, keyboard objects), `resumed`.
@@ -194,7 +195,8 @@ The crossing state machine (`capture.zig`) talks only to `src/capture_backend.zi
 `dispatch`, `nextEvent`. Events: `ready`, `zones`, `barriers_set`, `activated`, `deactivated`, `disabled`,
 `closed(reason)`, and input (`motion`, `button`, `scroll_discrete`, `scroll`, `scroll_stop`, `key`, `frame`,
 evdev codes). Input is delivered only while a capture is active. Another backend can be added without
-touching `capture.zig`. Only the portal backend (`portal.zig` + `dbus.zig` + `eis.zig`) is built.
+touching `capture.zig`. Only the portal backend (`portal.zig` + `dbus.zig` + `eis.zig`) is built. The
+interface contract and the portal backend's rules are in input-capture.md.
 
 ### 3a.2 Who implements the InputCapture portal today
 
