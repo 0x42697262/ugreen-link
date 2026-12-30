@@ -1,72 +1,38 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Minimal non-blocking Wayland clipboard client (ext-data-control-v1, fallback
-//! zwlr_data_control_manager_v1). Pure Zig, no libc.
-//!
-//! Protocol sources: wayland.xml (core) and ext-data-control-v1.xml. Opcodes are the position of
-//! the request (event) within its interface in document order, from 0; requests and events have
-//! separate ranges. zwlr-data-control-unstable-v1 has the same requests and events in the same
-//! order (its primary_selection parts are `since="2"`); we bind version 1 of either manager, so
-//! with wlr no primary-selection events arrive at all.
-//!
-//!   wl_display   req: sync=0 get_registry=1            ev: error=0 delete_id=1
-//!   wl_registry  req: bind=0                           ev: global=0 global_remove=1
-//!   wl_callback                                        ev: done=0
-//!   manager      req: create_data_source=0 get_data_device=1 destroy=2
-//!   device       req: set_selection=0 destroy=1 set_primary_selection=2
-//!                                                      ev: data_offer=0 selection=1 finished=2
-//!                                                          primary_selection=3
-//!   source       req: offer=0 destroy=1                ev: send=0 cancelled=1
-//!   offer        req: receive=0 destroy=1              ev: offer=0
-//!
-//! Wire format: u32 object id, u32 (size << 16 | opcode), then the arguments in native byte
-//! order, each a multiple of 4 bytes: uint/int/object/new_id 4 bytes, string = u32 length incl.
-//! the NUL (0 = null string) + bytes + NUL + zero padding to 4, fd = no bytes (SCM_RIGHTS,
-//! one per fd argument, in order). An untyped new_id (wl_registry.bind) is string interface,
-//! uint version, new_id. Client ids are 1..0xfeffffff (1 = wl_display), server ids >= 0xff000000.
+//! zwlr_data_control_manager_v1, version 1 of either). Pure Zig, no libc. `op` names the
+//! opcodes; `Msg` and `Reader` encode and decode messages; `FakeCompositor` plays the
+//! compositor in tests.
 //!
 //! Behavior (libwayland-client semantics unless marked "Deviation"):
-//! - Startup: get_registry + wl_display.sync. When the sync callback is done every global is
-//!   known: we bind the first wl_seat (v1) and ext_data_control_manager_v1 (v1), or
-//!   zwlr_data_control_manager_v1 (v1) if only that exists, create the data device and emit
-//!   `.ready`. No seat or no manager -> `.closed = .no_data_control`.
+//! - Startup: get_registry + wl_display.sync. When the sync callback is done we bind the first
+//!   wl_seat and the data-control manager, create the data device and emit `.ready`. No seat or
+//!   no manager -> `.closed = .no_data_control`.
 //! - Ids: the smallest free client id >= 2 is reused. A client object we destroy stays a
 //!   "zombie" (its id is not reused, its events are skipped, fds of its `send` events closed)
 //!   until wl_display.delete_id. Offers (server ids) are forgotten as soon as we destroy them.
 //! - Offers: every selection event creates a new offer. On `selection(X)` every older offer
-//!   is destroyed (the previous selection and orphans); offers of `primary_selection` are
-//!   destroyed at once and never reported. The selection id reported to the owner is a counter
-//!   (not the object id) so a stale id can never read a newer selection.
-//! - Own selection ("echo") detection: each `setText` source additionally offers a private
-//!   marker mime `application/x-ugreen-link-source-<nonce>-<n>` (random 64-bit nonce per
-//!   Client, counter per setText). A selection whose offer lists the current marker while our
-//!   source is alive (not cancelled) is ours and is not reported. Also, between our
-//!   set_selection and its echo, foreign `selection` events are stale (the compositor sent
-//!   them before it processed our request: a later foreign copy would cancel our source
-//!   first, and compositors send `cancelled` before the new selection), so they are not
-//!   reported either. This needs no timing assumption.
+//!   is destroyed; offers of `primary_selection` are destroyed at once and never reported. The
+//!   selection id reported to the owner is a counter, not the object id.
+//! - Own selections are not reported: a selection whose offer lists the current marker mime
+//!   (`marker_prefix`) while our source is alive, and foreign selections between our
+//!   set_selection and its echo.
 //! - The initial selection the compositor sends after get_data_device is reported like any
 //!   other (`.selection`, or `.selection_cleared` when the clipboard is empty).
-//! - Transfers: at most `max_pipes` concurrent pipes (reads + writes). readText/readHint use
-//!   pipe2(O_CLOEXEC|O_NONBLOCK); the write end goes out with `receive` and our copy is
-//!   closed as soon as the bytes carrying it were sent. For `send` events the received fd is
-//!   made non-blocking and written from `dispatch`; if all pipe slots are busy the fd is
-//!   closed at once (the requester sees empty data). Writes use send(MSG_NOSIGNAL) for
-//!   sockets and write() for pipes (Zig's start code ignores SIGPIPE).
+//! - Transfers: at most `max_pipes` concurrent pipes (reads + writes). The write end of a read
+//!   goes out with `receive` and our copy is closed once sent. A `send` fd is written from
+//!   `dispatch`; if all pipe slots are busy it is closed at once (the requester sees no data).
 //! - Errors: wl_display.error -> `.closed = .protocol_error` (code/message kept in
 //!   `error_code`/`errorMessage()`); EOF -> `.no_compositor`; transport errors, a full output
 //!   buffer and the device's `finished` -> `.io_error`.
-//! - Malformed input -> `.protocol_error`: size < 8, size not a multiple of 4 (every argument is
-//!   4-aligned, so the next header would be misaligned), size > `max_message_len` (libwayland's
-//!   classic limit), truncated arguments, a string without its NUL, an unknown opcode on a
-//!   known object (libwayland: "no event"), a data_offer id outside the server range or
-//!   already in use, a selection naming an unknown offer, a `send` without an fd, more than
-//!   `max_fds` unconsumed fds, more than `max_objects` objects.
-//!   Events for unknown object ids are skipped by size (libwayland does the same; like
-//!   libwayland we cannot know whether such a message carried an fd). Trailing bytes after
-//!   the last argument are ignored. Strings are cut at their first NUL (C semantics).
+//! - Malformed input -> `.protocol_error`: size < 8, size not a multiple of 4, size >
+//!   `max_message_len`, truncated arguments, a string without its NUL, an unknown opcode on a
+//!   known object, a data_offer id outside the server range or already in use, a selection
+//!   naming an unknown offer, a `send` without an fd, more than `max_fds` unconsumed fds, more
+//!   than `max_objects` objects. Events for unknown object ids are skipped by size. Trailing
+//!   bytes after the last argument are ignored. Strings are cut at their first NUL.
 //!   Deviation: wl_seat events are ignored without checking their opcode.
-//! - Deviation: WAYLAND_SOCKET is used but not removed from the environment (no setenv
-//!   without libc).
+//! - Deviation: WAYLAND_SOCKET is used but not removed from the environment.
 
 const std = @import("std");
 const image = @import("image.zig");
@@ -75,18 +41,16 @@ const linux = std.os.linux;
 const posix = std.posix;
 const Allocator = std.mem.Allocator;
 
-/// Longest clipboard text read or set.
-/// UTF-8 bytes of a clipboard text: the peer's largest text (4 MiB of UTF-16) is up to 6 MiB in
-/// UTF-8 (3 bytes per BMP unit; gate P3 C-6).
+/// Longest clipboard text read or set, in UTF-8 bytes: the peer's largest text (4 MiB of
+/// UTF-16) in UTF-8.
 pub const max_text = 6 * 1024 * 1024 + 16;
-/// A read of the hint / of the text gets this long (gate P3 C-1: a source that never closes its
-/// pipe must not hold a slot); a write to a paste target too.
+/// The deadline of a read of the hint or of the text, and of a write to a paste target.
 pub const hint_deadline_ms: u64 = 2_000;
 pub const text_deadline_ms: u64 = 10_000;
 pub const write_deadline_ms: u64 = 10_000;
 /// Longest x-kde-passwordManagerHint value read (longer -> `.hint` with null data).
 pub const max_hint = 4096;
-/// Longest message accepted or produced (libwayland's classic buffer size).
+/// Longest message accepted or produced.
 pub const max_message_len: usize = 4096;
 /// Live (and zombie) protocol objects, display excluded.
 pub const max_objects = 64;
@@ -99,7 +63,6 @@ pub const max_read_per_dispatch = 64 * 1024;
 const in_buf_len = 2 * max_message_len;
 const out_buf_len = 16 * 1024;
 const event_capacity = 32;
-/// Free event slots needed to handle one more message (one event + the final `.closed`).
 const event_reserve = 2;
 const read_chunk = 64 * 1024;
 
@@ -115,7 +78,6 @@ pub const word_len = @sizeOf(u32);
 /// The header: the object id, then the word `size << header_size_shift | opcode`.
 pub const header_len = 2 * word_len;
 const header_size_shift = 16;
-/// The length word of a null string.
 const null_string_len: u32 = 0;
 /// The version of wl_seat and of the data-control manager we bind.
 pub const bind_version: u32 = 1;
@@ -125,9 +87,7 @@ pub const socket_protocol = 0;
 pub const socket_path_len = @typeInfo(@FieldType(linux.sockaddr.un, "path")).array.len;
 /// The socket name when WAYLAND_DISPLAY is unset or empty.
 pub const default_display = "wayland-0";
-/// The base of the fd number in WAYLAND_SOCKET.
 const wayland_socket_radix = 10;
-/// The raw syscall return values in (-errno_limit, 0) are -errno.
 const errno_limit = 4096;
 
 pub const seat_iface = "wl_seat";
@@ -136,12 +96,11 @@ pub const seat_iface = "wl_seat";
 pub const text_mimes = [_][]const u8{ "text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "STRING", "TEXT" };
 /// Text mimes offered by `setText`, in this order (then the marker mime).
 pub const offer_mimes = [_][]const u8{ "text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "STRING", "TEXT" };
-/// Image mimes read from other apps, in order of preference (phase 3b images).
+/// Image mimes read from other apps, in order of preference.
 pub const image_mimes = [_][]const u8{ png_mime, image.mime.bmp };
 /// The image mime `setImage` offers.
 pub const png_mime = image.mime.png;
-/// Longest image read or set: the PNG cap of image.zig, which holds our own worst-case PNG at
-/// the pixel limit (gate P3 r3 G3-I5).
+/// Longest image read or set: the PNG cap of image.zig.
 pub const max_image = image.max_png_bytes;
 comptime {
     if (max_image < image.max_png_encoded) @compileError("max_image must hold our own largest PNG");
@@ -202,10 +161,9 @@ pub const CloseReason = enum { no_compositor, no_data_control, io_error, protoco
 pub const Event = union(enum) {
     /// Globals bound, data device created; clipboard events follow.
     ready,
-    /// The clipboard (regular selection, not primary) has new content from another client.
-    /// `id` identifies it for `readText`. `has_text`: a text mime is offered. `secret_hint`:
-    /// the offer includes the mime `x-kde-passwordManagerHint` (the owner then decides; see
-    /// readHint).
+    /// The clipboard (regular selection, not primary) has new content from another client. `id`
+    /// identifies it for `readText`; `has_text` / `has_image`: such a mime is offered;
+    /// `secret_hint`: the offer includes `hint_mime`.
     selection: struct { id: u32, has_text: bool, secret_hint: bool, has_image: bool = false },
     /// The clipboard was cleared.
     selection_cleared,
@@ -320,15 +278,12 @@ pub fn peekHeader(buf: []const u8) error{Malformed}!?Header {
     return .{ .id = id, .opcode = @truncate(word), .size = size };
 }
 
-/// `struct cmsghdr`: cmsg_len (size_t), cmsg_level (int), cmsg_type (int), then the data.
 const cmsg_level_off = @sizeOf(usize);
 const cmsg_type_off = cmsg_level_off + @sizeOf(i32);
 const cmsg_hdr_len = std.mem.alignForward(usize, cmsg_type_off + @sizeOf(i32), @sizeOf(usize));
 const scm_rights: i32 = 1;
-/// One fd in the data of an SCM_RIGHTS message.
 const fd_len = @sizeOf(i32);
 
-/// Writes an SCM_RIGHTS control message for `fds` into `cbuf`; returns the control length.
 fn buildRights(cbuf: []u8, fds: []const posix.fd_t) usize {
     const len = cmsg_hdr_len + fd_len * fds.len;
     const space = std.mem.alignForward(usize, len, @sizeOf(usize));
@@ -499,7 +454,6 @@ pub fn socketPath(buf: *[socket_path_len]u8, display: ?[]const u8, runtime_dir: 
     return path;
 }
 
-/// Refcounted copy of a setText text (shared by the source and its running writes).
 const Shared = struct {
     refs: usize,
     bytes: []u8,
@@ -527,34 +481,26 @@ const Object = struct {
     live: bool = false,
     id: u32 = 0,
     kind: Kind = .registry,
-    /// Destroyed by us, waiting for wl_display.delete_id (client-created ids only).
     zombie: bool = false,
-    /// Offers: bit i set = text_mimes[i] offered.
     text_mask: u8 = 0,
-    /// Offers: bit i set = image_mimes[i] offered.
     image_mask: u8 = 0,
     hint: bool = false,
     marker: bool = false,
-    /// Offers: creation order.
     seq: u32 = 0,
 };
 
 const Job = struct {
     state: enum { free, reading, writing, done } = .free,
     fd: posix.fd_t = -1,
-    // reading / done
     id: u32 = 0,
     hint: bool = false,
     image: ?[]const u8 = null,
     limit: usize = 0,
     buf: std.ArrayList(u8) = .empty,
-    /// The result event was returned by nextEvent; freed at the next dispatch.
     delivered: bool = false,
-    // writing
     text: ?*Shared = null,
     off: usize = 0,
     use_write: bool = false,
-    /// Monotonic ms after which a reading or writing job is abandoned.
     deadline: u64 = 0,
 };
 
@@ -613,11 +559,8 @@ pub const Client = struct {
     error_msg_buf: [error_message_max]u8 = undefined,
     error_msg_len: usize = 0,
 
-    /// The longest marker mime (`marker_prefix`, 16 hex digits, `-`, a u32).
     const marker_max_len = 64;
-    /// The longest `wl_display.error` message kept.
     const error_message_max = 128;
-    /// How far the fallback nonce shifts the seconds before mixing them in.
     const nonce_sec_shift = 30;
 
     pub fn init(gpa: Allocator) Client {
@@ -766,7 +709,6 @@ pub const Client = struct {
         const data: ?[]const u8 = switch (ev) {
             .text => |t| t.data,
             .hint => |t| t.data,
-            // Image reads too, or their slots are never freed (gate P3 r3 G3-C1).
             .image => |t| t.data,
             else => null,
         };
@@ -825,7 +767,6 @@ pub const Client = struct {
         if (sysErr(linux.pipe2(&fds, .{ .CLOEXEC = true, .NONBLOCK = true })) != .SUCCESS) return error.PipeFailed;
         var m = Msg.init(offer_id, op.offer.req_receive);
         m.putString(mime);
-        // The write end is closed by the wire once sent (or on failure).
         self.send(&m, fds[1]) catch {
             closeFd(fds[0]);
             self.fail(.io_error);
@@ -838,9 +779,6 @@ pub const Client = struct {
         };
     }
 
-    /// Becomes the clipboard owner with this UTF-8 text (copied): create_data_source, offer
-    /// the text mimes and the marker mime, set_selection; a previous source is destroyed.
-    /// `send` requests are served from `dispatch`.
     /// Becomes the clipboard owner with this PNG (copied), offered as image/png.
     pub fn setImage(self: *Client, png: []const u8) Error!void {
         if (png.len > max_image) return error.TooBig;
@@ -849,6 +787,9 @@ pub const Client = struct {
         return self.setSource(png, max_image);
     }
 
+    /// Becomes the clipboard owner with this UTF-8 text (copied): create_data_source, offer
+    /// the text mimes and the marker mime, set_selection; a previous source is destroyed.
+    /// `send` requests are served from `dispatch`.
     pub fn setText(self: *Client, text: []const u8) Error!void {
         if (text.len > max_text) return error.TooBig;
         return self.setSource(text, max_text);
@@ -906,8 +847,6 @@ pub const Client = struct {
         return self.error_msg_buf[0..self.error_msg_len];
     }
 
-    // ---- internals ----
-
     fn send(self: *Client, m: *Msg, fd: ?posix.fd_t) error{Io}!void {
         const b = m.bytes() orelse {
             if (fd) |f| closeFd(f);
@@ -920,9 +859,8 @@ pub const Client = struct {
         return event_capacity - self.ev_count;
     }
 
-    /// Queues an event; the last slot is kept for `.closed`.
     fn push(self: *Client, ev: Event) void {
-        if (ev != .closed and self.room() <= 1) return; // unreachable: callers check room first
+        if (ev != .closed and self.room() <= 1) return;
         if (self.room() == 0) return;
         self.events[(self.ev_head + self.ev_count) % event_capacity] = ev;
         self.ev_count += 1;
@@ -933,7 +871,6 @@ pub const Client = struct {
         self.dead = true;
         self.close_reason = reason;
         self.wire.close();
-        // Results already queued stay valid; running transfers are aborted.
         for (&self.jobs) |*j| {
             if (j.state != .done) self.freeJob(j);
         }
@@ -969,7 +906,6 @@ pub const Client = struct {
         };
     }
 
-    /// The selection changed: reads of the old one are no longer wanted.
     fn dropStaleReads(self: *Client) void {
         for (&self.jobs) |*j| if (j.state == .reading and j.id != self.sel_gen) self.freeJob(j);
     }
@@ -992,7 +928,6 @@ pub const Client = struct {
         return null;
     }
 
-    /// Registers a client-created object with the smallest free id >= 2.
     fn newObject(self: *Client, kind: Kind) error{Full}!u32 {
         var slot: ?usize = null;
         for (self.objects, 0..) |o, i| if (!o.live) {
@@ -1006,7 +941,6 @@ pub const Client = struct {
         return id;
     }
 
-    /// Sends a destructor request for a client-created object and keeps it as a zombie.
     fn destroyClientObject(self: *Client, id: u32, opcode: u16) error{Io}!void {
         const i = self.find(id) orelse return;
         var m = Msg.init(id, opcode);
@@ -1014,7 +948,6 @@ pub const Client = struct {
         self.objects[i].zombie = true;
     }
 
-    /// Destroys an offer (server id: forgotten at once).
     fn destroyOffer(self: *Client, i: usize) error{Io}!void {
         var m = Msg.init(self.objects[i].id, op.offer.req_destroy);
         try self.send(&m, null);
@@ -1068,10 +1001,9 @@ pub const Client = struct {
 
     fn handleMsg(self: *Client, id: u32, opcode: u16, r: *Reader) (HandleError || error{Truncated})!void {
         if (id == display_id) return self.onDisplay(opcode, r);
-        const i = self.find(id) orelse return; // unknown object: skipped
+        const i = self.find(id) orelse return;
         const obj = &self.objects[i];
         if (obj.zombie) {
-            // Like libwayland: close the fds of messages to zombies.
             if (obj.kind == .source and opcode == op.source.ev_send) closeFd(self.wire.takeFd() orelse return error.Protocol);
             return;
         }
@@ -1080,11 +1012,11 @@ pub const Client = struct {
             .callback => {
                 if (opcode != op.callback.ev_done) return error.Protocol;
                 _ = try r.getU32();
-                obj.zombie = true; // done is a destructor event; delete_id follows
+                obj.zombie = true;
                 if (id == self.sync_cb) try self.onRoundtrip();
             },
-            .seat => {}, // capabilities/name: not needed
-            .manager => return error.Protocol, // no events
+            .seat => {},
+            .manager => return error.Protocol,
             .device => try self.onDevice(opcode, r),
             .source => try self.onSource(i, opcode, r),
             .offer => {
@@ -1137,12 +1069,11 @@ pub const Client = struct {
                     if (self.wlr_name == null) self.wlr_name = name;
                 }
             },
-            op.registry.ev_global_remove => _ = try r.getU32(), // the device reports `finished`
+            op.registry.ev_global_remove => _ = try r.getU32(),
             else => return error.Protocol,
         }
     }
 
-    /// All globals are known: bind seat + manager, create the data device.
     fn onRoundtrip(self: *Client) HandleError!void {
         if (self.ready) return;
         const seat_name = self.seat_name orelse return error.NoDataControl;
@@ -1209,19 +1140,16 @@ pub const Client = struct {
     }
 
     fn onSelection(self: *Client, idx: ?usize) HandleError!void {
-        // Older offers (the previous selection, orphans) are no longer needed.
         const keep_seq: u32 = if (idx) |i| self.objects[i].seq else self.offer_seq +% 1;
         for (&self.objects, 0..) |*o, i| {
             if (o.live and o.kind == .offer and (idx == null or i != idx.?) and o.seq < keep_seq) try self.destroyOffer(i);
         }
         self.sel_gen = 0;
-        // Any new selection (also ours, a stale one, a clear) ends the reads of the old one (gate
-        // P3 r2 C2-1).
         self.dropStaleReads();
         const own_alive = self.source != 0;
         const i = idx orelse {
             self.sel_offer = 0;
-            if (self.echo_pending and own_alive) return; // stale: ours replaced it
+            if (self.echo_pending and own_alive) return;
             self.push(.selection_cleared);
             return;
         };
@@ -1231,7 +1159,7 @@ pub const Client = struct {
             self.echo_pending = false;
             return;
         }
-        if (self.echo_pending and own_alive) return; // stale: sent before our set_selection
+        if (self.echo_pending and own_alive) return;
         self.gen_counter +%= 1;
         if (self.gen_counter == 0) self.gen_counter = 1;
         self.sel_gen = self.gen_counter;
@@ -1337,17 +1265,13 @@ pub const Client = struct {
                 .INTR => continue,
                 .AGAIN => return,
                 .NOTSOCK => j.use_write = true,
-                else => break, // EPIPE etc.: the reader is gone
+                else => break,
             }
         }
         self.freeJob(j);
     }
 };
 
-// ---------------------------------------------------------------------------------------------
-// Test helper
-
-/// A non-blocking stream socket pair (CLOEXEC); [0] for the client, [1] for the fake.
 fn newSocketPair() ![2]posix.fd_t {
     var fds: [2]i32 = undefined;
     const rc = linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, socket_protocol, &fds);
@@ -1355,12 +1279,9 @@ fn newSocketPair() ![2]posix.fd_t {
     return fds;
 }
 
-/// Test helper playing the compositor on the server end of a socket pair. Pump it with
-/// `serve()`; it never blocks. Globals: 1 = wl_seat, 2 = zwlr_data_control_manager_v1 (if
-/// `wlr`), 3 = ext_data_control_manager_v1 (if `ext`). Like KWin/wlroots it sends the current
-/// selection when the data device is created, sends `cancelled` to the replaced client source
-/// before announcing a new selection, and announces the client's own selection back to it.
-/// Client violations are returned as `error.ClientViolation` (reason in `violation`).
+/// Test helper playing the compositor on the server end of a socket pair; pump it with
+/// `serve()`, it never blocks. Client violations are returned as `error.ClientViolation`
+/// (reason in `violation`).
 pub const FakeCompositor = struct {
     gpa: Allocator,
     wire: Wire = .{},
@@ -1394,7 +1315,6 @@ pub const FakeCompositor = struct {
     const max_writers = 8;
     const max_mime_len = 128;
     const max_hung = 16;
-    /// The globals: their names and versions.
     const global = struct {
         const seat = 1;
         const wlr = 2;
@@ -1403,7 +1323,6 @@ pub const FakeCompositor = struct {
         const wlr_version = 2;
         const ext_version = 1;
     };
-    /// The code and message `protocolError` sends.
     const error_code = 1;
     const error_message = "fake protocol error";
 
@@ -1411,9 +1330,7 @@ pub const FakeCompositor = struct {
         live: bool = false,
         id: u32 = 0,
         kind: Kind = .registry,
-        /// Sources: offered mimes (owned).
         mimes: std.ArrayList([]u8) = .empty,
-        /// Offers: backed by foreign content (else by `source`).
         foreign: bool = false,
         source: u32 = 0,
     };
@@ -1615,7 +1532,6 @@ pub const FakeCompositor = struct {
                     self.received_len = @min(mime.len, self.received_mime.len);
                     @memcpy(self.received_mime[0..self.received_len], mime[0..self.received_len]);
                     if (o.foreign and self.hang) {
-                        // A source that never writes nor closes its pipe (a hung app).
                         if (self.n_hung < self.hung.len) {
                             self.hung[self.n_hung] = fd;
                             self.n_hung += 1;
@@ -1665,7 +1581,6 @@ pub const FakeCompositor = struct {
         try self.emit(&m, null);
     }
 
-    /// Sends the current selection (client source, foreign or none) to the device.
     fn announce(self: *FakeCompositor) !void {
         if (self.device == 0) return;
         if (self.client_source != 0) {
@@ -1781,9 +1696,6 @@ pub const FakeCompositor = struct {
         return self.received_mime[0..self.received_len];
     }
 };
-
-// ---------------------------------------------------------------------------------------------
-// Tests
 
 const testing = std.testing;
 

@@ -223,3 +223,86 @@ waiting fds stay fatal: they are framing errors of the bus itself.
 **Tests.** `pump` runs a client and a `TestServer` for `pump_rounds` (8) rounds, enough for the
 handshake and a call with its reply; all I/O is non-blocking. Every well-known name is owned by
 the fake service.
+
+## Wayland clipboard client (`wayland_clip`)
+
+Clipboard sharing ([clipboard.md](clipboard.md)) reads and sets the local clipboard
+through `wayland_clip.Client`, a small non-blocking Wayland client for the data-control protocols.
+
+**Protocols.** Sources: `wayland.xml` (core) and `ext-data-control-v1.xml`. The client binds
+`ext_data_control_manager_v1`, or `zwlr_data_control_manager_v1` when only that exists, and the
+first `wl_seat`, all at version 1 (`bind_version`). zwlr-data-control-unstable-v1 has the same
+requests and events in the same order; its primary-selection parts are `since="2"`, so with the
+wlr manager no primary-selection events arrive at all. Opcodes are the position of the request
+(event) within its interface in document order, from 0; requests and events have separate ranges
+(`op`):
+
+| Interface | Requests | Events |
+|---|---|---|
+| wl_display | sync=0 get_registry=1 | error=0 delete_id=1 |
+| wl_registry | bind=0 | global=0 global_remove=1 |
+| wl_callback | | done=0 |
+| manager | create_data_source=0 get_data_device=1 destroy=2 | |
+| device | set_selection=0 destroy=1 set_primary_selection=2 | data_offer=0 selection=1 finished=2 primary_selection=3 |
+| source | offer=0 destroy=1 | send=0 cancelled=1 |
+| offer | receive=0 destroy=1 | offer=0 |
+
+**Wire format.** A u32 object id, a u32 `size << 16 | opcode`, then the arguments in native byte
+order, each a multiple of 4 bytes: uint, int, object and new_id are 4 bytes; a string is a u32
+length including the NUL (0 = the null string), the bytes, the NUL and zero padding to 4; an fd
+takes no bytes and travels as SCM_RIGHTS, one per fd argument, in order. An untyped new_id
+(wl_registry.bind) is the string interface, the uint version and the new_id. Client ids are
+1..0xfeffffff (1 = wl_display), server ids 0xff000000 and up. A message is at most
+`max_message_len` (4096) bytes, libwayland's classic buffer size. Since every argument is
+4-aligned, a size that is not a multiple of 4 would misalign the next header, so it is malformed.
+
+**Following libwayland.** Messages for unknown object ids are skipped by their size, as
+libwayland does; like libwayland we cannot know whether such a message carried an fd. An unknown
+opcode on a known object is an error (libwayland: "no event"). The fds of a `send` event to a
+zombie source are closed, as libwayland closes the fds of messages to zombies. wl_callback.done is
+a destructor event: the callback becomes a zombie, and delete_id follows. wl_seat's events
+(capabilities, name) are not needed and are ignored. A `global_remove` needs no handling: the data
+device reports `finished`. The two deviations: wl_seat events are not checked for their opcode,
+and WAYLAND_SOCKET is used but not removed from the environment (there is no setenv without libc).
+
+**The socket.** `socketPath` builds `$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY` (an absolute
+`WAYLAND_DISPLAY` is used as is; `wayland-0` when unset or empty) as a NUL-terminated
+`sockaddr_un.path`; `WAYLAND_SOCKET`, a decimal fd number, takes precedence. The variables come
+from `env.Env`. `Wire` sends queued fds with the first sendmsg that transmits bytes, so no later
+than the first byte of the message they belong to.
+
+**Selections and offers.** Every selection event creates a new offer. On `selection(X)` every
+older offer (the previous selection, orphans) is destroyed, and any new selection (also our own, a
+stale one, or a clear) ends the reads of the old one (`dropStaleReads`; gate P3 r2 finding C2-1).
+The selection id reported to the owner is a counter (`sel_gen`), not the object id, so a stale id
+can never read a newer selection.
+
+**Own selections ("echo").** Each `setText` source also offers a private marker mime
+`application/x-ugreen-link-source-<nonce>-<n>` (`marker_prefix`; a random 64-bit nonce per
+`Client`, a counter per `setText`). A selection whose offer lists the current marker while our
+source is alive (not canceled) is ours and is not reported. Between our set_selection and its
+echo (`echo_pending`), foreign `selection` events are stale and are not reported either: the
+compositor sent them before it processed our request, because a later foreign copy would cancel
+our source first, and compositors send `cancelled` before the new selection. This needs no timing
+assumption.
+
+**Transfers.** At most `max_pipes` pipes run at once, reads and writes together. `readText` and
+`readHint` use pipe2(O_CLOEXEC|O_NONBLOCK); the write end goes out with `receive` and our copy is
+closed as soon as the bytes carrying it were sent. For a `send` event the received fd is made
+non-blocking and written from `dispatch`. Writes use send(MSG_NOSIGNAL) on sockets and write() on
+pipes; Zig's start code ignores SIGPIPE, and an EPIPE means the reader is gone. Delivered image
+results are freed at the next dispatch like text results; otherwise their slots would never be
+freed (gate P3 r3 finding G3-C1). Every read and write has a deadline, `hint_deadline_ms`, so a source or paste target that
+never closes its pipe cannot hold a slot (gate P3 finding C-1; `expire`).
+
+**Limits.** `max_text` is the peer's largest text, 4 MiB of UTF-16, in UTF-8: up to 3 bytes per
+BMP unit, so 6 MiB (gate P3 finding C-6). `max_image` is image.zig's PNG cap, which holds our own
+worst-case PNG at the pixel limit (gate P3 r3 finding G3-I5). The event queue keeps its last slot
+for `.closed`, so handling a message needs two free slots (`event_reserve`).
+
+**The fake compositor (`FakeCompositor`).** Its globals are 1 = wl_seat, 2 =
+zwlr_data_control_manager_v1 (when `wlr`) and 3 = ext_data_control_manager_v1 (when `ext`). Like
+KWin and wlroots it sends the current selection when the data device is created, sends
+`cancelled` to the replaced client source before announcing a new selection, and announces the
+client's own selection back to it. With `hang`, foreign sources keep the pipe write ends open and
+write nothing, like a hung app.
