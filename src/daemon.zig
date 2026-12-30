@@ -5103,9 +5103,9 @@ test "files (D03): destroying the daemon during a receive job stops the writer t
     r.d[0].writer.mode = .thread;
     r.d[0].writer.ioprio.sys = R.sys;
     r.d[0].writer.before_packet = Slow.hook;
-    var src = testing.tmpDir(.{});
+    var src = ramTmpDir(.{});
     defer src.cleanup();
-    var dst = testing.tmpDir(.{ .iterate = true });
+    var dst = ramTmpDir(.{ .iterate = true });
     defer dst.cleanup();
     const data = try testing.allocator.alloc(u8, 0x80000);
     defer testing.allocator.free(data);
@@ -5161,7 +5161,7 @@ test "files (G8-P4): the session's pause asks the daemon's writer ring: full bel
     defer Hold.open.store(true, .release);
     d.writer.mode = .thread;
     d.writer.before_packet = Hold.hook;
-    var dst = testing.tmpDir(.{ .iterate = true });
+    var dst = ramTmpDir(.{ .iterate = true });
     defer dst.cleanup();
     var dp: [std.fs.max_path_bytes]u8 = undefined;
     const into = try dst.dir.realpath(".", &dp);
@@ -5216,25 +5216,119 @@ fn dirIsEmpty(dir: std.fs.Dir) !bool {
 
 // ---- the writer thread in the daemon (gate P3 r9): real time, bounded --------------------------
 
-/// The rig with daemon 0's writer on its thread: each pass runs both daemons once (the real time
-/// of each step is measured), then 1 ms of virtual and about 1 ms of real time, so the virtual clock
-/// keeps close to the writer thread's.
-/// Wall-clock bound for one daemon step in the threaded-writer tests. Well under the 1.5 s the
-/// writer is held (a blocking hand-off fails it), and loose enough for a loaded machine (a 50 ms
-/// bound failed once at load 30: gate P3 r10 I-4, p3-fix10).
+/// Bound for the own time (`ownNs`) of one daemon step in the real-time tests. A blocking hand-off
+/// to a held thread fails it.
 const real_step_bound_ms: u64 = 400;
 
+/// The longest real time a test hook holds a thread before it lets go by itself (a test that
+/// failed before its release, or a daemon step that waits for the held thread).
+const hold_cap_ms: i64 = 30_000;
+
+/// Waits until `release` is set, at most `hold_cap_ms`; false (and a message naming `who`) when the
+/// cap ran out.
+fn holdUntil(release: *const std.atomic.Value(bool), comptime who: []const u8) bool {
+    const end = std.time.milliTimestamp() + hold_cap_ms;
+    while (!release.load(.acquire)) {
+        if (std.time.milliTimestamp() >= end) {
+            std.debug.print("{s}: not released within {d} ms; letting the thread go\n", .{ who, hold_cap_ms });
+            return false;
+        }
+        std.Thread.sleep(std.time.ns_per_ms);
+    }
+    return true;
+}
+
+const schedstat_path = "/proc/thread-self/schedstat";
+
+/// Time the calling thread spent runnable but waiting for a CPU (ns; 0 without schedstat).
+fn runDelayNs() u64 {
+    const f = std.fs.openFileAbsolute(schedstat_path, .{}) catch return 0;
+    defer f.close();
+    var buf: [128]u8 = undefined;
+    const n = f.read(&buf) catch return 0;
+    var it = std.mem.tokenizeAny(u8, buf[0..n], " \n");
+    _ = it.next() orelse return 0;
+    return std.fmt.parseInt(u64, it.next() orelse return 0, 10) catch 0;
+}
+
+/// The calling thread's clock without the time it waited for a CPU: running, sleeping and blocking
+/// count, a busy machine does not.
+fn ownNs() u64 {
+    const ts = posix.clock_gettime(.MONOTONIC) catch unreachable;
+    const wall: u64 = @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+    return wall -| runDelayNs();
+}
+
+test "ownNs: a sleep counts, the time spent waiting for a CPU does not" {
+    const t0 = ownNs();
+    std.Thread.sleep(20 * std.time.ns_per_ms);
+    try testing.expect(ownNs() - t0 >= 20 * std.time.ns_per_ms);
+    // On one CPU with a busy thread: about half of the wall time is this thread's own.
+    std.fs.accessAbsolute(schedstat_path, .{}) catch return error.SkipZigTest;
+    const word = @bitSizeOf(usize);
+    var mine: linux.cpu_set_t = undefined;
+    if (linux.E.init(linux.sched_getaffinity(0, @sizeOf(linux.cpu_set_t), &mine)) != .SUCCESS) return error.SkipZigTest;
+    defer linux.sched_setaffinity(0, &mine) catch {};
+    const cpu: usize = for (0..@bitSizeOf(linux.cpu_set_t)) |c| {
+        if (mine[c / word] & (@as(usize, 1) << @intCast(c % word)) != 0) break c;
+    } else return error.SkipZigTest;
+    var one: linux.cpu_set_t = @splat(0);
+    one[cpu / word] = @as(usize, 1) << @intCast(cpu % word);
+    const Busy = struct {
+        var stop: std.atomic.Value(bool) = .init(false);
+        fn spin(set: linux.cpu_set_t) void {
+            linux.sched_setaffinity(0, &set) catch {};
+            while (!stop.load(.acquire)) std.atomic.spinLoopHint();
+        }
+    };
+    Busy.stop.store(false, .release);
+    try linux.sched_setaffinity(0, &one);
+    const th = try std.Thread.spawn(.{}, Busy.spin, .{one});
+    defer th.join();
+    defer Busy.stop.store(true, .release);
+    const w0 = std.time.nanoTimestamp();
+    const o0 = ownNs();
+    var x: u64 = 0;
+    while (std.time.nanoTimestamp() - w0 < 200 * std.time.ns_per_ms) x +%= 1;
+    std.mem.doNotOptimizeAway(x);
+    const own = ownNs() - o0;
+    const wall: u64 = @intCast(std.time.nanoTimestamp() - w0);
+    try testing.expect(own < wall * 3 / 4);
+}
+
+/// The files of the real-time tests go to a RAM file system when there is one: what they time is
+/// a hand-off between threads, and a busy disk (another build's writeback) must not stretch it.
+const ram_tmp_root = "/dev/shm";
+const ram_tmp_dir = "ugreen-link-tests";
+
+fn ramTmpDir(opts: std.fs.Dir.OpenOptions) testing.TmpDir {
+    var root = std.fs.openDirAbsolute(ram_tmp_root, .{}) catch return testing.tmpDir(opts);
+    defer root.close();
+    var parent = root.makeOpenPath(ram_tmp_dir, .{}) catch return testing.tmpDir(opts);
+    var sub: @FieldType(testing.TmpDir, "sub_path") = undefined;
+    var rnd: [sub.len / 4 * 3]u8 = undefined;
+    std.crypto.random.bytes(&rnd);
+    _ = std.fs.base64_encoder.encode(&sub, &rnd);
+    const dir = parent.makeOpenPath(&sub, opts) catch {
+        parent.close();
+        return testing.tmpDir(opts);
+    };
+    return .{ .dir = dir, .parent_dir = parent, .sub_path = sub };
+}
+
+/// The rig with daemon 0's writer on its thread: each pass runs both daemons once (the own time of
+/// each step is measured, `ownNs`), then 1 ms of virtual and about 1 ms of real time, so the
+/// virtual clock keeps close to the writer thread's.
 const RealRig = struct {
     r: *TestRig,
-    /// The longest single daemon step, in ns.
+    /// The longest single daemon step, in ns of own time.
     max_step_ns: u64 = 0,
 
     fn step(self: *RealRig) void {
         for (self.r.d, 0..) |d, i| if (self.r.running[i] and !d.done) {
-            const t0 = std.time.nanoTimestamp();
+            const t0 = ownNs();
             _ = d.iterate(self.r.bridge.now);
-            const dt: u64 = @intCast(std.time.nanoTimestamp() - t0);
-            self.max_step_ns = @max(self.max_step_ns, dt);
+            self.max_step_ns = @max(self.max_step_ns, ownNs() -| t0);
         };
         self.r.bridge.setTime(self.r.bridge.now + 1);
         std.Thread.sleep(std.time.ns_per_ms);
@@ -5301,27 +5395,33 @@ fn rigChunk(r: *TestRig) usize {
     return r.d[1].jobChunk();
 }
 
-test "files (G9-W1, PROBE-B): a 6-chunk file, then 3 empty files, with the writer thread held 1.5 s at its first 0x88: no daemon step takes 50 ms; the job ends on the wire while the writer is held; every file arrives" {
+test "files (G9-W1, PROBE-B): a 6-chunk file, then 3 empty files, with the writer thread held at its first 0x88 until the job is over on the wire: no daemon step takes 400 ms; every file arrives" {
     const r = try TestRig.create();
     defer r.destroy();
     fileRig(r);
     const Hold = struct {
         var holding: std.atomic.Value(bool) = .init(false);
         var held: std.atomic.Value(bool) = .init(false);
+        var release: std.atomic.Value(bool) = .init(false);
+        var expired: std.atomic.Value(bool) = .init(false);
         fn hook(pkt: []const u8) void {
             if (pkt[0x0C] != @intFromEnum(packet.Type.data) or held.load(.acquire)) return;
             held.store(true, .release);
             holding.store(true, .release);
-            std.Thread.sleep(1500 * std.time.ns_per_ms);
+            if (!holdUntil(&release, "PROBE-B: the writer held at its first 0x88")) expired.store(true, .release);
             holding.store(false, .release);
         }
     };
     Hold.held.store(false, .release);
+    Hold.release.store(false, .release);
+    Hold.expired.store(false, .release);
+    // Before the rig goes (its destroy joins the writer).
+    defer Hold.release.store(true, .release);
     r.d[0].writer.mode = .thread;
     r.d[0].writer.before_packet = Hold.hook;
-    var src = testing.tmpDir(.{});
+    var src = ramTmpDir(.{});
     defer src.cleanup();
-    var dst = testing.tmpDir(.{});
+    var dst = ramTmpDir(.{});
     defer dst.cleanup();
     r.runUntil(r.bridge.now + 3_000);
     try testing.expect(bothLinked(r));
@@ -5343,10 +5443,12 @@ test "files (G9-W1, PROBE-B): a 6-chunk file, then 3 empty files, with the write
     try rr.until(5_000, OnWire.f);
     try testing.expect(rr.maxStepMs() < real_step_bound_ms);
     try testing.expect(Hold.holding.load(.acquire));
+    Hold.release.store(true, .release);
     try rr.until(5_000, rxOver);
     try testing.expect(r.d[0].xfer.state == .done);
     try testing.expectEqual(@as(u32, 4), r.d[0].xfer.files_done);
     try testing.expect(rr.maxStepMs() < real_step_bound_ms);
+    try testing.expect(!Hold.expired.load(.acquire));
     var rb: [6 * 0x2000]u8 = undefined;
     try testing.expectEqualSlices(u8, data, try dst.dir.readFile("a.bin", &rb));
     for ([_][]const u8{ "e1", "e2", "e3" }) |n| try testing.expectEqualStrings("", try dst.dir.readFile(n, &rb));
@@ -5369,9 +5471,9 @@ test "files (G9-W1): with ReceiverPacing=0 a full data queue cancels the job (it
     r.d[0].writer.mode = .thread;
     r.d[0].writer.before_packet = Hold.hook;
     r.d[0].sess.settings.receiver_pacing = false;
-    var src = testing.tmpDir(.{});
+    var src = ramTmpDir(.{});
     defer src.cleanup();
-    var dst = testing.tmpDir(.{ .iterate = true });
+    var dst = ramTmpDir(.{ .iterate = true });
     defer dst.cleanup();
     r.runUntil(r.bridge.now + 3_000);
     const data = try testing.allocator.alloc(u8, 16 * rigChunk(r));
@@ -5493,9 +5595,9 @@ test "files (G9-F1, PROBE-A): a writer that takes one packet every 10 s holds th
     const r = try TestRig.create();
     defer r.destroy();
     defer Metered.allow(1000);
-    var src = testing.tmpDir(.{});
+    var src = ramTmpDir(.{});
     defer src.cleanup();
-    var dst = testing.tmpDir(.{});
+    var dst = ramTmpDir(.{});
     defer dst.cleanup();
     var dp: [std.fs.max_path_bytes]u8 = undefined;
     var rr = RealRig{ .r = r };
@@ -5531,9 +5633,9 @@ test "files (G9-F1): a writer that takes nothing for 15 s while the sender is pa
     const r = try TestRig.create();
     defer r.destroy();
     defer Metered.allow(1000);
-    var src = testing.tmpDir(.{});
+    var src = ramTmpDir(.{});
     defer src.cleanup();
-    var dst = testing.tmpDir(.{ .iterate = true });
+    var dst = ramTmpDir(.{ .iterate = true });
     defer dst.cleanup();
     var dp: [std.fs.max_path_bytes]u8 = undefined;
     var rr = RealRig{ .r = r };
@@ -5593,6 +5695,12 @@ fn cancelsSent(r: *TestRig, from: usize) usize {
     return n;
 }
 
+fn writerHasResult(w: *file_writer.FileWriter) bool {
+    w.mu.lock();
+    defer w.mu.unlock();
+    return w.result != null;
+}
+
 fn d0Receiving(r: *TestRig) bool {
     return r.d[0].receiving();
 }
@@ -5608,7 +5716,7 @@ test "files (G9-W2, FW8): writer thread: two jobs with a refused name each: each
     const r = try TestRig.create();
     defer r.destroy();
     try threadRig(r);
-    var dst = testing.tmpDir(.{ .iterate = true });
+    var dst = ramTmpDir(.{ .iterate = true });
     defer dst.cleanup();
     var dp: [std.fs.max_path_bytes]u8 = undefined;
     const into = try dst.dir.realpath(".", &dp);
@@ -5644,7 +5752,7 @@ test "files (G9-W2, FW12): a refusal that comes with the 0x07 (files missing) se
         defer r.destroy();
         try threadRig(r);
         r.d[0].writer.mode = mode;
-        var dst = testing.tmpDir(.{ .iterate = true });
+        var dst = ramTmpDir(.{ .iterate = true });
         defer dst.cleanup();
         var dp: [std.fs.max_path_bytes]u8 = undefined;
         expectJob(r, try dst.dir.realpath(".", &dp));
@@ -5673,7 +5781,7 @@ test "files (G9-W2, FW1, FW2): writer thread: a refused packet and the job's res
     Metered.reset();
     defer Metered.allow(1000);
     r.d[0].writer.before_packet = Metered.hook;
-    var dst = testing.tmpDir(.{ .iterate = true });
+    var dst = ramTmpDir(.{ .iterate = true });
     defer dst.cleanup();
     var dp: [std.fs.max_path_bytes]u8 = undefined;
     const into = try dst.dir.realpath(".", &dp);
@@ -5694,9 +5802,9 @@ test "files (G9-W2, FW1, FW2): writer thread: a refused packet and the job's res
         r.bridge.setTime(r.bridge.now + 1);
         std.Thread.sleep(std.time.ns_per_ms);
     }
-    var t0 = std.time.milliTimestamp();
+    var t0 = ownNs();
     d.pollIo(3_000);
-    try testing.expect(std.time.milliTimestamp() - t0 < 1_500);
+    try testing.expect(ownNs() - t0 < 1_500 * std.time.ns_per_ms);
     try rr.until(3_000, rxOver);
     try testing.expect(d.xfer.state == .failed);
     // A one-file job held at its 0x88 until it is over on the wire: the result wakes the poll.
@@ -5714,9 +5822,15 @@ test "files (G9-W2, FW1, FW2): writer thread: a refused packet and the job's res
     try rr.until(3_000, Closing.f);
     d.writer.clearWake();
     Metered.allow(1);
-    t0 = std.time.milliTimestamp();
+    // The writer has its result (and has written the eventfd then): the poll returns at once.
+    const done_by = std.time.milliTimestamp() + 3_000;
+    while (!writerHasResult(&d.writer)) {
+        if (std.time.milliTimestamp() >= done_by) return error.TestTimeout;
+        std.Thread.sleep(std.time.ns_per_ms);
+    }
+    t0 = ownNs();
     d.pollIo(3_000);
-    try testing.expect(std.time.milliTimestamp() - t0 < 1_500);
+    try testing.expect(ownNs() - t0 < 1_500 * std.time.ns_per_ms);
     try rr.until(3_000, rxOver);
     try testing.expect(d.xfer.state == .done);
     var rb: [32]u8 = undefined;
@@ -5730,7 +5844,7 @@ test "files (G9-W2, FW17, FW24): writer thread: while the received job closes, `
     Metered.reset();
     defer Metered.allow(1000);
     r.d[0].writer.before_packet = Metered.hook;
-    var dst = testing.tmpDir(.{ .iterate = true });
+    var dst = ramTmpDir(.{ .iterate = true });
     defer dst.cleanup();
     var dp: [std.fs.max_path_bytes]u8 = undefined;
     expectJob(r, try dst.dir.realpath(".", &dp));
@@ -5764,7 +5878,7 @@ test "files (G9-W3, PROBE-C): writer thread: `files cancel` while 4 small files 
     Metered.reset();
     defer Metered.allow(1000);
     r.d[0].writer.before_packet = Metered.hook;
-    var dst = testing.tmpDir(.{ .iterate = true });
+    var dst = ramTmpDir(.{ .iterate = true });
     defer dst.cleanup();
     var dp: [std.fs.max_path_bytes]u8 = undefined;
     expectJob(r, try dst.dir.realpath(".", &dp));
@@ -6601,36 +6715,36 @@ test "HoverGuard default on, KDE only: on Hyprland (or any non-KDE desktop) the 
 
 // ---- the reader thread in the daemon (sender): real time, bounded ------------------------------
 
-/// Daemon 1 sends with its reader on its thread. Each daemon step is timed; the virtual clock moves
-/// 1 ms per pass with about 1 ms of real time, also inside daemon 0's reads that wait for daemon
-/// 1's next packet (the receiver's read lasts as long as the sender's disk stall, as on the
-/// hardware). Daemon 1's HID reports are timed in real time.
+/// Daemon 1 sends with its reader on its thread. Each daemon step is timed (own time, `ownNs`); the
+/// virtual clock moves 1 ms per pass with about 1 ms of real time, also inside daemon 0's reads that
+/// wait for daemon 1's next packet (the receiver's read lasts as long as the sender's disk stall, as
+/// on the hardware). The gaps between daemon 1's HID reports are timed in own time too.
 const SendRig = struct {
     r: *TestRig,
     /// The longest single step of each daemon, in ns (daemon 0's includes the nested steps of
     /// daemon 1 that its reads run).
     max_ns: [2]u64 = .{ 0, 0 },
-    /// Daemon 1's HID reports seen, the real time of the last one, the longest real gap (ns).
+    /// Daemon 1's HID reports seen, the own time of the last one, the longest gap (ns).
     hid_n: usize = 0,
-    hid_at: i128 = 0,
+    hid_at: u64 = 0,
     worst_hid_ns: u64 = 0,
 
     fn install(self: *SendRig) void {
         self.r.bridge.pump = .{ .ctx = self, .func = pump };
         self.hid_n = self.r.bridge.sides[1].n_hid;
-        self.hid_at = std.time.nanoTimestamp();
+        self.hid_at = ownNs();
     }
 
     fn iter(self: *SendRig, i: usize) void {
         const d = self.r.d[i];
-        const t0 = std.time.nanoTimestamp();
+        const t0 = ownNs();
         _ = d.iterate(self.r.bridge.now);
-        const t1 = std.time.nanoTimestamp();
-        self.max_ns[i] = @max(self.max_ns[i], @as(u64, @intCast(t1 - t0)));
+        const t1 = ownNs();
+        self.max_ns[i] = @max(self.max_ns[i], t1 -| t0);
         if (i != 1) return;
         const n = self.r.bridge.sides[1].n_hid;
         if (n == self.hid_n) return;
-        self.worst_hid_ns = @max(self.worst_hid_ns, @as(u64, @intCast(t1 - self.hid_at)));
+        self.worst_hid_ns = @max(self.worst_hid_ns, t1 -| self.hid_at);
         self.hid_n = n;
         self.hid_at = t1;
     }
@@ -6707,9 +6821,9 @@ test "files (reader thread): the sender's reader held 1.5 s mid-file: no step of
     r.d[1].reader.before_read = ReaderHold.hook;
     // Only the reader's eventfd can bring a packet that was not ready back in time.
     r.d[1].sess.timing.job_wait_ms = 60_000;
-    var src = testing.tmpDir(.{});
+    var src = ramTmpDir(.{});
     defer src.cleanup();
-    var dst = testing.tmpDir(.{});
+    var dst = ramTmpDir(.{});
     defer dst.cleanup();
     r.runUntil(r.bridge.now + 3_000);
     try testing.expect(bothLinked(r));
@@ -6943,9 +7057,9 @@ test "FileIoPriority (sender): the sending daemon's reader thread lowers its own
     r.d[1].reader.before_read = ReaderGate.hook;
     r.d[1].writer.ioprio.sys = ReaderPrio.sys;
     r.d[0].writer.ioprio.sys = TestRig.noIoprio;
-    var src = testing.tmpDir(.{});
+    var src = ramTmpDir(.{});
     defer src.cleanup();
-    var dst = testing.tmpDir(.{});
+    var dst = ramTmpDir(.{});
     defer dst.cleanup();
     r.runUntil(r.bridge.now + 3_000);
     try testing.expect(bothLinked(r));
@@ -7013,9 +7127,9 @@ test "files (reader thread, G11-T1): a new send while the reader is still inside
     r.d[1].reader.mode = .thread;
     r.d[1].reader.before_read = ReaderBlock.hook;
     defer ReaderBlock.release.store(true, .release);
-    var src = testing.tmpDir(.{});
+    var src = ramTmpDir(.{});
     defer src.cleanup();
-    var dst = testing.tmpDir(.{});
+    var dst = ramTmpDir(.{});
     defer dst.cleanup();
     r.runUntil(r.bridge.now + 3_000);
     try testing.expect(bothLinked(r));
@@ -7060,9 +7174,9 @@ test "files (reader thread): destroying the sending daemon in the middle of a se
     r.d[1].reader.mode = .thread;
     r.d[1].reader.ioprio.sys = ReaderPrio.sys;
     r.d[1].reader.before_read = ReaderGate.hook;
-    var src = testing.tmpDir(.{});
+    var src = ramTmpDir(.{});
     defer src.cleanup();
-    var dst = testing.tmpDir(.{});
+    var dst = ramTmpDir(.{});
     defer dst.cleanup();
     r.runUntil(r.bridge.now + 3_000);
     try testing.expect(bothLinked(r));
@@ -7110,7 +7224,7 @@ test "files (reader thread): folders, several files and empty files arrive byte-
     defer ReaderGate.slow_ms = 0;
     r.d[1].reader.mode = .thread;
     r.d[1].reader.before_read = ReaderGate.hook;
-    var src = testing.tmpDir(.{});
+    var src = ramTmpDir(.{});
     defer src.cleanup();
     r.runUntil(r.bridge.now + 3_000);
     try testing.expect(bothLinked(r));
@@ -7128,7 +7242,7 @@ test "files (reader thread): folders, several files and empty files arrive byte-
     var sr = SendRig{ .r = r };
     sr.install();
     {
-        var dst = testing.tmpDir(.{});
+        var dst = ramTmpDir(.{});
         defer dst.cleanup();
         var dp: [std.fs.max_path_bytes]u8 = undefined;
         try r.d[0].startPaste(try dst.dir.realpath(".", &dp), .rename);
@@ -7142,7 +7256,7 @@ test "files (reader thread): folders, several files and empty files arrive byte-
         // big2 shrank to 10 chunks after the offer: status 2 after its 10th 0x88.
         try src.dir.writeFile(.{ .sub_path = "big2", .data = big[0 .. 10 * c] });
         defer src.dir.writeFile(.{ .sub_path = "big2", .data = big }) catch {};
-        var dst = testing.tmpDir(.{});
+        var dst = ramTmpDir(.{});
         defer dst.cleanup();
         var dp: [std.fs.max_path_bytes]u8 = undefined;
         try r.d[0].startPaste(try dst.dir.realpath(".", &dp), .rename);
@@ -7156,7 +7270,7 @@ test "files (reader thread): folders, several files and empty files arrive byte-
     {
         // A slow disk, canceled on the sender mid-send.
         ReaderGate.slow_ms = 3;
-        var dst = testing.tmpDir(.{});
+        var dst = ramTmpDir(.{});
         defer dst.cleanup();
         var dp: [std.fs.max_path_bytes]u8 = undefined;
         try r.d[0].startPaste(try dst.dir.realpath(".", &dp), .rename);

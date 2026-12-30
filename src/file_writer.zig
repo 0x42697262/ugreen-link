@@ -454,6 +454,29 @@ const Gate = struct {
 };
 
 const wait_limit_ms: i64 = 5_000;
+/// Bound for the own time (`ownNs`) of calls that must not wait for the writer.
+const no_wait_bound_ms: u64 = 1_000;
+
+const schedstat_path = "/proc/thread-self/schedstat";
+
+/// Time the calling thread spent runnable but waiting for a CPU (ns; 0 without schedstat).
+fn runDelayNs() u64 {
+    const f = std.fs.openFileAbsolute(schedstat_path, .{}) catch return 0;
+    defer f.close();
+    var buf: [128]u8 = undefined;
+    const n = f.read(&buf) catch return 0;
+    var it = std.mem.tokenizeAny(u8, buf[0..n], " \n");
+    _ = it.next() orelse return 0;
+    return std.fmt.parseInt(u64, it.next() orelse return 0, 10) catch 0;
+}
+
+/// The calling thread's clock without the time it waited for a CPU: running, sleeping and blocking
+/// count, a busy machine does not.
+fn ownNs() u64 {
+    const ts = posix.clock_gettime(.MONOTONIC) catch unreachable;
+    const wall: u64 = @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+    return wall -| runDelayNs();
+}
 
 /// Waits (at most 5 s) for the eventfd and takes the result.
 fn waitResult(w: *FileWriter) !Result {
@@ -775,12 +798,12 @@ test "FileWriter (thread, G9-W1): push never waits: a full data queue or a full 
         }
     };
     try waitFor(&w, Held.f);
-    const t0 = std.time.milliTimestamp();
+    const t0 = ownNs();
     try testing.expectError(error.Overflow, w.push(pkts.items[9]));
     // The small packets still have their own slots, all of them.
     for (0..small_count) |_| try w.push(pkts.items[11]);
     try testing.expectError(error.Overflow, w.push(pkts.items[11]));
-    try testing.expect(std.time.milliTimestamp() - t0 < 1_000);
+    try testing.expect(ownNs() - t0 < no_wait_bound_ms * std.time.ns_per_ms);
     try testing.expectEqual(slot_count + small_count, w.queued());
     Gate.open.store(true, .release);
     w.close(true);

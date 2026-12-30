@@ -477,8 +477,29 @@ const Hold = struct {
 
 /// Longest real time a test waits for the reader thread.
 const wait_limit_ms: i64 = 5_000;
-/// Wall-clock bound for a call that must not wait for the disk (loose for a loaded machine).
-const no_wait_bound_ms: i64 = 400;
+/// Bound for the own time (`ownNs`) of a call that must not wait for the disk.
+const no_wait_bound_ms: u64 = 400;
+const schedstat_path = "/proc/thread-self/schedstat";
+
+/// Time the calling thread spent runnable but waiting for a CPU (ns; 0 without schedstat).
+fn runDelayNs() u64 {
+    const f = std.fs.openFileAbsolute(schedstat_path, .{}) catch return 0;
+    defer f.close();
+    var buf: [128]u8 = undefined;
+    const n = f.read(&buf) catch return 0;
+    var it = std.mem.tokenizeAny(u8, buf[0..n], " \n");
+    _ = it.next() orelse return 0;
+    return std.fmt.parseInt(u64, it.next() orelse return 0, 10) catch 0;
+}
+
+/// The calling thread's clock without the time it waited for a CPU: running, sleeping and blocking
+/// count, a busy machine does not.
+fn ownNs() u64 {
+    const ts = posix.clock_gettime(.MONOTONIC) catch unreachable;
+    const wall: u64 = @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+    return wall -| runDelayNs();
+}
+
 const chunk_len: u32 = 0x7000;
 
 fn waitUntil(ctx: anytype, comptime pred: fn (@TypeOf(ctx)) bool) !void {
@@ -729,10 +750,10 @@ test "FileReader (thread): a held reader never makes front or ready wait; the ev
         if (std.time.milliTimestamp() - t0 > wait_limit_ms) return error.TestTimeout;
     }
     // Each step returned at once; nothing is ready, so ready() is false for any data at all.
-    const t1 = std.time.milliTimestamp();
+    const t1 = ownNs();
     try testing.expect(!s.ready(1));
     try testing.expect(s.step(&buf, 7, seq) == .wait);
-    try testing.expect(std.time.milliTimestamp() - t1 < no_wait_bound_ms);
+    try testing.expect(ownNs() - t1 < no_wait_bound_ms * std.time.ns_per_ms);
     r.clearWake();
     try testing.expect(!try efdReadable(&r, 0));
     Hold.held.store(false, .release);
