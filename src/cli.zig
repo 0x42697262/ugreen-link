@@ -116,11 +116,18 @@ fn callWithin(alloc: std.mem.Allocator, g: Global, req: []const u8, timeout_ms: 
     var pb: [std.fs.max_path_bytes]u8 = undefined;
     const fd = try connectOrSay(g, &pb, timeout_ms, err);
     defer posix.close(fd);
-    sendRequest(fd, req) catch |e| return noReplyOr(e, timeout_ms, err);
+    sendRequest(fd, req) catch |e| return noReplyOr(e, send_failed, timeout_ms, err);
     var lr = ipc.LineReader{ .fd = fd };
-    const read = lr.next() catch |e| return noReplyOr(e, timeout_ms, err);
-    const line = read orelse return error.ConnectFailed;
-    var r = try parseReply(alloc, line);
+    const read = lr.next() catch |e| return noReplyOr(e, read_failed, timeout_ms, err);
+    const line = read orelse {
+        try err.writeAll(closed_without_reply);
+        return error.ConnectFailed;
+    };
+    var r = parseReply(alloc, line) catch |e| {
+        if (e == error.OutOfMemory) return e;
+        try err.print("error: the daemon's reply is not valid ({s})\n", .{@errorName(e)});
+        return error.BadReply;
+    };
     try checkProtocol(&r, err);
     return r;
 }
@@ -132,7 +139,7 @@ fn connectOrSay(g: Global, pb: []u8, timeout_ms: u64, err: *std.Io.Writer) !posi
                 try err.writeAll("error: the ugreen-link daemon is not running (start it with `ugreen-link daemon`)\n");
                 return error.NoDaemon;
             },
-            error.Timeout => return noReplyOr(e, timeout_ms, err),
+            error.Timeout => return noReplyOr(e, "", timeout_ms, err),
             error.NotOurDaemon => try err.print("error: the process on {s} runs as another user; not talking to it (remove it, or set XDG_RUNTIME_DIR)\n", .{sockPath(pb, g)}),
             else => try err.print("error: cannot connect to the daemon ({s})\n", .{@errorName(e)}),
         }
@@ -145,8 +152,15 @@ fn sendRequest(fd: posix.fd_t, req: []const u8) !void {
     try ipc.writeAll(fd, "\n");
 }
 
-fn noReplyOr(e: anyerror, timeout_ms: u64, err: *std.Io.Writer) anyerror {
-    if (e != error.Timeout) return error.ConnectFailed;
+const send_failed = "cannot send the request to the daemon";
+const closed_without_reply = "error: the daemon closed the connection without a reply (its log may say why)\n";
+const read_failed = "cannot read the daemon's reply";
+
+fn noReplyOr(e: anyerror, what: []const u8, timeout_ms: u64, err: *std.Io.Writer) anyerror {
+    if (e != error.Timeout) {
+        err.print("error: {s} ({s})\n", .{ what, @errorName(e) }) catch {};
+        return error.ConnectFailed;
+    }
     err.print("error: the daemon did not answer within {d} s; it may be stuck: see docs/known-issues.md \"The daemon does not answer\"\n", .{timeout_ms / std.time.ms_per_s}) catch {};
     return error.NoReply;
 }
@@ -958,11 +972,15 @@ fn cmdWatch(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out: 
     var pb: [std.fs.max_path_bytes]u8 = undefined;
     const fd = connectOrSay(g, &pb, g.reply_timeout_ms, err) catch |e| return callExit(e);
     defer posix.close(fd);
-    ipc.writeAll(fd, req.written()) catch |e| return callExit(noReplyOr(e, g.reply_timeout_ms, err));
+    ipc.writeAll(fd, req.written()) catch |e| return callExit(noReplyOr(e, send_failed, g.reply_timeout_ms, err));
     var lr = ipc.LineReader{ .fd = fd };
-    const ack = lr.next() catch |e| return callExit(noReplyOr(e, g.reply_timeout_ms, err));
+    const ack = lr.next() catch |e| return callExit(noReplyOr(e, read_failed, g.reply_timeout_ms, err));
     {
-        var r = parseReply(alloc, ack orelse return Exit.failed) catch return Exit.failed;
+        const line = ack orelse {
+            try err.writeAll(closed_without_reply);
+            return Exit.failed;
+        };
+        var r = parseReply(alloc, line) catch return Exit.failed;
         checkProtocol(&r, err) catch return Exit.failed;
         defer r.deinit();
         if (!r.ok) return failReply(&r, g, out, err);
@@ -2018,4 +2036,32 @@ test "V-5: config set reports a daemon that refuses the reload or answers garbag
     var e = std.Io.Writer.fixed(&eb);
     try testing.expectEqual(Exit.ok, try run(testing.allocator, .{ .socket = try std.fmt.bufPrint(&sb, "{s}/none.sock", .{root}), .config_path = cfg }, .config, &.{ "set", "KmKey", "R_ALT" }, &o, &e));
     try testing.expectEqualStrings("", e.buffered());
+}
+
+test "a daemon that closes the connection without a reply, or answers garbage, is an error line (exit 1), not silence" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmp.dir.realpath(".", &pb);
+    const cases = [_]struct { []const u8, keys.Command, []const u8 }{
+        .{ "", .status, "error: the daemon closed the connection without a reply (its log may say why)\n" },
+        .{ "", .watch, "error: the daemon closed the connection without a reply (its log may say why)\n" },
+        .{ "not json\n", .status, "error: the daemon's reply is not valid (" },
+    };
+    for (cases, 0..) |c, k| {
+        var sb: [std.fs.max_path_bytes]u8 = undefined;
+        const sock = try std.fmt.bufPrint(&sb, "{s}/run{d}/control.sock", .{ root, k });
+        var srv = OneShot{ .fd = try ipc.listen(sock), .reply = c[0] };
+        defer posix.close(srv.fd);
+        const th = try std.Thread.spawn(.{}, OneShot.serve, .{&srv});
+        var ob: [512]u8 = undefined;
+        var o = std.Io.Writer.fixed(&ob);
+        var eb: [1024]u8 = undefined;
+        var e = std.Io.Writer.fixed(&eb);
+        const code = try run(testing.allocator, .{ .socket = sock }, c[1], &.{}, &o, &e);
+        th.join();
+        errdefer std.debug.print("case {d}: {s}\n", .{ k, e.buffered() });
+        try testing.expectEqual(Exit.failed, code);
+        try testing.expect(std.mem.startsWith(u8, e.buffered(), c[2]));
+    }
 }

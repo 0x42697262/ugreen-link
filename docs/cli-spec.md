@@ -52,7 +52,12 @@ delivers it:
   A reply or an event the daemon cannot build or queue for lack of memory is not dropped
   silently (since 0.2.1): the daemon logs `control socket: out of memory; a reply or an event for
   a client was dropped and that client is closed` (error) and closes that connection, so the
-  client sees the end of the connection instead of waiting (exit 1).
+  client sees the end of the connection instead of waiting.
+- A connection the daemon closes without a reply, a reply that is not valid JSON, or a failed
+  send or read is an error line on stderr and exit 1 (since 0.2.1; before, exit 1 without a
+  line): `error: the daemon closed the connection without a reply (its log may say why)`,
+  `error: the daemon's reply is not valid (ERROR)`, `error: cannot send the request to the
+  daemon (ERROR)`, `error: cannot read the daemon's reply (ERROR)`.
 - Versioned (guidelines 4.4): every reply ends with `"socket_protocol":1`
   (`constants.socket_protocol`). Only replies carry it: `watch`'s first line (its reply) does, the
   event lines that follow on that connection do not. Within one number, changes are additive only (new fields, new
