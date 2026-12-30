@@ -105,7 +105,7 @@ or the environment themselves.
 
   Not catalogued: texts passed as `{s}` arguments of one event. These are the 16 `xferEnd`
   transfer texts (through `files_transfer_ended`), the portal's detail reasons (`setDetail`,
-  through `mouse_backend_note` and `mouse_close_detail`), `DisabledWhy.text()`
+  through `mouse_backend_note` and `mouse_close_detail`), `DisabledWhy.describe()`
   (`mouse_capture_disabled`), the config problem list (`config_reload_refused`), and short
   fragments such as `on`/`off`. They wait for the text catalog.
 

@@ -217,13 +217,12 @@ pub const DisabledWhy = enum {
     /// Disabled, no screen change), KWin's Meta+Shift+Esc.
     escape,
 
-    pub fn text(self: DisabledWhy) []const u8 {
-        const catalog = @import("text.zig").capture;
+    pub fn describe(self: DisabledWhy) []const u8 {
         return switch (self) {
-            .own => catalog.disabled_own,
-            .screen_change => catalog.disabled_screen_change,
-            .not_capturing => catalog.disabled_not_capturing,
-            .escape => catalog.disabled_escape,
+            .own => text.capture.disabled_own,
+            .screen_change => text.capture.disabled_screen_change,
+            .not_capturing => text.capture.disabled_not_capturing,
+            .escape => text.capture.disabled_escape,
         };
     }
 };
@@ -523,7 +522,7 @@ pub const Capture = struct {
     }
 
     fn logDisabled(self: *Capture, why: DisabledWhy) void {
-        self.logAt(.mouse_capture_disabled, if (why == .own) .debug else .info, .{ @tagName(why), why.text() });
+        self.logAt(.mouse_capture_disabled, if (why == .own) .debug else .info, .{ @tagName(why), why.describe() });
     }
 
     fn noteResetup(self: *Capture, now: u64) bool {
