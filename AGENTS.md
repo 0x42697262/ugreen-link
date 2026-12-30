@@ -104,10 +104,15 @@ or the environment themselves.
   (`mouse_capture_disabled`), the config problem list (`config_reload_refused`), and short
   fragments such as `on`/`off`. They wait for the text catalog.
 
-**Scheduled for v0.2 (not yet applied; do not mass-convert in unrelated changes):**
+- **4.1 comments:** production code carries no explanatory comments: no plain `//` (full-line or
+  trailing) and no `///` on private declarations. `///` on `pub` declarations and fields says
+  *what* (the contract, at most about 3 lines); `//!` says what the module is. The *why*, vendor
+  addresses, observed behavior and gate or review IDs go to `docs/` (topic docs and
+  `docs/facts/*.md`, indexed in `docs/README.md`). A test in `keys.zig` enforces it
+  (`docs/lints.md`).
 
-- **4.1, no explanatory comments in code:** *why*, vendor addresses, gate and review IDs move to
-  `docs/`. Plan: `$RE/reports/guidelines-audit.md` section C.1.
+**Still open:**
+
 - **4.2, the rest:** a text catalog (`text.zig`) for CLI output, usage and user-facing errors.
   Numbers, comparisons and log events are done (v0.2 phases 1–2, with the gate v02p1 fixes).
 - Until then, new code follows the target rules where it costs nothing: name new limits and

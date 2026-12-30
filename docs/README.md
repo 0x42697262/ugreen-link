@@ -24,6 +24,24 @@ Start with the project [README](../README.md). Tags used in these docs: **OBSERV
 | [mouse-crossing.md](mouse-crossing.md) | Mouse and keyboard crossing design: InputCapture portal, EIS, crossing protocol, KDE and Hyprland notes, implementation status |
 | [protocol.md](protocol.md) | The Data Link protocol reference: vendor commands, packets, startup sequence, HID reports |
 
+## How the code works
+
+The *why* behind the code lives here (guidelines 4.1: the code carries no explanatory comments).
+The docs name the code (`session.jobNotReady`); the code does not point to them.
+
+| File | What it is |
+|---|---|
+| [daemon.md](daemon.md) | The daemon: poll loop, device lifecycle, usb-storage re-attach, control socket, auto-paste budget, logging and trace |
+| [session.md](session.md) | The device session: state machine, polling, transmits and grants, link, peer streams, file jobs, pacing, HID, resets |
+| [input-capture.md](input-capture.md) | The capture backend contract, the InputCapture portal backend and the libei client |
+| [hover-guard.md](hover-guard.md) | The KWin hover guard: overlay, pointer lock, Release ordering, Wayland tables |
+| [codecs.md](codecs.md) | The external formats: local time (TZif), PNG/DIB/BMP, the D-Bus client, the Wayland clipboard client |
+| [lints.md](lints.md) | What each rule test enforces (comparisons, test sections, log events, comments, env, bus) and why |
+
+Fact tables (reverse-engineering facts and observed behavior, with source and the code they
+affect): [facts/session.md](facts/session.md), [facts/files.md](facts/files.md),
+[facts/daemon.md](facts/daemon.md), [facts/mouse.md](facts/mouse.md), [facts/wire.md](facts/wire.md).
+
 ## Hardware tests
 
 | File | What it is |

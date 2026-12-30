@@ -86,6 +86,20 @@ fails on:
 The catalog's own tests: every event has its own text, its levels are different from each other,
 and every level a call site may pick maps back to one of the event's levels.
 
+## No explanatory comments (`keys.zig`, guidelines 4.1)
+
+- `keys.explanatoryComment` reads the production lines of **every** file of `src/` (the bridge
+  simulator included) and fails on:
+  - a plain `//` comment, full-line or trailing (outside string and character literals and
+    multiline strings);
+  - a `///` doc comment on a declaration without `pub` (`fn`, `const`, `var`, …).
+- Allowed: `//!` module docs, `///` on `pub` declarations and on fields, the license line
+  (`// SPDX-License-Identifier: `) and the formatter switches (`// zig fmt: off` / `on`).
+- Tests and the test section are not read: comments there are allowed.
+- Where the *why* goes instead: the topic docs listed in [README.md](README.md) and the fact tables
+  in [facts/](facts/) (`facts/session.md`, `facts/files.md`, `facts/daemon.md`, `facts/mouse.md`,
+  `facts/wire.md`). Docs name the code (`session.jobNotReady`); the code does not point to docs.
+
 ## Other rule tests
 
 - **Only `env.zig` reads the environment** (`env.zig`, guidelines 4.3): no other file of `src/`
