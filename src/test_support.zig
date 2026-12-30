@@ -25,12 +25,52 @@ fn parseRunDelay(text: []const u8) ?u64 {
     return std.fmt.parseInt(u64, it.next() orelse return null, 10) catch null;
 }
 
+fn monotonicNs() u64 {
+    const ts = posix.clock_gettime(.MONOTONIC) catch unreachable;
+    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+}
+
 /// The calling thread's clock without the time it waited for a CPU: running, sleeping and blocking
 /// count, a busy machine does not.
 pub fn ownNs() u64 {
-    const ts = posix.clock_gettime(.MONOTONIC) catch unreachable;
-    const wall: u64 = @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
-    return wall -| runDelayNs();
+    return ownFrom(monotonicNs, runDelayNs);
+}
+
+/// How often `ownFrom` reads the clock again when a wait for a CPU came between its reads.
+const own_read_tries = 8;
+
+/// `clock` minus `delay`, with the same delay read before and after the clock: a wait for a CPU
+/// between the two reads would count on one side only.
+fn ownFrom(comptime clock: fn () u64, comptime delay: fn () u64) u64 {
+    var before = delay();
+    for (0..own_read_tries) |_| {
+        const wall = clock();
+        const after = delay();
+        if (after == before) return wall -| after;
+        before = after;
+    }
+    return clock() -| delay();
+}
+
+test "ownNs: a wait for a CPU between the clock read and the run-delay read is not taken off the time before it" {
+    const Fake = struct {
+        var wall: u64 = 100 * std.time.ns_per_ms;
+        var delay: u64 = 10 * std.time.ns_per_ms;
+        var delay_reads: u32 = 0;
+        fn clock() u64 {
+            return wall;
+        }
+        fn runDelay() u64 {
+            delay_reads += 1;
+            if (delay_reads == 2) {
+                wall += 5 * std.time.ns_per_ms;
+                delay += 5 * std.time.ns_per_ms;
+            }
+            return delay;
+        }
+    };
+    try testing.expectEqual(@as(u64, 90 * std.time.ns_per_ms), ownFrom(Fake.clock, Fake.runDelay));
+    try testing.expectEqual(@as(u32, 3), Fake.delay_reads);
 }
 
 test "ownNs: a sleep counts, and the time spent waiting for a CPU is read from schedstat" {
