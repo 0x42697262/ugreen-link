@@ -38,8 +38,8 @@ The docs name the code (`session.jobNotReady`); the code does not point to them.
 | [codecs.md](codecs.md) | The external formats: local time (TZif), PNG/DIB/BMP, the D-Bus client, the Wayland clipboard client |
 | [lints.md](lints.md) | What each rule test enforces (comparisons, test sections, log events, comments, env, bus) and why |
 
-Fact tables (reverse-engineering facts and observed behavior, with source and the code they
-affect): [facts/session.md](facts/session.md), [facts/files.md](facts/files.md),
+Fact tables (reverse-engineering facts and observed behavior, each with its source, its tag
+(OBSERVED or INFERRED) and the code it affects): [facts/session.md](facts/session.md), [facts/files.md](facts/files.md),
 [facts/daemon.md](facts/daemon.md), [facts/mouse.md](facts/mouse.md), [facts/wire.md](facts/wire.md).
 
 ## Hardware tests
