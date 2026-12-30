@@ -797,3 +797,86 @@ test "no production code uses a declaration of a test section (both lints skip t
         return error.TestUnexpectedResult;
     }
 }
+
+/// A comment the code may not carry (guidelines 4.1): `plain` is a `//` comment that is no doc
+/// comment, `private_doc` a `///` on a declaration without `pub`.
+pub const CommentFinding = struct { line_no: usize, text: []const u8, kind: enum { plain, private_doc } };
+
+/// The comments that may stay: the license line and the formatter's switches.
+const allowed_comments = [_][]const u8{ "// SPDX-License-Identifier: ", "// zig fmt: off", "// zig fmt: on" };
+
+/// The first index of `//` outside string and character literals, or null.
+fn commentStart(line: []const u8) ?usize {
+    var i: usize = 0;
+    while (i < line.len) : (i += 1) {
+        switch (line[i]) {
+            '"', '\'' => i = literalEnd(line, i),
+            '/' => if (i + 1 < line.len and line[i + 1] == '/') return i,
+            else => {},
+        }
+    }
+    return null;
+}
+
+/// The declaration keywords a private `///` may not document (a `pub` one may).
+const private_decl_starts = [_][]const u8{ "fn ", "const ", "var ", "inline fn ", "noinline fn ", "extern ", "export ", "threadlocal " };
+
+/// The first explanatory comment in the production lines of `src`.
+pub fn explanatoryComment(src: []const u8) ?CommentFinding {
+    var lines = ProductionLines.init(src);
+    var doc_at: ?CommentFinding = null;
+    while (lines.next()) |line| {
+        const t = std.mem.trim(u8, line, " \t");
+        if (std.mem.startsWith(u8, t, "\\\\")) {
+            doc_at = null;
+            continue;
+        }
+        if (std.mem.startsWith(u8, t, "///") and !std.mem.startsWith(u8, t, "////")) {
+            if (doc_at == null) doc_at = .{ .line_no = lines.line_no, .text = t, .kind = .private_doc };
+            continue;
+        }
+        if (std.mem.startsWith(u8, t, "//!")) continue;
+        if (commentStart(line)) |at| {
+            const c = line[at..];
+            for (allowed_comments) |a| {
+                if (std.mem.startsWith(u8, c, a)) break;
+            } else return .{ .line_no = lines.line_no, .text = t, .kind = .plain };
+        }
+        if (doc_at) |d| {
+            doc_at = null;
+            for (private_decl_starts) |s| if (std.mem.startsWith(u8, t, s)) return d;
+        }
+    }
+    return null;
+}
+
+fn expectComment(want: ?usize, src: []const u8) !void {
+    const got = explanatoryComment(src);
+    if (want) |w| {
+        try testing.expect(got != null);
+        try testing.expectEqual(w, got.?.line_no);
+    } else try testing.expect(got == null);
+}
+
+test "the comment lint: what it catches and what it lets through" {
+    // Caught: a full-line comment, a trailing one, a doc comment on a private declaration.
+    try expectComment(2, "const a = 1;\n// why\nconst b = 2;\n");
+    try expectComment(1, "const a = 1; // why\n");
+    try expectComment(1, "/// what\nfn f() void {}\n");
+    try expectComment(2, "pub const S = struct {\n    /// what\n    const inner = 1;\n};\n");
+    // Fine: the license line, docs on pub declarations and fields, module docs, `//` in strings,
+    // multiline strings, comments in tests and in the test section.
+    try expectComment(null, "// SPDX-License-Identifier: GPL-3.0-or-later\n//! module\n/// what\npub fn f() void {}\n");
+    try expectComment(null, "pub const S = struct {\n    /// a field\n    x: u8,\n};\n");
+    try expectComment(null, "const url = \"http://x\";\nconst c = '/';\nconst m =\n    \\\\// text\n;\n");
+    try expectComment(null, "test \"t\" {\n    // fine here\n}\nconst testing = std.testing;\n// fine here too\n");
+}
+
+test "no explanatory comments in production code (guidelines 4.1; the why lives in docs/)" {
+    inline for (@import("lint_files").src_files) |name| {
+        if (explanatoryComment(@embedFile(name))) |f| {
+            std.debug.print("{s}:{d}: {s} (move the why to docs/ and delete it): {s}\n", .{ name, f.line_no, @tagName(f.kind), f.text });
+            return error.TestUnexpectedResult;
+        }
+    }
+}
