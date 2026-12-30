@@ -589,7 +589,7 @@ pub const Capture = struct {
 
     fn disableBackend(self: *Capture) void {
         if (self.enabled) {
-            self.backend.disable() catch {};
+            self.backend.disable() catch |e| self.log(.mouse_disable_failed, .{@errorName(e)});
             self.own_disabled = true;
         }
         self.needs_barriers = true;
@@ -1341,6 +1341,7 @@ pub const FakeBackend = struct {
     calls: [64]Call = undefined,
     n: usize = 0,
     fail_start: bool = false,
+    fail_disable: bool = false,
     /// Model Hyprland's capture (see `hyprMove`).
     hypr: bool = false,
     hypr_active: ?u32 = null,
@@ -1392,7 +1393,9 @@ pub const FakeBackend = struct {
         cast(p).rec(.enable);
     }
     fn disableFn(p: *anyopaque) anyerror!void {
-        cast(p).rec(.disable);
+        const s = cast(p);
+        s.rec(.disable);
+        if (s.fail_disable) return error.NoPortal;
     }
     fn releaseFn(p: *anyopaque, id: u32, cursor: ?Point) void {
         const self = cast(p);
@@ -2820,6 +2823,18 @@ const LogSink = struct {
         return buf[0..len];
     }
 };
+
+test "capture: a Disable the backend could not send is logged with its error (the compositor may still capture)" {
+    var r = Rig{};
+    try r.arm(.{});
+    LogSink.len = 0;
+    r.cap.log_fn = LogSink.f;
+    r.fb.fail_disable = true;
+    r.cap.setLink(1, false, false);
+    try testing.expectEqual(FakeBackend.Call.disable, r.fb.last());
+    try testing.expectEqual(State.idle, r.cap.state);
+    try testing.expect(std.mem.indexOf(u8, LogSink.text(), "mouse: disabling capture failed: NoPortal") != null);
+}
 
 test "capture: a restore token that could not be saved is logged with its error" {
     var r = Rig{};

@@ -164,6 +164,7 @@ const Catalog = struct {
     mouse_no_barrier_edge: Spec = warn("mouse: no screen edge on the {s} side can take a barrier"),
     mouse_barriers_failed: Spec = err("mouse: setting barriers failed: {s}"),
     mouse_enable_failed: Spec = err("mouse: enabling capture failed: {s}"),
+    mouse_disable_failed: Spec = warn("mouse: disabling capture failed: {s}"),
     mouse_session_ready: Spec = info("mouse: capture session ready ({s}{s})"),
     mouse_token_problem: Spec = warn("mouse: restore token problem ({s}): the desktop may ask for the permission again"),
     mouse_permission_not_remembered: Spec = warn("mouse: the permission is not remembered: the desktop may ask again at the next start (KDE: tick \"Allow the application to do this without asking next time\")"),
