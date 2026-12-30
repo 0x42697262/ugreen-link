@@ -1687,6 +1687,33 @@ test "files limit: = config get / set FileRateLimit (MB/s, off = 0), offline; ba
     }
 }
 
+/// The most a test drives the daemons for a CLI call on another thread: real time (a hang guard;
+/// the calls take well under a second) and steps of 1 ms of virtual time.
+const cli_wait_ms: i64 = 30_000;
+const cli_wait_steps: usize = 40_000;
+
+/// Runs the rig until the CLI call on `th` is `done`, then joins it. A call that does not finish
+/// within `cli_wait_ms` / `cli_wait_steps` is released before the join (both daemons go, which
+/// closes its connection): error.TestTimeout.
+fn driveCli(r: *ugreen.daemon.TestRig, done: *const std.atomic.Value(bool), th: std.Thread, what: []const u8) !void {
+    const end = std.time.milliTimestamp() + cli_wait_ms;
+    var steps: usize = 0;
+    while (!done.load(.acquire) and steps < cli_wait_steps and std.time.milliTimestamp() < end) : (steps += 1) {
+        r.runUntil(r.bridge.now + 1);
+        std.Thread.sleep(50 * std.time.ns_per_us);
+    }
+    if (done.load(.acquire)) return th.join();
+    std.debug.print("{s}: the CLI call did not finish ({d} steps, at most {d} ms); stopping the daemons to release it\n", .{ what, steps, cli_wait_ms });
+    for (r.d, 0..) |d, i| if (!r.gone[i]) {
+        d.shutdown();
+        d.destroy();
+        r.gone[i] = true;
+        r.running[i] = false;
+    };
+    th.join();
+    return error.TestTimeout;
+}
+
 test "files paste end to end through the CLI: the last line has the real counts (filetest-1 bug 2)" {
     const r = try ugreen.daemon.TestRig.create();
     defer r.destroy();
@@ -1722,24 +1749,13 @@ test "files paste end to end through the CLI: the last line has the real counts 
             self.done.store(true, .release);
         }
     };
-    const drive = struct {
-        fn f(rig: anytype, c: anytype) void {
-            var spins: usize = 0;
-            while (!c.done.load(.acquire) and spins < 40_000) : (spins += 1) {
-                rig.runUntil(rig.bridge.now + 1);
-                std.Thread.sleep(50 * std.time.ns_per_us);
-            }
-        }
-    }.f;
     var send = Cli{ .g = .{ .socket = r.path(1) }, .cmd = &.{ "send", a, b } };
     const t1 = try std.Thread.spawn(.{}, Cli.go, .{&send});
-    drive(r, &send);
-    t1.join();
+    try driveCli(r, &send.done, t1, "files send");
     try testing.expectEqual(@as(u8, 0), send.code);
     var paste = Cli{ .g = .{ .socket = r.path(0) }, .cmd = &.{ "paste", droot } };
     const t2 = try std.Thread.spawn(.{}, Cli.go, .{&paste});
-    drive(r, &paste);
-    t2.join();
+    try driveCli(r, &paste.done, t2, "files paste");
     try testing.expectEqual(@as(u8, 0), paste.code);
     const text = paste.out[0..paste.out_len];
     try testing.expect(std.mem.indexOf(u8, text, "received 2 file(s), 30 bytes\n") != null);
@@ -1777,12 +1793,7 @@ test "status and mouse end to end through the CLI with a large reply (crossing +
         for ([_]bool{ false, true }) |json| {
             var c = Cli{ .g = .{ .socket = r.path(0), .json = json }, .cmd = cmd };
             const th = try std.Thread.spawn(.{}, Cli.go, .{&c});
-            var spins: usize = 0;
-            while (!c.done.load(.acquire) and spins < 20_000) : (spins += 1) {
-                r.runUntil(r.bridge.now + 1);
-                std.Thread.sleep(50 * std.time.ns_per_us);
-            }
-            th.join();
+            try driveCli(r, &c.done, th, @tagName(cmd));
             if (c.code != 0) std.debug.print("{s} json={}: exit {d}\n{s}\n", .{ @tagName(cmd), json, c.code, c.out[0..c.out_len] });
             try testing.expectEqual(@as(u8, 0), c.code);
             if (json) try testing.expect(std.mem.indexOf(u8, c.out[0..c.out_len], "\"hover_guard\"") != null);
