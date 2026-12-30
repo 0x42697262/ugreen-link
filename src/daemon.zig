@@ -1,11 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! `ugreen-link daemon`: owns the bridge (interface 0 stays claimed), runs the session, and
-//! serves the control socket (JSON lines, docs/cli-spec.md section 1).
-//!
-//! One thread, one poll loop: the session's next wake time, the listening socket, the
-//! clients, a signalfd (SIGTERM/SIGINT/SIGHUP/SIGQUIT: clean stop) and a kernel uevent
-//! socket (wakes the reopen after a re-enumeration; a 1 s rescan is the fallback).
-//! Generic over the device provider so tests run it against the bridge simulator.
+//! serves the control socket. One thread, one poll loop (`Daemon.run`), generic over the device
+//! provider.
 
 const std = @import("std");
 const posix = std.posix;
@@ -52,10 +48,11 @@ pub const Options = struct {
     /// Log JSON events instead of human lines.
     json_log: bool = false,
     trace_path: ?[]const u8 = null,
-    /// `--trace-payloads`: the trace keeps user data (see `Tracer.payloads`).
+    /// `--trace-payloads`: the trace keeps user data (`Tracer.payloads`).
     trace_payloads: bool = false,
     quiet: bool = false,
-    /// `--log-level`: overrides `LogLevel` for this run, also over a `config_reload`; null = the config's.
+    /// `--log-level`: overrides `LogLevel` for this run, also over a `config_reload`; null = the
+    /// config's.
     log_level: ?logging.Level = null,
     /// Input capture for mouse crossing (the portal backend); null = no crossing in this run.
     mouse_backend: ?capture_backend.CaptureBackend = null,
@@ -86,10 +83,10 @@ pub fn monoMs(_: ?*anyopaque) u64 {
 pub const event_time_field = "t";
 pub const event_name_field = "event";
 
-/// The control socket's commands (docs/cli-spec.md, the socket protocol).
+/// The control socket's commands.
 pub const Command = enum { status, version, hotkey_get, @"switch", hotkey_set, hid, mouse, clipboard, files, config_reload, watch, stop };
 
-/// The `action` argument of the `files`, `clipboard` and `mouse` commands (cli-spec 3.9, 3.10, 3.12).
+/// The `action` argument of the `files` command.
 pub const FilesAction = enum { status, auto, cancel, send, paste };
 pub const ClipboardAction = enum { status, send, recv };
 pub const MouseAction = enum { status, enable, disable };
@@ -97,8 +94,6 @@ pub const MouseAction = enum { status, enable, disable };
 /// The `kind` argument of the `hid` command: the `protocol.HidRequest` it asks for.
 pub const HidKind = std.meta.Tag(protocol.HidRequest);
 
-/// A command's `action` argument: `status` without arguments or without an `action`; null when it
-/// is not a string or not one of `A`'s names.
 fn actionArg(comptime A: type, args: ?std.json.ObjectMap) ?A {
     const a = args orelse return .status;
     const v = a.get("action") orelse return .status;
@@ -119,7 +114,7 @@ pub const Policy = struct {
     mutates: bool,
 };
 
-/// Every command's access policy (guidelines 4.6 "deny by default"; docs/cli-spec.md lists it).
+/// Every command's access policy.
 pub fn commandPolicy(c: Command) Policy {
     return switch (c) {
         .status, .version, .hotkey_get, .watch => .{ .gate = .none, .mutates = false },
@@ -128,7 +123,6 @@ pub fn commandPolicy(c: Command) Policy {
     };
 }
 
-/// Desktop names in `XDG_CURRENT_DESKTOP` (any case), and the `KDE_FULL_SESSION` value of a KDE session.
 const desktop_kde = "KDE";
 const desktop_hyprland = "Hyprland";
 const kde_full_session_on = "true";
@@ -144,13 +138,11 @@ pub fn isKdeSession(current_desktop: ?[]const u8, kde_full_session: ?[]const u8)
 }
 
 /// A Hyprland session: `XDG_CURRENT_DESKTOP` lists Hyprland, or it is unset or empty and
-/// `HYPRLAND_INSTANCE_SIGNATURE` is set (capture: Hyprland's Disabled is read more precisely,
-/// `capture.DisabledWhy`).
+/// `HYPRLAND_INSTANCE_SIGNATURE` is set.
 pub fn isHyprlandSession(current_desktop: ?[]const u8, instance_signature: ?[]const u8) bool {
     if (current_desktop) |d| if (d.len > 0) {
         var it = std.mem.splitScalar(u8, d, ':');
         while (it.next()) |n| if (std.ascii.eqlIgnoreCase(n, desktop_hyprland)) return true;
-        // A named desktop wins over a signature inherited by a shell (gate P3 r8 G8-R7).
         return false;
     };
     if (instance_signature) |sig| return sig.len > 0;
@@ -215,10 +207,6 @@ pub const UsbProvider = struct {
     }
 };
 
-// ---------------------------------------------------------------------------------------------
-// Trace file (`daemon --trace FILE`)
-// ---------------------------------------------------------------------------------------------
-
 pub const Tracer = struct {
     file: std.fs.File,
     buf: [limits.trace_buf_bytes]u8 = undefined,
@@ -226,15 +214,14 @@ pub const Tracer = struct {
     clock: Clock,
     side_note: ?*const fn (ctx: ?*anyopaque, msg: []const u8) void = null,
     /// `--trace-payloads`: write user data in full (clipboard, file names and contents, typed
-    /// keys). Off: they are replaced by their size and a hash (docs/safety.md "Trace").
+    /// keys). Off: they are replaced by their size and a hash.
     payloads: bool = false,
     /// The command type of the last CBW (its data phase is read with it).
     last_ty: u8 = 0,
-    /// Seeds the hash of redacted payloads; random per trace file and never written, so a short
-    /// secret cannot be confirmed offline by hashing guesses (gate P3 r9 HR-16).
+    /// Seeds the hash of redacted payloads; random per trace file and never written.
     salt: u64 = 0,
 
-    /// Starts the file with its format line (guidelines 4.4): `# ugreen-link trace N (...)`.
+    /// Starts the file with its format line: `# ugreen-link trace N (...)`.
     pub fn init(self: *Tracer) void {
         self.salt = std.crypto.random.int(u64);
         self.fw = self.file.writer(&self.buf);
@@ -254,16 +241,12 @@ pub const Tracer = struct {
         self.w().print("{d}.{d:0>3} ", .{ ms / std.time.ms_per_s, ms % std.time.ms_per_s }) catch {};
     }
 
-    /// A keyboard report's key slots follow its report id and modifiers.
     const report_keys_offset = 2;
-    /// Hex: a space after every this many bytes.
     const hex_group_bytes = 4;
 
-    /// Hex with the trailing zero bytes elided ("+N zero").
     fn hex(self: *Tracer, data: []const u8) void {
         var end = data.len;
         while (end > 0 and data[end - 1] == 0) end -= 1;
-        // Keep at least the 16-byte packet header visible.
         if (data.len >= packet.header_len) end = @max(end, @min(data.len, packet.header_len));
         for (data[0..end], 0..) |b, i| {
             if (i > 0 and i % hex_group_bytes == 0) self.w().writeByte(' ') catch {};
@@ -272,8 +255,6 @@ pub const Tracer = struct {
         if (end < data.len) self.w().print(" (+{d} zero)", .{data.len - end}) catch {};
     }
 
-    /// Packet types that carry user data: clipboard contents, file and folder names, file data,
-    /// the offered file list.
     fn userData(ty: packet.Type) bool {
         return switch (ty) {
             .clipboard, .send_files, .file_info, .folder_info, .data => true,
@@ -281,9 +262,6 @@ pub const Tracer = struct {
         };
     }
 
-    /// A data phase, with user data redacted unless `payloads`: a link packet keeps its first
-    /// `packet.data_offset` bytes (header, offsets, sizes); a keyboard report keeps its report id
-    /// and modifiers and shows how many keys are held.
     fn phase(self: *Tracer, d: []const u8) void {
         if (!self.payloads) {
             if (self.last_ty == @intFromEnum(protocol.CommandType.hid_cmd) and d.len == protocol.hid_report_len and d[0] == protocol.hid_report_id_keyboard) {
@@ -302,8 +280,6 @@ pub const Tracer = struct {
         self.hex(d);
     }
 
-    /// The CDB in hex; a keyboard report piggybacked in bytes 8..15 (types 0, 1, 4; protocol.md
-    /// 3.4) keeps its report id and modifiers unless `payloads`, like a type-2 one.
     fn cdb(self: *Tracer, cb: []const u8) void {
         const keys = cb.len == protocol.vendor_cdb_len and cb[0] == protocol.vendor_opcode and cb[protocol.cdb_arg_offset] == protocol.hid_report_len and
             cb[protocol.cdb_report_offset] == protocol.hid_report_id_keyboard;
@@ -358,21 +334,14 @@ pub const Tracer = struct {
     }
 };
 
-// ---------------------------------------------------------------------------------------------
-// Daemon
-// ---------------------------------------------------------------------------------------------
-
-/// Ends every control-socket reply (guidelines 4.4; `constants.socket_protocol`).
+/// Ends every control-socket reply (`constants.socket_protocol`).
 pub const protocol_field = std.fmt.comptimePrint(",\"socket_protocol\":{d}", .{constants.socket_protocol});
-/// The kernel uevent keys `readUevents` looks for: the bridge's PRODUCT (vendor and product in hex
-/// without leading zeros, then the bcdDevice), and a device that appeared.
 const uevent_bridge_product = std.fmt.comptimePrint("PRODUCT={x}/{x}/", .{ device.vendor_id, device.product_id });
 const uevent_add = "ACTION=add";
 
-/// The password-manager mark's value (any case) that keeps an item on this PC.
 const password_hint_secret = "secret";
 
-/// Reopen delay after the device vanished (udev applies the ACL on the new node first).
+/// Reopen delay after the device vanished.
 pub const reopen_delay_ms: u64 = 300;
 /// Fallback rescan while there is no device.
 pub const rescan_ms: u64 = 1000;
@@ -393,7 +362,6 @@ pub const EventMask = struct {
     pub const clipboard: u16 = 0;
     pub const all: u16 = 0xFFFF;
 
-    /// The event names `watch` takes, one per mask above.
     const Name = enum { device, link, leds, config, @"switch", hotkey, mouse, cad, transfer, clipboard };
 
     pub fn parse(name: []const u8) ?u16 {
@@ -419,7 +387,6 @@ const Client = struct {
     out: std.ArrayList(u8) = .empty,
     watch: u16 = 0,
     pending: ?Pending = null,
-    /// Close once the output is flushed.
     closing: bool = false,
 };
 
@@ -450,10 +417,10 @@ pub fn Daemon(comptime Provider: type) type {
         done: bool = false,
         log_out: ?*std.Io.Writer = null,
         tracer: ?*Tracer = null,
-        /// Mouse crossing (docs/mouse-crossing.md); null without a capture backend.
+        /// Mouse crossing; null without a capture backend.
         mouse: ?capture.Capture = null,
         mouse_started: bool = false,
-        /// Clipboard sharing (docs/clipboard.md).
+        /// Clipboard sharing.
         clip: clipboard.Clipboard = undefined,
         clip_tx: []u8 = &.{},
         wl: ?wayland_clip.Client = null,
@@ -463,7 +430,7 @@ pub fn Daemon(comptime Provider: type) type {
         /// The current local selection (results for older ones are dropped) and read failures.
         clip_sel: u32 = 0,
         clip_read_errors: u64 = 0,
-        /// File transfer (phase 3c): our offer, the running job, its progress.
+        /// The buffer the job packets we send are built in.
         job_buf: []u8 = &.{},
         /// The copy of the last job packet sent (resent first after the peer's 0x85 code 0).
         job_backup: []u8 = &.{},
@@ -471,7 +438,7 @@ pub fn Daemon(comptime Provider: type) type {
         empty_offer: ?files.Offer = null,
         sender: ?files.Sender = null,
         /// Reads the files of the job we send ahead, on its own thread, with its own I/O priority
-        /// (FileIoPriority); the sender takes its chunks without waiting for the disk.
+        /// (FileIoPriority).
         reader: file_reader.FileReader = undefined,
         /// The job we receive: written on the writer's thread, with the writer's own I/O priority
         /// (FileIoPriority); `state != .idle` while it runs or still closes.
@@ -485,7 +452,8 @@ pub fn Daemon(comptime Provider: type) type {
         /// `files auto on`: AutoPasteDir may take offers until the link goes down.
         auto_armed: bool = false,
         guard_skip_logged: bool = false,
-        /// Tests: the environment for the default PasteDir (else $XDG_DOWNLOAD_DIR, $HOME, user-dirs.dirs).
+        /// Tests: the environment for the default PasteDir (else $XDG_DOWNLOAD_DIR, $HOME,
+        /// user-dirs.dirs).
         download_env: ?config.DownloadEnv = null,
         last_auto: ?u64 = null,
         /// Automatic pastes and their bytes on this armed link.
@@ -541,7 +509,6 @@ pub fn Daemon(comptime Provider: type) type {
             self.alloc.free(self.clip_tx);
             if (self.sender) |*x| x.deinit();
             self.sender = null;
-            // Joins the reader thread (it closes its file) before the offer goes.
             self.reader.deinit();
             if (self.offer) |*x| x.deinit();
             if (self.empty_offer) |*x| x.deinit();
@@ -570,7 +537,6 @@ pub fn Daemon(comptime Provider: type) type {
             };
         }
 
-        /// A receive job is running or its writer still finishes it.
         fn receiving(self: *const Self) bool {
             return self.writer.state != .idle;
         }
@@ -626,8 +592,6 @@ pub fn Daemon(comptime Provider: type) type {
             }
         }
 
-        // ---- loop ------------------------------------------------------------------------
-
         pub fn run(self: *Self) void {
             while (!self.done) {
                 const now = self.clock.now();
@@ -653,7 +617,6 @@ pub fn Daemon(comptime Provider: type) type {
                     self.next_open = now + rescan_ms;
                 };
             }
-            // Fresh stamps after a long read loop (the tests swap the clock after create).
             self.sess.clock = .{ .ctx = self.clock.ctx, .func = self.clock.func };
             var wake = self.sess.step(now);
             if (self.sess.lost) {
@@ -663,8 +626,6 @@ pub fn Daemon(comptime Provider: type) type {
                 self.next_open = now + reopen_delay_ms;
                 wake = now;
             } else if (self.sess.release) {
-                // Failed INQUIRY check: release interface 0 (usb-storage re-attached unless
-                // --no-reattach) and leave this device instance alone.
                 self.provider.reject();
                 self.sess.detach();
                 self.next_open = now + rescan_ms;
@@ -683,7 +644,6 @@ pub fn Daemon(comptime Provider: type) type {
                 }
                 m.setEdge(now, edgeFor(self.sess.arrangement));
                 m.setLink(now, self.sess.hasDevice() and self.sess.phase == .running, self.sess.status() == .connected);
-                // The 0x50 we asked for went out (or not).
                 switch (self.sess.cross_req) {
                     .sent, .failed => {
                         const ok = self.sess.cross_req == .sent;
@@ -695,11 +655,8 @@ pub fn Daemon(comptime Provider: type) type {
                 wake = @min(wake, m.tick(now));
             }
             if (self.hoverGuardWork(now)) |w| wake = @min(wake, @max(w, now));
-            // The builder took a new rollover at its reset: the gate follows (G5-K4).
             if (self.mouse) |*m| if (self.sess.settings.key_rollover != m.out.rollover) self.sess.applySettings(self.settingsNow());
             if (!self.sess.hasDevice()) wake = @min(wake, @max(self.next_open, now));
-            // Done once the session is: never with HID releases still queued, unless the device is
-            // gone or the 5 s stop limit passed.
             const releases_pending = self.sess.hid_req == .pending or self.sess.cad_pos != null;
             if (self.stopping and ((self.sess.stop_done and !releases_pending) or !self.sess.hasDevice() or now >= self.stop_deadline)) self.done = true;
             if (self.tracer) |tr| tr.flush();
@@ -711,7 +668,6 @@ pub fn Daemon(comptime Provider: type) type {
             if (self.stopping) return;
             self.log(.daemon_stopping, .{why});
             self.stopping = true;
-            // Local input first: end forwarding (the session sends the releases) and the capture.
             if (self.mouse) |*m| m.disable(self.clock.now(), .stopped);
             self.stop_deadline = self.clock.now() + stop_timeout_ms;
             self.sess.beginStop();
@@ -798,9 +754,7 @@ pub fn Daemon(comptime Provider: type) type {
                     .uevent => self.readUevents(),
                     .mouse => mouse_ready = true,
                     .clip => clip_ready = true,
-                    // The next work() takes the writer's news (fileWork; the session's pause).
                     .writer => self.writer.clearWake(),
-                    // The reader has read more: a job packet that was not ready goes at the next work().
                     .reader => {
                         self.reader.clearWake();
                         self.sess.jobDataReady(self.clock.now());
@@ -819,20 +773,14 @@ pub fn Daemon(comptime Provider: type) type {
             };
         }
 
-        /// Let the capture backend read what arrived, then feed its events to the state machine.
-        /// The settings from the config, with the gate's key rollover following the report builder
-        /// (gate P3 r5 G5-K4): a reload while keys are held changes both after the return.
         fn settingsNow(self: *Self) session.Settings {
             var s = settingsFrom(self.cfg);
             if (self.mouse) |*m| s.key_rollover = m.out.rollover;
             return s;
         }
 
-        /// `HoverGuard`: on = connect the guard (once) and let the wrapper map it on activation.
         fn applyHoverGuard(self: *Self) void {
             const gb = self.opts.hover_guard orelse return;
-            // Only KWin needs it (the hidden pointer hovers windows there); Hyprland freezes the
-            // pointer during a capture itself, and an overlay there would only take the focus.
             const kde = isKdeSession(self.opts.env.xdg_current_desktop, self.opts.env.kde_full_session);
             const on = self.cfg.hover_guard and kde;
             gb.setEnabled(on);
@@ -844,9 +792,6 @@ pub fn Daemon(comptime Provider: type) type {
             if (gb.guard.state == .off) gb.guard.connect(self.opts.env) catch |e| self.log(.hover_guard_connect_failed, .{@errorName(e)});
         }
 
-        /// The guard's deferred Release, and its belt and braces: the overlay is never up unless
-        /// the capture is pending, crossing or forwarding. A press on the overlay means the
-        /// compositor stopped capturing without a signal: forwarding ends (G6-H1).
         fn hoverGuardWork(self: *Self, now: u64) ?u64 {
             const gb = self.opts.hover_guard orelse return null;
             gb.clock_ctx = self.clock.ctx;
@@ -880,7 +825,6 @@ pub fn Daemon(comptime Provider: type) type {
                 const n = posix.read(self.uevent_fd.?, &buf) catch return;
                 if (n == 0) return;
                 const msg = buf[0..n];
-                // "PRODUCT=5e3/627/7802": the bridge (re)appeared or went away.
                 if (std.mem.indexOf(u8, msg, uevent_bridge_product) == null) continue;
                 if (!self.sess.hasDevice() and std.mem.indexOf(u8, msg, uevent_add) != null) {
                     self.next_open = @min(self.next_open, self.clock.now() + reopen_delay_ms);
@@ -891,8 +835,6 @@ pub fn Daemon(comptime Provider: type) type {
         fn acceptClients(self: *Self) void {
             while (true) {
                 const fd = posix.accept(self.listen_fd, null, null, posix.SOCK.NONBLOCK | posix.SOCK.CLOEXEC) catch return;
-                // Deny by default: the socket's permissions keep other users out; this check holds
-                // even if they do not (a client of another uid, or one whose uid is unknown).
                 const uid = ipc.peerUid(fd);
                 if (uid == null or uid.? != self.own_uid) {
                     if (!self.refused_logged) {
@@ -945,8 +887,6 @@ pub fn Daemon(comptime Provider: type) type {
                 }
                 cl.in_len += n;
             }
-            // Requests that arrived with the EOF still run (a `hid` sequence then completes
-            // even though nobody waits for the reply).
             while (std.mem.indexOfScalar(u8, cl.in[0..cl.in_len], '\n')) |i| {
                 const line = cl.in[0..i];
                 self.handleLine(cl, line);
@@ -974,15 +914,13 @@ pub fn Daemon(comptime Provider: type) type {
 
         fn send(self: *Self, cl: *Client, line: []const u8) void {
             if (cl.out.items.len + line.len > limits.client_out_max_bytes) {
-                cl.closing = true; // a watcher that does not read
+                cl.closing = true;
                 return;
             }
             cl.out.appendSlice(self.alloc, line) catch return;
             cl.out.append(self.alloc, '\n') catch return;
             self.flushClient(cl);
         }
-
-        // ---- requests --------------------------------------------------------------------
 
         fn replyOk(self: *Self, cl: *Client, id: i64, result: []const u8) void {
             var b: std.Io.Writer.Allocating = .init(self.alloc);
@@ -1023,8 +961,6 @@ pub fn Daemon(comptime Provider: type) type {
             const cmd = cmd_v.string;
 
             const c = std.meta.stringToEnum(Command, cmd) orelse return self.replyErr(cl, id, .usage, "unknown command");
-            // Deny by default: every command declares its gate (`commandPolicy`); a closed gate
-            // refuses it before it runs.
             switch (commandPolicy(c).gate) {
                 .none => {},
                 .allow_socket_hid => if (!self.cfg.allow_socket_hid)
@@ -1061,7 +997,6 @@ pub fn Daemon(comptime Provider: type) type {
             return switch (v) {
                 .integer => |i| @floatFromInt(i),
                 .float => |f| f,
-                // Numbers std.json cannot hold (1e999) arrive as text: parse, inf is refused later.
                 .number_string => |s| std.fmt.parseFloat(f64, s) catch std.math.nan(f64),
                 else => 0,
             };
@@ -1112,8 +1047,6 @@ pub fn Daemon(comptime Provider: type) type {
             cl.pending = .{ .id = id, .kind = .hotkey, .key = key };
         }
 
-        /// `debug hid` routed through the daemon: {"kind":"mouse","dx","dy","buttons","wheel"}
-        /// or {"kind":"key","usage","mod"}.
         fn cmdHid(self: *Self, cl: *Client, id: i64, args: ?std.json.ObjectMap) void {
             const req = hidRequestFromArgs(args) orelse return self.replyErr(cl, id, .usage, "hid: kind mouse (dx, dy, buttons 0|1|2|4, wheel -127..127) or key (usage 0..255, mod 0..255)");
             var buf: [protocol.max_request_reports]protocol.HidReport = undefined;
@@ -1137,7 +1070,6 @@ pub fn Daemon(comptime Provider: type) type {
             var buf: [config.max_file_bytes + 1]u8 = undefined;
             const p = config.loadFrom(self.opts.config_path, &buf);
             if (!p.ok()) {
-                // Fail fast: the running settings stay; the reply lists every problem.
                 var mb: [limits.config_reply_bytes]u8 = undefined;
                 var mw = std.Io.Writer.fixed(&mb);
                 mw.writeAll("the config file has problems; the running settings stay. ") catch {};
@@ -1169,7 +1101,6 @@ pub fn Daemon(comptime Provider: type) type {
             } else mask = EventMask.all;
             cl.watch = mask;
             self.replyOk(cl, id, "{\"watching\":true}");
-            // Current state first, like the app's first checkStatus pass.
             if (mask & EventMask.device != 0) self.sendEvent(cl, .device, if (self.sess.hasDevice()) .{ .device_opened = .{ .role = self.sess.role } } else .device_lost);
             if (mask & EventMask.link != 0) self.sendEvent(cl, .link, .{ .link = .{ .status = self.sess.status(), .code = self.sess.statusCode() } });
         }
@@ -1240,8 +1171,6 @@ pub fn Daemon(comptime Provider: type) type {
                 }
             }
         }
-
-        // ---- events ----------------------------------------------------------------------
 
         const Kind = enum { device, link, leds, config, @"switch", hotkey, mouse, cad, transfer };
 
@@ -1359,7 +1288,6 @@ pub fn Daemon(comptime Provider: type) type {
                         self.autoPaste();
                     },
                     .job_end => |j| self.onJobEnd(j.incoming, j.err),
-                    // `files auto on` lasts while this link does.
                     .link => |l| if (l.status != .connected) {
                         self.auto_armed = false;
                     },
@@ -1390,8 +1318,6 @@ pub fn Daemon(comptime Provider: type) type {
             for (self.clients) |c| if (c) |cl| if (cl.watch & EventMask.config != 0) self.send(cl, b.written());
             if (self.opts.json_log) self.rawLog(b.written());
         }
-
-        // ---- result objects --------------------------------------------------------------
 
         fn writeVersion(self: *Self, s: *std.json.Stringify) std.Io.Writer.Error!void {
             try s.beginObject();
@@ -1532,7 +1458,6 @@ pub fn Daemon(comptime Provider: type) type {
             try s.write(ss.arrangement);
             try s.objectField("clipboard");
             try s.write(ss.clipboard);
-            // Keys / buttons this PC may still hold down on the other PC (a release given up).
             try s.objectField("hid_held");
             try s.beginObject();
             try s.objectField("key");
@@ -1561,15 +1486,10 @@ pub fn Daemon(comptime Provider: type) type {
             try s.endObject();
         }
 
-        // ---- file transfer (phase 3c, docs/files.md) ----------------------------------------
-
         fn xferSelf(ctx: *anyopaque) *Self {
             return @ptrCast(@alignCast(ctx));
         }
 
-        /// Data bytes per 0x88: the peer's MaxPacketSize, our cap and the build buffer, and at
-        /// `FileRateLimit` about 10 ms worth (`throttle.packetForRate`; ours, the app always uses its
-        /// max packet size). Taken once at the job's start.
         fn jobChunk(self: *const Self) u32 {
             var m: u32 = self.sess.timing.max_packet;
             if (self.sess.peer) |p| if (p.max_transfer >= packet.min_len) {
@@ -1608,8 +1528,6 @@ pub fn Daemon(comptime Provider: type) type {
             if (xferSelf(ctx).sender) |*s| s.giveUp();
         }
 
-        /// The peer pastes (0x42): send what we offer; nothing offered = the app's empty job
-        /// (0x44 with no files, then 0x07 "not found", `SendfilesProcess` @0x13582).
         fn startSend(self: *Self) void {
             if (self.sender != null) {
                 self.log(.files_send_busy, .{});
@@ -1629,15 +1547,12 @@ pub fn Daemon(comptime Provider: type) type {
                 self.sender = null;
                 return;
             };
-            // The reads run on the reader's thread at FileIoPriority (docs/files.md "Throttling").
             self.xferBegin(.out, offer.files, offer.total);
             self.log(.files_sending, .{ offer.files, offer.total });
         }
 
         fn xferBegin(self: *Self, dir: @TypeOf(@as(Xfer, .{}).dir), n: u32, bytes: u64) void {
             const now = self.clock.now();
-            // The idle limit counts from the start (gate P3 r2 F2-1: a reset to 0 made every job
-            // look stalled on a real, boot-based clock).
             self.xfer = .{ .dir = dir, .state = .running, .files_total = n, .bytes_total = bytes, .started = now, .last_packet = now, .writer_at = now, .auto = self.xfer.auto and dir == .in, .fresh = self.xfer.fresh and dir == .in, .io_start = self.proc_io() };
         }
 
@@ -1652,8 +1567,6 @@ pub fn Daemon(comptime Provider: type) type {
                 else => .info,
             };
             self.logAt(.files_transfer_ended, level, .{m});
-            // What the disk did for it, against the bytes moved (a cap of 50 MB/s that reads
-            // 100 MB/s is read amplification: read-ahead thrashing, re-reads).
             if (self.xfer.io_start) |a| if (self.proc_io()) |b| {
                 const secs_ms = @max(self.xfer.ended -| self.xfer.started, 1);
                 self.log(.files_disk_io, .{
@@ -1667,9 +1580,6 @@ pub fn Daemon(comptime Provider: type) type {
             };
         }
 
-        /// AutoPasteDir (gate P3 F-1): only after `files auto on` for this link, at most one per
-        /// `auto_paste_gap_ms`, and always into a new, empty folder (`AutoPasteDir/<UTC time>`, made
-        /// here with mkdir: nothing there can be overwritten or merged), with the rename policy.
         fn autoPaste(self: *Self) void {
             const base = self.cfg.autoPasteDir() orelse return;
             if (!self.auto_armed) {
@@ -1681,12 +1591,10 @@ pub fn Daemon(comptime Provider: type) type {
                 self.log(.files_offer_too_soon, .{auto_paste_gap_ms / std.time.ms_per_s});
                 return;
             };
-            // Busy: no folder is made (gate P3 r2 F2-4).
             if (self.receiving() or self.sender != null or self.xfer.state == .waiting) {
                 self.log(.files_offer_while_busy, .{});
                 return;
             }
-            // A running total per armed link (gate P3 r2 F2-3): then off until `files auto on`.
             if (self.auto_count >= limits.auto_max_pastes or self.auto_bytes >= limits.auto_max_bytes) {
                 self.auto_armed = false;
                 self.log(.files_auto_budget_used, .{ self.auto_count, self.auto_bytes >> 20 });
@@ -1707,15 +1615,12 @@ pub fn Daemon(comptime Provider: type) type {
             self.xfer.auto = true;
         }
 
-        /// A new folder `base/YYYYMMDD-HHMMSS[-n]` (mkdir fails if it exists: never an old one).
         fn freshFolder(base: []const u8, buf: []u8, tz: ?[]const u8) ![]const u8 {
-            // Local time, as the user reads it (the re-test: a 09:30 paste was named 0030, UTC).
             var stamp_buf: [localtime.stamp_len]u8 = undefined;
             const stamp = localtime.nowStamp(&stamp_buf, tz);
             var n: u32 = 1;
             while (n < limits.max_fresh_folders) : (n += 1) {
                 const p = if (n == 1) try std.fmt.bufPrint(buf, "{s}/{s}", .{ base, stamp }) else try std.fmt.bufPrint(buf, "{s}/{s}-{d}", .{ base, stamp, n });
-                // 0700: other local users cannot read automatic pastes (gate P3 r2 F2-8).
                 posix.mkdir(p, env_paths.dir_private) catch |e| switch (e) {
                     error.PathAlreadyExists => continue,
                     else => return e,
@@ -1725,9 +1630,7 @@ pub fn Daemon(comptime Provider: type) type {
             return error.PathAlreadyExists;
         }
 
-        /// `files paste DIR`: ask the peer for its files (0x42); the job is accepted for 10 s.
         fn startPaste(self: *Self, dir: []const u8, policy: files.Policy) !void {
-            // Not while we send either (`SendDpPasteFiles` @0x179e3..0x179f3; gate P3 r2 W2-8).
             if (self.receiving() or self.sender != null or self.xfer.state == .waiting) return error.Busy;
             if (dir.len == 0 or dir.len > self.paste_dir.len or dir[0] != '/') return error.BadPath;
             try self.sess.requestPaste();
@@ -1738,7 +1641,6 @@ pub fn Daemon(comptime Provider: type) type {
             self.log(.files_asking, .{dir});
         }
 
-        /// The limits of an automatic paste's receiver.
         fn autoLimits(r: *files.Receiver) void {
             r.min_free = limits.auto_min_free;
             r.limit = limits.auto_max_entries;
@@ -1754,9 +1656,6 @@ pub fn Daemon(comptime Provider: type) type {
                 self.xferEnd(.failed, "cannot open {s}: {s}", .{ self.paste_dir[0..self.paste_dir_len], @errorName(e) });
                 return false;
             };
-            // Automatic pastes keep a larger reserve (gate P3 r2 F2-3), fewer entries and 5 % of the
-            // inodes (r3 G3-F3), and the declared total counts against the link's budget at once
-            // (r3 G3-F2).
             if (self.xfer.auto) {
                 autoLimits(&r);
                 if (info.total > limits.auto_max_bytes -| self.auto_bytes) {
@@ -1790,7 +1689,6 @@ pub fn Daemon(comptime Provider: type) type {
             self.xfer.last_packet = self.clock.now();
             if (self.writer.state != .running or self.xfer.writer_fail != null) return;
             self.writer.push(pkt) catch {
-                // Never wait for the disk on this thread (gate P3 r9 G9-W1): the job ends.
                 self.xfer.writer_fail = if (self.sess.settings.receiver_pacing) .overflow else .overflow_unpaced;
                 self.log(.files_writer_queue_full, .{});
                 self.sess.cancelIncoming();
@@ -1799,8 +1697,6 @@ pub fn Daemon(comptime Provider: type) type {
             self.pollWriter();
         }
 
-        /// The session's pause (R5) for the writer's ring: `.full` before the next 0x88, `.draining`
-        /// holds the 0x85 code 0.
         fn sinkBacklog(ctx: *anyopaque, b: session.Backlog) bool {
             const self = xferSelf(ctx);
             return switch (b) {
@@ -1809,8 +1705,6 @@ pub fn Daemon(comptime Provider: type) type {
             };
         }
 
-        /// What the writer has to say: progress, a refused packet (cancel the job unless it came
-        /// with the 0x07: the job is over then), a failed I/O priority call, and the job's end.
         fn pollWriter(self: *Self) void {
             if (!self.receiving()) return;
             const p = self.writer.progress();
@@ -1826,7 +1720,6 @@ pub fn Daemon(comptime Provider: type) type {
             self.rxEnd(res);
         }
 
-        /// A failed I/O priority call of the writer (the first only; the job goes on as it is).
         fn logPrioNote(self: *Self) void {
             const n = self.writer.takePrioNote() orelse return;
             self.log(.files_writer_ioprio_failed, .{ n.what, @tagName(n.err) });
@@ -1870,8 +1763,6 @@ pub fn Daemon(comptime Provider: type) type {
 
         fn onJobEnd(self: *Self, incoming: bool, err: ?anyerror) void {
             if (incoming) {
-                // The writer finishes what is queued (aborted on an error), then reports the end
-                // (`pollWriter`); until then no new job is taken.
                 if (self.writer.state != .running) return;
                 self.rx_end_err = err;
                 self.writer.close(err != null);
@@ -1890,7 +1781,6 @@ pub fn Daemon(comptime Provider: type) type {
         }
 
         fn fileWork(self: *Self, now: u64) void {
-            // Progress of the running job, and the end of a received one.
             self.pollWriter();
             if (self.reader.takePrioNote()) |n| self.log(.files_reader_ioprio_failed, .{ n.what, @tagName(n.err) });
             if (self.sender) |s| {
@@ -1898,7 +1788,6 @@ pub fn Daemon(comptime Provider: type) type {
                 self.xfer.bytes_done = s.bytes_done;
             }
             if (self.writer.state == .running and self.xfer.writer_fail == null) self.checkStall(now);
-            // Our 0x42 got no job within 10 s.
             if (self.xfer.state == .waiting and now -| self.xfer.started >= paste_timeout_ms) {
                 self.sess.cancelPaste();
                 self.xfer.timed_out = true;
@@ -1906,10 +1795,6 @@ pub fn Daemon(comptime Provider: type) type {
             }
         }
 
-        /// A job that stopped coming (gate P3 F-6; the app gives up after 3 s, a paused Mac sender
-        /// resumes within about a second). While we hold the sender (our pause) or the writer still
-        /// has packets to take, the other PC is not the one that is slow (gate P3 r9 G9-F1): its
-        /// time starts again after that, and the writer has `job_idle_ms` to take its next packet.
         fn checkStall(self: *Self, now: u64) void {
             const queued = self.writer.queued();
             const taken = self.writer.takenCount();
@@ -1933,7 +1818,6 @@ pub fn Daemon(comptime Provider: type) type {
             }
         }
 
-        /// {"action":"send","paths":[..]} | {"action":"paste","dir":..,"policy":..} | cancel | status
         fn cmdFiles(self: *Self, cl: *Client, id: i64, args: ?std.json.ObjectMap) void {
             const a = args orelse return self.replyJson(cl, id, writeFilesFields);
             const action = actionArg(FilesAction, args);
@@ -1956,7 +1840,6 @@ pub fn Daemon(comptime Provider: type) type {
                 } else if (self.sender != null) {
                     self.sess.cancelJob();
                 } else if (self.xfer.state == .waiting) {
-                    // A 0x42 not out yet stays home (it was left queued before).
                     self.sess.cancelPaste();
                     self.xferEnd(.canceled, "paste canceled", .{});
                 } else return self.replyErr(cl, id, .usage, "no file transfer is running");
@@ -1967,7 +1850,6 @@ pub fn Daemon(comptime Provider: type) type {
                 const pv = a.get("paths") orelse return self.replyErr(cl, id, .usage, "files send: no paths");
                 if (pv != .array or pv.array.items.len == 0) return self.replyErr(cl, id, .usage, "files send: no paths");
                 if (self.sender != null) return self.replyErr(cl, id, .busy, "a file send is running");
-                // The reader thread may still be opening a file of the last send's offer.
                 if (!self.reader.offerFree()) return self.replyErr(cl, id, .busy, "the last file send is still closing; try again");
                 var paths: std.ArrayList([]const u8) = .empty;
                 defer paths.deinit(self.alloc);
@@ -2007,8 +1889,6 @@ pub fn Daemon(comptime Provider: type) type {
             self.replyErr(cl, id, .usage, "files: action send, paste, cancel or status");
         }
 
-        /// The environment for the default PasteDir: $XDG_DOWNLOAD_DIR, $HOME and the user-dirs.dirs
-        /// file (`paths.userDirsFile`: $XDG_CONFIG_HOME, else ~/.config).
         fn readDownloadEnv(e: Env, ub: []u8) config.DownloadEnv {
             var env = config.DownloadEnv{ .xdg_download_dir = e.xdg_download_dir, .home = e.home };
             var fb: [std.fs.max_path_bytes]u8 = undefined;
@@ -2017,8 +1897,6 @@ pub fn Daemon(comptime Provider: type) type {
             return env;
         }
 
-        /// `files paste` without DIR (user decision G3-F4): a new private folder per paste under
-        /// PasteDir (default $XDG_DOWNLOAD_DIR/ugreen-link), `rename` forced, the reserve applies.
         fn pasteFresh(self: *Self, cl: *Client, id: i64, a: std.json.ObjectMap) void {
             if (a.get("policy")) |pv| if (pv != .string or std.meta.stringToEnum(files.Policy, pv.string) != .rename)
                 return self.replyErr(cl, id, .usage, "files paste without a directory always uses the rename policy (a new folder per paste)");
@@ -2048,8 +1926,6 @@ pub fn Daemon(comptime Provider: type) type {
             self.replyOk(cl, id, out.written());
         }
 
-        /// The PasteDir base, created if missing (0700 for the last level). Volatile places are
-        /// refused unless AllowVolatilePasteDir=1 (then a warning is logged).
         fn pasteBase(self: *Self, buf: []u8) error{ NoHome, Volatile, Create }![]const u8 {
             const base = if (self.cfg.pasteDir()) |p| (std.fmt.bufPrint(buf, "{s}", .{std.mem.trimRight(u8, p, "/")}) catch return error.NoHome) else blk: {
                 var ub: [limits.user_dirs_max_bytes]u8 = undefined;
@@ -2117,8 +1993,6 @@ pub fn Daemon(comptime Provider: type) type {
             try s.endObject();
         }
 
-        // ---- clipboard -------------------------------------------------------------------
-
         fn clipSelf(ctx: *anyopaque) *Self {
             return @ptrCast(@alignCast(ctx));
         }
@@ -2143,14 +2017,10 @@ pub fn Daemon(comptime Provider: type) type {
                 self.log(.clipboard_text_set_failed, .{@errorName(e)});
                 return;
             };
-            // A late read of our old item must not go out over this one (gate P3 r2 C2-1).
             self.clip_sel = 0;
-            // No length in the log: an unmarked password's length is private too (C2-5).
             self.log(.clipboard_text_received, .{});
         }
 
-        /// A received image (format 2, the app's DIB) is decoded and set as image/png. Nothing the peer
-        /// sends reaches local apps undecoded (gate P3 r3 G3-I3).
         fn applyImage(self: *Self, format: u8, bytes: []const u8) void {
             const w = if (self.wl) |*x| x else return;
             if (format != packet.clip_format_dib) return;
@@ -2159,8 +2029,6 @@ pub fn Daemon(comptime Provider: type) type {
                 return;
             };
             defer img.deinit(self.alloc);
-            // Echo protection on the pixels: the same picture coming back is our canonical DIB of it,
-            // whatever layout the peer sent (gate P3 r3 G3-I4).
             if (image.encodeDib(self.alloc, img)) |canon| {
                 self.clip.last_hash = clipboard.Clipboard.hashBytes(canon);
                 self.alloc.free(canon);
@@ -2178,8 +2046,6 @@ pub fn Daemon(comptime Provider: type) type {
             self.log(.clipboard_image_received, .{bytes.len});
         }
 
-        /// A local image (image/png or image/bmp from another app): converted to the app's DIB and
-        /// sent like text, under the same rules, unless the peer takes no images (ConnectType 4).
         fn localImageClip(self: *Self, bytes: []const u8, mime: []const u8) void {
             if (!self.sess.clipboard or self.sess.status() != .connected or !self.clipOwner()) return;
             if (self.sess.peer) |p| if (p.connect_type == packet.connect_type_no_images) return;
@@ -2205,7 +2071,6 @@ pub fn Daemon(comptime Provider: type) type {
             self.log(.clipboard_image_sending, .{ img.w, img.h });
         }
 
-        /// This PC owns the cursor (it is not forwarding input to the other PC).
         fn clipOwner(self: *Self) bool {
             const m = if (self.mouse) |*x| x else return true;
             return switch (m.state) {
@@ -2217,28 +2082,23 @@ pub fn Daemon(comptime Provider: type) type {
         fn pumpClip(self: *Self, readable: bool) void {
             const w = if (self.wl) |*x| x else return;
             if (readable) w.dispatch();
-            // Reads that hang (a source that never closes its pipe) end at their deadline.
             w.expire();
             while (w.nextEvent()) |ev| switch (ev) {
                 .ready => self.log(.clipboard_connected, .{}),
                 .selection => |s| {
                     self.clip_sel = s.id;
-                    // Read only what could be sent now (gate P3 r3 G3-C4).
                     if (!self.sess.clipboard or self.sess.status() != .connected or !self.clipOwner()) continue;
-                    // Text first, as the app (`GetClipboardData` @0x6f9d..0x702d); an image only when
-                    // there is no text.
                     if (!s.has_text) {
                         if (s.has_image and s.secret_hint) {
                             self.log(.clipboard_secret_image_skipped, .{});
                         } else if (s.has_image) w.readImage(s.id) catch |e| self.clipReadFailed(e);
                         continue;
                     }
-                    // A password manager marks its items; read the mark first (decision C2).
                     const r = if (s.secret_hint) w.readHint(s.id) else w.readText(s.id);
                     r catch |e| self.clipReadFailed(e);
                 },
                 .hint => |h| {
-                    if (h.id != self.clip_sel) continue; // a newer selection replaced it
+                    if (h.id != self.clip_sel) continue;
                     if (hintAllowsSharing(h.data)) {
                         w.readText(h.id) catch |e| self.clipReadFailed(e);
                     } else {
@@ -2249,8 +2109,6 @@ pub fn Daemon(comptime Provider: type) type {
                 .image => |im| if (im.id == self.clip_sel) {
                     if (im.data) |d| self.localImageClip(d, im.mime) else self.clip_read_errors += 1;
                 },
-                // Only the current selection's text (gate P3 C-3). A failed read (timeout, too
-                // big) counts as a read error (gate P3 r2 C2-3).
                 .text => |t| if (t.id == self.clip_sel) {
                     if (t.data) |d| self.localClip(d) else self.clip_read_errors += 1;
                 },
@@ -2266,8 +2124,6 @@ pub fn Daemon(comptime Provider: type) type {
             };
         }
 
-        /// The item carries the password-manager mark: share it only when the mark is readable,
-        /// non-empty and not "secret" in any case (gate P3 C-2: fail closed).
         fn hintAllowsSharing(data: ?[]const u8) bool {
             const d = data orelse return false;
             const v = std.mem.trim(u8, d, " \t\r\n\x00");
@@ -2280,12 +2136,9 @@ pub fn Daemon(comptime Provider: type) type {
             self.log(.clipboard_item_read_failed, .{@errorName(e)});
         }
 
-        /// The local clipboard has new text: send it if sharing is on, the link is up and this PC
-        /// owns the cursor (`PollPasteboard` @0xeb3b).
         fn localClip(self: *Self, text: []const u8) void {
             if (!self.sess.clipboard or self.sess.status() != .connected or !self.clipOwner()) return;
             if (self.sess.clip_req == .pending) {
-                // Keep only the newest; it goes out when the current send is over.
                 if (self.clip_waiting) |old| self.alloc.free(old);
                 self.clip_waiting = self.alloc.dupe(u8, text) catch null;
                 return;
@@ -2327,7 +2180,6 @@ pub fn Daemon(comptime Provider: type) type {
             }
         }
 
-        /// {"action":"status"|"send"|"recv", "text":..., "force":bool} (cli-spec 3.9).
         fn cmdClipboard(self: *Self, cl: *Client, id: i64, args: ?std.json.ObjectMap) void {
             const action = actionArg(ClipboardAction, args);
             if (action == .status) return self.replyJson(cl, id, writeClipFields);
@@ -2354,7 +2206,7 @@ pub fn Daemon(comptime Provider: type) type {
             if (self.sess.status() != .connected) return self.replyErr(cl, id, .not_linked, "the link is not Connected");
             if (!self.sess.clipboard and !argBool(args, "force")) return self.replyErr(cl, id, .refused, "clipboard sharing is off (ClipboardMode=0, or the peer turned it off); use --force to send anyway");
             if (self.sess.clip_req == .pending) return self.replyErr(cl, id, .busy, "a clipboard send is in progress");
-            self.clip.last_hash = null; // an explicit send is never an echo
+            self.clip.last_hash = null;
             const wire = self.clip.localText(text, false, true) orelse return self.replyErr(cl, id, .usage, "not valid UTF-8 text, or larger than 4 MiB of UTF-16");
             self.sess.requestClipboard(wire) catch |e| {
                 self.clip.sendDone();
@@ -2381,8 +2233,6 @@ pub fn Daemon(comptime Provider: type) type {
             try s.endObject();
             try s.endObject();
         }
-
-        // ---- mouse crossing --------------------------------------------------------------
 
         fn mouseAttach(ctx: *anyopaque, src: capture.SourceRef) anyerror!void {
             const self: *Self = @ptrCast(@alignCast(ctx));
@@ -2416,7 +2266,6 @@ pub fn Daemon(comptime Provider: type) type {
             (capture.SourceRef{ .cap = @ptrCast(@alignCast(ctx)) }).ended(why);
         }
 
-        /// A reloaded config: new crossing settings, and MouseCrossing switched on or off.
         fn applyMouseConfig(self: *Self, old: config.Config) void {
             const m = if (self.mouse) |*x| x else return;
             const edge = m.cfg.edge;
@@ -2429,7 +2278,6 @@ pub fn Daemon(comptime Provider: type) type {
             if (!self.cfg.mouse_crossing and old.mouse_crossing) m.disable(now, .disabled);
         }
 
-        /// {"action":"status"|"enable"|"disable"}
         fn cmdMouse(self: *Self, cl: *Client, id: i64, args: ?std.json.ObjectMap) void {
             const action = actionArg(MouseAction, args);
             const m = if (self.mouse) |*x| x else return self.replyErr(cl, id, .refused, "mouse crossing is not available in this daemon (no input-capture backend)");
@@ -2471,8 +2319,6 @@ pub fn Daemon(comptime Provider: type) type {
                 try s.write(@tagName(gb.guard.state));
                 try s.objectField("locked");
                 try s.write(gb.guard.locked());
-                // Nested: a counter named like a field ("locked") made the reply invalid JSON
-                // (duplicate key; `status` and `mouse` failed in the CLI, 509216d).
                 try s.objectField("counters");
                 try s.beginObject();
                 inline for (@typeInfo(@TypeOf(gb.guard.counters)).@"struct".fields) |f| {
@@ -2509,10 +2355,6 @@ pub fn Daemon(comptime Provider: type) type {
             try s.endObject();
         }
 
-        // ---- logging ---------------------------------------------------------------------
-
-        /// The log callback of the session, the capture and the hover guard: their lines, cut to
-        /// `limits.log_line_bytes`.
         fn sessLog(ctx: ?*anyopaque, level: logging.Level, msg: []const u8) void {
             const self: *Self = @ptrCast(@alignCast(ctx.?));
             self.logLine(level, msg[0..@min(msg.len, limits.log_line_bytes)]);
@@ -2529,7 +2371,6 @@ pub fn Daemon(comptime Provider: type) type {
             self.logEvent(events.level(ev), ev, args);
         }
 
-        /// One line of the event `ev`, at `level`, one of the levels the event allows.
         fn logAt(self: *Self, comptime ev: events.Event, level: events.Choice(ev), args: anytype) void {
             self.logEvent(events.pickedLevel(ev, level), ev, args);
         }
@@ -2599,24 +2440,16 @@ const Xfer = struct {
     started: u64 = 0,
     ended: u64 = 0,
     cancel_reason: ?files.Reason = null,
-    /// The writer could not take the job's data (the job was canceled for it).
     writer_fail: ?WriterFail = null,
-    /// The writer's `takenCount` and when it last changed (or the writer had nothing to take).
     writer_taken: u64 = 0,
     writer_at: u64 = 0,
-    /// The last packet of the job we receive (for the idle limit), and whether it stalled.
     last_packet: u64 = 0,
     stalled: bool = false,
-    /// An automatic paste (AutoPasteDir).
     auto: bool = false,
-    /// A paste into a new folder under PasteDir (`files paste` without DIR): the reserve applies.
     fresh: bool = false,
     msg_buf: [limits.job_msg_bytes]u8 = undefined,
     msg_len: usize = 0,
-    /// The peer sent no job for our paste within `paste_timeout_ms` (`files paste` exits 8).
     timed_out: bool = false,
-    /// The process's storage reads and writes (/proc/self/io) at the job's start (2gb-run2: the
-    /// sender's disk read more than the cap). null: not readable.
     io_start: ?ProcIo = null,
 };
 
@@ -2626,7 +2459,6 @@ pub const ProcIo = struct {
     read_bytes: u64,
     write_bytes: u64,
 
-    /// Their keys in /proc/self/io.
     const read_key = "read_bytes";
     const write_key = "write_bytes";
 
@@ -2659,15 +2491,12 @@ pub const max_clip_fds = 6;
 /// Descriptors a capture backend may poll (D-Bus + EIS, with room to spare).
 pub const max_mouse_fds = 4;
 
-/// What one polled descriptor belongs to.
 const PollSource = union(enum) { listen, signal, uevent, writer, reader, mouse, clip, client: usize };
-/// The descriptors polled besides the clients, the capture backend and the clipboard: the
-/// socket, signals, uevents, the file writer and the file reader.
 const fixed_poll_fds = 5;
 const max_poll_fds = limits.max_clients + fixed_poll_fds + max_mouse_fds + max_clip_fds;
 
-/// BoundaryMode -> the edge where the cursor leaves this PC (`OutOfMonitorForDefault` @0xe6fb:
-/// 0 Left -> right edge, 1 Right -> left edge, 2 Top -> bottom edge, 3 Down -> top edge).
+/// BoundaryMode -> the edge where the cursor leaves this PC: 0 Left -> right edge, 1 Right ->
+/// left edge, 2 Top -> bottom edge, 3 Down -> top edge.
 pub fn edgeFor(boundary_mode: u32) capture.Edge {
     const b = std.meta.intToEnum(config.Boundary, boundary_mode) catch return .right;
     return switch (b) {
@@ -2694,7 +2523,6 @@ pub fn mouseConfig(cfg: config.Config, edge: capture.Edge) capture.Config {
 }
 
 fn applyMouseOut(m: *capture.Capture, cfg: config.Config) void {
-    // A changed rollover applies at once only when no key is held; else at the next release.
     if (m.out.slot == 0 and m.out.n_keys == 0) m.out.rollover = cfg.key_rollover;
     m.out.rollover_next = cfg.key_rollover;
     m.out.pointer_scale = @as(f64, @floatFromInt(cfg.pointer_scale_pct)) / config.hundredths;
@@ -2728,7 +2556,6 @@ pub fn hidRequestFromArgs(args: ?std.json.ObjectMap) ?protocol.HidRequest {
             .usage = @intCast(argInt(args, "usage", 0, std.math.maxInt(u8), null) orelse return null),
             .modifiers = @intCast(argInt(args, "mod", 0, std.math.maxInt(u8), 0) orelse return null),
         } };
-        // More usages held together (`debug hid key A B .. --multi-key`).
         if (args.?.get("more")) |mv| {
             if (mv != .array or mv.array.items.len > protocol.key_slots - 1) return null;
             for (mv.array.items, 0..) |v, i| {
@@ -2768,7 +2595,6 @@ pub fn roleName(r: ?protocol.Role) ?[]const u8 {
 }
 
 fn writeLedFields(s: *std.json.Stringify, b: u3) std.Io.Writer.Error!void {
-    // HID LED output report bits: 0 Num Lock, 1 Caps Lock, 2 Scroll Lock.
     try s.objectField("num");
     try s.write(b & protocol.led_num != 0);
     try s.objectField("caps");
@@ -2803,18 +2629,14 @@ pub fn errorCodeFor(e: anyerror) ipc.ErrorCode {
     };
 }
 
-/// The trace file holds every HID report, so it can hold keystrokes while crossing: create it
-/// 0600, make an existing one 0600, and never follow a symlink (it may sit in /tmp).
+/// Open the trace file for writing: created 0600, an existing one made 0600, never through a
+/// symlink.
 pub fn openTraceFile(path: []const u8) !std.fs.File {
     const fd = try posix.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .NOFOLLOW = true, .CLOEXEC = true }, env_paths.file_private);
     errdefer posix.close(fd);
     try posix.fchmod(fd, env_paths.file_private);
     return .{ .handle = fd };
 }
-
-// ---------------------------------------------------------------------------------------------
-// Tests: the daemon on the bridge simulator, over a real unix socket
-// ---------------------------------------------------------------------------------------------
 
 const bridge_sim = @import("bridge_sim.zig");
 const testing = std.testing;

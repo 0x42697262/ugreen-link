@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Local control socket (docs/cli-spec.md section 1): path, listen, connect, error codes.
+//! Local control socket: path, listen, connect, error codes.
 //! Wire format: one JSON object per line, request `{"id":1,"cmd":"…","args":{…}}`, reply
 //! `{"id":1,"ok":true,"result":{…}}` or `{"id":1,"ok":false,"error":{"code":"…","message":"…"}}`.
 
@@ -12,10 +12,9 @@ const linux = std.os.linux;
 const limits = @import("limits.zig");
 const Exit = @import("exit.zig").Code;
 
-/// The size of `sockaddr_un.sun_path`.
 const sun_path_bytes = @typeInfo(@FieldType(posix.sockaddr.un, "path")).array.len;
 
-/// Error codes in replies, with the CLI exit code each maps to (cli-spec.md "Exit codes").
+/// Error codes in replies, with the CLI exit code each maps to.
 pub const ErrorCode = enum(u8) {
     @"error" = Exit.failed.int(),
     usage = Exit.usage.int(),
@@ -60,14 +59,11 @@ fn sockaddr(path: []const u8) error{NameTooLong}!posix.sockaddr.un {
 pub const ConnectError = error{ NoDaemon, NameTooLong, NotOurDaemon, Unexpected };
 
 /// Blocking connection to the daemon. `NoDaemon` when the socket is missing or refuses.
-/// `NotOurDaemon` when the process on the other end runs as another user (SO_PEERCRED): with
-/// XDG_RUNTIME_DIR unset the path is in /tmp, where another user could listen first and fake
-/// replies.
+/// `NotOurDaemon` when the process on the other end runs as another user (SO_PEERCRED).
 pub fn connect(path: []const u8) ConnectError!posix.fd_t {
     return connectAs(path, linux.getuid());
 }
 
-/// Credentials of the process at the other end of a unix socket.
 const Ucred = extern struct { pid: i32, uid: u32, gid: u32 };
 
 pub fn peerUid(fd: posix.fd_t) ?u32 {
@@ -93,9 +89,6 @@ fn connectAs(path: []const u8, uid: u32) ConnectError!posix.fd_t {
 
 pub const ListenError = error{ AlreadyRunning, NameTooLong, DirectoryInsecure, NotASocket, Unexpected };
 
-/// Open the socket's directory without following a symlink, creating it (0700) when missing.
-/// An existing directory must belong to this user and be private already: it is never chmod'ed
-/// (`--socket ~/x.sock` must not change $HOME). Returns an O_DIRECTORY fd.
 fn openPrivateDir(dir: []const u8) ListenError!posix.fd_t {
     var zbuf: [std.fs.max_path_bytes]u8 = undefined;
     const z = std.fmt.bufPrintZ(&zbuf, "{s}", .{dir}) catch return error.NameTooLong;
@@ -104,7 +97,6 @@ fn openPrivateDir(dir: []const u8) ListenError!posix.fd_t {
         .SUCCESS => created = true,
         .EXIST => {},
         .NOENT => {
-            // Missing parents get default permissions; only the last component is ours.
             if (std.fs.path.dirname(dir)) |parent| std.fs.cwd().makePath(parent) catch return error.Unexpected;
             switch (linux.E.init(linux.mkdir(z, paths.dir_private))) {
                 .SUCCESS => created = true,
@@ -117,7 +109,6 @@ fn openPrivateDir(dir: []const u8) ListenError!posix.fd_t {
     const rc = linux.open(z, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0);
     switch (linux.E.init(rc)) {
         .SUCCESS => {},
-        // A symlink (ELOOP) or a non-directory where the directory should be.
         .LOOP, .NOTDIR => return error.DirectoryInsecure,
         else => return error.Unexpected,
     }
@@ -127,17 +118,15 @@ fn openPrivateDir(dir: []const u8) ListenError!posix.fd_t {
     if (linux.E.init(linux.fstat(fd, &st)) != .SUCCESS) return error.Unexpected;
     if (st.uid != linux.getuid()) return error.DirectoryInsecure;
     if (st.mode & paths.group_other_bits != 0) {
-        // Only a directory this call created may be fixed up (mkdir is subject to umask).
         if (!created) return error.DirectoryInsecure;
         if (linux.E.init(linux.fchmod(fd, paths.dir_private)) != .SUCCESS) return error.DirectoryInsecure;
     }
     return fd;
 }
 
-/// Create the directory (0700) or check it is private, refuse if another daemon answers on the
-/// socket, remove a stale socket, bind (0600, under umask 077) and listen. Non-blocking,
-/// close-on-exec. Everything after the directory check goes through the directory fd
-/// (`/proc/self/fd/N/name` for bind/connect), so a swapped symlink cannot redirect it.
+/// Create the directory (0700) or check it is private, refuse if another daemon answers, remove a
+/// stale socket, bind (0600) and listen, all after the directory check through the directory fd.
+/// Non-blocking, close-on-exec.
 pub fn listen(path: []const u8) ListenError!posix.fd_t {
     _ = try sockaddr(path);
     const dir = std.fs.path.dirname(path) orelse ".";
@@ -151,12 +140,10 @@ pub fn listen(path: []const u8) ListenError!posix.fd_t {
     var nbuf: [limits.socket_name_max + 1]u8 = undefined;
     const zname = std.fmt.bufPrintZ(&nbuf, "{s}", .{name}) catch return error.NameTooLong;
 
-    // An existing entry must be a socket (stale or live), never a file or a symlink.
     var st: linux.Stat = undefined;
     switch (linux.E.init(linux.fstatat(dfd, zname, &st, linux.AT.SYMLINK_NOFOLLOW))) {
         .SUCCESS => {
             if (st.mode & linux.S.IFMT != linux.S.IFSOCK) return error.NotASocket;
-            // Single instance: a live daemon answers connect().
             if (connect(via)) |fd| {
                 posix.close(fd);
                 return error.AlreadyRunning;
@@ -174,7 +161,7 @@ pub fn listen(path: []const u8) ListenError!posix.fd_t {
     const old_umask = linux.syscall1(.umask, paths.socket_umask);
     const bound = posix.bind(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.un));
     _ = linux.syscall1(.umask, old_umask);
-    bound catch return error.Unexpected; // the node is 0600 from the first instant
+    bound catch return error.Unexpected;
     posix.listen(fd, limits.socket_backlog) catch return error.Unexpected;
     return fd;
 }
@@ -222,7 +209,7 @@ pub const test_util = if (builtin.is_test) struct {
     const accept_wait_ms = 5000;
 
     /// Accept on the non-blocking socket of `listen`, waiting at most `accept_wait_ms` for the
-    /// client (a plain accept fails with WouldBlock when the server thread runs first).
+    /// client.
     pub fn acceptWait(fd: posix.fd_t) !posix.fd_t {
         var pfd = [1]posix.pollfd{.{ .fd = fd, .events = posix.POLL.IN, .revents = 0 }};
         if (try posix.poll(&pfd, accept_wait_ms) == 0) return error.Timeout;

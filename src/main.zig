@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! ugreen-link command line: `daemon` (phase 2), the client commands that talk to it over the
-//! control socket (`cli.zig`), and the phase-1 `debug` subcommands that open the bridge directly.
+//! ugreen-link command line: `daemon`, the client commands that talk to it over the control
+//! socket (`cli.zig`), and the `debug` subcommands that open the bridge directly.
 
 const std = @import("std");
 const ugreen = @import("ugreen");
@@ -71,7 +71,6 @@ const usage =
     \\
 ;
 
-/// Exit codes from docs/cli-spec.md.
 const ExitCode = ugreen.exit.Code;
 
 fn exitCodeFor(e: anyerror) ExitCode {
@@ -89,7 +88,6 @@ fn exitCodeFor(e: anyerror) ExitCode {
 }
 
 pub fn main() !u8 {
-    // Re-attach usb-storage on SEGV/BUS/ILL/FPE/TRAP/SYS/ABRT too (they bypass `panic`).
     installFaultHandlers();
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
@@ -104,13 +102,11 @@ pub fn main() !u8 {
     defer out.flush() catch {};
     defer err.flush() catch {};
 
-    // The environment, read once here and passed down (guidelines 4.3; env.zig).
     return runAll(args[1..], out, err, .{ .vars = ugreen.env.Env.fromProcess() }) catch |e| switch (e) {
         error.WriteFailed => return @intFromEnum(ExitCode.failed),
     };
 }
 
-/// Global options, then the command (cli-spec.md section 2).
 fn runAll(args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer, env: Env) error{WriteFailed}!u8 {
     var g = cli.Global{ .env = env.vars };
     var i: usize = 0;
@@ -133,8 +129,6 @@ fn runAll(args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer, en
             return ExitCode.ok.int();
         } else break;
     }
-    // Without --config: the default path, resolved once (null when neither XDG_CONFIG_HOME nor
-    // HOME is set: the defaults, and `config` asks for --config).
     var cfg_buf: [std.fs.max_path_bytes]u8 = undefined;
     if (g.config_path == null) g.config_path = ugreen.paths.configFile(env.vars, &cfg_buf);
     const rest = args[i..];
@@ -154,9 +148,7 @@ fn runAll(args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer, en
         return @intFromEnum(try run(rest, out, err, e));
     }
     if (cmd == .daemon) return cmdDaemon(g, rest[1..], err);
-    // The client commands (`keys.Command.isClient`).
     {
-        // --json and -q are also accepted after the command.
         var sub: [limits.max_command_args][]const u8 = undefined;
         var n: usize = 0;
         for (rest[1..]) |a| {
@@ -180,13 +172,11 @@ fn runAll(args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer, en
     }
 }
 
-/// `ugreen-link daemon` (cli-spec.md 3.1).
 fn cmdDaemon(g: cli.Global, args: []const []const u8, err: *std.Io.Writer) error{WriteFailed}!u8 {
     var provider = daemon_mod.UsbProvider{};
     return runDaemon(daemon_mod.UsbProvider, &provider, g, args, err);
 }
 
-/// The daemon's command-line options (cli-spec.md 3.1); null after a usage error was written.
 fn daemonOptions(g: cli.Global, args: []const []const u8, err: *std.Io.Writer) error{WriteFailed}!?daemon_mod.Options {
     var opts = daemon_mod.Options{ .socket_path = "", .config_path = g.config_path, .json_log = g.json, .quiet = g.quiet, .env = g.env };
     var i: usize = 0;
@@ -194,7 +184,6 @@ fn daemonOptions(g: cli.Global, args: []const []const u8, err: *std.Io.Writer) e
         const a = args[i];
         const flag = keys.Flag.parse(a);
         if (flag == .foreground) {
-            // The default (and only) mode.
         } else if (flag == .wait) {
             opts.wait = true;
         } else if (flag == .no_reattach) {
@@ -231,7 +220,6 @@ fn daemonOptions(g: cli.Global, args: []const []const u8, err: *std.Io.Writer) e
     return opts;
 }
 
-/// The daemon command on any device provider (tests run it on the bridge simulator).
 fn runDaemon(comptime P: type, provider: *P, g: cli.Global, args: []const []const u8, err: *std.Io.Writer) error{WriteFailed}!u8 {
     var opts = (try daemonOptions(g, args, err)) orelse return @intFromEnum(ExitCode.usage);
     var sbuf: [std.fs.max_path_bytes]u8 = undefined;
@@ -241,7 +229,6 @@ fn runDaemon(comptime P: type, provider: *P, g: cli.Global, args: []const []cons
     };
     var cbuf: [config.max_file_bytes + 1]u8 = undefined;
     const parsed = config.loadFrom(g.config_path, &cbuf);
-    // Fail fast (guidelines 4.3, user decision D-2): every problem, then no start.
     if (!parsed.ok()) {
         try parsed.report(err, "daemon: " ++ config.problem_prefix);
         try err.writeAll("daemon: not started; fix the config file (`ugreen-link config path`), or set the values with `ugreen-link config set`\n");
@@ -249,8 +236,6 @@ fn runDaemon(comptime P: type, provider: *P, g: cli.Global, args: []const []cons
     }
     try parsed.reportWarnings(err, "daemon: " ++ config.warning_prefix);
 
-    // Interface 0 stays detached for the daemon's whole life: every blockable signal stays
-    // blocked (safety.md); TERM/INT/HUP/QUIT arrive through a signalfd for a clean stop.
     const old_mask = blockSignals();
     defer _ = linux.sigprocmask(linux.SIG.SETMASK, &old_mask, null);
     var stop_set = linux.sigemptyset();
@@ -261,19 +246,14 @@ fn runDaemon(comptime P: type, provider: *P, g: cli.Global, args: []const []cons
     };
     defer std.posix.close(sfd);
 
-    // Mouse crossing: the InputCapture portal backend. It connects only when crossing is
-    // enabled (MouseCrossing=1 or `ugreen-link mouse enable`).
     var tok_buf: [std.fs.max_path_bytes]u8 = undefined;
     var pbk = portal.PortalBackend.init(std.heap.page_allocator, .{ .token_path = ugreen.paths.restoreToken(g.env, &tok_buf), .env = g.env });
     defer pbk.deinit();
-    // KDE hover guard (`HoverGuard=1`): between the capture and the portal, it maps a locked
-    // overlay while the cursor is on the other PC and drops it before every Release.
     var hguard = ugreen.hoverguard.HoverGuard.init(std.heap.page_allocator, .{});
     defer hguard.deinit();
     var gbk = ugreen.hoverguard.GuardedBackend{ .inner = pbk.backend(), .guard = &hguard };
     opts.mouse_backend = gbk.backend();
     opts.hover_guard = &gbk;
-    // Clipboard sharing through the Wayland compositor (ClipboardBackend auto / wayland).
     opts.clipboard_wayland = true;
     if (@hasField(P, "reattach")) provider.reattach = opts.reattach;
     const D = daemon_mod.Daemon(P);
@@ -336,7 +316,6 @@ fn run(args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer, env: 
     if (sub == .keys) return cmdKeys(out, cfg, keys.hasFlag(rest, .extended));
     if (sub == .find) return cmdFind(out, err);
 
-    // Parse everything before touching the device.
     var action: Action = undefined;
     if (sub == .probe) {
         action = .probe;
@@ -427,8 +406,6 @@ fn parseInt(comptime T: type, s: []const u8) ?T {
     return std.fmt.parseInt(T, s, 0) catch null;
 }
 
-/// `debug hid mouse <dx> <dy> [--buttons N] [--wheel N]` / `debug hid key <usage> [--mod MASK]` /
-/// `debug hid key <usage> <usage>.. --multi-key` (up to 6, held together in one report).
 fn parseHid(args: []const []const u8, err: *std.Io.Writer) error{ WriteFailed, Usage }!protocol.HidRequest {
     const bad = "usage: ugreen-link debug hid mouse <dx> <dy> [--buttons 0|1|2|4] [--wheel N] | hid key <usage> [--mod MASK] | hid key <usage> <usage>.. --multi-key (up to 6)\n";
     if (args.len == 0) {
@@ -472,7 +449,6 @@ fn parseHid(args: []const []const u8, err: *std.Io.Writer) error{ WriteFailed, U
         if (kind == .key and npos == 1 and buttons == 0 and wheel == 0 and !multi) {
             if (parseInt(u8, pos[0])) |u| return .{ .key = .{ .usage = u, .modifiers = mods } };
         }
-        // Several keys only with the explicit flag (a hardware probe; the gate needs it too).
         if (kind == .key and npos >= 2 and multi and buttons == 0 and wheel == 0) multi: {
             var r: protocol.HidRequest = .{ .key = .{ .usage = parseInt(u8, pos[0]) orelse break :multi, .modifiers = mods } };
             for (pos[1..npos], 0..) |p, j| r.key.more[j] = parseInt(u8, p) orelse break :multi;
@@ -484,9 +460,6 @@ fn parseHid(args: []const []const u8, err: *std.Io.Writer) error{ WriteFailed, U
     return error.Usage;
 }
 
-/// With a daemon running, send the request over its socket (it owns the device). Returns null
-/// when no daemon answers (the caller opens the device itself).
-/// `1,2,3` for the JSON array of extra usages.
 const Usages = struct {
     u: []const u8,
     pub fn format(self: Usages, w: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -494,7 +467,6 @@ const Usages = struct {
     }
 };
 
-/// The longest wait for the daemon's reply to `debug hid` (its reports wait for grants).
 const hid_reply_timeout_ms: u32 = 15_000;
 
 fn hidViaDaemon(req: protocol.HidRequest, out: *std.Io.Writer, err: *std.Io.Writer, env: Env) error{WriteFailed}!?ExitCode {
@@ -503,7 +475,6 @@ fn hidViaDaemon(req: protocol.HidRequest, out: *std.Io.Writer, err: *std.Io.Writ
     const fd = ipc.connect(path) catch |e| switch (e) {
         error.NoDaemon => return null,
         else => {
-            // Never fall back to the device when something else answers on our socket path.
             try err.print("error: cannot use the daemon socket {s} ({s})\n", .{ path, @errorName(e) });
             return .failed;
         },
@@ -537,7 +508,6 @@ fn hidViaDaemon(req: protocol.HidRequest, out: *std.Io.Writer, err: *std.Io.Writ
         try err.writeAll("error: no reply from the daemon\n");
         return .failed;
     };
-    // Every reply carries the control protocol (cli-spec section 1), checked as the CLI does.
     var r = cli.parseReply(std.heap.page_allocator, reply) catch {
         try err.print("error: unreadable reply from the daemon: {s}\n", .{reply});
         return .failed;
@@ -599,16 +569,12 @@ fn printAccess(out: *std.Io.Writer, a: NodeAccess) error{WriteFailed}!void {
     if (accessHint(a)) |h| try out.print("hint: {s}\n", .{h});
 }
 
-/// What `debug find` knows about the usbfs node's permissions.
 const NodeAccess = struct {
     writable: bool,
     mode: u32 = 0,
     gid: u32 = 0,
-    /// Name of the owning group, if found in /etc/group.
     group_name: ?[]const u8 = null,
-    /// The process has the owning group (primary or supplementary).
     in_group: bool = false,
-    /// The node has a POSIX ACL (uaccess grants one).
     has_acl: bool = false,
     name_buf: [limits.group_name_bytes]u8 = undefined,
 };
@@ -640,7 +606,6 @@ fn nodeAccess(path: [:0]const u8) NodeAccess {
     return a;
 }
 
-/// Group name for `gid` from /etc/group text ("name:x:gid:members").
 fn groupName(etc_group: []const u8, gid: u32) ?[]const u8 {
     var lines = std.mem.splitScalar(u8, etc_group, '\n');
     while (lines.next()) |line| {
@@ -653,7 +618,6 @@ fn groupName(etc_group: []const u8, gid: u32) ?[]const u8 {
     return null;
 }
 
-/// The group of the optional udev rule (packaging/udev/71-ugreen-link-group.rules).
 const udev_group = "ugreen-link";
 
 fn accessHint(a: NodeAccess) ?[]const u8 {
@@ -737,21 +701,13 @@ test "groupName parses /etc/group" {
     try std.testing.expect(groupName(text, 5) == null);
 }
 
-/// Block every signal that can be blocked while interface 0 is detached from usb-storage, so
-/// no signal (Ctrl-C, Ctrl-\, Ctrl-Z, SIGTERM, SIGHUP...) can end or stop the process with the
-/// driver unbound. Pending signals are delivered after cleanup. The fault signals in
-/// `fault_signals` stay unblocked: a blocked synchronous SEGV/BUS/ILL/FPE is force-delivered
-/// with the default action (no handler runs). Unblocked, they reach `faultHandler`, which
-/// re-attaches the driver first (see `installFaultHandlers`).
+/// Block every blockable signal but `fault_signals`, and unblock `unblocked_while_detached`;
+/// returns the old mask for the caller to restore.
 pub fn blockSignals() linux.sigset_t {
     var set = linux.sigfillset();
     for (fault_signals) |s| linux.sigdelset(&set, s);
     var old: linux.sigset_t = undefined;
     _ = linux.sigprocmask(linux.SIG.BLOCK, &set, &old);
-    // The mask is inherited across fork and exec: if our parent started us with fault signals
-    // blocked, a real fault would be force-delivered with SIG_DFL and skip the re-attach.
-    // Unblock them for the detached window (the caller's SETMASK restores the original mask).
-    // ABRT is left as inherited: `panic` re-attaches before it aborts.
     var faults = linux.sigemptyset();
     for (unblocked_while_detached) |s| linux.sigaddset(&faults, s);
     _ = linux.sigprocmask(linux.SIG.UNBLOCK, &faults, null);
@@ -762,22 +718,13 @@ pub fn blockSignals() linux.sigset_t {
 pub const unblocked_while_detached = [_]u6{ linux.SIG.SEGV, linux.SIG.BUS, linux.SIG.ILL, linux.SIG.FPE, linux.SIG.TRAP, linux.SIG.SYS };
 
 /// Signals that end the process abnormally without passing through `panic`: the synchronous
-/// faults (Zig's own segfault handler dumps and aborts, it never calls `panic`), plus TRAP, SYS
-/// and ABRT (also when sent by another process with kill).
+/// faults, TRAP, SYS and ABRT.
 pub const fault_signals = [_]u6{ linux.SIG.SEGV, linux.SIG.BUS, linux.SIG.ILL, linux.SIG.FPE, linux.SIG.TRAP, linux.SIG.SYS, linux.SIG.ABRT };
 
-/// The handlers that were installed before ours (Zig's segfault handler for SEGV/BUS/ILL/FPE
-/// in safe builds, SIG_DFL otherwise), chained after the re-attach.
 var previous_fault_actions: [fault_signals.len]linux.Sigaction = undefined;
 
-/// Signals that are ignored when inherited as SIG_IGN: we do not install over that (a `kill`
-/// must stay a no-op). SEGV/BUS/ILL/FPE are always installed: their kernel-generated (fault)
-/// form cannot be ignored anyway.
 const keep_inherited_ign = [_]u6{ linux.SIG.TRAP, linux.SIG.SYS, linux.SIG.ABRT };
 
-/// Install `faultHandler` for every signal in `fault_signals` (SA_SIGINFO | SA_RESETHAND, all
-/// other signals blocked while it runs), except TRAP/SYS/ABRT when they were inherited as
-/// SIG_IGN. Call once at startup, after Zig installed its own handlers.
 fn faultAction() linux.Sigaction {
     return .{
         .handler = .{ .sigaction = faultHandler },
@@ -800,11 +747,6 @@ fn isIgnored(a: linux.Sigaction) bool {
     return @intFromPtr(a.handler.handler) == @intFromPtr(linux.SIG.IGN);
 }
 
-/// Async-signal-safe: `transport.panicReattach` uses only ioctl/open/close. Then hand the signal
-/// to the previous handler (Zig's dump, which aborts) or, with SA_RESETHAND having restored
-/// SIG_DFL, re-raise it so the default action (core dump / termination) happens.
-/// A signal the process ignored before (previous SIG_IGN) that was sent by kill/tkill/sigqueue
-/// (si_code <= 0) is ignored again: no re-attach, the command keeps running, handler re-armed.
 fn faultHandler(sig: i32, info: *const linux.siginfo_t, ctx: ?*anyopaque) callconv(.c) void {
     const idx = for (fault_signals, 0..) |s, i| {
         if (s == sig) break i;
@@ -812,8 +754,6 @@ fn faultHandler(sig: i32, info: *const linux.siginfo_t, ctx: ?*anyopaque) callco
     if (idx) |i| {
         const prev = previous_fault_actions[i];
         if (isIgnored(prev) and info.code <= 0) {
-            // Re-arm our handler (SA_RESETHAND removed it): `previous_fault_actions` stays IGN,
-            // so later kills are ignored again and a later real fault still re-attaches.
             var act = faultAction();
             _ = linux.sigaction(@intCast(sig), &act, null);
             return;
@@ -824,8 +764,6 @@ fn faultHandler(sig: i32, info: *const linux.siginfo_t, ctx: ?*anyopaque) callco
         const prev = previous_fault_actions[i];
         const raw = @intFromPtr(prev.handler.handler);
         if (raw == @intFromPtr(linux.SIG.IGN)) {
-            // Kernel-generated fault: restore IGN; the faulting instruction runs again and the
-            // kernel force-delivers the fault with the default action.
             _ = linux.sigaction(@intCast(sig), &prev, null);
             return;
         }
@@ -836,8 +774,6 @@ fn faultHandler(sig: i32, info: *const linux.siginfo_t, ctx: ?*anyopaque) callco
             return;
         }
     }
-    // Disposition is SIG_DFL again (SA_RESETHAND). The signal is blocked while we run, so it is
-    // delivered with the default action as soon as this handler returns.
     _ = linux.tkill(linux.gettid(), sig);
 }
 
@@ -864,7 +800,6 @@ pub const Env = struct {
     /// The longest wait for the daemon's reply to `debug hid`.
     hid_reply_timeout_ms: u32 = hid_reply_timeout_ms,
 
-    /// The config, or null after its problems were written (fail fast, as the daemon).
     fn loadConfig(self: Env, err: *std.Io.Writer) ?config.Config {
         if (self.config) |c| return c;
         var buf: [config.max_file_bytes + 1]u8 = undefined;
@@ -897,7 +832,6 @@ fn withDevice(action: Action, out: *std.Io.Writer, err: *std.Io.Writer, env: Env
         try reportError(err, e, null);
         return exitCodeFor(e);
     };
-    // Close on every path out of this scope, including output errors (closed stdout, full disk).
     defer closeDevice(&dev, err);
 
     var pbuf: [device.Location.dev_path_bytes]u8 = undefined;
@@ -971,21 +905,16 @@ fn perform(dev: *transport.Device, action: Action, out: *std.Io.Writer) (transpo
             try printCdb(out, .{ .switch_km_key = key });
         },
         .hid => |req| {
-            // Like the daemon (F1): only a bridge that passes the app's INQUIRY check
-            // (`checkFwContent` @0xa299) gets anything after the INQUIRY.
             const inq = try t.inquiry();
             const info = inq.info();
             if (!(info.matchesApp() and info.gene_offset.? == 0x28)) return error.InquiryCheckFailed;
             var rb: [protocol.max_request_reports]protocol.HidReport = undefined;
-            const reports = req.reports(&rb) catch unreachable; // checked before the open
-            // `--multi-key`: this batch may hold several keys (descriptor-evidenced only).
+            const reports = req.reports(&rb) catch unreachable;
             if (req == .key and req.key.n_more > 0) t.policy.key_rollover = protocol.key_slots;
             var held = protocol.HidHeld{};
             for (reports, 0..) |r, i| {
                 if (i > 0) std.Thread.sleep(ugreen.session.hid_gap_ms * std.time.ns_per_ms);
                 t.sendHidReport(r) catch |e| {
-                    // A press must always be followed by its release: count the failed report
-                    // as possibly delivered, release what may be held, then report the error.
                     if (!ugreen.session.isRefusal(e)) {
                         var maybe = held;
                         maybe.noteSent(r);
@@ -1004,8 +933,6 @@ fn perform(dev: *transport.Device, action: Action, out: *std.Io.Writer) (transpo
     }
 }
 
-/// Best effort after a failed `debug hid` report: send the releases for what may be held,
-/// each tried twice (the transport has run BOT recovery after the error).
 fn releaseHeld(t: anytype, held: protocol.HidHeld, out: *std.Io.Writer, cause: anyerror) error{WriteFailed}!void {
     var rb: [2]protocol.HidReport = undefined;
     const gone = cause == error.DeviceLost or cause == error.Poisoned;
