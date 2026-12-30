@@ -56,12 +56,31 @@ fn sockaddr(path: []const u8) error{NameTooLong}!posix.sockaddr.un {
     return a;
 }
 
-pub const ConnectError = error{ NoDaemon, NameTooLong, NotOurDaemon, Unexpected };
+pub const ConnectError = error{ NoDaemon, NameTooLong, NotOurDaemon, Timeout, Unexpected };
 
 /// Blocking connection to the daemon. `NoDaemon` when the socket is missing or refuses.
 /// `NotOurDaemon` when the process on the other end runs as another user (SO_PEERCRED).
 pub fn connect(path: []const u8) ConnectError!posix.fd_t {
-    return connectAs(path, linux.getuid());
+    return connectAs(path, linux.getuid(), 0);
+}
+
+/// `connect`, where the connect and every later `writeAll` and `LineReader.next` on the
+/// connection wait at most `timeout_ms` (0: no limit), then fail with `error.Timeout`.
+pub fn connectWithin(path: []const u8, timeout_ms: u64) ConnectError!posix.fd_t {
+    return connectAs(path, linux.getuid(), timeout_ms);
+}
+
+/// How long a read on `fd` waits (0: no limit); `LineReader.next` then fails with `error.Timeout`.
+pub fn setReceiveTimeout(fd: posix.fd_t, timeout_ms: u64) error{Unexpected}!void {
+    setTimeout(fd, posix.SO.RCVTIMEO, timeout_ms) catch return error.Unexpected;
+}
+
+fn setTimeout(fd: posix.fd_t, which: u32, timeout_ms: u64) posix.SetSockOptError!void {
+    const tv = posix.timeval{
+        .sec = @intCast(timeout_ms / std.time.ms_per_s),
+        .usec = @intCast((timeout_ms % std.time.ms_per_s) * std.time.us_per_ms),
+    };
+    try posix.setsockopt(fd, posix.SOL.SOCKET, which, std.mem.asBytes(&tv));
 }
 
 const Ucred = extern struct { pid: i32, uid: u32, gid: u32 };
@@ -74,12 +93,17 @@ pub fn peerUid(fd: posix.fd_t) ?u32 {
     return cred.uid;
 }
 
-fn connectAs(path: []const u8, uid: u32) ConnectError!posix.fd_t {
+fn connectAs(path: []const u8, uid: u32, timeout_ms: u64) ConnectError!posix.fd_t {
     const addr = try sockaddr(path);
     const fd = posix.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, 0) catch return error.Unexpected;
     errdefer posix.close(fd);
+    if (timeout_ms > 0) {
+        setTimeout(fd, posix.SO.SNDTIMEO, timeout_ms) catch return error.Unexpected;
+        setTimeout(fd, posix.SO.RCVTIMEO, timeout_ms) catch return error.Unexpected;
+    }
     posix.connect(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.un)) catch |e| return switch (e) {
         error.FileNotFound, error.ConnectionRefused, error.AccessDenied, error.PermissionDenied => error.NoDaemon,
+        error.WouldBlock => error.Timeout,
         else => error.Unexpected,
     };
     const peer = peerUid(fd) orelse return error.Unexpected;
@@ -166,11 +190,12 @@ pub fn listen(path: []const u8) ListenError!posix.fd_t {
     return fd;
 }
 
-/// Write all of `data` to a blocking fd.
+/// Write all of `data` to a blocking fd. `error.Timeout` past the fd's send timeout
+/// (`connectWithin`).
 pub fn writeAll(fd: posix.fd_t, data: []const u8) !void {
     var off: usize = 0;
     while (off < data.len) {
-        const n = try posix.write(fd, data[off..]);
+        const n = posix.write(fd, data[off..]) catch |e| return asTimeout(e);
         if (n == 0) return error.BrokenPipe;
         off += n;
     }
@@ -183,7 +208,8 @@ pub const LineReader = struct {
     start: usize = 0,
     end: usize = 0,
 
-    /// Next line without the newline; null at EOF.
+    /// Next line without the newline; null at EOF. `error.Timeout` when a read waits past the
+    /// fd's receive timeout (`connectWithin`, `setReceiveTimeout`).
     pub fn next(self: *LineReader) !?[]const u8 {
         while (true) {
             if (std.mem.indexOfScalar(u8, self.buf[self.start..self.end], '\n')) |i| {
@@ -197,12 +223,19 @@ pub const LineReader = struct {
                 self.start = 0;
             }
             if (self.end == self.buf.len) return error.LineTooLong;
-            const n = try posix.read(self.fd, self.buf[self.end..]);
+            const n = posix.read(self.fd, self.buf[self.end..]) catch |e| return asTimeout(e);
             if (n == 0) return null;
             self.end += n;
         }
     }
 };
+
+fn asTimeout(e: anytype) (@TypeOf(e) || error{Timeout}) {
+    return switch (e) {
+        error.WouldBlock => error.Timeout,
+        else => e,
+    };
+}
 
 /// Helpers for the tests of the socket's users (test builds only).
 pub const test_util = if (builtin.is_test) struct {
@@ -324,7 +357,7 @@ test "G4: connect only talks to a daemon of the same user (SO_PEERCRED)" {
     try testing.expectEqual(@as(?u32, linux.getuid()), peerUid(c));
     posix.close(c);
     // A listener running as another uid (simulated by expecting a different one) is refused.
-    try testing.expectError(error.NotOurDaemon, connectAs(sock, linux.getuid() +% 1));
+    try testing.expectError(error.NotOurDaemon, connectAs(sock, linux.getuid() +% 1, 0));
 }
 
 test "jsonStringLen matches std.json's escaping" {

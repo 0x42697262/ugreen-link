@@ -56,6 +56,19 @@ delivers it:
   before versioning), is an error: "run `ugreen-link stop`, then start the daemon again" (exit 1).
 - The `--json` output of every client command is the `result` object (or the `error` object) of
   that reply, so scripts see the same shape either way.
+- Reply timeout (since 0.2.1): a client command waits at most `timing.cli_reply_ms` (30 s) for
+  the daemon to take its connection, to take its request, and to send each read of its reply.
+  Then it prints `error: the daemon did not answer within 30 s; it may be stuck: see
+  docs/known-issues.md "The daemon does not answer"` and exits 13 (`no_reply`; with `--json`:
+  `{"ok":false,"error":{"code":"no_reply","message":"the daemon did not answer in time"}}`).
+  30 s leaves a margin over the slowest normal reply: the daemon answers between two bridge
+  commands, and a failing vendor command can hold it for its 6 s bulk timeout plus a 5 s
+  Bulk-Only reset; a pending `switch` or `hotkey set` waits up to 4 s for its grant; `files send`
+  walks its paths before it replies. Commands that wait on purpose keep their own limits:
+  `switch --wait N` waits 30 s plus N; `files ... --wait` asks every 0.5 s and each ask has the
+  30 s limit; `watch` waits 30 s for its first line (the reply) only and then streams without a
+  limit. `config set`, `version` and `hotkey` (without arguments) check for a daemon with the same
+  limit. Before 0.2.1 a stuck daemon kept the command waiting forever.
 
 ## 2. Global syntax
 
@@ -92,6 +105,7 @@ as `{"ok":false,"error":{…}}` on stdout so scripts need one parser.
 | 10 | canceled | A transfer was canceled (by this side or the peer) |
 | 11 | mismatch | Device reports MisMatch (INQUIRY check or peer version check failed) |
 | 12 | config | The config file cannot be used (written by a newer ugreen-link, or invalid); every problem is on stderr |
+| 13 | no_reply | The daemon took no connection or request, or sent no reply, within 30 s (section 1, "Reply timeout"); it may be stuck |
 
 ### Value names (from the app's UI strings)
 
@@ -213,7 +227,8 @@ side (the KM probably moved; check the keyboard and mouse)` or `no re-enumeratio
 within N s`. JSON: `{"sent":true,"link":"Connected","moved":true|false|null}`. `moved` only
 means "this side lost its device within the wait" (an unplug reads as true; a KM move that does
 not re-enumerate this side reads as false): a hint, not proof.
-Exit codes: 0 sent (and moved, when `--wait`), 6, 8 (with `--wait`: sent but no move observed), 3, 4.
+Exit codes: 0 sent (and moved, when `--wait`), 6, 8 (with `--wait`: sent but no move observed), 3, 4,
+13 (no reply within 30 s plus the `--wait`).
 
 ### 3.4 `hotkey` (phase 2; phase 1: `debug kmkey`)
 
@@ -283,7 +298,8 @@ Events: `device` (appeared / disappeared / reopened), `link` (status change), `l
 and kind only, never contents), `config` (changed by this or another client).
 
 On the socket, the first line is the reply to `watch` and carries `socket_protocol` (section 1);
-the event lines after it carry no `socket_protocol`.
+the event lines after it carry no `socket_protocol`. The first line has the 30 s reply timeout
+(exit 13); the events after it have no time limit.
 
 ### 3.7 `version` (phase 2; `--version` works in every phase)
 

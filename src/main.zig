@@ -492,14 +492,13 @@ fn hidViaDaemon(req: protocol.HidRequest, out: *std.Io.Writer, err: *std.Io.Writ
         try err.writeAll("error: cannot talk to the daemon\n");
         return .failed;
     };
-    const tv = std.posix.timeval{ .sec = @intCast(env.hid_reply_timeout_ms / std.time.ms_per_s), .usec = @intCast((env.hid_reply_timeout_ms % std.time.ms_per_s) * std.time.us_per_ms) };
-    std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {
+    ipc.setReceiveTimeout(fd, env.hid_reply_timeout_ms) catch {
         try err.writeAll("error: cannot set a timeout on the daemon socket\n");
         return .failed;
     };
     var lr = ipc.LineReader{ .fd = fd };
     const got = lr.next() catch |e| {
-        if (e == error.WouldBlock) {
+        if (e == error.Timeout) {
             try err.print("error: no reply from the daemon within {d} ms\n", .{env.hid_reply_timeout_ms});
         } else try err.print("error: no reply from the daemon ({s})\n", .{@errorName(e)});
         return .failed;

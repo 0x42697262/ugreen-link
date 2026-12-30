@@ -210,3 +210,25 @@ If the source or target disk of a file job hangs inside the kernel (a dead USB s
 mount, a stuck FUSE file system), `ugreen-link stop` releases the bridge and gives local input
 back, but the process exits only when the reader or writer thread's read or write returns (the
 threads are joined at exit). The bridge and input are not affected; kill the process if needed.
+
+## The daemon does not answer
+
+**Symptom:** a command prints `error: the daemon did not answer within 30 s; it may be stuck` and
+exits 13 (since 0.2.1; before, it waited forever). The daemon took the connection, or did not even
+take it, but sent no reply within `timing.cli_reply_ms` (docs/cli-spec.md section 1, "Reply
+timeout").
+
+**Causes (INFERRED):** the daemon's one thread is blocked. A bridge that stops answering holds it
+for each vendor command's 6 s timeout plus a Bulk-Only reset; a hung disk or file system under a
+`files send` path holds it while it walks the paths. A bug that loops is the other possibility.
+
+**What to do:**
+1. Run the command again. If it answers, it was a slow moment (keep the daemon log if it repeats).
+2. If the daemon log shows INQUIRY or GetState timeouts, see "Bridge does not answer" above.
+3. Otherwise stop the daemon: `ugreen-link stop` needs a reply too, so send it SIGTERM (`pkill -x
+   ugreen-link` stops every ugreen-link process of the user, clients included), and kill it with
+   SIGKILL if it does not exit within 10 s. Then start it again (`ugreen-link daemon`). After a
+   SIGKILL, usb-storage is not re-attached to the bridge: replug it, or start the daemon and
+   `ugreen-link stop` it.
+4. For a bug report, keep the daemon log and, if you can, `cat /proc/$(pgrep -x -n ugreen-link)/stack`
+   (as root) or a `gdb -p` backtrace taken while it hangs.

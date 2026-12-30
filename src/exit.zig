@@ -17,6 +17,8 @@ pub const Code = enum(u8) {
     mismatch = 11,
     /// The config file cannot be used (a newer or broken version, invalid values).
     config = 12,
+    /// The daemon took no connection or request, or sent no reply, within `timing.cli_reply_ms`.
+    no_reply = 13,
 
     pub fn int(self: Code) u8 {
         return @intFromEnum(self);
@@ -39,6 +41,7 @@ test "exit codes keep their numbers (docs/cli-spec.md)" {
         .{ .canceled, 10 },
         .{ .mismatch, 11 },
         .{ .config, 12 },
+        .{ .no_reply, 13 },
     };
     for (want) |w| try std.testing.expectEqual(w[1], w[0].int());
     try std.testing.expectEqual(want.len, @typeInfo(Code).@"enum".fields.len);
