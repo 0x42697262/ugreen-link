@@ -1,12 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Fixed durations of the application logic, in milliseconds (guidelines 4.2). Tunable timings
-//! stay named fields of their settings (`session.Timing`, `capture.Config`); unit conversions
-//! use `std.time` (`ms_per_s`, `ns_per_ms`, ...).
+//! Fixed durations of the application logic, in milliseconds.
 
 /// One tenth of a second (the decimal of a duration logged in seconds).
 pub const ms_per_tenth_s: u64 = 100;
-
-// --- Daemon ---------------------------------------------------------------------------------
 
 /// The longest the daemon's main loop waits in poll.
 pub const poll_max_ms: u64 = 1000;
@@ -15,12 +11,8 @@ pub const wayland_retry_ms: u64 = 5000;
 /// No Wayland compositor answered: try again after this.
 pub const wayland_retry_slow_ms: u64 = 30_000;
 
-// --- Link session ---------------------------------------------------------------------------
-
 /// The session's next tick without a device, after a loss, or while idle.
 pub const session_idle_tick_ms: u64 = 1000;
-
-// --- Mouse capture --------------------------------------------------------------------------
 
 /// The longest a capture tick sleeps.
 pub const capture_tick_ms: u64 = 1000;
@@ -41,8 +33,6 @@ pub const activation_window_ms: u64 = 1000;
 pub const guard_window_ms: u64 = 60_000;
 /// The shortest gap between two Releases for stray input.
 pub const stray_release_gap_ms: u64 = 50;
-
-// --- CLI ------------------------------------------------------------------------------------
 
 /// `files ... --wait`: how often the CLI asks for the transfer state.
 pub const transfer_poll_ms: u64 = 500;

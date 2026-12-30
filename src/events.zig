@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The log events (guidelines 4.2): every log line of the daemon, the session, the capture and
-//! the hover guard is an event here, with its level and its text. A call site names the event and gives the text's
-//! arguments (`self.log(.device_gone, .{})`); the line reads exactly as the text says.
+//! The log events: every log line of the daemon, the session, the capture and the hover guard,
+//! with its level and its text. A call site names the event and gives the text's arguments
+//! (`self.log(.device_gone, .{})`).
 
 const std = @import("std");
 const logging = @import("logging.zig");
@@ -30,14 +30,11 @@ fn debug(comptime fmt: []const u8) Spec {
     return .{ .levels = &.{.debug}, .fmt = fmt };
 }
 
-/// An event whose level depends on what happened; the call site picks one of `levels`.
 fn picked(comptime levels: []const Level, comptime fmt: []const u8) Spec {
     return .{ .levels = levels, .fmt = fmt };
 }
 
-/// Every event, by name.
 const Catalog = struct {
-    // ---- daemon: device, control socket, config, files, clipboard (daemon.zig, main.zig) ----
     daemon_started: Spec = info("ugreen-link {s} daemon: socket {s}{s}{s}"),
     daemon_stopping: Spec = info("stopping ({s})"),
     device_claimed: Spec = info("device: 05e3:0627 at {s} (bus {d}, dev {d}), interface 0 claimed"),
@@ -99,20 +96,16 @@ const Catalog = struct {
     clipboard_no_compositor: Spec = warn("clipboard: no Wayland compositor ({s}); clipboard sharing is off for now"),
     clipboard_send_failed: Spec = err("clipboard: send failed: {s}"),
 
-    // ---- session: HID (session.zig) ----
     hid_sequence_cut: Spec = warn("hid: sequence cut short ({s}); sending the release report(s)"),
     hid_released_after_open: Spec = debug("hid: all keys and buttons up after the device open (mouse crossing is enabled)"),
 
-    // ---- session: device (session.zig) ----
     device_needs_replug: Spec = warn("device: the bridge has not answered INQUIRY for {d} s (Bulk-Only resets did not help); it needs a replug: unplug the bridge's cable from this PC for 5 s and plug it in again (docs/known-issues.md \"Bridge does not answer\")"),
     device_inquiry: Spec = info("device: INQUIRY {d} bytes, role {c}, check {s}"),
     device_inquiry_failed: Spec = err("device: INQUIRY check failed (\"GENE\" at 0x28 and byte 0x2f == 2 required): no further commands; released until it re-enumerates"),
 
-    // ---- session: link (session.zig) ----
     link_silent: Spec = warn("link: no traffic for {d} ms, disconnected"),
     link_status: Spec = info("link: {s} ({d})"),
 
-    // ---- session: the peer's packets (session.zig) ----
     peer_packet_too_large: Spec = warn("peer stream packet of {d} bytes is larger than the receive buffer; dropped"),
     receive_short_read: Spec = warn("ReceiveData: short read ({d} bytes)"),
     peer_connect_unlinked: Spec = info("received 0xC3 while not linked: answering 0xC2"),
@@ -127,13 +120,11 @@ const Catalog = struct {
     peer_packet_unhandled: Spec = debug("dropped peer packet type 0x{x:0>2} ({d} bytes): not handled in phase 2"),
     peer_version_mismatch: Spec = err("peer DpConnect version 0x{x:0>4}/0x{x:0>4}: MisMatch"),
 
-    // ---- session: transmit requests (session.zig) ----
     tx_grant_timeout: Spec = warn("transmit request for 0x{x:0>2}: no grant within {d} ms"),
     tx_paste_canceled: Spec = info("transmit request for 0x42 closed: the paste was canceled"),
     tx_sent: Spec = debug("sent 0x{x:0>2} (stream {d})"),
     tx_dropped_unlinked: Spec = warn("transmit request dropped: data from the peer while not linked"),
 
-    // ---- session: file jobs (session.zig) ----
     job_cancel_dropped: Spec = warn("file job: the cancel of stream {d} dropped (two others wait)"),
     job_pause_failed: Spec = err("file job: the pause of stream {d} failed; job ended"),
     job_peer_silent: Spec = err("file job: no answer from the other PC for {d} ms; job ended"),
@@ -152,18 +143,15 @@ const Catalog = struct {
     job_duplicate_dropped: Spec = debug("file job: packet with TxSeq {d} dropped (sent again; {d} expected)"),
     job_packets_missing: Spec = err("file job: TxSeq {d} where {d} was expected: packets are missing; canceling the job"),
 
-    // ---- session: Bulk-Only reset recovery (session.zig) ----
     recovery_sent_owed: Spec = warn("Bulk-Only reset recovery sent to the bridge (owed{s}; {d} so far)"),
     recovery_waiting: Spec = warn("{s}: waiting for the owed Bulk-Only reset recovery (at most one per 10 s); nothing is sent meanwhile"),
     recovery_sent: Spec = warn("{s}: Bulk-Only reset recovery sent to the bridge (after {s}; {d} so far)"),
     recovery_skipped: Spec = warn("{s}: no Bulk-Only reset recovery ({s}; {d} skipped so far)"),
 
-    // ---- session: bridge commands (session.zig) ----
     command_device_gone: Spec = info("{s}: device gone ({s})"),
     command_refused: Spec = err("{s}: REFUSED by the allowlist ({s})"),
     command_failed: Spec = picked(&.{ .warn, .err }, "{s}: {s}"),
 
-    // ---- mouse crossing (capture.zig) ----
     mouse_backend_start_failed: Spec = err("mouse: capture backend {s} failed to start: {s}"),
     mouse_backend_note: Spec = warn("mouse: {s}: {s}"),
     mouse_off: Spec = info("mouse: off ({s})"),
@@ -202,7 +190,6 @@ const Catalog = struct {
     mouse_forwarding_without_input: Spec = info("mouse: forwarding for {d} s without any input from the compositor (moved on the other PC's own mouse, or the capture gets nothing; {d} inputs since the start)"),
     mouse_rearming: Spec = info("mouse: re-arming crossing: it was off ({s}) for {d} s; {s}"),
 
-    // ---- hover guard: a failure turns it off (hoverguard.zig `logFail`) ----
     hover_guard_off_no_display: Spec = warn("hover guard: no Wayland display (WAYLAND_DISPLAY / XDG_RUNTIME_DIR); hover guard off"),
     hover_guard_off_no_socket: Spec = warn("hover guard: cannot create a socket; hover guard off"),
     hover_guard_off_connect_failed: Spec = warn("hover guard: cannot connect to the compositor ({s}); hover guard off"),
@@ -219,7 +206,6 @@ const Catalog = struct {
     hover_guard_off_no_layer_shell: Spec = warn("hover guard: the compositor has no zwlr_layer_shell_v1 (layer shell); hover guard off"),
     hover_guard_off_no_shm: Spec = warn("hover guard: the compositor lacks wl_compositor or wl_shm; hover guard off"),
 
-    // ---- hover guard: the overlay and the pointer lock (hoverguard.zig) ----
     hover_guard_lock_refused: Spec = warn("hover guard: the compositor never locked the pointer (no keyboard focus for the overlay?)"),
     hover_guard_uncaptured: Spec = warn("hover guard: a {s} press reached the overlay: the compositor is not capturing; overlay removed"),
     hover_guard_overlay_removed: Spec = debug("hover guard: overlay removed"),

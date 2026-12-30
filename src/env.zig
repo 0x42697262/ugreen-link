@@ -1,15 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The process environment, read once at the entry (guidelines 4.3): `main` calls
-//! `Env.fromProcess()` and passes the result down; no other code calls getenv. Tests build an
-//! `Env` literal instead of setting variables. Derived paths are in `paths.zig`.
+//! The process environment: `main` reads it once with `Env.fromProcess()` and passes it down.
+//! Derived paths are in `paths.zig`.
 
 const std = @import("std");
 
 /// The environment variables ugreen-link reads; null = unset. Values are kept as found (an
-/// empty value stays ""): each user applies its own rule for empty or relative values.
+/// empty value stays "").
 pub const Env = struct {
-    /// $HOME: the config file, the restore token and the default PasteDir
-    /// fallbacks (`paths.zig`, daemon `pasteBase`).
+    /// $HOME: the fallback for the config file, the restore token and the default PasteDir.
     home: ?[]const u8 = null,
     /// $XDG_CONFIG_HOME: the config file (`paths.configFile`) and user-dirs.dirs
     /// (`paths.userDirsFile`).
@@ -38,7 +36,7 @@ pub const Env = struct {
     /// $TZ: the zone of the local time in paste folder names (`localtime.nowStamp`).
     tz: ?[]const u8 = null,
 
-    /// Every field from the process environment. The only getenv call in src/.
+    /// Every field from the process environment.
     pub fn fromProcess() Env {
         var e = Env{};
         inline for (@typeInfo(Env).@"struct".fields) |f| {
@@ -48,7 +46,6 @@ pub const Env = struct {
     }
 };
 
-/// The variable name of a field: upper case (`xdg_config_home` -> `XDG_CONFIG_HOME`).
 fn varName(comptime field: []const u8) []const u8 {
     comptime {
         var name: [field.len]u8 = undefined;

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Log levels (`LogLevel` in `[ugreen-link]`, `daemon --log-level`; docs/cli-spec.md 3.1 and
-//! section 4) and the callback the modules log through. Every line carries its level; the daemon
-//! writes a line to stderr only at the effective level or below, the trace file gets every line.
+//! Log levels (`LogLevel` in `[ugreen-link]`, `daemon --log-level`) and the callback the modules
+//! log through. Every line carries its level.
 
 const std = @import("std");
 

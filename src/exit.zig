@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The process exit codes (docs/cli-spec.md "Exit codes"): the one table. `ipc.ErrorCode`,
-//! `cli.Exit` and main's `ExitCode` take their numbers from here.
+//! The process exit codes. `ipc.ErrorCode`, `cli.Exit` and main's `ExitCode` take their numbers
+//! from here.
 
 pub const Code = enum(u8) {
     ok = 0,

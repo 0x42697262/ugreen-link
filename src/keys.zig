@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The command line's keys (docs/cli-spec.md sections 2 and 3): commands, subcommands, flags and
-//! the fixed words they take, as closed enums. `main` and `cli` parse an argument once, where it
-//! comes in, and branch on the enum (guidelines 4.2).
+//! The command line's keys: commands, subcommands, flags and the fixed words they take, as closed
+//! enums.
 
 const std = @import("std");
 

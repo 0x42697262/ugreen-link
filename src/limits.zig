@@ -1,14 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Buffer sizes and caps of the application logic (guidelines 4.2): one named place per number.
-//! Wire-format sizes stay in their protocol modules (`packet`, `protocol`); config file sizes
-//! in `config`.
+//! Buffer sizes and caps of the application logic.
 
 const std = @import("std");
 
 /// One file system path (PATH_MAX).
 pub const path_bytes = std.fs.max_path_bytes;
-
-// --- Control socket -------------------------------------------------------------------------
 
 /// Control-socket clients served at once.
 pub const max_clients = 16;
@@ -37,8 +33,6 @@ pub const discard_config_out_bytes = 512;
 /// The `debug hid` request line.
 pub const hid_request_bytes = 256;
 
-// --- Logs and output ------------------------------------------------------------------------
-
 /// One daemon or mouse log line (longer lines are cut).
 pub const log_line_bytes = 512;
 /// One link-session log line (longer lines are cut).
@@ -58,8 +52,6 @@ pub const stdin_buf_bytes = 4096;
 /// The status message of a file job.
 pub const job_msg_bytes = 200;
 
-// --- Files read whole -----------------------------------------------------------------------
-
 /// One read of the kernel's uevent netlink socket.
 pub const uevent_buf_bytes = 8192;
 /// /etc/group, read for the device diagnosis.
@@ -77,8 +69,6 @@ pub const usb_descriptors_max_bytes = 4096;
 /// One getdents64 read while listing an offered directory.
 pub const dir_read_bytes = 16 * 1024;
 
-// --- Mouse capture --------------------------------------------------------------------------
-
 /// Keys tracked as held during one activation (for the hotkeys).
 pub const max_held_keys = 8;
 /// Activation loops within `timing.guard_window_ms` that turn crossing off.
@@ -90,12 +80,8 @@ pub const stray_runs = 3;
 /// The re-arm delay doubles at most this many times.
 pub const max_rearm_backoff = 6;
 
-// --- Config values --------------------------------------------------------------------------
-
 /// A config value held in the config (AutoPasteDir, PasteDir, a normalized value).
 pub const config_value_bytes = 256;
-
-// --- Automatic paste budget (AutoPasteDir) --------------------------------------------------
 
 /// Per armed link: at most this many automatic pastes.
 pub const auto_max_pastes: u32 = 50;
