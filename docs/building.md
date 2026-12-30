@@ -106,8 +106,8 @@ and `version_b` (`daemon.protocol_version`).
 ## License
 
 GPL-3.0-or-later: `LICENSE`, the SPDX line at the top of each source file, `.license` in
-`build.zig.zon` (Zig 0.15 has no license field in its package schema and ignores unknown fields,
-so this one is for readers) and `meta.license` (`gpl3Plus`) in `flake.nix`.
+`build.zig.zon` (Zig 0.15 has no license field in its package schema; 0.15.2 accepts
+the field (OBSERVED: `zig build` runs with it), so it is there for readers) and `meta.license` (`gpl3Plus`) in `flake.nix`.
 
 ## Tests
 

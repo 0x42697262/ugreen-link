@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.2.2 (unreleased)
+
+Code upkeep only: the daemon and the command line behave as in 0.2.1, with the same output, and
+the wire to the device is unchanged.
+
+**Build**
+- `zig build test` (and so `nix build`) checks the formatting first; `zig build fmt` formats.
+  Tables aligned by hand are marked for the formatter (docs/lints.md).
+- The version is set in one place, `build.zig.zon`; the program and `flake.nix` read it from
+  there (docs/building.md).
+- `flake.nix` declares the license (`gpl3Plus`), and `build.zig.zon` names it too.
+
+**Code**
+- No nested conditional expressions any more, and a lint test keeps it so.
+- One spelling, "canceled", in our own names, comments and docs (the Wayland `cancelled` event
+  and the kernel's `cancelled_write_bytes` keep theirs).
+- About 40 internal names that were unclear without their old comments are renamed; the docs
+  that name them follow.
+
 ## 0.2.1 (2026-12-31)
 
 Bug fixes. The wire to the device is unchanged.
