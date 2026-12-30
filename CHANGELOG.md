@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.3 (unreleased)
+
+Code upkeep only. The release binary is byte for byte the one of 0.2.2, apart from the version
+number, so the daemon, the command line, every text and the wire behave as in 0.2.2.
+
+**Code**
+- All texts of the program are in one catalog, `src/text.zig`: command-line output and usage,
+  user-facing errors, socket reply messages, transfer end texts, the portal's detail texts, the
+  config problem texts and the other texts handed to log lines. Log lines stay in `events.zig`.
+- A lint test keeps every text in a catalog (docs/lints.md "Text lives in text.zig").
+
 ## 0.2.2 (2026-12-31)
 
 Code upkeep only: the daemon and the command line behave as in 0.2.1, with the same output, and
