@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.3 (unreleased)
+## 0.2.3 (2026-12-31)
 
 Code upkeep only. The release binary is byte for byte the one of 0.2.2, apart from the version
 number, so the daemon, the command line, every text and the wire behave as in 0.2.2.
