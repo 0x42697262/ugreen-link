@@ -458,7 +458,10 @@ const Gate = struct {
     }
 };
 
-const wait_limit_ms: i64 = 5_000;
+/// The longest real time a test waits for the writer thread (a hang guard, shorter than
+/// `hold_cap_ms`). Idle it takes milliseconds; its files are on disk, and the fsync at a file's end
+/// can take seconds behind another build's writeback.
+const wait_limit_ms: i64 = 20_000;
 /// The longest real time a test hook holds the writer before it lets go by itself (a test that
 /// failed before its release).
 const hold_cap_ms: i64 = 30_000;
@@ -471,7 +474,7 @@ fn holdExpired(comptime hook: []const u8) void {
 
 const ownNs = @import("test_support.zig").ownNs;
 
-/// Waits (at most 5 s) for the eventfd and takes the result.
+/// Waits (at most `wait_limit_ms`) for the eventfd and takes the result.
 fn waitResult(w: *FileWriter) !Result {
     const until = std.time.milliTimestamp() + wait_limit_ms;
     while (std.time.milliTimestamp() < until) {
@@ -485,7 +488,7 @@ fn waitResult(w: *FileWriter) !Result {
 }
 
 /// A sender the writer keeps up with (the session's pause, in the daemon): waits while the queue is
-/// full (5 s at most).
+/// full (`wait_limit_ms` at most).
 fn pushWait(w: *FileWriter, p: []const u8) !void {
     const until = std.time.milliTimestamp() + wait_limit_ms;
     while (true) {
