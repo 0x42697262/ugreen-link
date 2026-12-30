@@ -260,11 +260,13 @@ pub const TxKind = enum {
     chg_orien,
     ack,
     clipboard,
-    /// 0x41 format 1 (then `paste_files` 0x42, `job` a packet of our file job, `job_cancel` 0x85
-    /// code 2 for a job we receive).
+    /// 0x41 format 1.
     clip_files,
+    /// 0x42.
     paste_files,
+    /// A packet of our file job.
     job,
+    /// 0x85 code 2 for a job we receive.
     job_cancel,
     /// 0x85 code 0 after our pause of the job we receive.
     job_resume,
@@ -291,8 +293,9 @@ pub fn nextSeq(s: u8) u8 {
     return if (s == std.math.maxInt(u8)) 1 else s + 1;
 }
 
-/// Backup resends after an 0x85 code 0, and transmits of one job packet before the job ends.
+/// Backup resends after an 0x85 code 0.
 pub const backup_tries: u8 = 3;
+/// Transmits of one job packet before the job ends.
 pub const job_rounds: u8 = 3;
 
 pub const Tx = struct {
@@ -366,8 +369,7 @@ pub const JobSource = struct {
     ctx: *anyopaque,
     /// Build the next packet into `buf` with this StreamId and TxSeq. Never waits for the disk.
     next: *const fn (ctx: *anyopaque, buf: []u8, stream: u32, seq: u8) JobNext,
-    /// Build the previous packet again. Not called any more: a packet not taken stays built in
-    /// `job_buf` until it goes out, and the last one that went out is kept in `job_backup`.
+    /// Not called.
     again: *const fn (ctx: *anyopaque, buf: []u8) ?[]u8,
     /// The peer skips the current file (0x85 code 1).
     skip: *const fn (ctx: *anyopaque) void,

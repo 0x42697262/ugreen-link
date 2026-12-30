@@ -588,7 +588,8 @@ file transfer code is in [facts/files.md](facts/files.md).
 - **Packets (`Sender.step`).** A job with nothing to send is a 0x44 {0, 0} then 0x07 status 1. A
   zero-size file is a 0x86 only, announcing 0x800 next. Each 0x88 announces the next one's length
   (`dataLen`), the last one of a file 0x800 (FF-010). The reader opened the file below the pinned
-  parent (`openEntry`); a file that shrank since the walk ends the job with 0x07 status 2 (FF-002).
+  parent (`openEntry`); a file it could not open, or one that shrank since the walk, ends the job
+  with 0x07 status 2 (FF-002).
   `Sender.init` returns an error union, unlike the signature first planned, because it allocates
   the packet copy for `again` and checks `chunk`.
 - **Cancel and give up.** After a packet built while canceled the job is over
@@ -669,7 +670,9 @@ file transfer code is in [facts/files.md](facts/files.md).
   data discarded (FF-020). The app may answer the data with 0x85 code 1; our gate allows only
   codes 0, 2 and 4 ("Differences from the app").
 - **An early 0x07 (`Receiver.end`).** Fewer files done than announced is a failure
-  (`sender_error`, gate finding F-7).
+  (`sender_error`, gate finding F-7); files skipped by the ignore policy count as done. So is a
+  file still incomplete at the 0x07, and its temporary file is removed. After an earlier cancel
+  the job keeps that cancel's reason. The status byte is kept in `sender_status`.
 
 ### System calls (`files.zig`)
 

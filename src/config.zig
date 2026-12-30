@@ -765,10 +765,7 @@ pub fn rawValue(text: []const u8, key: Key) ?[]const u8 {
     return found;
 }
 
-/// Write `text` with `key` set to `value` into `out`: existing lines are replaced in place
-/// (all of them, if the key repeats); a missing top-level key goes after the last top-level
-/// key line (or at the top); a missing `[ugreen-link]` key goes at the end of that section,
-/// which is created at the end of the file when needed. Everything else is kept.
+/// Write `text` with `key` set to `value` into `out`; every other line is kept.
 pub fn withKey(out: *std.Io.Writer, text: []const u8, key: Key, value: []const u8) std.Io.Writer.Error!void {
     return withName(out, text, @tagName(key), key.section(), value);
 }

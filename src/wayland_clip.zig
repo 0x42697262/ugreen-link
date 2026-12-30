@@ -44,9 +44,11 @@ const Allocator = std.mem.Allocator;
 /// Longest clipboard text read or set, in UTF-8 bytes: the peer's largest text (4 MiB of
 /// UTF-16) in UTF-8.
 pub const max_text = 6 * 1024 * 1024 + 16;
-/// The deadline of a read of the hint or of the text, and of a write to a paste target.
+/// The deadline of a read of the password-manager hint.
 pub const hint_deadline_ms: u64 = 2_000;
+/// The deadline of a read of a text or an image.
 pub const text_deadline_ms: u64 = 10_000;
+/// The deadline of a write to a paste target.
 pub const write_deadline_ms: u64 = 10_000;
 /// Longest x-kde-passwordManagerHint value read (longer -> `.hint` with null data).
 pub const max_hint = 4096;

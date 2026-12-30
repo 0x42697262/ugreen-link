@@ -332,12 +332,9 @@ pub const Offer = struct {
     /// `max_entries` (smaller in tests).
     limit: usize = max_entries,
 
-    /// Walk `paths` (absolute): the selected directories in the given order, each pre-order (the
-    /// directory, its subdirectories recursively, then its regular files, sorted by name), then the
-    /// selected regular files. Symlinks, devices, FIFOs, sockets, `.DS_Store`, unreadable entries and names
-    /// that cannot go on the wire are skipped and counted (a skipped folder with all its contents). The
-    /// parent of each selected item is opened now (`roots`). Errors: FileNotFound (a selected path does
-    /// not exist), BadPath (not absolute, `/`, or a `.` or `..` component), TooManyEntries.
+    /// Walk the absolute `paths` into the job's entries in wire order, skipping and counting what
+    /// cannot be sent, and open the parent of each selected item (`roots`). Errors: FileNotFound,
+    /// BadPath (not absolute, `/`, or a `.` or `..` component), TooManyEntries.
     pub fn init(gpa: Allocator, paths: []const []const u8) !Offer {
         return initLimit(gpa, paths, max_entries);
     }
@@ -646,10 +643,9 @@ pub const Sender = struct {
         return packet.roundUp(n + packet.data_offset);
     }
 
-    /// Build the next packet of the job into `buf` (at least `packet.roundUp(chunk + 0x18)` bytes) with
-    /// StreamId `stream` and TxSeq `seq` (the 0x44 always has TxSeq 1). `.wait` while the reader has not
-    /// read what the packet needs (call again with the same `seq`). Order: 0x44, per entry 0x87 or 0x86
-    /// and its 0x88s, 0x07 status 0; a file that cannot be opened or reads short ends it with status 2.
+    /// Build the next packet of the job into `buf` (at least `packet.roundUp(chunk + 0x18)` bytes)
+    /// with StreamId `stream` and TxSeq `seq`. `.wait`: the data is not read yet; call again with
+    /// the same `seq`.
     pub fn step(self: *Sender, buf: []u8, stream: u32, seq: u8) Next {
         const r = self.build(buf, stream, seq);
         switch (r) {
@@ -1124,10 +1120,8 @@ pub const Receiver = struct {
         }
     }
 
-    /// 0x07 with its status byte: the job is over (a status other than 0 is kept in `sender_status`).
-    /// A file still incomplete, or fewer files done than the 0x44 announced (skipped existing files count
-    /// as done), gives `.cancel = .sender_error` and removes the temporary file; so does an earlier cancel,
-    /// with its reason.
+    /// 0x07 with its status byte: the job is over (the status is kept in `sender_status`). An
+    /// incomplete job gives `.cancel = .sender_error` (an earlier cancel keeps its reason).
     pub fn end(self: *Receiver, status: u8) Action {
         const incomplete = self.file != null;
         self.removePartial();

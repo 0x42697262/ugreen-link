@@ -595,6 +595,10 @@ any line is missing or out of order; ugreen-link only fills in missing keys.
   sender's wait between two 512 KiB packets of one stream (52 ms at 10 MB/s) holds up the
   receiver's chained read, and with it the HID reports the receiver forwards.
 - `ReceiverPacing=0` exists to turn the app-exact pacing off if it misbehaves.
+- `config set` rewrites the file with `config.withKey`: existing lines of the key are replaced in
+  place (all of them, if the key repeats); a missing top-level key goes after the last top-level
+  key line (or at the top); a missing `[ugreen-link]` key goes at the end of that section, which is
+  created at the end of the file when needed. Everything else is kept.
 - `config.migrate` takes a config from an older file version to `constants.config_version`; a
   later default change adds its step there.
 
