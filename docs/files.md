@@ -555,3 +555,140 @@ file transfer code is in [facts/files.md](facts/files.md).
   thread asks it again after `hold_retry_ns`.
 - **A file that shrank** since the walk (fewer bytes read than planned) ends with a `short` item:
   the job ends with 0x07 status 2, as the app does ([facts/files.md](facts/files.md) FF-002).
+
+### Sender (`files.Offer`, `files.Sender`)
+
+- **The walk (`Offer.init`).** Pass 1 takes the selected directories in the given order, each
+  pre-order (`walkDir`: subdirectories first, recursively, then the files); pass 2 the selected
+  regular files, as the app does (FF-003). Inside a directory the entries are sorted by name in
+  byte order; the app uses readdir order. `listDir` keeps only directories and regular files
+  (the app reads `d_type` 4 and 8; we `lstat` each name, so symlinks, devices, FIFOs and sockets
+  are skipped, selected ones too). `finder_metadata_name` (`.DS_Store`, Finder's per-folder
+  metadata file) is skipped like the app; other hidden files are included. Entries that cannot be
+  opened are skipped and counted (the app checks `access(R_OK)`). `walkDir` keeps one open
+  directory at a time, whatever the depth.
+- **Wire names (`Offer.wireName`).** The path relative to the parent of the selected item, with
+  `/` turned into `\` and a leading `\`; folders also get a trailing `\` (FF-004). Names that are
+  not valid UTF-8, longer than `packet.max_name_units`, or contain `\`, a control character or a
+  bidi control are skipped and counted, a deviation from the app: they would change meaning or
+  look different on the receiver. `.` and `..` components are refused in the selected paths
+  (`BadPath`): they would end up in the wire names, and the app's receiver follows them.
+- **Pinned roots.** The parent directory of each selected item is opened (O_PATH) when the offer
+  is made and kept (`Offer.roots`, `openRoot`); the walk and the later sends open every entry
+  below it without following symlinks (`openBeneath`, `openEntry`; gate finding F-5), so a folder
+  of the tree swapped for a symlink after the offer cannot leak another file. `openEntry` opens
+  with O_NONBLOCK so a FIFO swapped in does not block the open.
+- **Times (`infoOf`).** birth = btime when the filesystem reports it, else mtime; access = atime;
+  change = **mtime**. The app puts `st_ctime` at [0x28] of the 0x86 and its receiver applies
+  [0x28] as the mtime, so an app copy gets the inode change time as its modification time
+  (FF-008). We send the real mtime instead, so the receiver keeps the file's modification time
+  ("Differences from the app").
+- **Packets (`Sender.step`).** A job with nothing to send is a 0x44 {0, 0} then 0x07 status 1. A
+  zero-size file is a 0x86 only, announcing 0x800 next. Each 0x88 announces the next one's length
+  (`dataLen`), the last one of a file 0x800 (FF-010). The reader opened the file below the pinned
+  parent (`openEntry`); a file that shrank since the walk ends the job with 0x07 status 2 (FF-002).
+  `Sender.init` returns an error union, unlike the signature first planned, because it allocates
+  the packet copy for `again` and checks `chunk`.
+- **Cancel and give up.** After a packet built while canceled the job is over
+  (`endIfCancelled`). `giveUp` is the session's answer to a disk that did not deliver a packet
+  mid-chain within `job_stall_ms`; it uses the app's shape for a file that shrank (FF-002).
+- **Waiting for the reader.** `item` returns the reader's next item only when it belongs to the
+  current entry; `missing` waits for it, or ends the job with status 2 when it never comes.
+
+### Receiver (`files.Receiver`)
+
+- **Where we differ from the app on purpose.** The app joins the peer's name to the target
+  directory without any check (FF-015): `..`, a `/` inside a name and symlinks all lead outside
+  the target. `decodeName` decodes and checks every name component; the receiver walks the target
+  with `openat(O_NOFOLLOW)` one component at a time (`openDir`, `walk`) and never writes through or
+  replaces a symlink.
+- **Forbidden characters (`forbiddenChar`).** C0 controls (below `c0_end`, 0x20), DEL, C1 controls
+  (0x80..0x9F), the bidi embedding and override controls LRE..RLO (U+202A..U+202E) and the
+  isolates LRI..PDI (U+2066..U+2069), in both directions: they make a name look like another one.
+  They are all in the BMP outside the surrogates, so `decodeName` checks them one UTF-16 unit at a
+  time.
+- **Folder renames (`decodeName`).** With `rename`, a folder that exists gets a new
+  `Name(0001)` and later entries below it are remapped (`max_remaps`, each one a prefix remap):
+  the longest matching prefix wins, the latest on a tie, as the app's `ReplaceFolderName`
+  (FF-016). `makeFolder` numbers the name as sent, so a folder sent again after a rename gives
+  `Name(0002)`. A non-folder in the way gives a renamed folder with `rename`; otherwise the job is
+  canceled (`unsafe_path`). An existing folder is merged with `ignore` and `overwrite`.
+- **No implicit parents (`openDir`, `walk`).** A missing parent folder is `unexpected`: the app
+  sends a folder's 0x87 before anything inside it (FF-017), and creating parents would let one
+  entry make about 490 folders (gate finding F2-2). `max_depth` (64 components) is ours, from the
+  same finding (`name_too_long`).
+- **Limits on what a job may hold (`countEntry`).** No more entries than `limit` (`max_entries`),
+  no more files than the 0x44 announced, and no larger sum of sizes than its total; ours (gate
+  finding F-2), the app checks neither.
+- **Temporary files (`createTemp`, `publish`).** Every file is written to a temporary
+  `.<name>.ugreen-part-<n>` (`part_suffix`; `last` cut to `part_keep` bytes at a UTF-8 character
+  boundary, n = 1..`max_copy`, created with O_EXCL) next to its final name, and published with a
+  rename only when it is complete, so a cancel, a lost link or an error never truncates or
+  deletes an existing file (gate finding F-3). `OpenFile.ino` and the device numbers let
+  `tmpIsOurs` touch the temporary name only while it still names the file we created.
+- **Publishing (`publish`).** The policy is decided again against the final name, which may have
+  appeared since the 0x86: a free name gets `renameNoReplace`, so a name that appears meanwhile is
+  not replaced; a taken name with `ignore` drops the temporary file (counted in
+  `skipped_existing`); a regular file with `overwrite` is replaced by `renameat`, an atomic
+  replace of the directory entry (never a write through a symlink or into a hard-linked inode);
+  anything else (`rename`, or `overwrite` of something that is not a regular file) gets the first
+  free `name(000n).ext` (`copyName`). A name that appeared meanwhile is decided again, at most
+  `max_rename_tries` times. A name that became a directory meanwhile is kept.
+- **`copyName`.** The number goes before the last `.`: `a.tar.gz` gives `a.tar(0001).gz`,
+  `.bashrc` gives `(0001).bashrc`, no dot gives `name(0001)` (FF-018). The caller tries 1..9999;
+  the app reuses 9999.
+- **File times (`finishFile`).** atime = [0x20], mtime = [0x28], seconds only, as the app applies
+  them (FF-008); Linux cannot set a birth time. The file is then flushed to disk, closed and
+  published.
+- **Writeback (`rangeSync`, `finishFile`).** Every complete `range_sync_step` written starts its
+  writeback with `sync_file_range(SYNC_FILE_RANGE_WRITE)` (`sync_file_range_write`, never the WAIT
+  flags), which does not wait for it, so the fsync in `finishFile` does not have to write a whole
+  large file at the end (gate finding F2-7). Errors are ignored: the final fsync reports a real
+  write error. The step written back `drop_behind_steps` (two) steps ago leaves the page cache:
+  POSIX_FADV_DONTNEED starts writeback of anything still dirty without waiting, then drops the
+  clean pages, and two steps behind they are written back already. After the final fsync a file
+  of at least one step is dropped again from offset 0 (length 0 = to the end), not from
+  `OpenFile.dropped`: a drop behind skips pages still under writeback when the disk is slower than
+  the link, and those would otherwise stay cached.
+- **Space and inodes.** The job check is the app's: free > total, strictly (`enoughSpace`,
+  FF-012). The per-file check is ours: free > size + `space_margin` (1 MiB) + `min_free`
+  (`fileFits`), on the filesystem of the file's folder (a mount below the target may differ).
+  `freeBytes` is `f_bavail * f_frsize`, as the app's `statvfs` (FF-013). `enoughInodes` needs
+  more than `inode_margin` free inodes (ours, gate finding F2-2); a filesystem that reports no
+  inode count (`f_files` 0: btrfs, vfat, many FUSE filesystems) allocates inodes as it goes and
+  passes, and its free space is checked instead. `enoughInodesPct` keeps a percentage of all
+  inodes free for automatic pastes (gate finding G3-F3). A folder costs space too (btrfs and
+  others report no inode count), so `makeFolder` keeps the `min_free` reserve as well (gate finding
+  G4-F1).
+- **FAT (`Receiver.fat`).** `msdos_magic` is the `statfs` `f_type` of vfat/msdos
+  (MSDOS_SUPER_MAGIC); on it a file of `fat_limit` (4 GiB) or more cancels the job, as in the app
+  (FF-014).
+- **The ignore policy (`makeFile`).** An existing name is skipped at once, counted as done, its
+  data discarded (FF-020). The app may answer the data with 0x85 code 1; our gate allows only
+  codes 0, 2 and 4 ("Differences from the app").
+- **An early 0x07 (`Receiver.end`).** Fewer files done than announced is a failure
+  (`sender_error`, gate finding F-7).
+
+### System calls (`files.zig`)
+
+- **`openBeneath`.** `openat2` with `RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH` (`OpenHow` is its
+  `struct open_how`). Where `openat2` is missing (ENOSYS, before Linux 5.6), refused by a seccomp
+  filter (EPERM) or does not know a flag (EINVAL), the fallback opens one `O_NOFOLLOW` component at
+  a time, every directory and then the last component, with `.` and `..` refused (EXDEV) like
+  `RESOLVE_BENEATH`. A symlink anywhere gives ELOOP (or EXDEV or ENOTDIR).
+- **`renameNoReplace`.** `renameat2(RENAME_NOREPLACE)`; on filesystems without it (EINVAL, some
+  FUSE filesystems) `linkat` + `unlink`, which fails with EEXIST the same way; without hard links
+  either (EPERM, EOPNOTSUPP, EMLINK) a check, then a plain rename (a name created between the two
+  is replaced).
+- **`statxFd`** is fstat through `statx`, which has no architecture-specific `struct stat`.
+  `Statfs` is `struct statfs` of the 64-bit Linux ABIs (x86_64 and asm-generic).
+- **Errors.** A raw syscall result in -4095..-1 is an error number (`max_errno`, the kernel's
+  MAX_ERRNO).
+- **Test hooks** (read only in test builds) select the fallbacks of kernels or filesystems without
+  `openat2`, `renameat2(RENAME_NOREPLACE)` or hard links: `test_openat2_errno` makes `openat2`
+  "return" that error without calling it, `test_rename_fallback` picks a rename fallback, and
+  `test_inodes` sets `f_files` and `f_ffree` of every `statfs` taken before a creation.
+- **UTF-8.** `utf8_per_unit` (3) is the most UTF-8 bytes per UTF-16 code unit (a BMP character
+  takes 3; a surrogate pair 4 for 2 units). `max_units` is the most UTF-16 units of a received
+  name after the skipped prefix: a longer one cannot give a path of at most PATH_MAX - 1 bytes plus
+  a trailing `\`.

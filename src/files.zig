@@ -1,27 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! File transfer, phase 3c (docs/files-re.md sections 2, 3, 4): the job the app runs after a
-//! 0x42 PasteFiles, in both roles.
-//!
-//! - Sender (`SendfilesProcess` @0x132d7, the PC that owns the files): `Offer` walks the selected
-//!   paths like `GetAllFolderAndFileOnDirByUrl` @0x5ee9, `Sender` builds the packets of the job
-//!   (0x44, then per entry 0x87 or 0x86 + 0x88s, then 0x07) with the builders of `packet.zig`.
-//! - Receiver (`PasteFilesProcess` @0x12bcc, the PC that pasted): `Receiver` creates the folders
-//!   and files below the paste target.
-//!
-//! The receiver is where we deliberately differ from the app: the app joins the peer's name to
-//! the target directory without any check (`AppendFileName` @0x1520a, files-re 4.2: `..`,
-//! a `/` inside a name and symlinks all lead outside the target). We decode and check every name
-//! component, walk the target with `openat(O_NOFOLLOW)` one component at a time and never write
-//! through or replace a symlink. Every file is written to a temporary `.<name>.ugreen-part-<n>`
-//! next to its final name and published with a rename only when it is complete, so a cancel, a
-//! lost link or an error never truncates or deletes an existing file (overwrite is an atomic
-//! replace of the directory entry, never a write through a hard link).
-//!
-//! The sender opens every file again when it sends it, relative to the parent directory of the
-//! selected item (pinned by an fd when the offer is made) without following any symlink
-//! (`openat2(RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH)`, or an `O_NOFOLLOW` walk).
-//!
-//! No libc: only `std.os.linux` syscalls (the binary is a static build without libc).
+//! File transfer: the job the app runs after a 0x42 PasteFiles, in both roles. `Offer` walks the
+//! selected paths and `Sender` builds the packets of the job we send; `Receiver` creates the folders
+//! and files of a job we receive below the paste target, checking every name and never following a
+//! symlink. Only `std.os.linux` syscalls (no libc).
 
 const std = @import("std");
 const packet = @import("packet.zig");
@@ -35,48 +16,30 @@ const throttle = @import("throttle.zig");
 const limits = @import("limits.zig");
 const env_paths = @import("paths.zig");
 
-/// The duplicate policy, ini `FileMode` (`s_cfg+8`, used by `MAC_CreateFileFunc` @0x13b1a).
+/// The duplicate policy, `FileMode`.
 pub const Policy = enum(u8) { ignore = 0, overwrite = 1, rename = 2 };
 
 /// Most entries (folders + files) one offer may hold.
 pub const max_entries: usize = 1_000_000;
-/// NAME_MAX and PATH_MAX - 1 (the checks of `MAC_checkFileNameLength` @0x139f1).
 const name_max: usize = 255;
 const path_max: usize = 4095;
-/// FAT32 file size limit (`MAC_CreateFileFunc` @0x13b78..0x13ba8).
 const fat_limit: u64 = 1 << 32;
-/// statfs f_type of vfat/msdos (MSDOS_SUPER_MAGIC).
 const msdos_magic: i64 = 0x4d44;
-/// Highest number of a renamed copy, `%s(%04d)` (@0x13bec..0x13d23, @0x13df5..0x13fbb).
 const max_copy: u32 = 9999;
-/// Most folder renames remembered in one job (each one is a prefix remap).
 const max_remaps: usize = 4096;
-/// Free space a file must leave on its filesystem (checked per file, on top of the job check).
 const space_margin: u64 = 1 << 20;
-/// Temporary name of a file being received: `.<name>.ugreen-part-<n>`, n = 1..max_copy.
 const part_suffix = ".ugreen-part-";
-/// Bytes of the final name kept in the temporary name (NAME_MAX minus `.`, suffix, 4 digits).
 const part_keep: usize = name_max - 1 - part_suffix.len - 4;
 
-/// Most components in a received name (`a/b/c` is 3). Deeper names cancel the job
-/// (`name_too_long`, ours, gate P3 F2-2).
 const max_depth: usize = 64;
-/// Free inodes a filesystem must keep before we create a file or folder on it (ours, F2-2).
 const inode_margin: u64 = 1024;
-/// Written bytes after which writeback of a received file is started (`sync_file_range`), so
-/// the fsync at its end has little left to do (ours, F2-7), and dirty pages never pile up into a
-/// burst that stalls the desktop (docs/files.md "Throttling"). Also the step in which the sender
-/// drops the pages it has read.
+/// Written bytes after which writeback of a received file is started (`sync_file_range`); also
+/// the step in which the sender drops the pages it has read.
 pub const range_sync_step: u64 = 4 << 20;
-const sync_file_range_write: usize = 2; // SYNC_FILE_RANGE_WRITE (never the WAIT flags)
-/// A received file's pages are dropped from the page cache (POSIX_FADV_DONTNEED) this many steps
-/// behind the writeback start: written back by then, so the drop frees them without waiting.
+const sync_file_range_write: usize = 2;
 const drop_behind_steps: u64 = 2;
-/// A temporary file renamed onto a name that appeared meanwhile: decided again this many times.
 const max_rename_tries = 3;
-/// UTF-8 bytes per UTF-16 code unit, at most (a BMP character takes 3; a surrogate pair, 4 for 2).
 const utf8_per_unit = 3;
-/// A UTF-8 continuation byte: 10xxxxxx.
 const utf8_continuation_mask: u8 = 0xC0;
 const utf8_continuation: u8 = 0x80;
 
@@ -95,23 +58,15 @@ fn syncRange(fd: fd_t, off: u64, len: u64) usize {
     return linux.syscall4(.sync_file_range, @bitCast(@as(isize, fd)), off, len, sync_file_range_write);
 }
 
-/// Test hooks (read only in test builds): use the fallbacks of kernels or filesystems without
-/// openat2 / renameat2(RENAME_NOREPLACE) / hard links. `test_openat2_errno`: openat2 is not
-/// called and "returns" this error instead. `test_inodes`: f_files and f_ffree of every statfs
-/// taken before a creation.
 var test_openat2_errno: ?linux.E = null;
 var test_rename_fallback: u2 = 0;
 var test_inodes: ?[2]u64 = null;
 
-/// Characters a file name may not contain (both directions): C0 controls, DEL, C1 controls and
-/// the bidi embedding / override / isolate controls (they make a name look like another one).
 fn forbiddenChar(cp: u21) bool {
     return cp < c0_end or cp == del or (cp >= c1_first and cp <= c1_last) or
         (cp >= bidi_embedding_first and cp <= bidi_embedding_last) or (cp >= bidi_isolate_first and cp <= bidi_isolate_last);
 }
 
-/// The code points `forbiddenChar` refuses (Unicode): C0 controls below 0x20, DEL, C1 controls,
-/// LRE..RLO (embedding and override) and LRI..PDI (isolates).
 const c0_end = 0x20;
 const del = 0x7F;
 const c1_first = 0x80;
@@ -121,9 +76,6 @@ const bidi_embedding_last = 0x202E;
 const bidi_isolate_first = 0x2066;
 const bidi_isolate_last = 0x2069;
 
-// ---- syscall helpers ---------------------------------------------------------------------------
-
-/// A raw syscall result in -4095..-1 is an error number (the kernel's MAX_ERRNO).
 const max_errno = 4096;
 
 fn errno(rc: usize) linux.E {
@@ -135,7 +87,6 @@ pub fn closeFd(fd: fd_t) void {
     _ = linux.close(fd);
 }
 
-/// `s` (one path component, at most NAME_MAX bytes) as a NUL-terminated string in `buf`.
 fn zName(buf: *[name_max + 1]u8, s: []const u8) [:0]const u8 {
     std.debug.assert(s.len <= name_max);
     @memcpy(buf[0..s.len], s);
@@ -153,18 +104,11 @@ fn openAt(dir: fd_t, path: [*:0]const u8, flags: linux.O, mode: linux.mode_t, ou
     }
 }
 
-/// `struct open_how` of openat2(2).
 const OpenHow = extern struct { flags: u64, mode: u64, resolve: u64 };
 const resolve_no_magiclinks: u64 = 0x02;
 const resolve_no_symlinks: u64 = 0x04;
 const resolve_beneath: u64 = 0x08;
 
-/// Open `rel` (components joined by `/`, none of them `.`, `..` or empty) below the directory
-/// `root` without following any symlink, in any component: openat2 with RESOLVE_NO_SYMLINKS |
-/// RESOLVE_BENEATH; where openat2 is missing (ENOSYS, before Linux 5.6), refused by a seccomp
-/// filter (EPERM) or does not know a flag (EINVAL), one `O_NOFOLLOW` component at a time, with
-/// `.` and `..` refused (EXDEV) like RESOLVE_BENEATH. A symlink anywhere gives ELOOP (or EXDEV /
-/// ENOTDIR).
 fn openBeneath(root: fd_t, rel: []const u8, flags: linux.O, out: *fd_t) linux.E {
     var zb: [path_max + 1]u8 = undefined;
     if (rel.len == 0 or rel.len > path_max) return .NAMETOOLONG;
@@ -194,7 +138,6 @@ fn openBeneath(root: fd_t, rel: []const u8, flags: linux.O, out: *fd_t) linux.E 
         .NOSYS, .PERM, .INVAL => {},
         else => return e2,
     }
-    // Fallback: every directory with O_NOFOLLOW, then the last component with O_NOFOLLOW.
     var cur = root;
     defer if (cur != root) closeFd(cur);
     var start: usize = 0;
@@ -215,7 +158,6 @@ fn openBeneath(root: fd_t, rel: []const u8, flags: linux.O, out: *fd_t) linux.E 
     return openAt(cur, zb[start..rel.len :0], f, 0, out);
 }
 
-/// The directory itself and its parent, as path components.
 const cur_dir_name = ".";
 const parent_dir_name = "..";
 
@@ -223,15 +165,10 @@ fn dotName(c: []const u8) bool {
     return std.mem.eql(u8, c, cur_dir_name) or std.mem.eql(u8, c, parent_dir_name);
 }
 
-/// Finder's per-folder metadata file: not offered.
 const finder_metadata_name = ".DS_Store";
 
-const rename_noreplace: u32 = 1; // RENAME_NOREPLACE
+const rename_noreplace: u32 = 1;
 
-/// Rename `old` to `new` in `dir` only if `new` does not exist (EEXIST otherwise).
-/// renameat2(RENAME_NOREPLACE); on filesystems without it (EINVAL, e.g. some FUSE) linkat +
-/// unlink, which fails with EEXIST the same way; without hard links either (EPERM, EOPNOTSUPP,
-/// EMLINK) a check, then a plain rename (a name created between the two is replaced).
 fn renameNoReplace(dir: fd_t, old: [*:0]const u8, new: [*:0]const u8) linux.E {
     const level: u2 = if (builtin.is_test) test_rename_fallback else 0;
     if (level == 0) {
@@ -264,7 +201,6 @@ fn statxAt(dir: fd_t, path: [*:0]const u8, flags: u32, out: *linux.Statx) linux.
     return errno(linux.statx(dir, path, flags, stat_mask, out));
 }
 
-/// fstat through statx (no arch-specific `struct stat`).
 fn statxFd(fd: fd_t, out: *linux.Statx) linux.E {
     return statxAt(fd, "", linux.AT.EMPTY_PATH, out);
 }
@@ -277,7 +213,6 @@ fn isReg(st: *const linux.Statx) bool {
     return linux.S.ISREG(st.mode);
 }
 
-/// `struct statfs` of the 64-bit Linux ABIs (x86_64 and asm-generic).
 const Statfs = extern struct {
     f_type: i64,
     f_bsize: i64,
@@ -302,7 +237,6 @@ fn fstatfs(fd: fd_t, out: *Statfs) linux.E {
     return errno(linux.syscall2(.fstatfs, fdu, @intFromPtr(out)));
 }
 
-/// fstatfs of the directory something is about to be created in (`test_inodes` applied).
 fn createStatfs(fd: fd_t, out: *Statfs) linux.E {
     const e = fstatfs(fd, out);
     if (builtin.is_test) if (test_inodes) |t| {
@@ -312,34 +246,27 @@ fn createStatfs(fd: fd_t, out: *Statfs) linux.E {
     return e;
 }
 
-/// One more file or folder may be created: more than `inode_margin` free inodes (ours, F2-2).
-/// A filesystem that reports no inode count (f_files 0: btrfs, vfat, many FUSE filesystems)
-/// allocates inodes as it goes and passes; its free space is checked instead.
 fn enoughInodes(st: *const Statfs) bool {
     return enoughInodesPct(st, 0);
 }
 
 const percent = 100;
 
-/// The same with a reserve of `pct` percent of all inodes (automatic pastes, gate P3 r3 G3-F3).
 fn enoughInodesPct(st: *const Statfs, pct: u8) bool {
     if (st.f_files == 0) return true;
     return st.f_ffree > @max(inode_margin, st.f_files / percent * pct);
 }
 
-/// Free bytes for an unprivileged writer: f_bavail * f_frsize (`getFileSysInfo` @0x13741 uses
-/// statvfs, whose f_frsize Linux fills from statfs f_frsize, else f_bsize).
 fn freeBytes(st: *const Statfs) u64 {
     const unit: u64 = @intCast(if (st.f_frsize > 0) st.f_frsize else @max(st.f_bsize, 0));
     return std.math.mul(u64, st.f_bavail, unit) catch std.math.maxInt(u64);
 }
 
-/// The app's space check (@0x12d43..0x12d50): the job fits only if free > total, strictly.
+/// The job fits only if free > total, strictly.
 pub fn enoughSpace(free: u64, total: u64) bool {
     return free > total;
 }
 
-/// The per-file check (ours): the file must leave `space_margin` + `reserve` bytes free.
 fn fileFits(free: u64, size: u64, reserve: u64) bool {
     return enoughSpace(free, size +| space_margin +| reserve);
 }
@@ -350,8 +277,6 @@ fn unixTimes(t: packet.FileTimes) [2]linux.timespec {
         .{ .sec = @intCast(packet.unixTime(t.change)), .nsec = 0 },
     };
 }
-
-// ---- sender ------------------------------------------------------------------------------------
 
 pub const Entry = struct {
     pub const Kind = enum { dir, file };
@@ -375,11 +300,6 @@ pub const Root = struct { fd: fd_t, path: []u8 };
 
 const Info = struct { kind: ?Entry.Kind, size: u64, times: packet.FileTimes };
 
-/// Kind, size and times of a statx result. Times (files-re 2.3): birth = btime when the
-/// filesystem reports it, else mtime; access = atime; change = **mtime**. The app puts st_ctime
-/// at [0x28] (`MAC_sendFileInfoPacket` @0x15c81) and its receiver applies [0x28] as the mtime
-/// (`setFileStat` @0x14352), so a copy gets the inode change time as its modification time. We
-/// send the real mtime instead (deviation: the receiver keeps the file's modification time).
 fn infoOf(st: *const linux.Statx) Info {
     const kind: ?Entry.Kind = if (isDir(st)) .dir else if (isReg(st)) .file else null;
     const birth = if (st.mask & linux.STATX_BTIME != 0) st.btime.sec else st.mtime.sec;
@@ -396,7 +316,7 @@ fn childLess(_: void, a: Child, b: Child) bool {
     return std.mem.lessThan(u8, a.name, b.name);
 }
 
-/// What to send: the entries in the app's order (files-re 3).
+/// What to send: the entries in the app's order.
 pub const Offer = struct {
     gpa: Allocator,
     entries: std.ArrayList(Entry),
@@ -404,7 +324,7 @@ pub const Offer = struct {
     roots: std.ArrayList(Root) = .empty,
     /// Sum of the file sizes ([0x10] of the 0x44).
     total: u64,
-    /// Number of files, folders not counted ([0x18] of the 0x44, @0x158a5).
+    /// Number of files, folders not counted ([0x18] of the 0x44).
     files: u32,
     /// Entries left out because they could not be opened, or their name cannot go on the wire;
     /// also selected items that are neither a directory nor a regular file.
@@ -412,24 +332,12 @@ pub const Offer = struct {
     /// `max_entries` (smaller in tests).
     limit: usize = max_entries,
 
-    /// Walk `paths` (absolute) in the app's order (`GetAllFolderAndFileOnDirByUrl` @0x5ee9,
-    /// @0x5c4b..0x5ee4, @0x646a..0x65f1): pass 1 the selected directories in the given order, each
-    /// pre-order (the dir itself, then its subdirectories recursively, then its regular files);
-    /// pass 2 the selected regular files. Inside a directory the entries are sorted by name (byte
-    /// order; the app uses readdir order). Only directories and regular files (lstat: symlinks,
-    /// devices, FIFOs and sockets are skipped, selected ones too); `.DS_Store` is skipped like the
-    /// app, other hidden files are included. Entries that cannot be opened are skipped and counted
-    /// (the app checks access(R_OK)). Wire name = the path relative to the parent of the selected
-    /// item with `/` -> `\` and a leading `\` (@0x6548..0x6591); folders also get a trailing `\`
-    /// (@0x15ab5). Names that are not valid UTF-8, longer than `packet.max_name_units`, or contain
-    /// `\`, a control character (C0, DEL, C1) or a bidi control (U+202A..U+202E, U+2066..U+2069)
-    /// (they would change meaning or look on the receiver, deviation from the app) are skipped and
-    /// counted; a skipped folder is skipped with all its contents.
-    /// The parent directory of each selected item is opened now and kept (`roots`); the walk and
-    /// the later sends open every entry below it without following symlinks (`openBeneath`), so a
-    /// folder of the tree swapped for a symlink after the offer cannot leak another file.
-    /// error.FileNotFound if a selected path does not exist; error.BadPath if one is not absolute,
-    /// is `/` or has a `.` or `..` component; error.TooManyEntries above `max_entries`.
+    /// Walk `paths` (absolute): the selected directories in the given order, each pre-order (the
+    /// directory, its subdirectories recursively, then its regular files, sorted by name), then the
+    /// selected regular files. Symlinks, devices, FIFOs, sockets, `.DS_Store`, unreadable entries and names
+    /// that cannot go on the wire are skipped and counted (a skipped folder with all its contents). The
+    /// parent of each selected item is opened now (`roots`). Errors: FileNotFound (a selected path does
+    /// not exist), BadPath (not absolute, `/`, or a `.` or `..` component), TooManyEntries.
     pub fn init(gpa: Allocator, paths: []const []const u8) !Offer {
         return initLimit(gpa, paths, max_entries);
     }
@@ -459,7 +367,6 @@ pub const Offer = struct {
             };
             if (info.* == null or info.*.?.kind == null) self.skipped += 1;
         }
-        // Pass 1: the selected directories; pass 2: the selected files (@0x5ee9..0x6259).
         for ([_]Entry.Kind{ .dir, .file }) |pass| {
             for (paths, infos, roots) |p, info, root| {
                 const i = info orelse continue;
@@ -475,8 +382,6 @@ pub const Offer = struct {
         return self;
     }
 
-    /// The index of the root for the directory `path` (with its trailing `/`), opened once.
-    /// null if it cannot be opened for another reason than not existing.
     fn openRoot(self: *Offer, path: []const u8) !?u32 {
         for (self.roots.items, 0..) |r, i| if (std.mem.eql(u8, r.path, path)) return @intCast(i);
         const z = try self.gpa.dupeZ(u8, path);
@@ -511,13 +416,11 @@ pub const Offer = struct {
     fn trimPath(p: []const u8) ![]const u8 {
         const t = std.mem.trimRight(u8, p, "/");
         if (p.len == 0 or p[0] != '/' or t.len == 0) return error.BadPath;
-        // `.` and `..` would end up in the wire names (the app's receiver follows them, files-re 4.2).
         var it = std.mem.splitScalar(u8, t, '/');
         while (it.next()) |c| if (dotName(c)) return error.BadPath;
         return t;
     }
 
-    /// The wire name of `rel` (path below the selection's parent), or null if it cannot be sent.
     fn wireName(self: *Offer, rel: []const u8, dir: bool) !?[]u16 {
         if (!std.unicode.utf8ValidateSlice(rel)) return null;
         var cps = std.unicode.Utf8View.initUnchecked(rel).iterator();
@@ -584,10 +487,9 @@ pub const Offer = struct {
             error.OutOfMemory => return error.OutOfMemory,
             error.ReadDir => self.skipped += 1,
         };
-        closeFd(fd); // one open directory at a time, whatever the depth
+        closeFd(fd);
         fd_open = false;
         std.mem.sort(Child, kids.items, {}, childLess);
-        // Subdirectories first (recursively), then the files (@0x5c4b..0x5ee4).
         for ([_]Entry.Kind{ .dir, .file }) |pass| {
             for (kids.items) |k| {
                 if (k.info.kind != pass) continue;
@@ -601,8 +503,6 @@ pub const Offer = struct {
         }
     }
 
-    /// Directories and regular files of `fd` (readdir d_type 4/8 only, @0x646a..0x65f1; we lstat
-    /// each name), without `.`, `..`, `.DS_Store`.
     noinline fn listDir(self: *Offer, fd: fd_t, kids: *std.ArrayList(Child)) error{ OutOfMemory, ReadDir }!void {
         const buf = try self.gpa.alignedAlloc(u8, .@"8", limits.dir_read_bytes);
         defer self.gpa.free(buf);
@@ -628,7 +528,7 @@ pub const Offer = struct {
                     continue;
                 }
                 const info = infoOf(&st);
-                if (info.kind == null) continue; // symlink, device, FIFO, socket
+                if (info.kind == null) continue;
                 const owned = try self.gpa.dupe(u8, name);
                 errdefer self.gpa.free(owned);
                 try kids.append(self.gpa, .{ .name = owned, .info = info });
@@ -638,8 +538,8 @@ pub const Offer = struct {
 };
 
 /// Opens the entry `e` of `offer` for reading: below its pinned parent, no symlink in any
-/// component (F-5), and still a regular file (O_NONBLOCK: a FIFO swapped in does not block the
-/// open). Null when it cannot be opened or is something else now.
+/// component, and still a regular file (opened O_NONBLOCK). Null when it cannot be opened or is
+/// something else now.
 pub fn openEntry(offer: *const Offer, e: *const Entry) ?fd_t {
     const root = offer.roots.items[e.root].fd;
     var fd: fd_t = undefined;
@@ -668,10 +568,9 @@ pub fn readFull(fd: fd_t, dst: []u8) usize {
     return got;
 }
 
-/// Builds the packets of one send job (`SendfilesProcess` @0x132d7..0x13660). The caller
-/// transmits each packet and feeds back the peer's 0x85 codes (`skipFile`, `cancel`). The files
-/// are read ahead by a `file_reader.FileReader` (its thread, or inline); the packets are built
-/// from its chunks and never wait for the disk (`step` says `.wait` instead).
+/// Builds the packets of one send job. The caller transmits each packet and feeds back the peer's
+/// 0x85 codes (`skipFile`, `cancel`). The files are read ahead by a `file_reader.FileReader`; `step`
+/// never waits for the disk (it says `.wait` instead).
 pub const Sender = struct {
     offer: *const Offer,
     chunk: u32,
@@ -689,14 +588,13 @@ pub const Sender = struct {
     cancelled: bool = false,
     /// `giveUp` was called: the next packet ends the job with status 2.
     gave_up: bool = false,
-    // Progress, read by the daemon.
     files_done: u32 = 0,
     bytes_done: u64 = 0,
     /// UTF-8 relative name (`Top/a.txt`) of the entry of the last packet; valid until the next call.
     current: []const u8 = "",
-    /// True once the job is over (after the 0x07 or a cancelled packet).
+    /// True once the job is over (after the 0x07 or a canceled packet).
     done: bool = false,
-    /// Status of the 0x07 sent (`FileCopyStatusStru+0x10`, @0x1592f).
+    /// Status of the 0x07 sent.
     status: packet.FileEndStatus = .ok,
 
     const Phase = enum { header, entries, data, end, over };
@@ -706,9 +604,8 @@ pub const Sender = struct {
     pub const Next = union(enum) { pkt: []u8, wait, over };
 
     /// `chunk`: data bytes per 0x88 (the peer's max packet size - 0x18), 1 ..= max_len - 0x18.
-    /// Deviation from the requested signature: returns an error union, because it allocates the
-    /// packet copy for `again` (error.OutOfMemory) and checks `chunk` (error.InvalidChunk). Reads
-    /// inline, in the caller (`next`), at its own I/O priority.
+    /// Errors: OutOfMemory (the packet copy for `again`), InvalidChunk. Reads inline, in the caller
+    /// (`next`), at its own I/O priority.
     pub fn init(offer: *const Offer, chunk: u32) !Sender {
         if (chunk == 0 or chunk > packet.max_len - packet.data_offset) return error.InvalidChunk;
         const r = try offer.gpa.create(file_reader.FileReader);
@@ -744,19 +641,15 @@ pub const Sender = struct {
         self.* = undefined;
     }
 
-    /// Length of the 0x88 that carries the next `min(chunk, left)` bytes (@0x15c15..0x15c58,
-    /// @0x15f18..0x15f4c).
     fn dataLen(self: *const Sender, left: u64) u32 {
         const n: u32 = @intCast(@min(@as(u64, self.chunk), left));
         return packet.roundUp(n + packet.data_offset);
     }
 
-    /// Build the next packet of the job into `buf` (at least `packet.roundUp(chunk + 0x18)`
-    /// bytes) with StreamId `stream` and TxSeq `seq` (the 0x44 always has TxSeq 1, @0x56e3).
-    /// Never waits: `.wait` while the reader has not read what the packet needs (call again with
-    /// the same `seq`). Order (files-re 2): 0x44 -> per entry 0x87, or 0x86 and its 0x88s -> 0x07
-    /// status 0; [0x04] as files-re 2.6. A file that cannot be opened, or that reads short, ends
-    /// the job with 0x07 status 2 (@0x16014, @0x16084, @0x160bb).
+    /// Build the next packet of the job into `buf` (at least `packet.roundUp(chunk + 0x18)` bytes) with
+    /// StreamId `stream` and TxSeq `seq` (the 0x44 always has TxSeq 1). `.wait` while the reader has not
+    /// read what the packet needs (call again with the same `seq`). Order: 0x44, per entry 0x87 or 0x86
+    /// and its 0x88s, 0x07 status 0; a file that cannot be opened or reads short ends it with status 2.
     pub fn step(self: *Sender, buf: []u8, stream: u32, seq: u8) Next {
         const r = self.build(buf, stream, seq);
         switch (r) {
@@ -792,9 +685,8 @@ pub const Sender = struct {
         return buf[0..self.last_len];
     }
 
-    /// 0x85 code 1 on a 0x88: no more data of the current file, go on with the next entry
-    /// (`TransmitDataWithResp` @0x16dc5, FileCopyStatus+4). The file counts as done; the reader
-    /// drops what it read of it and reads no more of it.
+    /// 0x85 code 1 on a 0x88: no more data of the current file; go on with the next entry. The file
+    /// counts as done; the reader drops what it read of it and reads no more of it.
     pub fn skipFile(self: *Sender) void {
         if (self.phase != .data) return;
         self.reader.skip(self.idx);
@@ -805,16 +697,14 @@ pub const Sender = struct {
         self.phase = .entries;
     }
 
-    /// Cancel (files-re 2.7, `getJobCancel` before each 0x87/0x86/0x88 @0x15b42, @0x15d31,
-    /// @0x15f51): the next packet built gets flags 0x03 and [0x04] 0 and is the last one (no 0x07,
-    /// `MAC_checkJobCancel` @0x160c6). If the next packet is the 0x07 anyway, the job just ends
-    /// with it; if nothing was sent yet, `next` returns null.
+    /// Cancel: the next packet built gets flags 0x03 and [0x04] 0 and is the last one (no 0x07). If
+    /// the next packet is the 0x07 anyway, the job just ends with it; if nothing was sent yet, `next`
+    /// returns null.
     pub fn cancel(self: *Sender) void {
         self.cancelled = true;
     }
 
-    /// The disk did not deliver in time (session `job_stall_ms`): the next packet is the 0x07 with
-    /// status 2, as for a file that shrank after its length was announced (@0x15ee4).
+    /// The disk did not deliver in time (session `job_stall_ms`): the next packet is the 0x07 with status 2.
     pub fn giveUp(self: *Sender) void {
         self.gave_up = true;
     }
@@ -891,7 +781,6 @@ pub const Sender = struct {
         return .{ .pkt = put(buf, &packet.fileEnd(stream, seq, self.end_status)) };
     }
 
-    /// After a packet built while cancelled: the job is over.
     fn endIfCancelled(self: *Sender, was_cancelled: bool) void {
         if (!was_cancelled) return;
         self.reader.stop();
@@ -899,8 +788,6 @@ pub const Sender = struct {
         self.done = true;
     }
 
-    /// The reader's next item, which must belong to the current entry; null while it is not read
-    /// yet. `gone`: nothing will come (the reading is over), or the item is not this entry's.
     fn item(self: *Sender, gone: *bool) ?file_reader.View {
         const v = self.reader.front() orelse {
             gone.* = self.reader.exhausted();
@@ -913,8 +800,6 @@ pub const Sender = struct {
         return v;
     }
 
-    /// The file's next item is not there: wait for it, or end the job with status 2 when it never
-    /// comes.
     fn missing(self: *Sender, gone: bool, buf: []u8, stream: u32, seq: u8) Next {
         if (!gone) return .wait;
         self.end_status = .read_error;
@@ -932,7 +817,6 @@ pub const Sender = struct {
             .over => return .over,
             .header => {
                 if (cancelling) return .over;
-                // Nothing to send: 0x44 {0, 0} then 0x07 status 1 (@0x13582, @0x135ad..0x135f2).
                 if (entries.len == 0) {
                     self.phase = .end;
                     self.end_status = .not_found;
@@ -952,8 +836,6 @@ pub const Sender = struct {
                     },
                     .file => {
                         if (!cancelling) {
-                            // Opened by the reader below the pinned parent, no symlink in any
-                            // component (F-5), still a regular file (`openEntry`).
                             var gone = false;
                             const v = self.item(&gone) orelse return self.missing(gone, buf, stream, seq);
                             self.reader.pop();
@@ -970,7 +852,6 @@ pub const Sender = struct {
                             }
                         }
                         defer self.endIfCancelled(cancelling);
-                        // Zero-size file: 0x86 only, [0x04] 0x800 (@0x15e69).
                         const next_len = if (e.size > 0) self.dataLen(e.size) else packet.min_len;
                         return .{ .pkt = put(buf, &packet.fileInfo(stream, seq, e.size, e.times, e.name, next_len, cancelling)) };
                     },
@@ -983,14 +864,12 @@ pub const Sender = struct {
                 var gone = false;
                 const v = self.item(&gone) orelse return self.missing(gone, buf, stream, seq);
                 if (v.item.kind != .data or v.data.len != n) {
-                    // The file shrank since the walk (`fread` != planned n, @0x15ee4): status 2.
                     self.reader.pop();
                     self.end_status = .read_error;
                     return self.endPacket(buf, stream, seq);
                 }
                 self.remaining -= n;
                 self.bytes_done +|= n;
-                // Not the last chunk: the next 0x88's length; the last: 0x800 (@0x15f18..0x15f4c).
                 const next_len = if (self.remaining > 0) self.dataLen(self.remaining) else packet.min_len;
                 const p = packet.fileData(buf, stream, seq, v.data, next_len, cancelling);
                 self.reader.pop();
@@ -1006,15 +885,12 @@ pub const Sender = struct {
     }
 };
 
-// ---- receiver ----------------------------------------------------------------------------------
-
-/// Why a received job is cancelled. `over_declared`: the entries exceed what the 0x44 announced
-/// (more files, a larger sum of sizes) or `max_entries` (ours, F-2). `sender_error` also covers a
-/// job that ends (0x07) before all announced files arrived.
+/// Why a received job is canceled. `over_declared`: the entries exceed what the 0x44 announced
+/// (more files, a larger sum of sizes) or `max_entries`. `sender_error` also covers a job that ends
+/// (0x07) before all announced files arrived.
 pub const Reason = enum { no_space, too_large, bad_name, unsafe_path, name_too_long, open_error, write_error, unexpected, sender_error, over_declared };
 
-/// What the daemon does after a packet: go on, the job is over, or cancel it (0x85 code 2,
-/// files-re 4.5).
+/// What the daemon does after a packet: go on, the job is over, or cancel it (0x85 code 2).
 pub const Action = union(enum) { ok, done, cancel: Reason };
 
 const Fail = error{ no_space, too_large, bad_name, unsafe_path, name_too_long, open_error, write_error, unexpected, sender_error, over_declared };
@@ -1027,27 +903,19 @@ fn reasonOf(e: Fail) Reason {
 
 const Remap = struct { from: []u8, to: []u8 };
 
-/// A file being received: written to the temporary `tmp` in `dir`, renamed to `final` when it is
-/// complete (`Receiver.publish`).
 const OpenFile = struct {
-    /// The temporary file; -1 once closed.
     fd: fd_t,
-    /// The directory holding both names (owned).
     dir: fd_t,
     tmp: [name_max + 1]u8,
     tmp_len: usize,
-    /// The name it gets when complete (as sent, after the folder renames).
     final: [name_max + 1]u8,
     final_len: usize,
-    /// The temporary file's inode, to touch `tmp` only while it is ours.
     ino: u64,
     dev_major: u32,
     dev_minor: u32,
     size: u64,
     written: u64,
-    /// Bytes whose writeback was started (`Receiver.rangeSync`), a multiple of `range_sync_step`.
     synced: u64 = 0,
-    /// Bytes dropped from the page cache (`drop_behind_steps` behind `synced`).
     dropped: u64 = 0,
     times: packet.FileTimes,
 
@@ -1059,29 +927,25 @@ const OpenFile = struct {
         return f.final[0..f.final_len :0];
     }
 
-    /// `tmp` still names the file we created.
     fn tmpIsOurs(f: *const OpenFile) bool {
         var st: linux.Statx = undefined;
         return statxAt(f.dir, f.tmpName(), linux.AT.SYMLINK_NOFOLLOW, &st) == .SUCCESS and st.ino == f.ino and
             st.dev_major == f.dev_major and st.dev_minor == f.dev_minor;
     }
 
-    /// Remove the temporary file, but only if the name still refers to it.
     fn dropTmp(f: *const OpenFile) void {
         if (f.tmpIsOurs()) _ = linux.unlinkat(f.dir, f.tmpName(), 0);
     }
 };
 
-/// Most UTF-16 units of a received name after the skipped prefix (a longer one cannot give a
-/// path of at most PATH_MAX - 1 bytes plus a trailing `\`).
 const max_units: usize = path_max + 1;
 
-/// Writes a received job below a target directory (`PasteFilesProcess` @0x12bcc), safely.
+/// Writes a received job below a target directory, safely.
 pub const Receiver = struct {
     gpa: Allocator,
     root: fd_t,
     policy: Policy,
-    /// The target is on vfat/msdos: files of 4 GiB or more cancel the job (@0x13b78..0x13ba8).
+    /// The target is on vfat/msdos: files of 4 GiB or more cancel the job.
     fat: bool,
     units: []u16,
     text: []u8,
@@ -1098,9 +962,8 @@ pub const Receiver = struct {
     file: ?OpenFile = null,
     /// `max_entries` (smaller in tests): most 0x87 + 0x86 in one job.
     limit: usize = max_entries,
-    /// Bytes that must stay free on top of the checks (the daemon sets it for automatic pastes,
-    /// gate P3 F2-3): the job needs free > total + min_free, each file free > size + 1 MiB +
-    /// min_free.
+    /// Bytes that must stay free on top of the checks (automatic pastes): the job needs free >
+    /// total + min_free, each file free > size + 1 MiB + min_free.
     min_free: u64 = 0,
     /// Keep this percentage of the filesystem's inodes free (automatic pastes: 5).
     inode_reserve_pct: u8 = 0,
@@ -1111,14 +974,12 @@ pub const Receiver = struct {
     /// POSIX_FADV_DONTNEED calls on received files (behind the writeback, and the rest after the
     /// final fsync of a file of at least one step).
     range_drops: u32 = 0,
-    /// Entries, files and announced file bytes so far, checked against the 0x44 (F-2).
+    /// Entries, files and announced file bytes so far, checked against the 0x44.
     entries_seen: usize = 0,
     files_seen: u32 = 0,
     bytes_seen: u64 = 0,
-    /// The current file is being skipped (policy ignore): its 0x88s are discarded. The daemon may
-    /// answer its data with 0x85 code 1 (files-re 4.5).
+    /// The current file is being skipped (policy ignore): its 0x88s are discarded.
     skipping: bool = false,
-    // Progress (`FilePasteStatusStru`, files-re 7).
     files_total: u32 = 0,
     files_done: u32 = 0,
     bytes_total: u64 = 0,
@@ -1179,9 +1040,7 @@ pub const Receiver = struct {
         return .{ .cancel = r };
     }
 
-    /// 0x44 (`getFileListSize` @0x13786, `getFileSysInfo` @0x13741): the prefix to skip must be
-    /// 1; the target's free space must be > total, strictly (@0x12d43..0x12d50), plus `min_free`
-    /// (ours).
+    /// 0x44: the prefix to skip must be 1, and the target's free space must exceed total + `min_free`.
     pub fn begin(self: *Receiver, info: packet.JobInfo) Action {
         if (self.failed) |r| return .{ .cancel = r };
         if (self.begun or self.over) return self.fail(error.unexpected);
@@ -1196,12 +1055,10 @@ pub const Receiver = struct {
         return .ok;
     }
 
-    /// 0x87 (`folder`) or 0x86, as parsed by `packet.parseEntry` (`MAC_getFileName` @0x13808,
-    /// `MAC_CreateFileFunc` @0x13b1a).
+    /// 0x87 (`folder`) or 0x86, as parsed by `packet.parseEntry`.
     pub fn entry(self: *Receiver, folder: bool, e: packet.EntryInfo) Action {
         if (self.failed) |r| return .{ .cancel = r };
         if (!self.begun or self.over) return self.fail(error.unexpected);
-        // A new entry while the current file still waits for data.
         if (self.file != null) return self.fail(error.unexpected);
         self.skipping = false;
         self.countEntry(folder, e.size) catch |err| return self.fail(err);
@@ -1215,8 +1072,6 @@ pub const Receiver = struct {
         return .ok;
     }
 
-    /// A job may not hold more entries than `limit`, more files than its 0x44 announced, or
-    /// files whose sizes add up to more than its total (ours, F-2: the app checks neither).
     fn countEntry(self: *Receiver, folder: bool, size: u64) Fail!void {
         self.entries_seen +|= 1;
         if (self.entries_seen > self.limit) return error.over_declared;
@@ -1249,10 +1104,6 @@ pub const Receiver = struct {
         return .ok;
     }
 
-    /// Start the writeback of every complete `range_sync_step` written since the last call
-    /// (`sync_file_range(SYNC_FILE_RANGE_WRITE)`, which does not wait for it), so the fsync of
-    /// `finishFile` does not have to write a whole large file while it holds the event loop (F2-7).
-    /// Errors are ignored: the final fsync reports a real write error.
     fn rangeSync(self: *Receiver, f: *OpenFile) void {
         while (f.written - f.synced >= range_sync_step) {
             if (!self.range_sync_off) {
@@ -1263,8 +1114,6 @@ pub const Receiver = struct {
                     else => {},
                 }
             }
-            // The step written back two steps ago leaves the page cache (DONTNEED starts writeback
-            // of anything still dirty without waiting, then drops the clean pages).
             if (f.synced >= drop_behind_steps * range_sync_step) {
                 const off = f.synced - drop_behind_steps * range_sync_step;
                 fadvise(f.fd, off, range_sync_step, linux.POSIX_FADV.DONTNEED);
@@ -1275,11 +1124,10 @@ pub const Receiver = struct {
         }
     }
 
-    /// 0x07 with its status byte: the job is over. A status other than 0 is kept in
-    /// `sender_status` for the log. A file still incomplete, or fewer files done than the 0x44
-    /// announced (skipped existing files count as done), is not a success: the temporary file
-    /// is removed and the result is `.cancel = .sender_error` (F-7); likewise the reason of an
-    /// earlier cancel.
+    /// 0x07 with its status byte: the job is over (a status other than 0 is kept in `sender_status`).
+    /// A file still incomplete, or fewer files done than the 0x44 announced (skipped existing files count
+    /// as done), gives `.cancel = .sender_error` and removes the temporary file; so does an earlier cancel,
+    /// with its reason.
     pub fn end(self: *Receiver, status: u8) Action {
         const incomplete = self.file != null;
         self.removePartial();
@@ -1294,16 +1142,13 @@ pub const Receiver = struct {
         return .done;
     }
 
-    /// Cancelled by us or the link: remove the temporary file (an existing file is untouched).
+    /// Canceled by us or the link: remove the temporary file (an existing file is untouched).
     pub fn abort(self: *Receiver) void {
         self.removePartial();
         self.skipping = false;
         self.over = true;
     }
 
-    /// The file is complete: apply its times (`CloseFileFunc` @0x142f6 -> `setFileStat` @0x14352:
-    /// atime = [0x20], mtime = [0x28], seconds only; Linux cannot set a birth time), flush it to
-    /// disk, close it and publish it under its final name.
     fn finishFile(self: *Receiver) Fail!void {
         const f = &self.file.?;
         const ts = unixTimes(f.times);
@@ -1314,9 +1159,6 @@ pub const Receiver = struct {
             .NOSPC, .DQUOT => return error.no_space,
             else => return error.write_error,
         };
-        // All clean now: a large file leaves the page cache, from offset 0 (len 0 = to the end).
-        // Not from `dropped`: a drop behind skips pages still under writeback (a disk slower than
-        // the link), and those would otherwise stay cached.
         if (f.size >= range_sync_step) {
             fadvise(f.fd, 0, 0, linux.POSIX_FADV.DONTNEED);
             self.range_drops +|= 1;
@@ -1329,13 +1171,6 @@ pub const Receiver = struct {
         self.files_done +|= 1;
     }
 
-    /// Give the complete temporary file its final name, by the policy decided against that name
-    /// now (it may have appeared since the 0x86):
-    /// - free: renameat2(RENAME_NOREPLACE), so a name that appears meanwhile is not replaced;
-    /// - taken, ignore: the temporary file is dropped (counted in `skipped_existing`);
-    /// - taken by a regular file, overwrite: renameat over it, an atomic replace of the directory
-    ///   entry (never a write through a symlink or into a hard-linked inode);
-    /// - else (rename, or overwrite of anything else): the first free `name(000n).ext`.
     fn publish(self: *Receiver, f: *OpenFile) Fail!void {
         if (!f.tmpIsOurs()) return error.open_error;
         const tmp = f.tmpName();
@@ -1351,7 +1186,7 @@ pub const Receiver = struct {
             }
             switch (renameNoReplace(f.dir, tmp, final)) {
                 .SUCCESS => return,
-                .EXIST => if (tries >= max_rename_tries) return error.open_error, // appeared meanwhile: decide again
+                .EXIST => if (tries >= max_rename_tries) return error.open_error,
                 else => |e| return renameError(e),
             }
         }
@@ -1363,7 +1198,7 @@ pub const Receiver = struct {
             },
             .overwrite => if (isReg(&st)) switch (errno(linux.renameat(f.dir, tmp, f.dir, final))) {
                 .SUCCESS => return,
-                .ISDIR, .NOTEMPTY, .EXIST => {}, // became a directory meanwhile: keep it
+                .ISDIR, .NOTEMPTY, .EXIST => {},
                 else => |e| return renameError(e),
             },
             .rename => {},
@@ -1391,7 +1226,6 @@ pub const Receiver = struct {
         };
     }
 
-    /// Remove the temporary file of the current file (if the name still refers to it).
     fn removePartial(self: *Receiver) void {
         const f = if (self.file) |*p| p else return;
         f.dropTmp();
@@ -1400,8 +1234,6 @@ pub const Receiver = struct {
         self.file = null;
     }
 
-    /// Decode and check a received name into `orig` and (after the folder renames) `rel`.
-    /// The app does none of this (files-re 4.2, `AppendFileName` @0x1520a).
     fn decodeName(self: *Receiver, name: []const u8) Fail!void {
         if (name.len % @sizeOf(u16) != 0) return error.bad_name;
         const n = name.len / @sizeOf(u16);
@@ -1409,8 +1241,6 @@ pub const Receiver = struct {
         const count = n - self.skip;
         if (count > max_units) return error.name_too_long;
         for (0..count) |i| self.units[i] = std.mem.readInt(u16, name[@sizeOf(u16) * (self.skip + i) ..][0..2], .little);
-        // Controls and bidi overrides (all in the BMP, outside the surrogates: a unit is a
-        // character).
         for (self.units[0..count]) |u| if (forbiddenChar(u)) return error.bad_name;
         const len = std.unicode.utf16LeToUtf8(self.text, self.units[0..count]) catch return error.bad_name;
         var out: usize = 0;
@@ -1431,8 +1261,6 @@ pub const Receiver = struct {
         }
         if (out == 0) return error.bad_name;
         self.orig_len = out;
-        // Folder renames (`ReplaceFolderName` @0x1533c): the longest matching prefix, the latest
-        // on a tie.
         const path = self.orig[0..out];
         var best: ?*const Remap = null;
         for (self.remaps.items) |*m| {
@@ -1461,9 +1289,6 @@ pub const Receiver = struct {
         return .{ .parent = "", .last = rel };
     }
 
-    /// One existing directory level below `dir`, never through a symlink. A missing one is
-    /// `unexpected`: the app sends a folder's 0x87 before anything inside it (files-re 3), so
-    /// parents are never created implicitly (gate P3 F2-2: one entry could make ~490 folders).
     fn openDir(dir: fd_t, c: []const u8) Fail!fd_t {
         var zb: [name_max + 1]u8 = undefined;
         const z = zName(&zb, c);
@@ -1477,14 +1302,11 @@ pub const Receiver = struct {
         };
     }
 
-    /// The free space and inodes of `dir`, where one file or folder is about to be created.
     fn creatable(dir: fd_t, out: *Statfs, pct: u8) Fail!void {
         if (createStatfs(dir, out) != .SUCCESS) return error.open_error;
         if (!enoughInodesPct(out, pct)) return error.no_space;
     }
 
-    /// The existing directory `parent` (components joined by `/`) below the root, as an owned fd
-    /// (created by an earlier 0x87 of the job, or already in the target: a merge).
     fn walk(self: *Receiver, parent: []const u8) Fail!fd_t {
         var cur: fd_t = undefined;
         if (openAt(self.root, ".", .{ .DIRECTORY = true, .CLOEXEC = true }, 0, &cur) != .SUCCESS) return error.open_error;
@@ -1501,18 +1323,12 @@ pub const Receiver = struct {
         return cur;
     }
 
-    /// 0x87 (`MAC_CreateFileFunc` @0x13bec..0x13d23): an existing folder is merged (ignore,
-    /// overwrite) or a new `Name(0001)` is made (rename) and later entries below it are remapped.
-    /// A non-folder in the way: renamed folder (rename), else cancelled (unsafe). Exactly one
-    /// folder is created; its parent must exist (`walk`).
     fn makeFolder(self: *Receiver) Fail!void {
         const s = self.splitRel();
         const dir = try self.walk(s.parent);
         defer closeFd(dir);
         var sf: Statfs = undefined;
         try creatable(dir, &sf, self.inode_reserve_pct);
-        // A folder costs space too (btrfs and others report no inode count): keep the reserve
-        // (gate P3 r4 G4-F1).
         if (!fileFits(freeBytes(&sf), 0, self.min_free)) return error.no_space;
         var zb: [name_max + 1]u8 = undefined;
         const z = zName(&zb, s.last);
@@ -1526,11 +1342,10 @@ pub const Receiver = struct {
         var st: linux.Statx = undefined;
         const is_dir = statxAt(dir, z, linux.AT.SYMLINK_NOFOLLOW, &st) == .SUCCESS and isDir(&st);
         if (self.policy != .rename) {
-            if (is_dir) return; // merge
+            if (is_dir) return;
             return error.unsafe_path;
         }
         if (self.remaps.items.len >= max_remaps) return error.unexpected;
-        // Number the name as sent (a folder sent again after a rename gives `Name(0002)`).
         const orig = self.orig[0..self.orig_len];
         const base = if (std.mem.lastIndexOfScalar(u8, orig, '/')) |i| orig[i + 1 ..] else orig;
         var nb: [name_max + 1]u8 = undefined;
@@ -1564,12 +1379,6 @@ pub const Receiver = struct {
         return error.open_error;
     }
 
-    /// 0x86 (`MAC_CreateFileFunc` @0x13d6a..0x14020). An existing name with policy ignore is
-    /// skipped now (@0x13d6a..0x13d99: counted as done, its data discarded). Otherwise the data
-    /// goes to a new temporary file, published by `finishFile` (the existing file is untouched
-    /// until then). The free space of the file's folder must exceed its size plus `space_margin`
-    /// plus `min_free`, and it must have more than `inode_margin` free inodes. The folder must
-    /// exist (`walk`).
     fn makeFile(self: *Receiver, e: packet.EntryInfo) Fail!void {
         if (self.fat and e.size >= fat_limit) return error.too_large;
         const s = self.splitRel();
@@ -1592,7 +1401,6 @@ pub const Receiver = struct {
             .LOOP, .NOTDIR => return error.unsafe_path,
             else => return error.open_error,
         }
-        // The filesystem of this folder (a mount below the target may differ).
         var sf: Statfs = undefined;
         try creatable(dir, &sf, self.inode_reserve_pct);
         if (sf.f_type == msdos_magic and e.size >= fat_limit) return error.too_large;
@@ -1624,11 +1432,9 @@ pub const Receiver = struct {
         f.final[s.last.len] = 0;
         keep_dir = true;
         self.file = f;
-        // Zero-size file: complete at once.
         if (e.size == 0) try self.finishFile();
     }
 
-    /// Create a new file (0644) that must not exist; null if it does.
     fn createExcl(dir: fd_t, name: [*:0]const u8) Fail!?fd_t {
         var fd: fd_t = undefined;
         return switch (openAt(dir, name, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true }, env_paths.file_public, &fd)) {
@@ -1640,9 +1446,6 @@ pub const Receiver = struct {
         };
     }
 
-    /// The temporary file for `last` in `dir`: `.<last>.ugreen-part-<n>` (`last` cut to
-    /// `part_keep` bytes at a UTF-8 character boundary), the first free n of 1..9999, created with
-    /// O_EXCL. Its name is left NUL-terminated in `out`, its length in `out_len`.
     fn createTemp(dir: fd_t, last: []const u8, out: *[name_max + 1]u8, out_len: *usize) Fail!fd_t {
         var keep = @min(last.len, part_keep);
         while (keep > 0 and keep < last.len and (last[keep] & utf8_continuation_mask) == utf8_continuation) keep -= 1;
@@ -1658,9 +1461,6 @@ pub const Receiver = struct {
         return error.open_error;
     }
 
-    /// `name(000n).ext`, the number before the last `.` (@0x13df5..0x13fbb): `a.tar.gz` ->
-    /// `a.tar(0001).gz`, `.bashrc` -> `(0001).bashrc`, no dot -> `name(0001)`; NUL-terminated in
-    /// `out` (which must not hold `last`). The caller tries 1..9999 (the app reuses 9999).
     fn copyName(last: []const u8, n: u32, out: *[name_max + 1]u8) Fail![:0]const u8 {
         const nn = (if (std.mem.lastIndexOfScalar(u8, last, '.')) |d|
             std.fmt.bufPrint(out[0..name_max], "{s}({d:0>4}){s}", .{ last[0..d], n, last[d..] })
@@ -1670,8 +1470,6 @@ pub const Receiver = struct {
         return out[0..nn.len :0];
     }
 };
-
-// ---- tests -------------------------------------------------------------------------------------
 
 const testing = std.testing;
 const L = std.unicode.utf8ToUtf16LeStringLiteral;
