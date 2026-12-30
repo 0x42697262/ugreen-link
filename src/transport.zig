@@ -112,10 +112,8 @@ pub const release_reset_gap_ms: u64 = 500;
 /// Reads of a CSW: a stalled first read clears the halt and reads once more.
 pub const csw_read_attempts: usize = 2;
 
-/// Bulk-Only state machine. `Bus` provides:
-///   fn bulk(*Bus, ep: u8, buf: []u8, timeout_ms: u32) usbfs.Error!usbfs.BulkResult
-///   fn clearHalt(*Bus, ep: u8) usbfs.Error!void
-///   fn massStorageReset(*Bus) usbfs.Error!void      (interface 0)
+/// Bulk-Only state machine. `Bus` provides `bulk(ep, buf, timeout_ms) usbfs.Error!usbfs.BulkResult`,
+/// `clearHalt(ep) usbfs.Error!void` and `massStorageReset() usbfs.Error!void` (interface 0).
 pub fn Transport(comptime Bus: type) type {
     return struct {
         const Self = @This();
