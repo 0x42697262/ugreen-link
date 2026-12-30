@@ -1877,23 +1877,7 @@ const StuckDaemon = struct {
 
     /// Fill the listen backlog, so the next connect waits.
     fn fillBacklog(self: *StuckDaemon) !void {
-        const addr = blk: {
-            var a = posix.sockaddr.un{ .family = posix.AF.UNIX, .path = undefined };
-            @memset(&a.path, 0);
-            @memcpy(a.path[0..self.path_len], self.path());
-            break :blk a;
-        };
-        while (self.n_fill < self.fill.len) {
-            const c = try posix.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK, 0);
-            posix.connect(c, @ptrCast(&addr), @sizeOf(posix.sockaddr.un)) catch |e| {
-                posix.close(c);
-                if (e == error.WouldBlock) return;
-                return e;
-            };
-            self.fill[self.n_fill] = c;
-            self.n_fill += 1;
-        }
-        return error.BacklogNeverFull;
+        self.n_fill = try ipc.test_util.fillBacklog(self.path(), &self.fill);
     }
 
     fn stop(self: *StuckDaemon) void {

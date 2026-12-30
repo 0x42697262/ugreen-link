@@ -472,8 +472,12 @@ const hid_reply_timeout_ms: u32 = 15_000;
 fn hidViaDaemon(req: protocol.HidRequest, out: *std.Io.Writer, err: *std.Io.Writer, env: Env) error{WriteFailed}!?ExitCode {
     var pb: [std.fs.max_path_bytes]u8 = undefined;
     const path = ipc.socketPath(&pb, env.socket, env.vars) catch return null;
-    const fd = ipc.connect(path) catch |e| switch (e) {
+    const fd = ipc.connectWithin(path, env.hid_reply_timeout_ms) catch |e| switch (e) {
         error.NoDaemon => return null,
+        error.Timeout => {
+            try err.print("error: no reply from the daemon within {d} ms\n", .{env.hid_reply_timeout_ms});
+            return .failed;
+        },
         else => {
             try err.print("error: cannot use the daemon socket {s} ({s})\n", .{ path, @errorName(e) });
             return .failed;
@@ -490,10 +494,6 @@ fn hidViaDaemon(req: protocol.HidRequest, out: *std.Io.Writer, err: *std.Io.Writ
     } catch unreachable;
     ipc.writeAll(fd, line) catch {
         try err.writeAll("error: cannot talk to the daemon\n");
-        return .failed;
-    };
-    ipc.setReceiveTimeout(fd, env.hid_reply_timeout_ms) catch {
-        try err.writeAll("error: cannot set a timeout on the daemon socket\n");
         return .failed;
     };
     var lr = ipc.LineReader{ .fd = fd };
@@ -1994,6 +1994,43 @@ test "HR-5: debug hid through the daemon checks socket_protocol like the CLI and
         var ce = std.Io.Writer.fixed(&eb);
         const code = run(&.{ "debug", "hid", "key", "4" }, &cw.writer, &ce, .{ .open = no_device, .config = .{}, .socket = sock, .hid_reply_timeout_ms = 200 }) catch ChildExit.run_error.exit();
         if (std.mem.indexOf(u8, ce.buffered(), "no reply from the daemon within 200 ms") == null) ChildExit.wrong_text.exit();
+        linux.exit_group(@intFromEnum(code));
+    }
+    var status: u32 = 0;
+    const done = waitExited(@intCast(pid), &status);
+    if (!done) {
+        _ = linux.kill(@intCast(pid), linux.SIG.KILL);
+        _ = linux.waitpid(@intCast(pid), &status, 0);
+    }
+    try std.testing.expect(done);
+    try std.testing.expect(linux.W.IFEXITED(status));
+    try std.testing.expectEqual(@as(u32, @intFromEnum(ExitCode.failed)), linux.W.EXITSTATUS(status));
+}
+
+test "F4: debug hid through a daemon whose listen backlog is full gives up after the hid timeout (the connect waits no longer)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmp.dir.realpath(".", &pb);
+    var sb: [std.fs.max_path_bytes]u8 = undefined;
+    const sock = try std.fmt.bufPrint(&sb, "{s}/full/control.sock", .{root});
+    const lfd = try ipc.listen(sock);
+    defer std.posix.close(lfd);
+    var fill: [64]std.posix.fd_t = undefined;
+    const n_fill = try ipc.test_util.fillBacklog(sock, &fill);
+    defer for (fill[0..n_fill]) |c| std.posix.close(c);
+    const no_device = struct {
+        fn f(_: ?*anyopaque) transport.OpenError!transport.Device {
+            @panic("the device must not be opened while a daemon holds the socket");
+        }
+    }.f;
+    const pid = linux.fork();
+    if (pid == 0) {
+        var eb: [4096]u8 = undefined;
+        var cw = std.Io.Writer.Discarding.init(&.{});
+        var ce = std.Io.Writer.fixed(&eb);
+        const code = run(&.{ "debug", "hid", "key", "4" }, &cw.writer, &ce, .{ .open = no_device, .config = .{}, .socket = sock, .hid_reply_timeout_ms = 200 }) catch ChildExit.run_error.exit();
+        if (std.mem.indexOf(u8, ce.buffered(), "error: no reply from the daemon within 200 ms\n") == null) ChildExit.wrong_text.exit();
         linux.exit_group(@intFromEnum(code));
     }
     var status: u32 = 0;

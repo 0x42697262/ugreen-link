@@ -248,6 +248,25 @@ pub const test_util = if (builtin.is_test) struct {
         if (try posix.poll(&pfd, accept_wait_ms) == 0) return error.Timeout;
         return posix.accept(fd, null, null, posix.SOCK.CLOEXEC);
     }
+
+    /// Connect to `path` without blocking until its listen backlog is full, so the next connect
+    /// waits; the connections go to `fds`. Returns their number.
+    pub fn fillBacklog(path: []const u8, fds: []posix.fd_t) !usize {
+        const addr = try sockaddr(path);
+        var n: usize = 0;
+        errdefer for (fds[0..n]) |c| posix.close(c);
+        while (n < fds.len) {
+            const c = try posix.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK, 0);
+            posix.connect(c, @ptrCast(&addr), @sizeOf(posix.sockaddr.un)) catch |e| {
+                posix.close(c);
+                if (e == error.WouldBlock) return n;
+                return e;
+            };
+            fds[n] = c;
+            n += 1;
+        }
+        return error.BacklogNeverFull;
+    }
 } else struct {};
 
 /// Bytes a string takes as a JSON string body (std.json's escaping: `\"`, `\\`, `\n`-style

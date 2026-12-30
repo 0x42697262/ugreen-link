@@ -274,7 +274,9 @@ mkdir: nothing there can be overwritten or merged, and the rename policy applies
 - `debug hid`: with a daemon running, the request goes over its socket (the daemon owns the
   device), and the reply is checked for `socket_protocol` as the CLI does. It never falls back to
   the device when something else answers on our socket path. The reply may take up to
-  `hid_reply_timeout_ms` (its reports wait for grants). Several keys in one report only with
+  `hid_reply_timeout_ms` (15 s; its reports wait for grants); the connect has the same limit
+  (since 0.2.1; a daemon that takes no connection is "no reply from the daemon within 15000 ms",
+  exit 1). Several keys in one report only with
   `--multi-key` (a hardware probe; the gate needs it too).
 - A press must always be followed by its release: after a failed `debug hid` report the report
   counts as possibly delivered, `releaseHeld` sends the releases for what may be held (each tried
