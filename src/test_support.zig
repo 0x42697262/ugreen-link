@@ -57,12 +57,17 @@ test "ownNs: a wait for a CPU between the clock read and the run-delay read is n
         var wall: u64 = 100 * std.time.ns_per_ms;
         var delay: u64 = 10 * std.time.ns_per_ms;
         var delay_reads: u32 = 0;
+        var clock_reads: u32 = 0;
+        var waited = false;
         fn clock() u64 {
+            clock_reads += 1;
             return wall;
         }
+        // A 5 ms wait for a CPU right after the first clock read.
         fn runDelay() u64 {
             delay_reads += 1;
-            if (delay_reads == 2) {
+            if (clock_reads == 1 and !waited) {
+                waited = true;
                 wall += 5 * std.time.ns_per_ms;
                 delay += 5 * std.time.ns_per_ms;
             }
