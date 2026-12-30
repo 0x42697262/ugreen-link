@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.2.1 (unreleased)
+
+Bug fixes. The wire to the device is unchanged.
+
+**Command line**
+- A command no longer waits forever for a stuck daemon: after 30 s without an answer it prints
+  `error: the daemon did not answer within 30 s; it may be stuck` and exits **13** (`no_reply`,
+  new). `switch --wait N` waits 30 s plus N; `watch` limits only its first line
+  (docs/known-issues.md "The daemon does not answer").
+- `clipboard send --stdin` sends nothing and exits 1 when standard input cannot be read (before,
+  it sent the text read so far).
+- `config set` (and the shortcuts that write the config) warns when the running daemon refuses
+  or does not answer the reload; the exit code stays 0 because the file was written.
+- A daemon that closes the connection or sends an unreadable reply is now named as such.
+
+**Daemon**
+- Mouse crossing that went off with `no_barrier` after a screen-layout change comes back on by
+  itself about 5 s after the layout has a usable edge on the configured side again (the capture
+  session stays open to watch the screens, so no permission dialog). `RearmAfterEscapeS=0` turns
+  this off too.
+- New log lines for errors that were dropped silently: a reply lost to out-of-memory (that
+  client is closed instead of waiting), a kernel uevent socket that cannot be opened (warn), a
+  capture Disable that could not be sent.
+- An empty file offer to the other PC no longer depends on a memory allocation, so the request is
+  always answered.
+
+**Tests**
+- No test can hang: every wait in the tests has a time limit.
+- Timing tests no longer depend on a fast or idle machine: they use the simulator's virtual clock
+  or the thread's own time, with generous limits (docs/building.md).
+
 ## 0.2.0 (2026-12-31)
 
 A refactor-only release: the code now follows the engineering guidelines' rules on comments
