@@ -1,27 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Clipboard sharing: text, and images as the app's format 2 (a DIB) (docs/clipboard.md;
-//! protocol.md 8.9; docs/clip-img-re.md).
-//!
-//! Pure: no I/O. The daemon feeds it the local clipboard (from `wayland_clip.zig`) and the peer's
-//! clipboard streams (from the session's `ClipSink`), and does what it returns.
-//!
-//! Rules (the app's, plus the user's decision C2):
-//! - Send only text (format 7: UTF-16LE + a 2-byte NUL), only while sharing is on, the link is
-//!   Connected and this PC owns the cursor (`PollPasteboard` @0xeb3b). The caller checks link and
-//!   owner; `localText` checks the rest.
-//! - Never send an item the source marked `x-kde-passwordManagerHint: secret`.
-//! - Do not echo: a text that came from the peer (or that we just sent) is not sent back
-//!   (`SetClipboard` @0x70de records the change count for the same purpose).
-//! - Apply a received text only while our own sharing flag is on (`SetClipboard` @0x7117).
+//! Clipboard sharing: text, and images as the app's format 2 (a DIB). Pure: no I/O. The daemon
+//! feeds it the local clipboard and the peer's clipboard streams (the session's `ClipSink`), and
+//! does what it returns. The caller checks the link and the cursor owner.
 
 const std = @import("std");
 const packet = @import("packet.zig");
 
-/// Format 5: image file bytes (PNG, JPEG, ..). The app receives it (`SetClipboard` @0x73db) but
-/// never sends it; we accept it, and send format 2.
+/// Format 5: image file bytes (PNG, JPEG, ..).
 pub const clip_format_image_file: u8 = 5;
 
-/// The seed of the text hash (echo detection).
 const text_hash_seed = 0x75676c;
 
 pub const Counters = struct {
@@ -48,7 +35,6 @@ pub const Clipboard = struct {
     gpa: std.mem.Allocator,
     /// Hash of the last text that crossed the link in either direction.
     last_hash: ?u64 = null,
-    // Incoming stream.
     in_stream: u32 = 0,
     in_active: bool = false,
     in_total: u64 = 0,
@@ -78,8 +64,6 @@ pub const Clipboard = struct {
     fn hash(text: []const u8) u64 {
         return std.hash.Wyhash.hash(text_hash_seed, text);
     }
-
-    // ---- local -> peer -----------------------------------------------------------------------
 
     /// The local clipboard changed to `utf8` (`secret`: the source marked it as a password). Returns
     /// the bytes to send (UTF-16LE + NUL, valid until the next call or `sendDone`), or null.
@@ -137,15 +121,11 @@ pub const Clipboard = struct {
         self.out = &.{};
     }
 
-    // ---- peer -> local -----------------------------------------------------------------------
-
     pub fn peerBegin(self: *Clipboard, stream: u32, format: u8, total: u64) void {
         self.in_buf.clearRetainingCapacity();
         self.in_active = false;
         const cap: u64 = switch (format) {
             packet.clip_format_text => packet.max_clip_bytes,
-            // An image: the app's DIB. Format 5 (image file bytes) is refused: the app never sends it,
-            // and its bytes would go to local apps undecoded (gate P3 r3 G3-I3).
             packet.clip_format_dib => packet.max_clip_image,
             else => {
                 self.counters.skipped_other_format += 1;
@@ -175,7 +155,6 @@ pub const Clipboard = struct {
             self.in_active = false;
             return null;
         };
-        // The app's receiver ends at exactly TotalSize (@0x1790e); the last flag must agree.
         if (!last) return null;
         self.in_active = false;
         if (!sharing) return null;
@@ -223,8 +202,6 @@ pub const Clipboard = struct {
     }
 };
 
-/// UTF-16 (the Unicode standard, 3.9): code units, surrogate ranges, the 10 bits each surrogate
-/// carries, and the first code point that needs a pair.
 const unit_bytes = @sizeOf(u16);
 const high_surrogate_first = 0xD800;
 const high_surrogate_last = 0xDBFF;
