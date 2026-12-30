@@ -778,7 +778,7 @@ pub const Harness = struct {
                 if (self.input[i]) |f| f.func(f.ctx, now);
                 var w = h.sess.step(now);
                 var again: usize = 0;
-                while (self.restep_mid_chain and h.sess.rx_chain != null and !h.sess.lost and w <= self.bridge.now and again < restep_max) : (again += 1) {
+                while (self.restep_mid_chain and h.sess.rx_chain_next_len != null and !h.sess.lost and w <= self.bridge.now and again < restep_max) : (again += 1) {
                     if (self.input[i]) |f| f.func(f.ctx, self.bridge.now);
                     w = h.sess.step(self.bridge.now);
                 }
@@ -1769,7 +1769,7 @@ test "HidPiggyback (session hook): the stream's report at its slot only; passed:
     h.hosts[1].running = false;
     h.runUntil(1_000);
     const S0 = h.sess(0);
-    const p = h.hosts[0].t.piggy.?;
+    const p = h.hosts[0].t.piggyback.?;
     // No stream: nothing.
     try testing.expectEqual(@as(?protocol.HidReport, null), p.take(p.ctx, .get_state));
     var ts = TestStream{};
@@ -1900,7 +1900,7 @@ test "HidPiggyback: a report the gate would refuse is not piggybacked; the type-
     ts.out.keyEvent(30, true);
     ts.out.keyEvent(48, true);
     // Through the hook: A alone rides; A+B (2 keys, KeyRollover=1) is not taken and stays first.
-    const p = h.hosts[0].t.piggy.?;
+    const p = h.hosts[0].t.piggyback.?;
     S0.hid_next_at = 0;
     const a = p.take(p.ctx, .get_state).?;
     try testing.expectEqualSlices(u8, &protocol.keyReport(0, 4), &a);
@@ -2558,7 +2558,7 @@ test "file job: the receiver cancels mid-job; the sender cancels mid-job (flags 
     try h.sess(1).requestJob(job.source());
     try runUntilCount(h, &rec.n, 6);
     // Mid-way through the stream (R3): the cancel's type 5 goes before any further read.
-    try testing.expect(h.sess(0).rx_chain != null);
+    try testing.expect(h.sess(0).rx_chain_next_len != null);
     const pin = h.sess(0).counters.packets_in;
     h.sess(0).cancelIncoming();
     try testing.expectEqual(@as(usize, 1), countEvents(h.sess(0), .job_end));
@@ -3099,7 +3099,7 @@ test "file job (S1, S2): a packet not taken is not sent again on our own; 0x85 c
     h.hosts[0].running = false;
     h.runUntil(h.bridge.now + 300);
     const j = &h.sess(1).job_out.?;
-    try testing.expect(j.paused_since != null);
+    try testing.expect(j.resp_wait_since != null);
     const failed_seq = j.seq;
     const n0 = h.side(1).n_sent;
     const c0 = h.side(1).count(0, null);
@@ -3352,8 +3352,8 @@ fn s1Case(chunk: u32) !void {
     // Every transmit fails from now on (grants still come).
     h.side(1).fail_type0 = 1000;
     var w: usize = 0;
-    while (h.sess(1).job_out != null and h.sess(1).job_out.?.paused_since == null and w < 20_000) : (w += 1) h.runUntil(h.bridge.now + 1);
-    try testing.expect(h.sess(1).job_out != null and h.sess(1).job_out.?.paused_since != null);
+    while (h.sess(1).job_out != null and h.sess(1).job_out.?.resp_wait_since == null and w < 20_000) : (w += 1) h.runUntil(h.bridge.now + 1);
+    try testing.expect(h.sess(1).job_out != null and h.sess(1).job_out.?.resp_wait_since != null);
     const t0 = h.bridge.now;
     const tries = h.side(1).fail_type0;
     const c0 = h.side(1).count(0, null);
@@ -3938,7 +3938,7 @@ test "R2: a failed read ends the stream: the next read is 0x800, not the length 
     try testing.expectEqual(@as(usize, 1), s.wrong_len_reads);
     const c = nextCross(h, 0) orelse return error.TestNoCross;
     try testing.expectEqual(@as(u16, 100), c.x);
-    try testing.expect(h.sess(0).rx_chain == null);
+    try testing.expect(h.sess(0).rx_chain_next_len == null);
     try testing.expect(bothConnected(h));
 }
 
@@ -4023,7 +4023,7 @@ test "S2: an 0x85 code 0 with nothing failed resends only the backup (a new gran
     var w: usize = 0;
     while (rec.data_seen < 10 and w < 20_000) : (w += 1) h.runUntil(h.bridge.now + 1);
     const j = &h.sess(1).job_out.?;
-    try testing.expect(j.paused_since == null);
+    try testing.expect(j.resp_wait_since == null);
     const n0 = h.side(1).n_sent;
     const backup_seq = h.sess(1).job_backup.?[0x0F];
     h.side(1).deliver(packet.response(900, 0, j.stream));
@@ -4057,7 +4057,7 @@ test "S2: code 1 with a backup that is no 0x88 resends like code 0 (no skip); a 
     var job = FakeJob{ .chunks = 5 };
     try h.sess(1).requestJob(job.source());
     var w: usize = 0;
-    while ((h.sess(1).job_out == null or h.sess(1).job_out.?.paused_since == null) and w < 20_000) : (w += 1) h.runUntil(h.bridge.now + 1);
+    while ((h.sess(1).job_out == null or h.sess(1).job_out.?.resp_wait_since == null) and w < 20_000) : (w += 1) h.runUntil(h.bridge.now + 1);
     try testing.expect(h.sess(1).job_out != null);
     h.side(1).fail_type0_type = 0;
     const n0 = h.side(1).n_sent;
@@ -4085,14 +4085,14 @@ test "S2: code 1 with a backup that is no 0x88 resends like code 0 (no skip); a 
     try h.sess(1).requestJob(job2.source());
     var round: usize = 0;
     w = 0;
-    while (h.sess(1).job_out != null and h.sess(1).job_out.?.paused_since == null and w < 20_000) : (w += 1) h.runUntil(h.bridge.now + 1);
+    while (h.sess(1).job_out != null and h.sess(1).job_out.?.resp_wait_since == null and w < 20_000) : (w += 1) h.runUntil(h.bridge.now + 1);
     while (round < 2 and h.sess(1).job_out != null) : (round += 1) {
-        const p = h.sess(1).job_out.?.paused_since.?;
+        const p = h.sess(1).job_out.?.resp_wait_since.?;
         h.side(1).deliver(packet.response(900, 0, h.sess(1).job_out.?.stream));
         // Until the packet failed again (a new pause) or the job ended.
         w = 0;
         while (h.sess(1).job_out) |jo| : (w += 1) {
-            if (jo.paused_since) |q| if (q != p) break;
+            if (jo.resp_wait_since) |q| if (q != p) break;
             if (w > 20_000) return error.TestNoFailure;
             h.runUntil(h.bridge.now + 1);
         }
@@ -4156,9 +4156,9 @@ fn pausedJob(h: *Harness, rec: *JobRecorder, job: *FakeJob, fail_after: usize) !
     h.side(1).fail_type0_after = fail_after;
     try h.sess(1).requestJob(job.source());
     var w: usize = 0;
-    while ((h.sess(1).job_out == null or h.sess(1).job_out.?.paused_since == null) and w < 20_000) : (w += 1) h.runUntil(h.bridge.now + 1);
+    while ((h.sess(1).job_out == null or h.sess(1).job_out.?.resp_wait_since == null) and w < 20_000) : (w += 1) h.runUntil(h.bridge.now + 1);
     const j = h.sess(1).job_out orelse return error.TestJobEnded;
-    try testing.expect(j.paused_since != null);
+    try testing.expect(j.resp_wait_since != null);
     try testing.expectEqual(@as(usize, 0), h.side(1).fail_type0);
 }
 
@@ -4544,7 +4544,7 @@ test "R5 + writer ring (G8-P4): a full writer ring pauses before the next 0x88 (
         rec.ring_full_after = 1;
         rec.ring_draining = true;
         S0.job_sink = rec.sink();
-        S0.pace_start = h.bridge.now + 10_000; // no timer pause
+        S0.command_start_at = h.bridge.now + 10_000; // no timer pause
         const from = s.n_log;
         s.deliver(packet.fileInfo(700, 2, 48, FakeJob.times, &FakeJob.fname, 0x800, false));
         s.deliver(jobData16(700, 3, 0, 0x800));
@@ -4568,7 +4568,7 @@ test "R5 + writer ring (G8-P4): a full writer ring pauses before the next 0x88 (
         try testing.expectEqual(@as(u64, 0), S0.counters.rate_pauses);
         try testing.expectEqual(@as(usize, 1), s.aborts);
         try testing.expectEqual(@as(u64, 0), S0.counters.code0_sent);
-        try testing.expect(S0.pace_resume != null);
+        try testing.expect(S0.paused_stream != null);
         // Half free: the code 0 goes out (and nothing else of ours since the pause).
         rec.ring_full_after = null;
         rec.ring_draining = false;
@@ -4694,7 +4694,7 @@ test "R5: a 0x50 and a clipboard text asked for on the receiving PC mid-job go o
     try h.sess(1).requestJob(job.source());
     var w: usize = 0;
     while (rec.data_seen < 10 and w < 20_000) : (w += 1) h.runUntil(h.bridge.now + 1);
-    try testing.expect(h.sess(0).rx_chain != null); // mid-stream
+    try testing.expect(h.sess(0).rx_chain_next_len != null); // mid-stream
     const pauses0 = h.sess(0).counters.pauses;
     try h.sess(0).requestMouseCross(11, 22);
     var text: [0x3000]u8 = undefined;
@@ -4749,8 +4749,8 @@ test "R5: a cancel during a pause sends no second type 5 and no 0x85 code 0, onl
     var job = FakeJob{ .chunks = 200 };
     try h.sess(1).requestJob(job.source());
     var w: usize = 0;
-    while (h.sess(0).pace_resume == null and w < 20_000) : (w += 1) h.runUntil(h.bridge.now + 1);
-    try testing.expect(h.sess(0).pace_resume != null); // paused, code 0 not out yet
+    while (h.sess(0).paused_stream == null and w < 20_000) : (w += 1) h.runUntil(h.bridge.now + 1);
+    try testing.expect(h.sess(0).paused_stream != null); // paused, code 0 not out yet
     try testing.expectEqual(@as(usize, 1), h.side(0).aborts);
     h.sess(0).cancelIncoming();
     h.runUntil(h.bridge.now + 2_000);
@@ -4830,7 +4830,7 @@ test "R5: CommandStartTime: more than 400 ms pauses, exactly 400 does not; a dup
     s.deliver(jobData16(500, 3, 0, 0x800));
     s.deliver(jobData16(500, 4, 1, 0x800));
     s.deliver(packet.fileEnd(500, 5, .ok));
-    S0.pace_start = h.bridge.now - 400;
+    S0.command_start_at = h.bridge.now - 400;
     S0.next_poll = h.bridge.now;
     h.runUntil(h.bridge.now + 1);
     try testing.expectEqual(@as(u64, 0), S0.counters.pauses);
@@ -4840,11 +4840,11 @@ test "R5: CommandStartTime: more than 400 ms pauses, exactly 400 does not; a dup
     try scriptedJob(h, &rec, 501);
     s.deliver(packet.fileInfo(501, 2, 16, FakeJob.times, &fname, 0x800, false));
     s.deliver(jobData16(501, 3, 0, 0x800));
-    S0.pace_start = h.bridge.now - 401;
+    S0.command_start_at = h.bridge.now - 401;
     S0.next_poll = h.bridge.now;
     h.runUntil(h.bridge.now + 1);
     try testing.expectEqual(@as(u64, 1), S0.counters.pauses);
-    try testing.expect(S0.pace_start == null);
+    try testing.expect(S0.command_start_at == null);
     h.runUntil(h.bridge.now + 300);
     try testing.expectEqual(@as(u64, 1), S0.counters.code0_sent);
     s.deliver(jobData16(501, 3, 0, 0x800));
@@ -4859,7 +4859,7 @@ test "R5: CommandStartTime: more than 400 ms pauses, exactly 400 does not; a dup
     s.deliver(packet.sendFiles(502, 32, 1));
     s.deliver(packet.fileInfo(502, 2, 16, FakeJob.times, &fname, 0x800, false));
     s.deliver(jobData16(502, 3, 0, 0x800));
-    S0.pace_start = h.bridge.now - 300;
+    S0.command_start_at = h.bridge.now - 300;
     S0.next_poll = h.bridge.now;
     h.runUntil(h.bridge.now + 1);
     try testing.expectEqual(@as(u64, 1), S0.counters.job_dups);
@@ -4876,10 +4876,10 @@ test "R5: CommandStartTime: more than 400 ms pauses, exactly 400 does not; a dup
     try scriptedJob(h, &rec, 503);
     s.deliver(packet.fileInfo(503, 2, 16, FakeJob.times, &fname, 0x800, false));
     s.deliver(jobData16(503, 3, 0, 0x800));
-    S0.pace_start = h.bridge.now - 300;
+    S0.command_start_at = h.bridge.now - 300;
     S0.next_poll = h.bridge.now;
     h.runUntil(h.bridge.now + 1);
-    try testing.expectEqual(@as(?u32, 0x800), S0.rx_chain);
+    try testing.expectEqual(@as(?u32, 0x800), S0.rx_chain_next_len);
     try testing.expectEqual(@as(u64, 2), S0.counters.pauses);
     const n0 = s.n_log;
     const fr = s.failed_reads;
@@ -4902,9 +4902,9 @@ test "R5: CommandStartTime: more than 400 ms pauses, exactly 400 does not; a dup
     try testing.expectEqual(@as(usize, 0), rec.bad);
     // A pause left over for a job that is gone: no SendCmd, no 0x85.
     const sc = s.count(3, null);
-    S0.pace_resume = 777;
+    S0.paused_stream = 777;
     h.runUntil(h.bridge.now + 300);
-    try testing.expect(S0.pace_resume == null);
+    try testing.expect(S0.paused_stream == null);
     try testing.expectEqual(sc, s.count(3, null));
     try testing.expectEqual(@as(u64, 3), S0.counters.code0_sent);
     try testing.expectEqual(@as(u64, 0), S0.counters.refused);
@@ -5326,7 +5326,7 @@ test "FileRateLimit + S3: a short wait for the bucket inside the active stream s
         const s = h.sess(1);
         const j = s.job_out orelse break;
         const now = h.bridge.now;
-        if (!j.active or j.paused_since != null or s.tx != null or s.job_next_at <= now + 1) continue;
+        if (!j.active or j.resp_wait_since != null or s.tx != null or s.job_next_at <= now + 1) continue;
         const g0 = h.side(1).count(4, null);
         const w = s.step(now);
         // Woken for the packet, not at once, and no GetState meanwhile.
@@ -5367,7 +5367,7 @@ test "FileRateLimit (G8-P1, G8-P2, G9-P2, I-P1c): the code 0 goes out when the b
         // A bucket well below zero: a rate pause now, then the code 0 waits for the refill.
         S0.rx_bucket.tokens = -237_000; // a wait that is not a multiple of the 100 ms cap
         S0.rx_bucket.last = h.bridge.now;
-        S0.pace_start = h.bridge.now + 10_000; // no timer pause
+        S0.command_start_at = h.bridge.now + 10_000; // no timer pause
         S0.next_poll = h.bridge.now;
         const n0 = s.commands().len;
         while (S0.pace_resume_at == null and h.bridge.now < 3_000 + 5_000) h.runUntil(h.bridge.now + 1);
@@ -5419,7 +5419,7 @@ test "FileRateLimit (G8-P1, G8-P2, G9-P2, I-P1c): the code 0 goes out when the b
             h.runUntil(at + 300);
             try testing.expect(S0.connected);
             try testing.expectEqual(@as(?u32, 700), S0.job_in);
-            try testing.expect(S0.pace_resume == null);
+            try testing.expect(S0.paused_stream == null);
             try testing.expectEqual(@as(?u32, null), S0.heldCancel());
         } else if (cancel) {
             S0.cancelIncoming();
@@ -5468,7 +5468,7 @@ test "FileRateLimit (receive side): the pause comes when the data written has ru
         // The bucket as it is now, frozen (no refill during the test: its clock is ahead).
         S0.rx_bucket.tokens = start_tokens;
         S0.rx_bucket.last = h.bridge.now + 10_000;
-        S0.pace_start = h.bridge.now + 10_000; // no timer pause
+        S0.command_start_at = h.bridge.now + 10_000; // no timer pause
         S0.next_poll = h.bridge.now;
         h.runUntil(h.bridge.now + 1);
         try testing.expectEqual(@as(u64, 1), S0.counters.rate_pauses);
@@ -5706,7 +5706,7 @@ test "resume gate: after a receiver pause the backup resend waits until one paus
     const t0 = h.bridge.now;
     while (h.bridge.now < t0 + 2_000) {
         h.runUntil(h.bridge.now + 1);
-        try testing.expect(h.sess(0).rx_chain == null);
+        try testing.expect(h.sess(0).rx_chain_next_len == null);
     }
     // Held: no backup, no 0x84, nothing of the job; the receiver read nothing. Asked every 20 ms.
     try testing.expectEqual(resends, h.sess(1).counters.job_resends);

@@ -153,7 +153,7 @@ pub fn Transport(comptime Bus: type) type {
         /// Our last type 5 passed and no 0x85 code 0 or 2 went out since: one 0x85 code 0 may go.
         resume_armed: bool = false,
         /// Asked for a HID report before every type 0, 1 and 4 command (null: none ride).
-        piggy: ?Piggyback = null,
+        piggyback: ?Piggyback = null,
 
         pub fn execute(self: *Self, cmd: protocol.Command, io: Io) Error!Completion {
             const req = try protocol.encode(cmd);
@@ -188,7 +188,7 @@ pub fn Transport(comptime Bus: type) type {
                 self.owed_reset = false;
                 self.release_waiting = false;
             }
-            const p = self.piggy orelse return self.runWire(req, io, null);
+            const p = self.piggyback orelse return self.runWire(req, io, null);
             const ty = protocol.piggybackSlot(req) orelse return self.runWire(req, io, null);
             const r = p.take(p.ctx, ty) orelse return self.runWire(req, io, null);
             var with = req.*;
@@ -1231,7 +1231,7 @@ test "piggyback hook: asked before types 0, 1 and 4 only; the report rides in th
         .{ .out = .{} }, .{ .in = .{ .data = &.{0} } }, .{ .csw = .{} }, // GetState with the DpConnect report
         .{ .out = .{} }, .{ .in = .{ .data = &.{0} } }, .{ .csw = .{} }, // GetState, nothing to take
     });
-    t.piggy = pg.hook();
+    t.piggyback = pg.hook();
     _ = try t.getState();
     var buf: [0x800]u8 = undefined;
     try testing.expectError(error.CommandFailed, t.receiveData(&buf));
@@ -1278,7 +1278,7 @@ test "piggyback hook: nothing taken while a reset is owed; a report the gate ref
     try testing.expectError(error.Timeout, t.flushCmdReq());
     clk.ms += 1_000;
     try testing.expectError(error.Timeout, t.flushCmdReq());
-    t.piggy = pg.hook();
+    t.piggyback = pg.hook();
     try testing.expectError(error.RecoveryPending, t.getState());
     try testing.expectEqual(@as(usize, 0), pg.n_take);
     // A report outside the type-2 rule: the gate refuses the CDB with it; the GetState goes plain.

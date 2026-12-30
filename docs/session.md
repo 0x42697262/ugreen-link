@@ -39,7 +39,7 @@ session code is in [facts/session.md](facts/session.md) (FS-nnn).
   key or button press that went out before the device was lost is released first (`hid_held`).
 - **The INQUIRY check (`doInquiry`).** The vendor tag "GENE" at its offset and byte 0x2f == 2, as
   the app's `checkFwContent`, else `connect_error` bit 0 (FS-020). A new INQUIRY starts a new device
-  session, so the peer-version bit is cleared too. A device that fails is `rejected`: the app closes
+  session, so the peer-version bit is cleared too. A device that fails is `inquiry_rejected`: the app closes
   it and never uses it, and so do we: no command after the INQUIRY, no SwitchKmKey
   (`checkStatus`). The status stays MisMatch until another device instance (a re-enumeration) is
   opened and passes; `detach` keeps a rejected device's INQUIRY data visible in `status`. With
@@ -65,7 +65,7 @@ session code is in [facts/session.md](facts/session.md) (FS-nnn).
   failed GetState (FS-003, FS-004).
 - **`poll`** is one `ReceiveCmdProc` iteration (FS-051). A grant bit sets the busy interval
   (`SetRcvCmdInterval(10)`), records the grant (`SetGrantSend(1)`) and wakes the waiting transmit.
-  If a peer stream is still going on, the woken transmit waits for its end (`chain_got`).
+  If a peer stream is still going on, the woken transmit waits for its end (`chain_data_received`).
 - **`wokenByData`.** A transmit woken without a grant fails when the link is down and data came
   in (`!Connected && DataReceived`); otherwise SendCmd is issued again (FS-016).
 - **No GetState between our own job packets (S3, `ownStreamBusy`).** While our job stream goes out
@@ -139,8 +139,8 @@ reverse-engineering notes; R5 is receiver pacing.
 - **`receive`** mirrors the app's `ReceiveData` (FS-024): the first read is 0x800; inside a stream
   it reads exactly the length the previous packet announced ([0x04]) until the last packet, a
   [0x04] of 0, or a failed read. It returns true where the app would set `SetDataReceived(1)`.
-- **R1, `rx_rounds` and `rx_chain`.** After `Timing.rx_rounds` (64) packets the read loop leaves
-  on purpose, so the daemon loop breathes; the stream is kept in `rx_chain` and read on at its
+- **R1, `rx_rounds` and `rx_chain_next_len`.** After `Timing.rx_rounds` (64) packets the read loop leaves
+  on purpose, so the daemon loop breathes; the stream is kept in `rx_chain_next_len` and read on at its
   announced length in the very next step, without a GetState in between (`continueChain`,
   `chain_resumes`). Nothing of ours is transmitted until the stream ends: a SendCmd while the
   peer's next packet was pending made the bridge fail that packet, which started the filetest-1
@@ -156,7 +156,7 @@ reverse-engineering notes; R5 is receiver pacing.
   carry only the input that came before the loop ([files.md](files.md), "HID during transfers").
 - **0x84 StreamAnnounce.** A longer packet of the stream follows; `receive` reads its length next.
 - **0x50** is dispatched without a sequence check (FS-033).
-- **`CommandStartTime` (`pace_start`).** Every command packet received sets it; 0x50 and 0xC3 are
+- **`CommandStartTime` (`command_start_at`).** Every command packet received sets it; 0x50 and 0xC3 are
   handled before that point, and a duplicate is dropped before it (FS-021).
 
 ## Our file job (sending)
@@ -168,7 +168,7 @@ S3 are the labels of the jobpace findings (S3 is "Polling" above).
 - **Back to back.** `Timing.job_gap` is 0, as the app's `SendfilesProcess` sends (FS-044); tests
   use 1 ms.
 - **A packet not taken (S1, `jobFailed`).** Our stream is no longer active; we wait for the peer's
-  0x85 (`paused_since`) and resend nothing of our own, as the app (user decision P1 (a); FS-040).
+  0x85 (`resp_wait_since`) and resend nothing of our own, as the app (user decision P1 (a); FS-040).
   Without an 0x85 within `Timing.job_tries` x `job_retry` (40 rounds of about 1 s, FS-009) the
   job ends. After `job_rounds` failed transmits of the same packet the job ends too (FS-015). A
   packet the gate refuses ends the job at once: it never will be taken (gate finding W2-9).
@@ -181,7 +181,7 @@ S3 are the labels of the jobpace findings (S3 is "Polling" above).
   `job_buf` until it goes out.
 - **`jobResponse`.** A code 1 whose backup is no 0x88 (the file's data has not started) resends
   like code 0 (FS-039). A built data packet of the skipped file is not sent. A packet that is gone
-  takes its failed transmits with it: they do not count for the next packet (`fails`,
+  takes its failed transmits with it: they do not count for the next packet (`failed_transmits`,
   `job_resends`).
 - **`cancelJob`.** The failed packet is not sent again; the canceled one replaces it, with the
   TxSeq the dropped one had.
@@ -196,12 +196,12 @@ S3 are the labels of the jobpace findings (S3 is "Polling" above).
   the 0x07 status 2 (gate finding G11-S2).
 - **`FileRateLimit`.** A data packet waits until `tx_bucket` holds its payload. It goes out as
   built, never split or changed, and nothing more is read from the file meanwhile.
-- **The resume gate (`jobGate`, `gateBytes`; ours, 2gb-run2).** Our job stream is a chain: each
+- **The resume gate (`jobGate`, `gateReadAheadBytes`; ours, 2gb-run2).** Our job stream is a chain: each
   packet announces the next, and the receiver sits in a blocking read for the next packet, its
   mouse forwarding stalled, until it comes. So the chain (re)starts (the 0x44, the backup resend
   after an 0x85 code 0, the first packet of a stream that stopped) only once the source has the
-  packets after the pending one read ahead: `gateBytes` of data, the rest of the job, or all it
-  can hold. `gateBytes` is what goes out in one receiver pause period while it forwards the mouse
+  packets after the pending one read ahead: `gateReadAheadBytes` of data, the rest of the job, or all it
+  can hold. `gateReadAheadBytes` is what goes out in one receiver pause period while it forwards the mouse
   (`Timing.pace_forwarding_ms`, the case where its stall matters) at `FileRateLimit`: 5 MB = 10
   packets of 0x80000 at 50 MB/s; unlimited, as much as the source holds. After
   `Timing.job_gate_start_ms` (4 s) at the job's start, the 0x44 must still reach the receiver
@@ -238,7 +238,7 @@ S3 are the labels of the jobpace findings (S3 is "Polling" above).
   its [0x04] is still followed. A delivered packet sets expected = TxSeq + 1 (255 -> 1). A gap
   means packets are missing: unlike the app, which accepts gaps, `jobSeqOk` cancels the job
   (`error.PacketsMissing`; FS-025). This difference from the app is deliberate.
-- **`jobPacket`.** While `pace_start` is unset, the first 0x86..0x88 sets it (FS-021).
+- **`jobPacket`.** While `command_start_at` is unset, the first 0x86..0x88 sets it (FS-021).
   `job_file_left` tracks whether the job's next packet is a 0x88, the only read the app's pacing
   check runs before. The data bytes count against `rx_bucket` (`dataBytes`).
 - **Canceling (`cancelIncoming`, `abortIncoming`).** The app's Cancel button sends a type 5, then
@@ -286,7 +286,7 @@ S3 are the labels of the jobpace findings (S3 is "Polling" above).
   app's `pace_ms` applies.
 - **`pauseIncoming`** (FS-022). The type 5 ends the job's stream (the app's `GlAbortTransfer`: the
   peer's packet on its way fails, so it waits for our 0x85); then the app's `SetPausedStreamId`
-  (`pace_resume`) and `ClearCmmandStartTime` (`pace_start` = null). The 0x85 code 0 goes out with
+  (`paused_stream`) and `ClearCmmandStartTime` (`command_start_at` = null). The 0x85 code 0 goes out with
   the next transmit slot, after the stream ended and the writer's ring is half free. It returns
   true when the type 5 passed. A failed type 5 is a job error and no 0x85 goes out, as in the app;
   nothing ended the stream, so it is followed on and its packets are dropped like a refused job's.
@@ -337,7 +337,7 @@ S3 are the labels of the jobpace findings (S3 is "Polling" above).
   a press is always followed by its release (stop, send error, device loss).
 - **`requestHid`** is not bound to the link: the app's ForceConnected crossing sends reports
   without one. It is refused inside a Ctrl+Alt+Delete sequence (gate finding D2-3).
-- **Piggyback (`piggyTake`, `piggyDone`, `stream_carry`).** The transport's hook asks for the
+- **Piggyback (`piggybackTake`, `piggybackDone`, `stream_carry`).** The transport's hook asks for the
   stream's next report for a type 0, 1 or 4 command at its slot. Never while a batch, a release
   sequence or Ctrl+Alt+Delete is pending: those go as type 2 only, so a release keeps the type-2
   retry and the early owed reset. A report the gate would refuse stays for the type-2 path, which

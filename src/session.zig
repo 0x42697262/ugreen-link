@@ -415,9 +415,9 @@ pub const JobOut = struct {
     /// The stream is active: the next packet goes without SendCmd.
     active: bool = false,
     /// The pending packet's transmit failed: we wait for the peer's 0x85 since then.
-    paused_since: ?u64 = null,
+    resp_wait_since: ?u64 = null,
     /// Failed transmits of the pending packet.
-    fails: u8 = 0,
+    failed_transmits: u8 = 0,
     /// Backup resend tries left (an 0x85 code 0 asked for it; 0 = none going on).
     resend_backup: u8 = 0,
     /// The last packet whose transmit succeeded, in `job_backup`: its length (0 = none yet). It carries its own TxSeq.
@@ -464,12 +464,12 @@ pub fn Session(comptime Bus: type) type {
         lost: bool = false,
         /// The device failed the INQUIRY check: no command after the INQUIRY. Status stays MisMatch (0x10)
         /// until another device instance (a re-enumeration) is opened and passes.
-        rejected: bool = false,
+        inquiry_rejected: bool = false,
         /// INQUIRY has failed since this time (null: answered, or not tried yet).
         inquiry_failing_since: ?u64 = null,
         /// The bridge has not answered INQUIRY for `inquiry_stuck_ms` since the open (logged once).
         unresponsive: bool = false,
-        /// Set with `rejected`: the owner must release interface 0 (re-attaching usb-storage),
+        /// Set with `inquiry_rejected`: the owner must release interface 0 (re-attaching usb-storage),
         /// call `detach`, and not reopen the same device instance.
         release: bool = false,
         inquiry_buf: [protocol.vendor_inquiry_len]u8 = [_]u8{0} ** protocol.vendor_inquiry_len,
@@ -589,12 +589,12 @@ pub fn Session(comptime Bus: type) type {
         n_cancels: usize = 0,
         /// Receiver pacing: `CommandStartTime`. Set on every command packet received and, while null, on
         /// the first 0x86..0x88 delivered; null after a pause.
-        pace_start: ?u64 = null,
+        command_start_at: ?u64 = null,
         /// Data bytes of the current file of `job_in` still to come: while > 0 the job's next packet is a
         /// 0x88.
         job_file_left: u64 = 0,
         /// We paused this job stream (our type 5 passed): its 0x85 code 0 goes out next.
-        pace_resume: ?u32 = null,
+        paused_stream: ?u32 = null,
         /// FileRateLimit buckets: our job's data (`tx_bucket`) and the data of the job we receive
         /// (`rx_bucket`); reset (full) at each job start.
         tx_bucket: throttle.TokenBucket = .{},
@@ -610,11 +610,11 @@ pub fn Session(comptime Bus: type) type {
         /// A peer stream is mid-way (the last packet read had [0x04] != 0 and no last flag) and `receive`
         /// left it: the length of its next packet, read first in the next step. Null otherwise: every new
         /// read starts at 0x800, also after a failed one.
-        rx_chain: ?u32 = null,
-        /// StreamId of the packet that announced `rx_chain`.
+        rx_chain_next_len: ?u32 = null,
+        /// StreamId of the packet that announced `rx_chain_next_len`.
         rx_chain_stream: u32 = 0,
         /// Data arrived during the chain: a waiting transmit is woken at its end.
-        chain_got: bool = false,
+        chain_data_received: bool = false,
         /// A 0x53 ChgOrien to send (local arrangement / clipboard change while linked).
         orien_pending: bool = false,
         /// End-of-stream acks (0x85 code 4) to send, by the StreamId they answer.
@@ -637,9 +637,9 @@ pub fn Session(comptime Bus: type) type {
         pub fn attach(self: *Self, t: *T, now: u64) void {
             self.t = t;
             t.policy = self.policy();
-            t.piggy = .{ .ctx = self, .take = piggyTake, .done = piggyDone };
+            t.piggyback = .{ .ctx = self, .take = piggybackTake, .done = piggybackDone };
             self.lost = false;
-            self.rejected = false;
+            self.inquiry_rejected = false;
             self.release = false;
             self.phase = .inquiry;
             self.deadline = now;
@@ -656,7 +656,7 @@ pub fn Session(comptime Bus: type) type {
             self.release = false;
             self.phase = .idle;
             self.role = null;
-            if (!self.rejected) self.inquiry_len = 0;
+            if (!self.inquiry_rejected) self.inquiry_len = 0;
             self.reinit_switch_at = null;
             self.resetLink();
             self.clearCancel();
@@ -685,8 +685,8 @@ pub fn Session(comptime Bus: type) type {
             self.disarmResume();
             self.n_acks = 0;
             self.orien_pending = false;
-            self.rx_chain = null;
-            self.chain_got = false;
+            self.rx_chain_next_len = null;
+            self.chain_data_received = false;
             self.clearCancel();
             self.clearPace();
             self.job_refused = .{ null, null };
@@ -699,8 +699,8 @@ pub fn Session(comptime Bus: type) type {
 
         fn resetLink(self: *Self) void {
             self.connected = false;
-            self.rx_chain = null;
-            self.chain_got = false;
+            self.rx_chain_next_len = null;
+            self.chain_data_received = false;
             self.tx = null;
             self.grant = false;
             self.hid_pending = false;
@@ -722,7 +722,7 @@ pub fn Session(comptime Bus: type) type {
 
         /// The link status code.
         pub fn linkCode(self: *const Self) protocol.LinkCode {
-            if (self.rejected) return .mismatch_device;
+            if (self.inquiry_rejected) return .mismatch_device;
             if (self.t == null or self.phase == .idle) return .disconnected;
             if (self.connect_error & protocol.connect_error_device != 0) return .mismatch_device;
             if (self.connect_error != 0) return .mismatch_peer;
@@ -739,7 +739,7 @@ pub fn Session(comptime Bus: type) type {
 
         /// We paused the job we receive (its 0x85 code 0 is still owed): the sender waits for us.
         pub fn pausedIncoming(self: *const Self) bool {
-            const s = self.pace_resume orelse return false;
+            const s = self.paused_stream orelse return false;
             return self.job_in == s;
         }
 
@@ -904,7 +904,7 @@ pub fn Session(comptime Bus: type) type {
         fn sendStream(self: *Self, now: u64) void {
             const s = self.stream orelse return;
             if (self.jobPacketDue(now)) return;
-            if (self.settings.hid_piggyback and self.rx_chain != null) return;
+            if (self.settings.hid_piggyback and self.rx_chain_next_len != null) return;
             const r = self.stream_carry orelse (s.next(s.ctx) orelse return);
             self.stream_carry = null;
             self.t.?.sendHidReport(r) catch |e| {
@@ -924,12 +924,12 @@ pub fn Session(comptime Bus: type) type {
             self.hid_next_at = now + self.settings.stream_gap_ms;
         }
 
-        fn piggySelf(ctx: *anyopaque) *Self {
+        fn piggybackSelf(ctx: *anyopaque) *Self {
             return @ptrCast(@alignCast(ctx));
         }
 
-        fn piggyTake(ctx: *anyopaque, _: protocol.CommandType) ?protocol.HidReport {
-            const self = piggySelf(ctx);
+        fn piggybackTake(ctx: *anyopaque, _: protocol.CommandType) ?protocol.HidReport {
+            const self = piggybackSelf(ctx);
             if (!self.settings.hid_piggyback) return null;
             const s = self.stream orelse return null;
             if (self.hid_req == .pending or self.cad_pos != null) return null;
@@ -947,8 +947,8 @@ pub fn Session(comptime Bus: type) type {
             return r;
         }
 
-        fn piggyDone(ctx: *anyopaque, r: protocol.HidReport, cbw_sent: bool, ok: bool) void {
-            const self = piggySelf(ctx);
+        fn piggybackDone(ctx: *anyopaque, r: protocol.HidReport, cbw_sent: bool, ok: bool) void {
+            const self = piggybackSelf(ctx);
             if (!cbw_sent) {
                 self.stream_carry = r;
                 return;
@@ -1077,11 +1077,11 @@ pub fn Session(comptime Bus: type) type {
             const j = &(self.job_out orelse return);
             if (j.stream == 0) return self.finishJob(error.Canceled);
             j.src.cancel(j.src.ctx);
-            if (j.paused_since != null or j.resend_backup > 0) {
+            if (j.resp_wait_since != null or j.resend_backup > 0) {
                 j.pending = null;
-                j.paused_since = null;
+                j.resp_wait_since = null;
                 j.resend_backup = 0;
-                j.fails = 0;
+                j.failed_transmits = 0;
                 j.active = false;
             }
         }
@@ -1134,11 +1134,11 @@ pub fn Session(comptime Bus: type) type {
             self.addRefused(s);
             const c = self.holdCancel(s);
             c.aborted = false;
-            if (self.pace_resume == s) {
-                self.pace_resume = null;
+            if (self.paused_stream == s) {
+                self.paused_stream = null;
                 c.aborted = true;
             }
-            if (self.pace_resume == null) self.pace_resume_at = null;
+            if (self.paused_stream == null) self.pace_resume_at = null;
         }
 
         fn addRefused(self: *Self, s: u32) void {
@@ -1202,9 +1202,9 @@ pub fn Session(comptime Bus: type) type {
         }
 
         fn clearPace(self: *Self) void {
-            self.pace_resume = null;
+            self.paused_stream = null;
             self.pace_resume_at = null;
-            self.pace_start = null;
+            self.command_start_at = null;
             self.job_file_left = 0;
         }
 
@@ -1230,9 +1230,9 @@ pub fn Session(comptime Bus: type) type {
             const ms = self.paceMs();
             if (ms == 0) return null;
             const s = self.job_in orelse return null;
-            if (s != stream or self.job_file_left == 0 or self.pace_resume != null) return null;
+            if (s != stream or self.job_file_left == 0 or self.paused_stream != null) return null;
             const t = self.freshNow(now);
-            if (self.pace_start) |start| if (t -| start > ms) return .timer;
+            if (self.command_start_at) |start| if (t -| start > ms) return .timer;
             if (self.sinkBacklog(.full)) return .backlog;
             if (self.rxLimited() and self.rx_bucket.level(t) < 0) return .rate;
             return null;
@@ -1262,10 +1262,10 @@ pub fn Session(comptime Bus: type) type {
                 self.push(.{ .job_end = .{ .incoming = true, .err = e } });
                 return false;
             };
-            self.rx_chain = null;
+            self.rx_chain_next_len = null;
             self.chainEnded(now);
-            self.pace_start = null;
-            self.pace_resume = s;
+            self.command_start_at = null;
+            self.paused_stream = s;
             return true;
         }
 
@@ -1276,7 +1276,7 @@ pub fn Session(comptime Bus: type) type {
                 if (!self.jobGate(now)) return;
                 return self.startTx(.job, now);
             }
-            if (j.paused_since) |p| {
+            if (j.resp_wait_since) |p| {
                 if (now -| p >= self.timing.job_retry * self.timing.job_tries) {
                     self.log(.job_peer_silent, .{now -| p});
                     self.finishJob(error.Timeout);
@@ -1313,7 +1313,7 @@ pub fn Session(comptime Bus: type) type {
             const j = &self.job_out.?;
             const ready = j.src.ready orelse return true;
             if (j.gate_since != null and now < self.job_next_at) return false;
-            if (ready(j.src.ctx, self.gateBytes())) {
+            if (ready(j.src.ctx, self.gateReadAheadBytes())) {
                 if (j.gate_since != null) j.waiting = false;
                 j.gate_since = null;
                 return true;
@@ -1336,7 +1336,7 @@ pub fn Session(comptime Bus: type) type {
             return false;
         }
 
-        fn gateBytes(self: *const Self) u64 {
+        fn gateReadAheadBytes(self: *const Self) u64 {
             const mbps = self.settings.file_rate_mbps;
             if (mbps == 0) return std.math.maxInt(u64);
             return @as(u64, mbps) * throttle.mb * self.timing.pace_forwarding_ms / std.time.ms_per_s;
@@ -1426,14 +1426,14 @@ pub fn Session(comptime Bus: type) type {
             self.counters.job_packets_out += 1;
             self.alive_time = now;
             if (dataBytes(p)) |n| self.tx_bucket.take(now, n);
-            if (j.fails > 0) self.counters.job_resends += 1;
+            if (j.failed_transmits > 0) self.counters.job_resends += 1;
             if (self.job_backup) |b| if (b.len >= p.len) {
                 @memcpy(b[0..p.len], p);
                 j.backup_len = p.len;
             };
             j.pending = null;
-            j.paused_since = null;
-            j.fails = 0;
+            j.resp_wait_since = null;
+            j.failed_transmits = 0;
             j.active = h.next_size != 0 and !h.last();
             j.seq = nextSeq(j.seq);
             self.job_next_at = now + self.timing.job_gap;
@@ -1449,14 +1449,14 @@ pub fn Session(comptime Bus: type) type {
                 return;
             }
             j.active = false;
-            j.fails += 1;
-            if (j.fails >= job_rounds) {
-                self.log(.job_packet_refused, .{ j.seq, j.fails });
+            j.failed_transmits += 1;
+            if (j.failed_transmits >= job_rounds) {
+                self.log(.job_packet_refused, .{ j.seq, j.failed_transmits });
                 self.finishJob(error.Timeout);
                 self.cmdFlush() catch {};
                 return;
             }
-            j.paused_since = now;
+            j.resp_wait_since = now;
             self.log(.job_packet_not_taken, .{j.seq});
         }
 
@@ -1503,7 +1503,7 @@ pub fn Session(comptime Bus: type) type {
         fn jobResend(self: *Self, code: u8) void {
             const j = &self.job_out.?;
             if (j.resend_backup > 0) return;
-            j.paused_since = null;
+            j.resp_wait_since = null;
             j.active = false;
             if (j.backup_len == 0) {
                 self.log(.job_resend_before_first, .{code});
@@ -1519,17 +1519,17 @@ pub fn Session(comptime Bus: type) type {
             const backup_not_data = j.backup_len != 0 and self.job_backup.?[packet.type_offset] != @intFromEnum(packet.Type.data);
             switch (code) {
                 0 => self.jobResend(code),
-                1 => if (j.paused_since != null and backup_not_data) {
+                1 => if (j.resp_wait_since != null and backup_not_data) {
                     self.jobResend(code);
                 } else {
                     j.src.skip(j.src.ctx);
                     if (j.pending) |p| if (p[packet.type_offset] == @intFromEnum(packet.Type.data)) {
                         j.pending = null;
                     };
-                    if (j.paused_since != null and j.pending == null) {
-                        j.paused_since = null;
+                    if (j.resp_wait_since != null and j.pending == null) {
+                        j.resp_wait_since = null;
                         j.active = false;
-                        j.fails = 0;
+                        j.failed_transmits = 0;
                     }
                 },
                 else => {
@@ -1591,7 +1591,7 @@ pub fn Session(comptime Bus: type) type {
                 self.abortHid(error.Canceled);
             } else if (self.hid_req != .pending and self.hid_held.any() and self.stream == null) self.abortHid(error.Canceled);
             self.endStream(error.Canceled);
-            if (self.rx_chain != null) if (self.job_in) |s| if (s == self.rx_chain_stream) self.cancelIncoming();
+            if (self.rx_chain_next_len != null) if (self.job_in) |s| if (s == self.rx_chain_stream) self.cancelIncoming();
             if (self.job_out != null) self.cancelJob();
             if (self.t == null or !self.connected) {
                 self.tx = null;
@@ -1649,11 +1649,11 @@ pub fn Session(comptime Bus: type) type {
                 },
                 .running => {},
             }
-            if (self.rx_chain != null) {
+            if (self.rx_chain_next_len != null) {
                 self.continueChain(now);
                 if (self.lost) return;
                 now = self.freshNow(now);
-                if (self.rx_chain != null) {
+                if (self.rx_chain_next_len != null) {
                     self.sendHid(now);
                     return;
                 }
@@ -1680,7 +1680,7 @@ pub fn Session(comptime Bus: type) type {
             }
             self.sendHid(now);
             if (self.lost) return;
-            if (self.rx_chain != null) return;
+            if (self.rx_chain_next_len != null) return;
             self.aliveProc(now);
         }
 
@@ -1688,24 +1688,24 @@ pub fn Session(comptime Bus: type) type {
             if (self.cancelFor(self.rx_chain_stream)) |c| if (!c.aborted) {
                 self.abortIncoming(now, c);
             };
-            if (self.rx_chain) |len| if (self.paceDue(self.rx_chain_stream, now)) |why| {
+            if (self.rx_chain_next_len) |len| if (self.paceDue(self.rx_chain_stream, now)) |why| {
                 _ = self.pauseIncoming(now, why, len);
             };
             if (self.lost) return;
-            if (self.rx_chain != null) {
+            if (self.rx_chain_next_len != null) {
                 self.counters.chain_resumes += 1;
                 const got = self.receive(now);
-                self.chain_got = self.chain_got or got;
-                if (self.lost or self.rx_chain != null) return;
+                self.chain_data_received = self.chain_data_received or got;
+                if (self.lost or self.rx_chain_next_len != null) return;
             }
-            const got = self.chain_got;
-            self.chain_got = false;
+            const got = self.chain_data_received;
+            self.chain_data_received = false;
             self.wokenByData(now, got);
         }
 
         fn abortIncoming(self: *Self, now: u64, c: *HeldCancel) void {
             const s = c.stream;
-            self.rx_chain = null;
+            self.rx_chain_next_len = null;
             self.chainEnded(now);
             self.t.?.abortTransfer() catch |e| {
                 self.cmdError("AbortTransfer", e);
@@ -1728,24 +1728,24 @@ pub fn Session(comptime Bus: type) type {
 
         fn jobPacketDue(self: *const Self, now: u64) bool {
             return self.settings.hid_piggyback and self.connected and self.ownStreamMidChain() and self.tx == null and
-                self.rx_chain == null and now >= self.job_next_at;
+                self.rx_chain_next_len == null and now >= self.job_next_at;
         }
 
         fn ownStreamMidChain(self: *const Self) bool {
             const j = self.job_out orelse return false;
-            return self.connected and j.active and j.stream != 0 and j.paused_since == null and j.resend_backup == 0;
+            return self.connected and j.active and j.stream != 0 and j.resp_wait_since == null and j.resend_backup == 0;
         }
 
-        fn othersWaiting(self: *const Self) bool {
+        fn nonJobTxWaiting(self: *const Self) bool {
             return self.cross_req == .pending or self.n_acks > 0 or self.clip_req == .pending or self.clip_send != null or
-                self.orien_pending or self.pace_resume != null or self.n_cancels > 0 or self.announce_req == .pending or
+                self.orien_pending or self.paused_stream != null or self.n_cancels > 0 or self.announce_req == .pending or
                 self.paste_req == .pending or self.km_req == .pending or self.switch_req == .pending;
         }
 
         fn ownStreamBusy(self: *const Self, now: u64) bool {
             if (self.timing.poll_during_own_stream) return false;
             const j = self.job_out orelse return false;
-            return self.connected and j.active and j.stream != 0 and j.paused_since == null and j.resend_backup == 0 and
+            return self.connected and j.active and j.stream != 0 and j.resp_wait_since == null and j.resend_backup == 0 and
                 self.tx == null and !self.hid_pending and self.job_next_at <= now + self.timing.poll_busy;
         }
 
@@ -1759,7 +1759,7 @@ pub fn Session(comptime Bus: type) type {
                     break :blk self.next_poll;
                 },
             };
-            if (self.phase == .running and self.rx_chain != null) return now;
+            if (self.phase == .running and self.rx_chain_next_len != null) return now;
             if (self.phase == .running) {
                 if (self.tx) |tx| w = @min(w, tx.deadline);
                 if (self.tx) |tx| if (tx.retry_cmd_at) |at| {
@@ -1770,11 +1770,11 @@ pub fn Session(comptime Bus: type) type {
                 if (self.hid_req == .pending) w = @min(w, self.hid_next_at);
                 if (self.cad_pos != null) w = @min(w, self.hid_next_at);
                 if (self.clip_send != null and self.tx == null) w = @min(w, self.clip_next_at);
-                if (self.pace_resume_at) |at| if (self.tx == null and self.pace_resume != null) {
+                if (self.pace_resume_at) |at| if (self.tx == null and self.paused_stream != null) {
                     w = @min(w, at);
                 };
                 if (self.job_out) |j| {
-                    if (j.paused_since) |p| {
+                    if (j.resp_wait_since) |p| {
                         w = @min(w, p + self.timing.job_retry * self.timing.job_tries);
                     } else if (self.tx == null) w = @min(w, self.job_next_at);
                 }
@@ -1811,7 +1811,7 @@ pub fn Session(comptime Bus: type) type {
                 r.len, if (self.role) |ro| ro.letter() else '?', if (self.connect_error == 0) "ok" else "FAILED (MisMatch)",
             });
             if (self.connect_error & protocol.connect_error_device != 0) {
-                self.rejected = true;
+                self.inquiry_rejected = true;
                 self.release = true;
                 self.phase = .idle;
                 self.log(.device_inquiry_failed, .{});
@@ -1839,7 +1839,7 @@ pub fn Session(comptime Bus: type) type {
             }
             if (self.tx != null) return;
             if (self.ownStreamMidChain()) {
-                if (self.othersWaiting()) self.counters.deferred_mid_chain += 1;
+                if (self.nonJobTxWaiting()) self.counters.deferred_mid_chain += 1;
                 return self.jobWork(now);
             }
             if (self.clip_send != null) {
@@ -1903,9 +1903,9 @@ pub fn Session(comptime Bus: type) type {
                 self.startTx(.chg_orien, now);
                 return;
             }
-            if (self.pace_resume) |s| {
+            if (self.paused_stream) |s| {
                 if (!self.connected or self.job_in != s) {
-                    self.pace_resume = null;
+                    self.paused_stream = null;
                     self.pace_resume_at = null;
                 } else if (self.sinkBacklog(.draining)) {
                     self.pace_resume_at = null;
@@ -1919,7 +1919,7 @@ pub fn Session(comptime Bus: type) type {
                     self.pace_resume_at = now + w;
                 }
             }
-            if (self.n_cancels > 0 and self.pace_resume == null) {
+            if (self.n_cancels > 0 and self.paused_stream == null) {
                 const c = &self.cancels[0];
                 if (!self.connected) {
                     self.clearCancel();
@@ -2047,7 +2047,7 @@ pub fn Session(comptime Bus: type) type {
                 },
                 .job_cancel => self.clearCancel(),
                 .job_resume => {
-                    self.pace_resume = null;
+                    self.paused_stream = null;
                     self.pace_resume_at = null;
                 },
                 else => {},
@@ -2074,10 +2074,10 @@ pub fn Session(comptime Bus: type) type {
                 return;
             }
             if (tx.kind == .job) return self.jobGranted(now);
-            if (tx.kind == .job_resume and (self.pace_resume == null or self.job_in != self.pace_resume)) {
+            if (tx.kind == .job_resume and (self.paused_stream == null or self.job_in != self.paused_stream)) {
                 self.tx = null;
                 self.last_tx_end = now;
-                self.pace_resume = null;
+                self.paused_stream = null;
                 self.cmdFlush() catch {};
                 return;
             }
@@ -2094,7 +2094,7 @@ pub fn Session(comptime Bus: type) type {
                 .clip_files => packet.clipFiles(id),
                 .paste_files => packet.pasteFiles(id),
                 .job_cancel => packet.response(id, packet.resp_cancel, self.heldCancel() orelse 0),
-                .job_resume => packet.response(id, packet.resp_resume, self.pace_resume.?),
+                .job_resume => packet.response(id, packet.resp_resume, self.paused_stream.?),
                 .job => unreachable,
             };
             t.transmitPacket(&pkt) catch |e| {
@@ -2137,7 +2137,7 @@ pub fn Session(comptime Bus: type) type {
                 .job_cancel => if (self.heldCancel()) |c| self.dropCancel(c),
                 .job_resume => {
                     self.counters.code0_sent += 1;
-                    self.pace_resume = null;
+                    self.paused_stream = null;
                 },
                 .job => unreachable,
                 .ack => {
@@ -2172,11 +2172,11 @@ pub fn Session(comptime Bus: type) type {
             } else if (st.peerData()) {
                 self.poll_interval = self.timing.poll_busy;
                 self.quiet_polls = 0;
-                self.chain_got = false;
+                self.chain_data_received = false;
                 const got = self.receive(now);
                 if (self.lost) return;
-                if (self.rx_chain != null) {
-                    self.chain_got = got;
+                if (self.rx_chain_next_len != null) {
+                    self.chain_data_received = got;
                 } else self.wokenByData(now, got);
             } else if (self.poll_interval < self.timing.poll_idle) {
                 self.quiet_polls += 1;
@@ -2200,9 +2200,9 @@ pub fn Session(comptime Bus: type) type {
 
         fn receive(self: *Self, now: u64) bool {
             const t = self.t.?;
-            var len: u32 = self.rx_chain orelse packet.min_len;
-            var chained = self.rx_chain != null;
-            self.rx_chain = null;
+            var len: u32 = self.rx_chain_next_len orelse packet.min_len;
+            var chained = self.rx_chain_next_len != null;
+            self.rx_chain_next_len = null;
             var rounds: usize = 0;
             var data_received = false;
             while (rounds < self.timing.rx_rounds) : (rounds += 1) {
@@ -2246,7 +2246,7 @@ pub fn Session(comptime Bus: type) type {
                 self.rx_chain_stream = h.stream_id;
                 if (self.reportDue(now)) break;
             }
-            self.rx_chain = len;
+            self.rx_chain_next_len = len;
             return data_received;
         }
 
@@ -2267,7 +2267,7 @@ pub fn Session(comptime Bus: type) type {
                 }
             }
             if (@intFromEnum(h.ty) & packet.type_bit_command != 0 and h.ty != .mouse_cross and h.ty != .dp_alive and !self.jobSeqBehind(h))
-                self.pace_start = self.freshNow(now);
+                self.command_start_at = self.freshNow(now);
             if (h.flags & (packet.flag_last | packet.flag_sequenced) == (packet.flag_last | packet.flag_sequenced) and h.stream_id != 0) {
                 if (self.n_acks < self.acks.len) {
                     self.acks[self.n_acks] = h.stream_id;
@@ -2305,7 +2305,7 @@ pub fn Session(comptime Bus: type) type {
                 .data => {
                     self.alive_time = now;
                     if (self.jobPacket(buf, h, now)) return true;
-                    if (self.pace_start == null) self.pace_start = self.freshNow(now);
+                    if (self.command_start_at == null) self.command_start_at = self.freshNow(now);
                     const d = packet.dataPayload(buf) orelse return false;
                     if (self.clip_sink) |s| s.data(s.ctx, h.stream_id, d, h.last());
                     return true;
@@ -2376,7 +2376,7 @@ pub fn Session(comptime Bus: type) type {
                         self.job_in = h.stream_id;
                         self.job_rx_seq = nextSeq(h.tx_seq);
                         self.job_file_left = 0;
-                        self.pace_resume = null;
+                        self.paused_stream = null;
                         self.pace_resume_at = null;
                         self.rx_bucket = self.newRxBucket();
                         self.paste_req = .idle;
@@ -2418,7 +2418,7 @@ pub fn Session(comptime Bus: type) type {
             if (self.job_in == h.stream_id) {
                 if (!self.jobSeqOk(h)) return true;
                 self.counters.job_packets_in += 1;
-                if (self.pace_start == null and h.ty != .file_end) self.pace_start = self.freshNow(now);
+                if (self.command_start_at == null and h.ty != .file_end) self.command_start_at = self.freshNow(now);
                 switch (h.ty) {
                     .file_info => self.job_file_left = if (buf.len >= file_size_end) std.mem.readInt(u64, buf[packet.file_info_size_offset..file_size_end], .little) else 0,
                     .data => {
@@ -2488,7 +2488,7 @@ pub fn Session(comptime Bus: type) type {
             self.status_seen = code;
             self.push(.{ .link = .{ .status = self.status(), .code = code } });
             self.log(.link_status, .{ self.status().name(), code });
-            if (self.rejected) return;
+            if (self.inquiry_rejected) return;
             const key = self.settings.km_key orelse return;
             const enable = code == protocol.LinkCode.connected_master.int();
             if (key.index() == self.km_last and enable == self.km_enable_last) return;
@@ -2699,16 +2699,16 @@ test "held cancels (gate P3 r9 G9-P2, I-P1c): a refusal while another stream's c
     var rx: [packet.min_len]u8 = undefined;
     var s = Session(NoBus).init(.{}, &rx);
     s.job_in = 7;
-    s.pace_resume = 7;
+    s.paused_stream = 7;
     s.pace_resume_at = 1234;
     s.refuseJob(9);
     try std.testing.expectEqual(@as(?u64, 1234), s.pace_resume_at);
-    try std.testing.expectEqual(@as(?u32, 7), s.pace_resume);
+    try std.testing.expectEqual(@as(?u32, 7), s.paused_stream);
     try std.testing.expectEqual(@as(?u32, 9), s.heldCancel());
     try std.testing.expect(s.isRefused(9));
     s.refuseJob(7);
     try std.testing.expectEqual(@as(?u64, null), s.pace_resume_at);
-    try std.testing.expectEqual(@as(?u32, null), s.pace_resume);
+    try std.testing.expectEqual(@as(?u32, null), s.paused_stream);
     try std.testing.expectEqual(@as(usize, 2), s.n_cancels);
     try std.testing.expectEqual(@as(u32, 9), s.cancels[0].stream);
     try std.testing.expect(!s.cancels[0].aborted);

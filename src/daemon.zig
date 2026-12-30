@@ -1400,7 +1400,7 @@ pub fn Daemon(comptime Provider: type) type {
             try s.objectField("present");
             try s.write(ss.hasDevice());
             try s.objectField("rejected");
-            try s.write(ss.rejected);
+            try s.write(ss.inquiry_rejected);
             try s.objectField("unresponsive");
             try s.write(ss.unresponsive);
             if (@hasDecl(Provider, "location")) if (self.provider.location()) |loc| {
@@ -3261,7 +3261,7 @@ test "trace (4.6): clipboard and file payloads and typed keys are redacted unles
         try t.sendHidReport(protocol.mouseReport(1, 0, 5, -3));
         // A keyboard report piggybacked in a GetState CDB (HidPiggyback), then a mouse report.
         var pig = TracePiggy{ .reports = .{ protocol.keyReport(0x02, 0x05), protocol.mouseReport(0, 0, 7, 0) } };
-        t.piggy = .{ .ctx = &pig, .take = TracePiggy.take, .done = TracePiggy.done };
+        t.piggyback = .{ .ctx = &pig, .take = TracePiggy.take, .done = TracePiggy.done };
         _ = try t.getState();
         _ = try t.getState();
         const h = tr.hook();
@@ -6926,7 +6926,7 @@ test "files (resume gate): the sender's reader held at a receiver pause: the bac
     const t0 = r.bridge.now;
     while (r.bridge.now < t0 + 1_000) {
         r.runUntil(r.bridge.now + 1);
-        try testing.expect(r.d[0].sess.rx_chain == null);
+        try testing.expect(r.d[0].sess.rx_chain_next_len == null);
     }
     try testing.expectEqual(P.resends, r.d[1].sess.counters.job_resends);
     try testing.expectEqual(in0, r.d[0].sess.counters.job_packets_in);
