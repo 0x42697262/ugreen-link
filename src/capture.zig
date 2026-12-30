@@ -565,8 +565,12 @@ pub const Capture = struct {
     }
 
     fn offNoBarrier(self: *Capture, now: u64) void {
-        if (self.enabled) self.backend.disable() catch |e| self.log(.mouse_disable_failed, .{@errorName(e)});
-        const keep = self.cfg.rearm_after_ms != 0;
+        var disabled = true;
+        if (self.enabled) self.backend.disable() catch |e| {
+            self.log(.mouse_disable_failed, .{@errorName(e)});
+            disabled = false;
+        };
+        const keep = self.cfg.rearm_after_ms != 0 and disabled;
         if (!keep) self.backend.stop();
         self.goOff(.no_barrier);
         self.watching_zones = keep;
@@ -3004,6 +3008,24 @@ test "capture: a Disable the backend could not send is logged with its error (th
     try testing.expectEqual(FakeBackend.Call.disable, r.fb.last());
     try testing.expectEqual(State.idle, r.cap.state);
     try testing.expect(std.mem.indexOf(u8, LogSink.text(), "mouse: disabling capture failed: NoPortal") != null);
+}
+
+test "capture (no_barrier): a Disable that could not be sent closes the session as before 0.2.1 instead of keeping it open to watch the screens" {
+    var r = Rig{};
+    try r.arm(.{});
+    LogSink.len = 0;
+    r.cap.log_fn = LogSink.f;
+    r.fb.fail_disable = true;
+    r.cap.onEvent(10, .{ .zones = &no_zones });
+    try testing.expectEqual(State.off, r.cap.state);
+    try testing.expectEqual(Reason.no_barrier, r.cap.reason);
+    try testing.expect(std.mem.indexOf(u8, LogSink.text(), "mouse: disabling capture failed: NoPortal") != null);
+    try testing.expectEqual(@as(usize, 1), r.fb.count(.stop));
+    try testing.expect(!r.cap.watching_zones);
+    r.cap.onEvent(100_000, .{ .zones = &screen });
+    _ = r.cap.tick(200_000);
+    try testing.expectEqual(State.off, r.cap.state);
+    try testing.expectEqual(@as(usize, 1), r.fb.count(.start));
 }
 
 test "capture: a restore token that could not be saved is logged with its error" {

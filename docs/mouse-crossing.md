@@ -966,7 +966,10 @@ logged as `re-arming crossing: it was off (<reason>) for N s; <trigger>`):
   would have to open new sessions to read the zones, and a new session can show a permission
   dialog. Since no new session is opened, this re-arm also works when the permission was not
   remembered. With `RearmAfterEscapeS=0` the session is closed as before (off until
-  `mouse enable`); `mouse enable` closes the watching session and opens a new one;
+  `mouse enable`). A Disable that could not be sent closes it too, since the compositor may still
+  hold the barriers while the session lives; crossing then comes back only as after any other off
+  (a new session at the next relink, when the permission was remembered). `mouse enable` closes
+  the watching session and opens a new one;
 - never after `mouse disable`, `MouseCrossing=0`, `denied` or `unavailable`, and never when the last
   session's permission was not remembered (a new session could show KDE's dialog; the log says so);
 - a re-armed session that goes off again within `RearmAfterEscapeS` of arming (or before it armed)
