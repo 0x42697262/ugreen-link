@@ -329,10 +329,10 @@ pub fn printStatus(out: *std.Io.Writer, s: std.json.Value) !void {
         try printMouse(out, mo);
     };
     try out.print("counters    : GetState {d}, SendCmd {d}, grants {d}, timeouts {d}, packets out {d} / in {d}, dropped {d}, errors {d}, device opens {d}\n", .{
-        int(s, &.{ "counters", "get_state" }) orelse 0,   int(s, &.{ "counters", "send_cmds" }) orelse 0,
-        int(s, &.{ "counters", "grants" }) orelse 0,      int(s, &.{ "counters", "timeouts" }) orelse 0,
-        int(s, &.{ "counters", "packets_out" }) orelse 0, int(s, &.{ "counters", "packets_in" }) orelse 0,
-        int(s, &.{ "counters", "dropped" }) orelse 0,     int(s, &.{ "counters", "errors" }) orelse 0,
+        int(s, &.{ "counters", "get_state" }) orelse 0,    int(s, &.{ "counters", "send_cmds" }) orelse 0,
+        int(s, &.{ "counters", "grants" }) orelse 0,       int(s, &.{ "counters", "timeouts" }) orelse 0,
+        int(s, &.{ "counters", "packets_out" }) orelse 0,  int(s, &.{ "counters", "packets_in" }) orelse 0,
+        int(s, &.{ "counters", "dropped" }) orelse 0,      int(s, &.{ "counters", "errors" }) orelse 0,
         int(s, &.{ "counters", "device_opens" }) orelse 0,
     });
     if (get(s, &.{"trace"})) |t| if (t == .string) try out.print("trace       : {s}\n", .{t.string});
@@ -882,8 +882,8 @@ fn cmdClipboard(alloc: std.mem.Allocator, g: Global, args: []const []const u8, o
         try out.print("sent {d} bytes (text)\n", .{int(r.body, &.{"bytes"}) orelse 0});
     } else {
         try out.print("clipboard: sharing {s}, backend {s}, sent {d}, received {d}, secret items skipped {d}\n", .{
-            if (boolean(r.body, &.{"sharing"})) "on" else "off",  str(r.body, &.{"backend"}),
-            int(r.body, &.{ "counters", "sent" }) orelse 0,         int(r.body, &.{ "counters", "received" }) orelse 0,
+            if (boolean(r.body, &.{"sharing"})) "on" else "off",      str(r.body, &.{"backend"}),
+            int(r.body, &.{ "counters", "sent" }) orelse 0,           int(r.body, &.{ "counters", "received" }) orelse 0,
             int(r.body, &.{ "counters", "skipped_secret" }) orelse 0,
         });
     }
@@ -1573,7 +1573,7 @@ test "clipboard command: share writes ClipboardMode offline; usage errors; no da
     try testing.expectEqual(Exit.no_daemon, try run(testing.allocator, g, .clipboard, &.{ "send", "--text", "hi" }, &o, &e));
     try testing.expectEqual(Exit.usage, try run(testing.allocator, g, .clipboard, &.{"send"}, &o, &e));
     try testing.expectEqual(Exit.usage, try run(testing.allocator, g, .clipboard, &.{"paste"}, &o, &e));
-    try testing.expectEqual(Exit.usage, try run(testing.allocator, g, .clipboard, &.{ "share" }, &o, &e));
+    try testing.expectEqual(Exit.usage, try run(testing.allocator, g, .clipboard, &.{"share"}, &o, &e));
     const big = [_]u8{'a'} ** (13 * 1024);
     try testing.expectEqual(Exit.usage, try run(testing.allocator, g, .clipboard, &.{ "send", "--text", &big }, &o, &e));
     // Counted as JSON (gate P3 r2 C2-2): 3 KiB of control bytes is 18 KiB escaped.

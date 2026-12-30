@@ -246,6 +246,7 @@ test "findIn on a fake sysfs tree" {
 /// bulk pair; interface 0 alt 1 = UAS (protocol 0x62) with other bulk endpoints, as on
 /// UAS-capable bridges; interface 1 = HID.
 const synthetic_blob = [_]u8{
+    // zig fmt: off
     // device: VID 05e3 PID 0627, 1 configuration
     18, 1, 0x00, 0x03, 0, 0, 0, 9, 0xe3, 0x05, 0x27, 0x06, 0x02, 0x78, 0, 0, 0, 1,
     // configuration 1, total length 9+9+7+7+7+9+7+7+9+7 = 78
@@ -262,6 +263,7 @@ const synthetic_blob = [_]u8{
     // interface 1: HID
     9, 4, 1, 0, 1, 0x03, 0, 0, 0,
     7, 5, 0x83, 0x03, 0x09, 0x00, 2,
+    // zig fmt: on
 };
 
 test "descriptor parsing: alt setting 0 only, bulk endpoints only" {

@@ -570,7 +570,7 @@ test "FileReader (thread): the packets built from the thread's chunks are those 
     // Plain; skipped in the middle of the big file (packet 6: its second 0x88) and of big2; canceled
     // in the middle of the big file and on an empty file's 0x86.
     const cases = [_]struct { skip: ?usize, cancel: ?usize }{
-        .{ .skip = null, .cancel = null }, .{ .skip = 6, .cancel = null }, .{ .skip = 21, .cancel = null },
+        .{ .skip = null, .cancel = null }, .{ .skip = 6, .cancel = null },  .{ .skip = 21, .cancel = null },
         .{ .skip = null, .cancel = 7 },    .{ .skip = null, .cancel = 15 },
     };
     for (cases) |c| {

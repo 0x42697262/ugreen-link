@@ -30,7 +30,12 @@ pub fn build(b: *std.Build) void {
     if (b.args) |args| run_cmd.addArgs(args);
     b.step("run", "Run ugreen-link").dependOn(&run_cmd.step);
 
+    const fmt_paths: []const []const u8 = &.{ "build.zig", "build.zig.zon", "src", "tests" };
+    const fmt_check = b.addFmt(.{ .paths = fmt_paths, .check = true });
+    b.step("fmt", "Format the sources (hand-aligned tables sit between `// zig fmt: off` and `on`)").dependOn(&b.addFmt(.{ .paths = fmt_paths }).step);
+
     const test_step = b.step("test", "Run all tests");
+    test_step.dependOn(&fmt_check.step);
     const filter = b.option([]const u8, "test-filter", "Run only the unit tests whose name contains this");
     const unit_tests = b.addTest(.{ .root_module = lib_mod, .filters = if (filter) |f| b.dupeStrings(&.{f}) else &.{} });
     test_step.dependOn(&b.addRunArtifact(unit_tests).step);

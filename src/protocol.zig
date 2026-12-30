@@ -808,8 +808,8 @@ test "every encodable command passes the allowlist" {
     var cmds: std.ArrayList(Command) = .empty;
     defer cmds.deinit(testing.allocator);
     try cmds.appendSlice(testing.allocator, &.{
-        .vendor_inquiry, .hid_cmd,                 .send_cmd,                  .get_state,
-        .flush_cmd_req,  .{ .switch_ufp = .init }, .{ .switch_ufp = .invoke }, .get_state_hid,
+        .vendor_inquiry,            .hid_cmd,                     .send_cmd,                  .get_state,
+        .flush_cmd_req,             .{ .switch_ufp = .init },     .{ .switch_ufp = .invoke }, .get_state_hid,
         .{ .receive_data = 0x800 }, .{ .receive_data = 0x80000 },
     });
     inline for (@typeInfo(KmKey).@"enum".fields) |f| try cmds.append(testing.allocator, .{ .switch_km_key = @enumFromInt(f.value) });
@@ -1157,10 +1157,10 @@ test "KmKey payload for every allowed key" {
         for (p[1..]) |b| try testing.expectEqual(@as(u8, 0), b);
     }
     const keys = [_]struct { KmKey, u8 }{
-        .{ .CAPS_LOCK, 0x39 }, .{ .INSERT, 0x49 }, .{ .F1, 0x3A },  .{ .F2, 0x3B },
-        .{ .F3, 0x3C },        .{ .F4, 0x3D },     .{ .F5, 0x3E },  .{ .F6, 0x3F },
-        .{ .F7, 0x40 },        .{ .F8, 0x41 },     .{ .F9, 0x42 },  .{ .F10, 0x43 },
-        .{ .F11, 0x44 },       .{ .F12, 0x45 },    .{ .HOME, 0x4A }, .{ .PAGE_UP, 0x4B },
+        .{ .CAPS_LOCK, 0x39 }, .{ .INSERT, 0x49 }, .{ .F1, 0x3A },        .{ .F2, 0x3B },
+        .{ .F3, 0x3C },        .{ .F4, 0x3D },     .{ .F5, 0x3E },        .{ .F6, 0x3F },
+        .{ .F7, 0x40 },        .{ .F8, 0x41 },     .{ .F9, 0x42 },        .{ .F10, 0x43 },
+        .{ .F11, 0x44 },       .{ .F12, 0x45 },    .{ .HOME, 0x4A },      .{ .PAGE_UP, 0x4B },
         .{ .DELETE, 0x4C },    .{ .END, 0x4D },    .{ .PAGE_DOWN, 0x4E },
     };
     for (keys) |k| {

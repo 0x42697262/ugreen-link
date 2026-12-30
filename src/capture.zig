@@ -113,6 +113,7 @@ pub const Chord = struct {
 
     fn keyCode(n: []const u8) ?u32 {
         const names = [_]struct { []const u8, u32 }{
+            // zig fmt: off
             .{ "LCTRL",      evdev.key_leftctrl },
             .{ "LSHIFT",     evdev.key_leftshift },
             .{ "LALT",       evdev.key_leftalt },
@@ -126,6 +127,7 @@ pub const Chord = struct {
             .{ "ESC",        evdev.key_esc },
             .{ "SCROLLLOCK", evdev.key_scrolllock },
             .{ "PAUSE",      evdev.key_pause },
+            // zig fmt: on
         };
         for (names) |e| if (std.ascii.eqlIgnoreCase(n, e[0])) return e[1];
         if (n.len >= 2 and (n[0] == 'F' or n[0] == 'f')) {

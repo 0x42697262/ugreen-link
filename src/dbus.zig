@@ -277,9 +277,11 @@ const array_len_size = @sizeOf(u32);
 
 fn isBasic(c: u8) bool {
     return switch (c) {
+        // zig fmt: off
         type_code.byte, type_code.boolean, type_code.int16, type_code.uint16, type_code.int32,
         type_code.uint32, type_code.int64, type_code.uint64, type_code.double, type_code.string,
         type_code.object_path, type_code.signature, type_code.unix_fd => true,
+        // zig fmt: on
         else => false,
     };
 }
@@ -299,9 +301,11 @@ pub fn alignOf(c: u8) usize {
 fn parseType(sig: []const u8, i: usize, arrays: u32, structs: u32, dict_ok: bool) Error!usize {
     if (i >= sig.len) return error.InvalidSignature;
     switch (sig[i]) {
+        // zig fmt: off
         type_code.byte, type_code.boolean, type_code.int16, type_code.uint16, type_code.int32,
         type_code.uint32, type_code.int64, type_code.uint64, type_code.double, type_code.string,
         type_code.object_path, type_code.signature, type_code.unix_fd, type_code.variant => return i + 1,
+        // zig fmt: on
         type_code.array => {
             if (arrays + 1 > max_array_depth) return error.TooDeep;
             return parseType(sig, i + 1, arrays + 1, structs, true);

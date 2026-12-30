@@ -96,4 +96,3 @@ test "userDirsFile: XDG_CONFIG_HOME when set (even empty), else HOME/.config; no
     try testing.expectEqualStrings("/h/.config/user-dirs.dirs", userDirsFile(.{ .home = "/h" }, &b).?);
     try testing.expect(userDirsFile(.{ .xdg_config_home = "/c" }, &b) == null);
 }
-

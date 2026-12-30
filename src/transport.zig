@@ -1180,7 +1180,7 @@ test "transmitPacket: the gated 0x800-byte packet is what goes on the wire; othe
 test "receiveData and getStateHid round trips" {
     const pk = packet.dpAlive(4);
     var t = fake(&.{
-        .{ .out = .{} }, .{ .in = .{ .data = &pk } },  .{ .csw = .{} },
+        .{ .out = .{} }, .{ .in = .{ .data = &pk } },      .{ .csw = .{} },
         .{ .out = .{} }, .{ .in = .{ .data = &.{0x80} } }, .{ .csw = .{} },
     });
     var buf: [0x800]u8 = undefined;
@@ -1309,8 +1309,10 @@ test "trace sees the CBW, the payload, the data-in and the CSW of every command,
     };
     var rec = Rec{};
     var t = fake(&.{
+        // zig fmt: off
         .{ .out = .{} }, .{ .out = .{} },               .{ .csw = .{} }, // SendCmd
         .{ .out = .{} }, .{ .in = .{ .data = &.{0} } }, .{ .csw = .{} }, // GetState
+        // zig fmt: on
         .{ .fail = error.DeviceLost },
     });
     t.trace = .{ .ctx = &rec, .func = Rec.f };

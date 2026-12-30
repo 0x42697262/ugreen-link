@@ -79,10 +79,12 @@ fn exitCodeFor(e: anyerror) ExitCode {
         error.PermissionDenied => .permission,
         error.InterfaceBusy, error.Busy => .busy,
         error.Timeout => .timeout,
+        // zig fmt: off
         error.BadCdbLength, error.OpcodeNotAllowed, error.InquiryNotAllowed, error.BadChecksum,
         error.UnknownCommandType, error.CommandNotEnabled, error.ArgumentNotAllowed, error.TrailingBytesNotAllowed,
         error.LengthNotAllowed, error.TransferMismatch, error.PayloadNotAllowed, error.CbwNotAllowed, error.KmKeyNotEnabled,
         error.PacketNotAllowed, error.InquiryCheckFailed => .refused,
+        // zig fmt: on
         else => .failed,
     };
 }
@@ -183,8 +185,7 @@ fn daemonOptions(g: cli.Global, args: []const []const u8, err: *std.Io.Writer) e
     while (i < args.len) : (i += 1) {
         const a = args[i];
         const flag = keys.Flag.parse(a);
-        if (flag == .foreground) {
-        } else if (flag == .wait) {
+        if (flag == .foreground) {} else if (flag == .wait) {
             opts.wait = true;
         } else if (flag == .no_reattach) {
             opts.reattach = false;
@@ -544,8 +545,12 @@ fn cmdKeys(out: *std.Io.Writer, cfg: config.Config, flag: bool) error{WriteFaile
         const c = k.code();
         const status = if (k.isUiChoice()) "allowed   macOS menu" else if (extended) "allowed   extended" else "needs opt-in";
         try out.print("  {s:<10} index {d:>2}  modifier 0x{x:0>2} keycode 0x{x:0>2}  {s}{s}\n", .{
-            f.name,  f.value, c.modifier, c.keycode,
-            status, if (k == protocol.KmKey.default) " (app default)" else "",
+            f.name,
+            f.value,
+            c.modifier,
+            c.keycode,
+            status,
+            if (k == protocol.KmKey.default) " (app default)" else "",
         });
     }
     return .ok;

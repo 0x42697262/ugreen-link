@@ -204,14 +204,14 @@ pub const linted_files = blk: {
 
 /// Comparisons whose arguments must not be string literals, as `module.function` of std.
 const compare_calls = [_][]const u8{
-    "mem.eql",                    "mem.startsWith",             "mem.endsWith",
-    "mem.indexOf",                "mem.indexOfPos",             "mem.lastIndexOf",
-    "mem.indexOfAny",             "mem.indexOfAnyPos",          "mem.lastIndexOfAny",
-    "mem.indexOfNone",            "mem.indexOfNonePos",         "mem.lastIndexOfNone",
-    "mem.indexOfDiff",            "mem.order",                  "mem.lessThan",
-    "mem.containsAtLeast",        "mem.count",                  "ascii.eqlIgnoreCase",
-    "ascii.startsWithIgnoreCase", "ascii.endsWithIgnoreCase",   "ascii.indexOfIgnoreCase",
-    "ascii.indexOfIgnoreCasePos", "ascii.orderIgnoreCase",      "ascii.lessThanIgnoreCase",
+    "mem.eql",                    "mem.startsWith",           "mem.endsWith",
+    "mem.indexOf",                "mem.indexOfPos",           "mem.lastIndexOf",
+    "mem.indexOfAny",             "mem.indexOfAnyPos",        "mem.lastIndexOfAny",
+    "mem.indexOfNone",            "mem.indexOfNonePos",       "mem.lastIndexOfNone",
+    "mem.indexOfDiff",            "mem.order",                "mem.lessThan",
+    "mem.containsAtLeast",        "mem.count",                "ascii.eqlIgnoreCase",
+    "ascii.startsWithIgnoreCase", "ascii.endsWithIgnoreCase", "ascii.indexOfIgnoreCase",
+    "ascii.indexOfIgnoreCasePos", "ascii.orderIgnoreCase",    "ascii.lessThanIgnoreCase",
 };
 
 /// The std modules of `compare_calls`: a file names them by these names only (`const m =

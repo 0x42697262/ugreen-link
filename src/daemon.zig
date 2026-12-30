@@ -2845,10 +2845,10 @@ test "roleFromName reads back what roleName writes; unknown is no role" {
 test "control socket: every command has a declared policy (this list is the review point); a closed gate refuses before the command runs" {
     // A new command fails here until it is listed with its gate and whether it changes state.
     const want = [_]struct { []const u8, Gate, bool }{
-        .{ "status", .none, false },        .{ "version", .none, false },   .{ "hotkey_get", .none, false },
-        .{ "watch", .none, false },         .{ "switch", .none, true },     .{ "hotkey_set", .none, true },
-        .{ "mouse", .none, true },          .{ "clipboard", .none, true },  .{ "files", .none, true },
-        .{ "config_reload", .none, true }, .{ "stop", .none, true },       .{ "hid", .allow_socket_hid, true },
+        .{ "status", .none, false },       .{ "version", .none, false },  .{ "hotkey_get", .none, false },
+        .{ "watch", .none, false },        .{ "switch", .none, true },    .{ "hotkey_set", .none, true },
+        .{ "mouse", .none, true },         .{ "clipboard", .none, true }, .{ "files", .none, true },
+        .{ "config_reload", .none, true }, .{ "stop", .none, true },      .{ "hid", .allow_socket_hid, true },
     };
     try testing.expectEqual(want.len, @typeInfo(Command).@"enum".fields.len);
     for (want) |w| {

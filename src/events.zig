@@ -303,8 +303,8 @@ const event_calls = [_][]const u8{ ".log(", ".logAt(", ".logFail(" };
 /// The raw writers: a finished line (`logLine`, `sessLog`), an event at any level (`logEvent`),
 /// and the log callbacks (`log_fn`, `logger`). Only `log_helpers` use them.
 const raw_writers = [_][]const u8{
-    ".logLine(",     "sessLog(",  ".logEvent(",     ".log_fn orelse", ".log_fn.?",
-    ".log_fn)",      ".logger.?", ".logger orelse", ".logger)",
+    ".logLine(", "sessLog(",  ".logEvent(",     ".log_fn orelse", ".log_fn.?",
+    ".log_fn)",  ".logger.?", ".logger orelse", ".logger)",
 };
 
 /// std's own log (`std.log`): its lines are no events.

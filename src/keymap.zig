@@ -23,6 +23,7 @@ fn r(name: []const u8, code: u16, usage: u8) Row {
 const table_codes = 256;
 
 const rows = [_]Row{
+    // zig fmt: off
     r("esc", 1, 0x29),
     r("1", 2, 0x1E), r("2", 3, 0x1F), r("3", 4, 0x20), r("4", 5, 0x21), r("5", 6, 0x22),
     r("6", 7, 0x23), r("7", 8, 0x24), r("8", 9, 0x25), r("9", 10, 0x26), r("0", 11, 0x27),
@@ -52,6 +53,7 @@ const rows = [_]Row{
     r("compose", 127, 0x65),
     r("f13", 183, 0x68), r("f14", 184, 0x69), r("f15", 185, 0x6A), r("f16", 186, 0x6B),
     r("f17", 187, 0x6C), r("f18", 188, 0x6D), r("f19", 189, 0x6E),
+    // zig fmt: on
 };
 
 const usage_by_code = blk: {

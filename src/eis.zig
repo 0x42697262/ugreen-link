@@ -171,7 +171,7 @@ const iface_count = @typeInfo(Interface).@"enum".fields.len;
 
 /// Wire names, indexed by `Interface`.
 pub const interface_names = [iface_count][]const u8{
-    iface_name.connection, iface_name.callback, iface_name.pingpong, iface_name.seat, iface_name.device,
+    iface_name.connection, iface_name.callback, iface_name.pingpong, iface_name.seat,     iface_name.device,
     iface_name.pointer,    iface_name.scroll,   iface_name.button,   iface_name.keyboard,
 };
 /// Highest version of each interface this client implements (protocol.xml of libei 1.6.0),
@@ -1307,10 +1307,10 @@ pub const FakeEis = struct {
             if (self.negotiated(n) == 0) return self.violate("missing required interface");
         }
         const order = [_][]const u8{
-            iface_name.callback, iface_name.connection, iface_name.pingpong,
-            iface_name.seat, iface_name.device, iface_name.pointer,
-            iface_name.pointer_absolute, iface_name.button, iface_name.scroll,
-            iface_name.keyboard, iface_name.touchscreen, iface_name.text,
+            iface_name.callback,         iface_name.connection,  iface_name.pingpong,
+            iface_name.seat,             iface_name.device,      iface_name.pointer,
+            iface_name.pointer_absolute, iface_name.button,      iface_name.scroll,
+            iface_name.keyboard,         iface_name.touchscreen, iface_name.text,
         };
         for (order) |n| {
             const v = self.negotiated(n);

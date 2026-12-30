@@ -17,8 +17,9 @@ reimplements the UGREEN "Data Link" app.
 - Run `nix develop` in a git checkout only. Then use `zig build` and `zig build test --summary all`.
 - `nix build` runs the full test suite (doCheck) and installs the udev rules.
 - Before "done", `zig build test` and `nix build` must be green.
-- Some tables in `capture.zig`, `cli.zig`, `transport.zig`, `main.zig` and `protocol.zig` are aligned
-  by hand. Do not run `zig fmt` over whole files.
+- `zig build test` first checks the formatting (`zig fmt --check` over `build.zig`,
+  `build.zig.zon`, `src` and `tests`). `zig build fmt` formats them. Tables aligned by hand sit
+  between `// zig fmt: off` and `// zig fmt: on`.
 - Scratch copies and mutation runs:
   - Never run nix in a directory that is not a git checkout. Get `$ZIG` from the worktree once.
   - Wrap every test run in `timeout -k 10 600`, and kill leftover zig and test processes afterward.

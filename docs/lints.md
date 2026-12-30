@@ -113,6 +113,15 @@ and every level a call site may pick maps back to one of the event's levels.
 - The lint's own tests ("the comment lint: …") pin each check with small samples, and samples that
   only look like a hit (`UTF-16LE`, `F1..F12`, `x86-64`, `.mdx`) must pass.
 
+## Formatting (`build.zig`)
+
+- `zig build test` depends on a `zig fmt --check` step over `build.zig`, `build.zig.zon`, `src/`
+  and `tests/`, so `nix build` (doCheck) fails on an unformatted file too. `zig build fmt` formats
+  the same paths.
+- Tables aligned by hand (key and keymap tables, the synthetic USB descriptors, long `switch`
+  prongs, a trace test table) sit between `// zig fmt: off` and `// zig fmt: on`; the comment lint
+  allows these two lines.
+
 ## Other rule tests
 
 - **Only `env.zig` reads the environment** (`env.zig`, guidelines 4.3): no other file of `src/`
