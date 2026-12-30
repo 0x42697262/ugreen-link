@@ -103,11 +103,16 @@ or the environment themselves.
   - `std.log`;
   - an event that is never logged.
 
-  Not catalogued: texts passed as `{s}` arguments of one event. These are the 16 `xferEnd`
-  transfer texts (through `files_transfer_ended`), the portal's detail reasons (`setDetail`,
-  through `mouse_backend_note` and `mouse_close_detail`), `DisabledWhy.describe()`
-  (`mouse_capture_disabled`), the config problem list (`config_reload_refused`), and short
-  fragments such as `on`/`off`. They wait for the text catalog.
+  The texts passed as `{s}` arguments of an event (the transfer end texts, the portal's detail
+  reasons, `DisabledWhy.describe()`, the config problem texts) are in `text.zig` (4.2 texts).
+
+- **4.2 texts:** every text of the program is in a catalog: log lines in `events.zig`, all
+  others in `text.zig` (command-line output and usage, user-facing errors, socket reply
+  messages, the texts handed to log events), one namespace per module (`text.cli`,
+  `text.daemon`, ...). `text.zig` imports no other module. A test in `keys.zig` fails on a text
+  literal (a letter and a space, placeholders aside) in the production code of any linted file
+  outside the two catalogs. Its exceptions (wire and file-format words, the test doubles above a
+  test section) each carry a reason (`docs/lints.md`).
 
 - **4.1 comments:** production code carries no explanatory comments: no plain `//` (full-line or
   trailing) and no `///` on private declarations. `///` on `pub` declarations and fields says
@@ -119,12 +124,7 @@ or the environment themselves.
   vendor address (`@0x`, `app:0x`), no link to the docs (`docs/`, `.md`) and at most 4 lines.
   Whether a doc says *what* rather than *why* is left to review (`docs/lints.md`).
 
-**Still open:**
-
-- **4.2, the rest:** a text catalog (`text.zig`) for CLI output, usage and user-facing errors.
-  Numbers, comparisons and log events are done (v0.2 phases 1–2, with the gate v02p1 fixes).
-- Until then, new code follows the target rules where it costs nothing: name new limits and
-  durations, and don't add new explanatory comments.
+**Still open:** none of the hard rules (4.1 and 4.2 are done, v0.2.0 to 0.2.3).
 
 ## Repo-specific exceptions to the guidelines
 

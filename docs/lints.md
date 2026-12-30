@@ -142,7 +142,7 @@ and every level a call site may pick maps back to one of the event's levels.
 - `keys.text_fakes`: test doubles that sit above their file's test section because other
   modules' tests use them (`FakeEis`, `FakeCompositor`, `TestCompositor`); their protocol-error
   texts are not the program's.
-- `keys.text_pending`: files not moved yet (empty once the catalog is complete).
+- `keys.text_pending`: files the lint skips while their texts move (empty since 0.2.3).
 - Its own test pins what it catches (a plain text, a format text, multiline usage lines) and
   what it lets through (format-only strings, names, JSON shapes, `@import`, `@compileError`, the
   fakes, test blocks and the test section).

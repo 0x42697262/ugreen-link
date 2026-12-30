@@ -37,7 +37,7 @@ The docs name the code (`session.jobNotReady`); the code does not point to them.
 | [input-capture.md](input-capture.md) | The capture backend contract, the InputCapture portal backend and the libei client |
 | [hover-guard.md](hover-guard.md) | The KWin hover guard: overlay, pointer lock, Release ordering, Wayland tables |
 | [codecs.md](codecs.md) | The external formats: local time (TZif), PNG/DIB/BMP, the D-Bus client, the Wayland clipboard client |
-| [lints.md](lints.md) | What each rule test enforces (comparisons, test sections, log events, comments, env, bus) and why |
+| [lints.md](lints.md) | What each rule test enforces (comparisons, test sections, log events, texts, comments, env, bus) and why |
 
 Fact tables (reverse-engineering facts and observed behavior, each with its source, its tag
 (OBSERVED or INFERRED) and the code it affects): [facts/session.md](facts/session.md), [facts/files.md](facts/files.md),
