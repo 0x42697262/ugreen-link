@@ -1556,7 +1556,7 @@ pub fn Daemon(comptime Provider: type) type {
                 return;
             }
             const offer: *files.Offer = if (self.offer) |*o| o else blk: {
-                if (self.empty_offer == null) self.empty_offer = files.Offer.init(self.alloc, &.{}) catch return;
+                if (self.empty_offer == null) self.empty_offer = files.Offer.empty(self.alloc);
                 break :blk &self.empty_offer.?;
             };
             self.sender = files.Sender.initWith(offer, self.jobChunk(), &self.reader, self.cfg.file_io_priority) catch |e| {

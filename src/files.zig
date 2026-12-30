@@ -339,6 +339,11 @@ pub const Offer = struct {
         return initLimit(gpa, paths, max_entries);
     }
 
+    /// An offer of nothing (a job of no files); it allocates nothing, so it cannot fail.
+    pub fn empty(gpa: Allocator) Offer {
+        return .{ .gpa = gpa, .entries = .empty, .total = 0, .files = 0, .skipped = 0 };
+    }
+
     fn initLimit(gpa: Allocator, paths: []const []const u8, limit: usize) !Offer {
         var self: Offer = .{ .gpa = gpa, .entries = .empty, .total = 0, .files = 0, .skipped = 0, .limit = limit };
         errdefer self.deinit();
@@ -1505,6 +1510,21 @@ fn expectNames(offer: *const Offer, expected: []const []const u8) !void {
         try want.append(testing.allocator, '|');
     }
     try testing.expectEqualStrings(want.items, got.items);
+}
+
+test "V-5: Offer.empty, the offer a paste of ours answers when nothing is offered, is init with no paths and allocates nothing" {
+    var fa = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    var e = Offer.empty(fa.allocator());
+    defer e.deinit();
+    var i = try Offer.init(testing.allocator, &.{});
+    defer i.deinit();
+    try testing.expectEqual(i.files, e.files);
+    try testing.expectEqual(i.total, e.total);
+    try testing.expectEqual(i.skipped, e.skipped);
+    try testing.expectEqual(i.limit, e.limit);
+    try testing.expectEqual(@as(usize, 0), e.entries.items.len);
+    try testing.expectEqual(@as(usize, 0), e.roots.items.len);
+    try testing.expectEqual(@as(usize, 0), fa.allocations);
 }
 
 test "Offer: the app's walk order (GetAllFolderAndFileOnDirByUrl @0x5ee9) and wire names" {

@@ -66,6 +66,13 @@ ugreen-link files limit 20                            # = config set FileRateLim
      from the link drop, checked between DpConnect attempts). If its grant comes after that, the
      request is closed with FlushCmdReq and nothing is sent (gate P3 r6 I2).
    - `files paste` without DIR removes the new folder again when the 0x42 cannot be queued.
+   - The PC asked answers with its offer; with nothing offered, with an empty job (0x44 with no
+     files, which the asking side reports as "File(s) not found"). The empty offer allocates
+     nothing, so it cannot fail (`files.Offer.empty`; before 0.2.1 a failure there would have
+     returned without a log line). When the job cannot start (a send already runs, or the session
+     refuses it), the daemon logs `files: cannot start sending: ...` and the 0x42 stays
+     unanswered: the protocol has no refusal for a 0x42, and the asking PC's own 10 s limit ends
+     its paste.
 3. **The job.** The PC with the files sends it on one stream, with TxSeq 1, 2, …, 255, 1, …:
    1. 0x44: the totals.
    2. For each folder, 0x87; for each file, 0x86 followed by its 0x88 data.
