@@ -1,7 +1,7 @@
-# Clipboard sharing (phase 3b): text
+# Clipboard sharing: text and images
 
-Copy on one PC, paste on the other, as the macOS app's **Share Clipboard** does. Text only in this
-milestone (user decision C3); images and file lists come later.
+Copy on one PC, paste on the other, as the macOS app's **Share Clipboard** does. Text and images
+are shared (images: section "Images"); file lists are not (files go through `ugreen-link files`).
 
 ## How it works
 
