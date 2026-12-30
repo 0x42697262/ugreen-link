@@ -300,11 +300,11 @@ test "a picked level is one of its event's levels, checked at compile time in ev
 /// off). Each takes the event first, and no string literal.
 const event_calls = [_][]const u8{ ".log(", ".logAt(", ".logFail(" };
 
-/// The raw writers: a finished line (`logLine`, `sessLog`), an event at any level (`logEvent`),
-/// and the log callbacks (`log_fn`, `logger`). Only `log_helpers` use them.
+/// The raw writers: a finished line (`logLine`, `componentLog`), an event at any level
+/// (`logEvent`), and the log callbacks (`log_fn`, `logger`). Only `log_helpers` use them.
 const raw_writers = [_][]const u8{
-    ".logLine(", "sessLog(",  ".logEvent(",     ".log_fn orelse", ".log_fn.?",
-    ".log_fn)",  ".logger.?", ".logger orelse", ".logger)",
+    ".logLine(", "componentLog(", ".logEvent(",     ".log_fn orelse", ".log_fn.?",
+    ".log_fn)",  ".logger.?",     ".logger orelse", ".logger)",
 };
 
 /// std's own log (`std.log`): its lines are no events.
@@ -317,7 +317,7 @@ const log_helpers = [_]Helper{
     .{ .file = "daemon.zig", .func = "log", .why = "logs an event at its one level (events.level)" },
     .{ .file = "daemon.zig", .func = "logAt", .why = "logs an event at a level it allows (events.Choice)" },
     .{ .file = "daemon.zig", .func = "logEvent", .why = "formats the event's text and writes the line (logLine)" },
-    .{ .file = "daemon.zig", .func = "sessLog", .why = "the log callback of the session, the capture and the hover guard: their lines are events already" },
+    .{ .file = "daemon.zig", .func = "componentLog", .why = "the log callback of the session, the capture and the hover guard: their lines are events already" },
     .{ .file = "session.zig", .func = "log", .why = "logs an event at its one level (events.level)" },
     .{ .file = "session.zig", .func = "logAt", .why = "logs an event at a level it allows (events.Choice)" },
     .{ .file = "session.zig", .func = "logEvent", .why = "formats the event's text and hands the line to the logger" },
@@ -351,7 +351,7 @@ fn uncatalogedLog(file: []const u8, code: keys.Code, used: *std.EnumSet(Event)) 
     const t = code.text;
     for (0..t.len) |i| {
         switch (t[i]) {
-            '.', 's', '@' => {},
+            '.', 'c', 's', '@' => {},
             else => continue,
         }
         for (std_log) |l| if (keys.wordAt(t, i, l)) return code.finding(i);
@@ -399,7 +399,7 @@ test "the log-event lint: what it catches and what it lets through" {
         "    self.logEvent(.err, .device_gone, .{});",
         "    const f = self.log_fn orelse return;",
         "    if (self.logger) |l| l.func(l.ctx, .err, msg);",
-        "    D.sessLog(ctx, .err, msg);",
+        "    D.componentLog(ctx, .err, msg);",
         // std's log.
         "    std.log.info(\"x\", .{});",
         "const log = std.log;",
@@ -416,7 +416,7 @@ test "the log-event lint: what it catches and what it lets through" {
         "    const s = \"self.log(.info, \\\"x\\\", .{})\";",
         "    \\\\ self.log(.info, \"in a multiline string\", .{});",
         "    fresh.log_fn = self.log_fn;",
-        "    self.mouse.?.log_fn = sessLog;",
+        "    self.mouse.?.log_fn = componentLog;",
         "pub fn logLine(self: *Self, level: Level, msg: []const u8) void {}",
         "const stdlog = x.std.logx;",
     };
@@ -424,7 +424,7 @@ test "the log-event lint: what it catches and what it lets through" {
     try testing.expectEqual(@as(usize, 4), used.count());
     // A raw writer inside a helper of its file only.
     const helper_src =
-        \\fn sessLog(ctx: ?*anyopaque, level: Level, msg: []const u8) void {
+        \\fn componentLog(ctx: ?*anyopaque, level: Level, msg: []const u8) void {
         \\    self.logLine(level, msg);
         \\}
         \\fn other() void {

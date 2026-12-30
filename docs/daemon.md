@@ -212,7 +212,7 @@ mkdir: nothing there can be overwritten or merged, and the rename policy applies
 
 ## Mouse crossing wiring
 
-- `edgeFor` maps `BoundaryMode` to the edge where the cursor leaves this PC, as the app
+- `exitEdgeFor` maps `BoundaryMode` to the edge where the cursor leaves this PC, as the app
   (FD-005).
 - The capture learns the compositor at its first `work` (`isHyprlandSession`), and its link state
   and edge at every step. `crossResult` tells it whether the 0x50 we asked for went out.
@@ -224,7 +224,7 @@ mkdir: nothing there can be overwritten or merged, and the rename policy applies
   `logLine` writes the finished line: always into the trace, to stderr only at the effective level
   or below (`logLevel`: `--log-level`, else the config's `LogLevel`, read again at every
   `config_reload`).
-- `sessLog` is the log callback of the session, the capture and the hover guard: their lines are
+- `componentLog` is the log callback of the session, the capture and the hover guard: their lines are
   events already, cut to `limits.log_line_bytes`.
 - The catalog (`events.Catalog`) is grouped by the module that logs: the daemon (device, control
   socket, config, files, clipboard; `daemon.zig` and `main.zig`), the session (HID, device, link,

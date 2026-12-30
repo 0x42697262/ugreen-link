@@ -76,7 +76,7 @@ fails on:
 
 - a log call (`event_calls`: `.log(`, `.logAt(`, `.logFail(`) whose first argument is not an event
   of the catalog, or with a string literal among its arguments (tuples included);
-- a raw writer (`raw_writers`: `logLine`, `sessLog`, `logEvent`, the `log_fn` and `logger`
+- a raw writer (`raw_writers`: `logLine`, `componentLog`, `logEvent`, the `log_fn` and `logger`
   callbacks) used outside the functions in `log_helpers` (each listed with its file and why);
 - `std.log`: its lines are no events;
 - an event that is never logged;

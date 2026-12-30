@@ -217,10 +217,10 @@ fn get(v: std.json.Value, path: []const []const u8) ?std.json.Value {
     return cur;
 }
 
-const absent = "-";
+const missing_field_text = "-";
 
 fn str(v: std.json.Value, path: []const []const u8) []const u8 {
-    return strOr(v, path, absent);
+    return strOr(v, path, missing_field_text);
 }
 
 fn strOr(v: std.json.Value, path: []const []const u8, default: []const u8) []const u8 {
@@ -786,7 +786,7 @@ fn printFilesStatus(body: std.json.Value, out: *std.Io.Writer) !void {
     try out.print("transfer: {s} {s}\n", .{ str(body, &.{ "transfer", "direction" }), st });
     if (std.meta.stringToEnum(XferState, st) == .running) try printProgress(body, out);
     const msg = str(body, &.{ "transfer", "message" });
-    if (msg.len > 0 and !std.mem.eql(u8, msg, absent)) try out.print("{s}\n", .{msg});
+    if (msg.len > 0 and !std.mem.eql(u8, msg, missing_field_text)) try out.print("{s}\n", .{msg});
 }
 
 /// `files send` above this many bytes prints a note.

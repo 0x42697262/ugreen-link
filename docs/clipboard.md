@@ -94,7 +94,7 @@ clipboard from `wayland_clip` and the peer's streams from the session's `ClipSin
 returns. App facts: [facts/daemon.md](facts/daemon.md) FD-003, FD-004 and FD-010 to FD-013.
 
 - **Sending** (`Clipboard.localText`, `Daemon.localClip`): the daemon checks the link and that this
-  PC owns the cursor (`Daemon.clipOwner`); `localText` checks sharing, the secret mark and the echo.
+  PC owns the cursor (`Daemon.ownsCursor`); `localText` checks sharing, the secret mark and the echo.
   While a send is running, only the newest text waits (`clip_waiting`).
 - **Reading** (`Daemon.pumpClip`): the daemon reads an item only when it could be sent now (gate
   P3 r3 G3-C4), text first, as the app. For an item with the password-manager mark it reads the

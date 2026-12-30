@@ -489,7 +489,7 @@ pub fn Daemon(comptime Provider: type) type {
                 .writer = file_writer.FileWriter.init(alloc),
                 .reader = file_reader.FileReader.init(alloc, packet.max_len - packet.data_offset),
             };
-            self.sess.logger = .{ .ctx = self, .func = sessLog };
+            self.sess.logger = .{ .ctx = self, .func = componentLog };
             self.clip = clipboard.Clipboard.init(alloc);
             self.clip_tx = try alloc.alloc(u8, packet.max_len);
             self.sess.clip_buf = self.clip_tx;
@@ -500,14 +500,14 @@ pub fn Daemon(comptime Provider: type) type {
             self.sess.job_backup = self.job_backup;
             self.sess.job_sink = .{ .ctx = self, .begin = sinkBegin, .packet = sinkPacket, .backlog = sinkBacklog };
             if (opts.mouse_backend) |b| {
-                self.mouse = capture.Capture.init(b, .{ .ctx = self, .attach = mouseAttach, .detach = mouseDetach, .cross = mouseCross, .cancel_cross = mouseCancelCross }, mouseConfig(cfg, edgeFor(cfg.boundary_mode)));
+                self.mouse = capture.Capture.init(b, .{ .ctx = self, .attach = mouseAttach, .detach = mouseDetach, .cross = mouseCross, .cancel_cross = mouseCancelCross }, mouseConfig(cfg, exitEdgeFor(cfg.boundary_mode)));
                 self.mouse.?.log_ctx = self;
-                self.mouse.?.log_fn = sessLog;
+                self.mouse.?.log_fn = componentLog;
                 applyMouseOut(&self.mouse.?, cfg);
             }
             if (opts.hover_guard) |gb| {
                 gb.guard.log_ctx = self;
-                gb.guard.log_fn = sessLog;
+                gb.guard.log_fn = componentLog;
                 self.applyHoverGuard();
             }
             return self;
@@ -652,7 +652,7 @@ pub fn Daemon(comptime Provider: type) type {
                     m.cfg.compositor = if (hypr) .hyprland else .other;
                     if (self.cfg.mouse_crossing and !self.stopping) m.enable(now);
                 }
-                m.setEdge(now, edgeFor(self.sess.arrangement));
+                m.setEdge(now, exitEdgeFor(self.sess.arrangement));
                 m.setLink(now, self.sess.hasDevice() and self.sess.phase == .running, self.sess.status() == .connected);
                 switch (self.sess.cross_req) {
                     .sent, .failed => {
@@ -1589,7 +1589,7 @@ pub fn Daemon(comptime Provider: type) type {
 
         fn xferBegin(self: *Self, dir: @TypeOf(@as(Xfer, .{}).dir), n: u32, bytes: u64) void {
             const now = self.clock.now();
-            self.xfer = .{ .dir = dir, .state = .running, .files_total = n, .bytes_total = bytes, .started = now, .last_packet = now, .writer_at = now, .auto = self.xfer.auto and dir == .in, .fresh = self.xfer.fresh and dir == .in, .io_start = self.proc_io() };
+            self.xfer = .{ .dir = dir, .state = .running, .files_total = n, .bytes_total = bytes, .started = now, .last_packet = now, .writer_at = now, .auto = self.xfer.auto and dir == .in, .fresh_folder = self.xfer.fresh_folder and dir == .in, .io_start = self.proc_io() };
         }
 
         fn xferEnd(self: *Self, state: XferState, comptime fmt: []const u8, args: anytype) void {
@@ -1700,7 +1700,7 @@ pub fn Daemon(comptime Provider: type) type {
                     return false;
                 }
                 self.auto_bytes +|= info.total;
-            } else if (self.xfer.fresh) autoLimits(&r);
+            } else if (self.xfer.fresh_folder) autoLimits(&r);
             switch (r.begin(info)) {
                 .cancel => |why| {
                     r.deinit();
@@ -1955,7 +1955,7 @@ pub fn Daemon(comptime Provider: type) type {
                     else => self.replyErr(cl, id, errorCodeFor(e), @errorName(e)),
                 };
             };
-            self.xfer.fresh = true;
+            self.xfer.fresh_folder = true;
             var out: std.Io.Writer.Allocating = .init(self.alloc);
             defer out.deinit();
             std.json.Stringify.value(.{ .pasting = true, .dir = dir }, .{}, &out.writer) catch return self.replyOk(cl, id, "{\"pasting\":true}");
@@ -2083,7 +2083,7 @@ pub fn Daemon(comptime Provider: type) type {
         }
 
         fn localImageClip(self: *Self, bytes: []const u8, mime: []const u8) void {
-            if (!self.sess.clipboard or self.sess.status() != .connected or !self.clipOwner()) return;
+            if (!self.sess.clipboard or self.sess.status() != .connected or !self.ownsCursor()) return;
             if (self.sess.peer) |p| if (p.connect_type == packet.connect_type_no_images) return;
             if (self.sess.clip_req == .pending) {
                 self.log(.clipboard_image_send_busy, .{});
@@ -2107,7 +2107,7 @@ pub fn Daemon(comptime Provider: type) type {
             self.log(.clipboard_image_sending, .{ img.w, img.h });
         }
 
-        fn clipOwner(self: *Self) bool {
+        fn ownsCursor(self: *Self) bool {
             const m = if (self.mouse) |*x| x else return true;
             return switch (m.state) {
                 .forwarding, .crossing => false,
@@ -2123,7 +2123,7 @@ pub fn Daemon(comptime Provider: type) type {
                 .ready => self.log(.clipboard_connected, .{}),
                 .selection => |s| {
                     self.clip_sel = s.id;
-                    if (!self.sess.clipboard or self.sess.status() != .connected or !self.clipOwner()) continue;
+                    if (!self.sess.clipboard or self.sess.status() != .connected or !self.ownsCursor()) continue;
                     if (!s.has_text) {
                         if (s.has_image and s.secret_hint) {
                             self.log(.clipboard_secret_image_skipped, .{});
@@ -2173,7 +2173,7 @@ pub fn Daemon(comptime Provider: type) type {
         }
 
         fn localClip(self: *Self, text: []const u8) void {
-            if (!self.sess.clipboard or self.sess.status() != .connected or !self.clipOwner()) return;
+            if (!self.sess.clipboard or self.sess.status() != .connected or !self.ownsCursor()) return;
             if (self.sess.clip_req == .pending) {
                 if (self.clip_waiting) |old| self.alloc.free(old);
                 self.clip_waiting = self.alloc.dupe(u8, text) catch null;
@@ -2391,7 +2391,7 @@ pub fn Daemon(comptime Provider: type) type {
             try s.endObject();
         }
 
-        fn sessLog(ctx: ?*anyopaque, level: logging.Level, msg: []const u8) void {
+        fn componentLog(ctx: ?*anyopaque, level: logging.Level, msg: []const u8) void {
             const self: *Self = @ptrCast(@alignCast(ctx.?));
             self.logLine(level, msg[0..@min(msg.len, limits.log_line_bytes)]);
         }
@@ -2482,7 +2482,7 @@ const Xfer = struct {
     last_packet: u64 = 0,
     stalled: bool = false,
     auto: bool = false,
-    fresh: bool = false,
+    fresh_folder: bool = false,
     msg_buf: [limits.job_msg_bytes]u8 = undefined,
     msg_len: usize = 0,
     timed_out: bool = false,
@@ -2534,7 +2534,7 @@ const max_poll_fds = limits.max_clients + fixed_poll_fds + max_mouse_fds + max_c
 
 /// BoundaryMode -> the edge where the cursor leaves this PC: 0 Left -> right edge, 1 Right ->
 /// left edge, 2 Top -> bottom edge, 3 Down -> top edge.
-pub fn edgeFor(boundary_mode: u32) capture.Edge {
+pub fn exitEdgeFor(boundary_mode: u32) capture.Edge {
     const b = std.meta.intToEnum(config.Boundary, boundary_mode) catch return .right;
     return switch (b) {
         .left => .right,
@@ -4067,10 +4067,10 @@ test "mouse: a config reload switches crossing off and on, and applies the setti
     mr.mouse_report_ms = 5;
     try testing.expectEqual(@as(u64, 5), Daemon(SimProvider).settingsFrom(mr).stream_gap_ms);
     try testing.expectEqual(@as(u64, 10), Daemon(SimProvider).settingsFrom(.{}).stream_gap_ms);
-    try testing.expectEqual(capture.Edge.left, edgeFor(1));
-    try testing.expectEqual(capture.Edge.bottom, edgeFor(2));
-    try testing.expectEqual(capture.Edge.top, edgeFor(3));
-    try testing.expectEqual(capture.Edge.right, edgeFor(0));
+    try testing.expectEqual(capture.Edge.left, exitEdgeFor(1));
+    try testing.expectEqual(capture.Edge.bottom, exitEdgeFor(2));
+    try testing.expectEqual(capture.Edge.top, exitEdgeFor(3));
+    try testing.expectEqual(capture.Edge.right, exitEdgeFor(0));
     // Hotkeys: RSHIFT+RALT by default, the app's LSHIFT+LALT only on request.
     try testing.expect(!mouseConfig(.{}, .right).app_hotkey);
     try testing.expect(mouseConfig(.{ .app_return_hotkey = true }, .right).app_hotkey);
@@ -6269,7 +6269,7 @@ test "mouse + HoverGuard=1: the overlay maps and locks on crossing; on return th
     d.cfg.hover_guard = true;
     d.opts.env = .{ .xdg_current_desktop = "KDE" };
     guard.log_ctx = d;
-    guard.log_fn = D.sessLog;
+    guard.log_fn = D.componentLog;
     d.applyHoverGuard();
     for (0..12) |_| {
         try fake.serve();
@@ -6353,7 +6353,7 @@ test "mouse + HoverGuard=1 (G6-H1): a button press on the overlay while forwardi
     d.cfg.hover_guard = true;
     d.opts.env = .{ .xdg_current_desktop = "KDE" };
     guard.log_ctx = d;
-    guard.log_fn = D.sessLog;
+    guard.log_fn = D.componentLog;
     d.applyHoverGuard();
     for (0..12) |_| {
         try fake.serve();
