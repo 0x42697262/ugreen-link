@@ -301,7 +301,11 @@ pub const Root = struct { fd: fd_t, path: []u8 };
 const Info = struct { kind: ?Entry.Kind, size: u64, times: packet.FileTimes };
 
 fn infoOf(st: *const linux.Statx) Info {
-    const kind: ?Entry.Kind = if (isDir(st)) .dir else if (isReg(st)) .file else null;
+    const kind: ?Entry.Kind = blk: {
+        if (isDir(st)) break :blk .dir;
+        if (isReg(st)) break :blk .file;
+        break :blk null;
+    };
     const birth = if (st.mask & linux.STATX_BTIME != 0) st.btime.sec else st.mtime.sec;
     return .{
         .kind = kind,

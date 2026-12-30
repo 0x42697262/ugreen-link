@@ -660,12 +660,11 @@ pub const HoverGuard = struct {
             self.log(.hover_guard_ready_lock, .{self.layer_shell_version});
         } else if (!self.no_lock_logged) {
             self.no_lock_logged = true;
-            const why = if (self.constraints == 0)
-                "the compositor has no zwp_pointer_constraints_v1"
-            else if (self.layer_shell_version < version.layer_shell_on_demand)
-                "layer shell below v4 has no on-demand keyboard focus, which a lock needs"
-            else
-                "the seat has no pointer";
+            const why = blk: {
+                if (self.constraints == 0) break :blk "the compositor has no zwp_pointer_constraints_v1";
+                if (self.layer_shell_version < version.layer_shell_on_demand) break :blk "layer shell below v4 has no on-demand keyboard focus, which a lock needs";
+                break :blk "the seat has no pointer";
+            };
             self.log(.hover_guard_ready_no_lock, .{ self.layer_shell_version, why });
         }
     }

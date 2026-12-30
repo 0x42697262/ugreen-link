@@ -979,7 +979,10 @@ pub const Builder = struct {
             f64 => type_sig.double,
             []const u8, []u8 => type_sig.string,
             else => switch (@typeInfo(T)) {
-                .pointer => |p| if (@typeInfo(p.child) == .array and @typeInfo(p.child).array.child == u8) type_sig.string else @compileError("unsupported type " ++ @typeName(T)),
+                .pointer => |p| blk: {
+                    if (@typeInfo(p.child) != .array or @typeInfo(p.child).array.child != u8) @compileError("unsupported type " ++ @typeName(T));
+                    break :blk type_sig.string;
+                },
                 .@"struct" => |s| blk: {
                     var r: []const u8 = type_sig.struct_open;
                     for (s.fields) |f| r = r ++ sigOf(f.type);

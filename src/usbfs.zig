@@ -241,7 +241,10 @@ pub const Port = struct {
         buf.* = .{ .interface = storage_interface, .driver = [_]u8{0} ** (max_driver_name + 1) };
         return switch (self.ioctlRaw(GETDRIVER, @intFromPtr(buf))) {
             .ok => std.mem.sliceTo(&buf.driver, 0),
-            .err => |e| if (e == .NODATA) null else mapErrno(e),
+            .err => |e| blk: {
+                if (e == .NODATA) break :blk null;
+                break :blk mapErrno(e);
+            },
         };
     }
 
@@ -252,7 +255,10 @@ pub const Port = struct {
         var req = IoctlReq{ .ifno = storage_interface, .ioctl_code = @bitCast(DISCONNECT), .data = null };
         return switch (self.ioctlRaw(IOCTL_, @intFromPtr(&req))) {
             .ok => true,
-            .err => |e| if (e == .NODATA) false else mapErrno(e),
+            .err => |e| blk: {
+                if (e == .NODATA) break :blk false;
+                break :blk mapErrno(e);
+            },
         };
     }
 

@@ -46,7 +46,10 @@ pub fn checkCbwWith(policy: protocol.Policy, cbw: *const [bot.cbw_len]u8, data_o
 
     const direction: protocol.Direction = switch (flags) {
         bot.flag_data_in => .in,
-        bot.flag_data_out => if (data_len == 0) .none else .out,
+        bot.flag_data_out => blk: {
+            if (data_len == 0) break :blk .none;
+            break :blk .out;
+        },
         else => return error.CbwNotAllowed,
     };
     const declared = declaredLength(cb) orelse return error.CbwNotAllowed;

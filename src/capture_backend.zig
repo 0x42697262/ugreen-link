@@ -161,13 +161,19 @@ pub fn barriersFor(zones: []const Zone, exit_edge: Edge, out: []Barrier) []Barri
         const y0: i64 = z.y;
         const x1: i64 = x0 + z.width;
         const y1: i64 = y0 + z.height;
-        const b: ?Barrier = switch (exit_edge) {
-            .right => if (x1 == max_x) .{ .id = 0, .x1 = @intCast(x1), .y1 = @intCast(y0), .x2 = @intCast(x1), .y2 = @intCast(y1 - 1) } else null,
-            .left => if (x0 == min_x) .{ .id = 0, .x1 = @intCast(x0), .y1 = @intCast(y0), .x2 = @intCast(x0), .y2 = @intCast(y1 - 1) } else null,
-            .bottom => if (y1 == max_y) .{ .id = 0, .x1 = @intCast(x0), .y1 = @intCast(y1), .x2 = @intCast(x1 - 1), .y2 = @intCast(y1) } else null,
-            .top => if (y0 == min_y) .{ .id = 0, .x1 = @intCast(x0), .y1 = @intCast(y0), .x2 = @intCast(x1 - 1), .y2 = @intCast(y0) } else null,
+        const on_edge = switch (exit_edge) {
+            .right => x1 == max_x,
+            .left => x0 == min_x,
+            .bottom => y1 == max_y,
+            .top => y0 == min_y,
         };
-        var bar = b orelse continue;
+        if (!on_edge) continue;
+        var bar: Barrier = switch (exit_edge) {
+            .right => .{ .id = 0, .x1 = @intCast(x1), .y1 = @intCast(y0), .x2 = @intCast(x1), .y2 = @intCast(y1 - 1) },
+            .left => .{ .id = 0, .x1 = @intCast(x0), .y1 = @intCast(y0), .x2 = @intCast(x0), .y2 = @intCast(y1 - 1) },
+            .bottom => .{ .id = 0, .x1 = @intCast(x0), .y1 = @intCast(y1), .x2 = @intCast(x1 - 1), .y2 = @intCast(y1) },
+            .top => .{ .id = 0, .x1 = @intCast(x0), .y1 = @intCast(y0), .x2 = @intCast(x1 - 1), .y2 = @intCast(y0) },
+        };
         if (n == out.len) break;
         bar.id = @intCast(i + 1);
         out[n] = bar;

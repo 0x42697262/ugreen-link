@@ -488,10 +488,10 @@ fn hidViaDaemon(req: protocol.HidRequest, out: *std.Io.Writer, err: *std.Io.Writ
     var rb: [limits.hid_request_bytes]u8 = undefined;
     const line = switch (req) {
         .mouse => |m| std.fmt.bufPrint(&rb, "{{\"id\":1,\"cmd\":\"hid\",\"args\":{{\"kind\":\"mouse\",\"dx\":{d},\"dy\":{d},\"buttons\":{d},\"wheel\":{d}}}}}\n", .{ m.dx, m.dy, m.buttons, m.wheel }),
-        .key => |k| if (k.n_more == 0)
-            std.fmt.bufPrint(&rb, "{{\"id\":1,\"cmd\":\"hid\",\"args\":{{\"kind\":\"key\",\"usage\":{d},\"mod\":{d}}}}}\n", .{ k.usage, k.modifiers })
-        else
-            std.fmt.bufPrint(&rb, "{{\"id\":1,\"cmd\":\"hid\",\"args\":{{\"kind\":\"key\",\"usage\":{d},\"mod\":{d},\"more\":[{f}]}}}}\n", .{ k.usage, k.modifiers, Usages{ .u = k.more[0..k.n_more] } }),
+        .key => |k| blk: {
+            if (k.n_more == 0) break :blk std.fmt.bufPrint(&rb, "{{\"id\":1,\"cmd\":\"hid\",\"args\":{{\"kind\":\"key\",\"usage\":{d},\"mod\":{d}}}}}\n", .{ k.usage, k.modifiers });
+            break :blk std.fmt.bufPrint(&rb, "{{\"id\":1,\"cmd\":\"hid\",\"args\":{{\"kind\":\"key\",\"usage\":{d},\"mod\":{d},\"more\":[{f}]}}}}\n", .{ k.usage, k.modifiers, Usages{ .u = k.more[0..k.n_more] } });
+        },
     } catch unreachable;
     ipc.writeAll(fd, line) catch {
         try err.writeAll("error: cannot talk to the daemon\n");
@@ -533,17 +533,21 @@ fn hidViaDaemon(req: protocol.HidRequest, out: *std.Io.Writer, err: *std.Io.Writ
 
 fn cmdKeys(out: *std.Io.Writer, cfg: config.Config, flag: bool) error{WriteFailed}!ExitCode {
     const extended = flag or cfg.allow_extended_km_keys;
-    try out.print("Extended KM keys: {s}\n", .{if (cfg.allow_extended_km_keys)
-        "allowed ([ugreen-link] AllowExtendedKmKeys=1 in the config file)"
-    else if (flag)
-        "allowed (--extended)"
-    else
-        "not allowed (only the 6 macOS menu keys; opt in with --extended or AllowExtendedKmKeys=1)"});
+    const extended_why = blk: {
+        if (cfg.allow_extended_km_keys) break :blk "allowed ([ugreen-link] AllowExtendedKmKeys=1 in the config file)";
+        if (flag) break :blk "allowed (--extended)";
+        break :blk "not allowed (only the 6 macOS menu keys; opt in with --extended or AllowExtendedKmKeys=1)";
+    };
+    try out.print("Extended KM keys: {s}\n", .{extended_why});
     try out.writeAll("KM hotkey names (GlSetKmKey index, payload [modifier, 0, keycode, 0 x 8]):\n");
     inline for (@typeInfo(protocol.KmKey).@"enum".fields) |f| {
         const k: protocol.KmKey = @enumFromInt(f.value);
         const c = k.code();
-        const status = if (k.isUiChoice()) "allowed   macOS menu" else if (extended) "allowed   extended" else "needs opt-in";
+        const status = blk: {
+            if (k.isUiChoice()) break :blk "allowed   macOS menu";
+            if (extended) break :blk "allowed   extended";
+            break :blk "needs opt-in";
+        };
         try out.print("  {s:<10} index {d:>2}  modifier 0x{x:0>2} keycode 0x{x:0>2}  {s}{s}\n", .{
             f.name,
             f.value,

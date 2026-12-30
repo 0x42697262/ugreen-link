@@ -444,7 +444,11 @@ pub const Wire = struct {
 /// Builds the socket path from WAYLAND_DISPLAY (default "wayland-0"; absolute paths are used
 /// as is) and XDG_RUNTIME_DIR into `buf` (NUL-terminated, as sockaddr_un.path).
 pub fn socketPath(buf: *[socket_path_len]u8, display: ?[]const u8, runtime_dir: ?[]const u8) error{ NoRuntimeDir, NameTooLong }![]const u8 {
-    const name = if (display) |d| (if (d.len == 0) default_display else d) else default_display;
+    const name = blk: {
+        const d = display orelse break :blk default_display;
+        if (d.len == 0) break :blk default_display;
+        break :blk d;
+    };
     @memset(buf, 0);
     const path = if (std.fs.path.isAbsolutePosix(name))
         std.fmt.bufPrint(buf[0 .. buf.len - 1], "{s}", .{name}) catch return error.NameTooLong

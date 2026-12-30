@@ -305,7 +305,7 @@ pub const Tracer = struct {
                 self.w().print("CBW tag={x:0>8} len={d} dir={s} cdb=", .{
                     std.mem.readInt(u32, c[bot.cbw_tag_offset..][0..4], .little),
                     data_len,
-                    if (c[bot.cbw_flags_offset] & bot.flag_data_in != 0) "in" else if (data_len == 0) "none" else "out",
+                    cbwDirection(c[bot.cbw_flags_offset], data_len),
                 }) catch {};
                 self.cdb(c[bot.cbw_cb_offset..][0..cb_len]);
             },
@@ -973,10 +973,10 @@ pub fn Daemon(comptime Provider: type) type {
             };
             if (parsed != .object) return self.replyErr(cl, 0, .usage, "request must be a JSON object");
             const obj = parsed.object;
-            const id: i64 = if (obj.get("id")) |v| (if (v == .integer) v.integer else 0) else 0;
+            const id: i64 = integerOf(obj.get("id")) orelse 0;
             const cmd_v = obj.get("cmd") orelse return self.replyErr(cl, id, .usage, "missing \"cmd\"");
             if (cmd_v != .string) return self.replyErr(cl, id, .usage, "\"cmd\" must be a string");
-            const args: ?std.json.ObjectMap = if (obj.get("args")) |v| (if (v == .object) v.object else null) else null;
+            const args: ?std.json.ObjectMap = objectOf(obj.get("args"));
             const cmd = cmd_v.string;
 
             const c = std.meta.stringToEnum(Command, cmd) orelse return self.replyErr(cl, id, .usage, "unknown command");
@@ -1142,7 +1142,11 @@ pub fn Daemon(comptime Provider: type) type {
                             const moved = !self.sess.hasDevice();
                             if (p.wait_ms == 0 or moved or now >= p.sent_at.? +| p.wait_ms) {
                                 var b: [limits.json_bytes]u8 = undefined;
-                                const moved_s = if (p.wait_ms == 0) "null" else if (moved) "true" else "false";
+                                const moved_s = blk: {
+                                    if (p.wait_ms == 0) break :blk "null";
+                                    if (moved) break :blk "true";
+                                    break :blk "false";
+                                };
                                 const r = std.fmt.bufPrint(&b, "{{\"sent\":true,\"link\":\"{s}\",\"moved\":{s}}}", .{ p.link_at_request.name(), moved_s }) catch continue;
                                 self.replyOk(cl, p.id, r);
                                 cl.pending = null;
@@ -1255,7 +1259,7 @@ pub fn Daemon(comptime Provider: type) type {
                 },
                 .job_end => |j| {
                     try s.objectField("state");
-                    try s.write(if (j.err == null) "done" else if (j.err.? == error.Canceled or j.err.? == error.PeerCanceled) "canceled" else "error");
+                    try s.write(jobState(j.err));
                     try s.objectField("direction");
                     try s.write(if (j.incoming) "in" else "out");
                     if (j.err) |je| {
@@ -2083,7 +2087,7 @@ pub fn Daemon(comptime Provider: type) type {
                 self.log(.clipboard_image_send_busy, .{});
                 return;
             }
-            var img = (if (std.mem.eql(u8, mime, image.mime.png)) image.decodePng(self.alloc, bytes) else if (image.bmpFileDib(bytes)) |dib| image.decodeDib(self.alloc, dib) else error.BadImage) catch |e| {
+            var img = decodeImage(self.alloc, mime, bytes) catch |e| {
                 self.log(.clipboard_image_read_failed, .{@errorName(e)});
                 return;
             };
@@ -2667,6 +2671,40 @@ pub fn openTraceFile(path: []const u8) !std.fs.File {
     errdefer posix.close(fd);
     try posix.fchmod(fd, env_paths.file_private);
     return .{ .handle = fd };
+}
+
+fn cbwDirection(flags: u8, data_len: u32) []const u8 {
+    if (flags & bot.flag_data_in != 0) return "in";
+    if (data_len == 0) return "none";
+    return "out";
+}
+
+fn integerOf(v: ?std.json.Value) ?i64 {
+    const x = v orelse return null;
+    return switch (x) {
+        .integer => |i| i,
+        else => null,
+    };
+}
+
+fn objectOf(v: ?std.json.Value) ?std.json.ObjectMap {
+    const x = v orelse return null;
+    return switch (x) {
+        .object => |o| o,
+        else => null,
+    };
+}
+
+fn jobState(err: ?anyerror) []const u8 {
+    const e = err orelse return "done";
+    if (e == error.Canceled or e == error.PeerCanceled) return "canceled";
+    return "error";
+}
+
+fn decodeImage(gpa: std.mem.Allocator, mime: []const u8, bytes: []const u8) image.Error!image.Rgba {
+    if (std.mem.eql(u8, mime, image.mime.png)) return image.decodePng(gpa, bytes);
+    const dib = image.bmpFileDib(bytes) orelse return error.BadImage;
+    return image.decodeDib(gpa, dib);
 }
 
 const bridge_sim = @import("bridge_sim.zig");

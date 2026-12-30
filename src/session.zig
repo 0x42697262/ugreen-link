@@ -1754,7 +1754,10 @@ pub fn Session(comptime Bus: type) type {
             var w: u64 = switch (self.phase) {
                 .idle => now + timing.session_idle_tick_ms,
                 .inquiry, .init_switch, .init_flush => self.deadline,
-                .running => if (self.ownStreamBusy(now)) @max(self.job_next_at, now) else self.next_poll,
+                .running => blk: {
+                    if (self.ownStreamBusy(now)) break :blk @max(self.job_next_at, now);
+                    break :blk self.next_poll;
+                },
             };
             if (self.phase == .running and self.rx_chain != null) return now;
             if (self.phase == .running) {

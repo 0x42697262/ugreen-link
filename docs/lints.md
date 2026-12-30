@@ -113,6 +113,20 @@ and every level a call site may pick maps back to one of the event's levels.
 - The lint's own tests ("the comment lint: …") pin each check with small samples, and samples that
   only look like a hit (`UTF-16LE`, `F1..F12`, `x86-64`, `.mdx`) must pass.
 
+## No nested conditional expressions (`keys.zig`)
+
+- `keys.nestedConditionals` parses each file of `src/` with `std.zig.Ast` (the simulator
+  included) and reports, in production code, every conditional expression nested in another:
+  - an `if … else` whose then or else branch is itself an `if … else` (also inside parentheses,
+    and with a payload: `if (o) |v| (if (v == 0) a else b) else c`);
+  - a `switch` prong whose value is an `if … else`.
+- A conditional expression here is an `if` with an `else` whose then branch is not a block. So a
+  braceless statement chain (`if (a) f() else if (b) g() else h();`) counts too; with braces it is
+  a statement chain and passes. An `if` without `else` (`.x => if (y) g()`) passes.
+- The fix: a labeled block with early `break :blk` lines, a `switch`, or a small function.
+- Its own test pins what it catches and what it lets through, including test blocks and the test
+  section (skipped).
+
 ## Formatting (`build.zig`)
 
 - `zig build test` depends on a `zig fmt --check` step over `build.zig`, `build.zig.zon`, `src/`

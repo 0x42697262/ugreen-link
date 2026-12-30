@@ -798,7 +798,11 @@ fn withName(out: *std.Io.Writer, text: []const u8, key_name: []const u8, want: S
         if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, line[0..eq], " \t"), key_name)) present = true;
     }
     const ends_nl = text.len > 0 and text[text.len - 1] == '\n';
-    const emit_lines = if (text.len == 0) 0 else if (ends_nl) n_lines - 1 else n_lines;
+    const emit_lines = blk: {
+        if (text.len == 0) break :blk 0;
+        if (ends_nl) break :blk n_lines - 1;
+        break :blk n_lines;
+    };
 
     if (!present and want == .top and last_in_section == null) {
         try out.print("{s}={s}\n", .{ key_name, value });

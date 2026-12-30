@@ -558,12 +558,13 @@ pub const Capture = struct {
         self.rearmed = false;
         const timer = why == .escaped;
         self.rearm = .{ .why = why, .off_at = now, .since = @max(now, @max(self.last_input, @max(self.last_motion, self.last_stray))), .timer = timer };
-        if (same_session)
-            self.log(.mouse_rearm_on_edge, .{@tagName(self.cfg.edge)})
-        else if (timer)
-            self.log(.mouse_rearm_timed, .{self.rearmDelay() / std.time.ms_per_s})
-        else
+        if (same_session) {
+            self.log(.mouse_rearm_on_edge, .{@tagName(self.cfg.edge)});
+        } else if (timer) {
+            self.log(.mouse_rearm_timed, .{self.rearmDelay() / std.time.ms_per_s});
+        } else {
             self.log(.mouse_rearm_on_relink, .{});
+        }
     }
 
     fn offNoBarrier(self: *Capture, now: u64) void {
@@ -1354,7 +1355,11 @@ pub const Capture = struct {
         for (self.barriers[0..self.n_barriers]) |bar| {
             const lo: f64 = @floatFromInt(if (vertical) @min(bar.y1, bar.y2) else @min(bar.x1, bar.x2));
             const hi: f64 = @floatFromInt(if (vertical) @max(bar.y1, bar.y2) else @max(bar.x1, bar.x2));
-            const dist: f64 = if (along < lo) lo - along else if (along > hi) along - hi else 0;
+            const dist: f64 = blk: {
+                if (along < lo) break :blk lo - along;
+                if (along > hi) break :blk along - hi;
+                break :blk 0;
+            };
             if (dist < best_dist) {
                 best_dist = dist;
                 best = .{ lo, hi };

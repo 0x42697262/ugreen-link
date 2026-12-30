@@ -1003,3 +1003,95 @@ test "no explanatory comments in production code (guidelines 4.1; the why lives 
         }
     }
 }
+
+// ---- No nested conditional expressions (AGENTS.md "Style"; docs/lints.md)
+
+const Ast = std.zig.Ast;
+
+fn isBlock(tree: *const Ast, node: Ast.Node.Index) bool {
+    return switch (tree.nodeTag(node)) {
+        .block, .block_two, .block_semicolon, .block_two_semicolon => true,
+        else => false,
+    };
+}
+
+fn ungrouped(tree: *const Ast, node: Ast.Node.Index) Ast.Node.Index {
+    var n = node;
+    while (tree.nodeTag(n) == .grouped_expression) n = tree.nodeData(n).node_and_token[0];
+    return n;
+}
+
+/// An `if` with an `else` whose then branch is not a block: a conditional expression (a value,
+/// or a one-line statement shaped like one).
+fn conditionalExpr(tree: *const Ast, node: Ast.Node.Index) bool {
+    const f = tree.fullIf(ungrouped(tree, node)) orelse return false;
+    if (f.ast.else_expr == .none) return false;
+    return !isBlock(tree, f.ast.then_expr);
+}
+
+/// The 1-based line of every conditional expression nested in another one in the production code
+/// of `src`: an `if … else` expression whose then or else branch is an `if … else` expression,
+/// and a `switch` prong whose value is an `if … else` expression.
+pub fn nestedConditionals(gpa: std.mem.Allocator, src: [:0]const u8, out: *std.ArrayList(usize)) !void {
+    var tree = try Ast.parse(gpa, src, .zig);
+    defer tree.deinit(gpa);
+    const prod_end = if (std.mem.indexOf(u8, src, "\n" ++ test_section_start)) |i| i else src.len;
+    var tests: std.ArrayList([2]usize) = .empty;
+    defer tests.deinit(gpa);
+    for (tree.rootDecls()) |d| if (tree.nodeTag(d) == .test_decl)
+        try tests.append(gpa, .{ tree.tokenStart(tree.firstToken(d)), tree.tokenStart(tree.lastToken(d)) });
+    for (0..tree.nodes.len) |i| {
+        const node: Ast.Node.Index = @enumFromInt(i);
+        const at = tree.tokenStart(tree.firstToken(node));
+        if (at >= prod_end) continue;
+        const in_test = for (tests.items) |t| {
+            if (at >= t[0] and at <= t[1]) break true;
+        } else false;
+        if (in_test) continue;
+        const nested = blk: {
+            if (tree.fullIf(node)) |f| {
+                if (!conditionalExpr(&tree, node)) break :blk false;
+                const e = f.ast.else_expr.unwrap().?;
+                break :blk conditionalExpr(&tree, f.ast.then_expr) or conditionalExpr(&tree, e);
+            }
+            if (tree.fullSwitchCase(node)) |c| break :blk conditionalExpr(&tree, c.ast.target_expr);
+            break :blk false;
+        };
+        if (nested) try out.append(gpa, std.mem.count(u8, src[0..at], "\n") + 1);
+    }
+}
+
+test "no nested conditional expressions in production code (AGENTS.md \"Style\")" {
+    var bad = false;
+    inline for (@import("lint_files").src_files) |name| {
+        var found: std.ArrayList(usize) = .empty;
+        defer found.deinit(testing.allocator);
+        try nestedConditionals(testing.allocator, @embedFile(name), &found);
+        for (found.items) |l| {
+            std.debug.print("{s}:{d}: nested conditional expression (use a switch or a small function)\n", .{ name, l });
+            bad = true;
+        }
+    }
+    try testing.expect(!bad);
+}
+
+fn expectNested(want: []const usize, src: [:0]const u8) !void {
+    var found: std.ArrayList(usize) = .empty;
+    defer found.deinit(testing.allocator);
+    try nestedConditionals(testing.allocator, src, &found);
+    try testing.expectEqualSlices(usize, want, found.items);
+}
+
+test "the nested-conditional lint: what it catches and what it lets through" {
+    try expectNested(&.{1}, "const a = if (x) 1 else if (y) 2 else 3;\n");
+    try expectNested(&.{1}, "const a = if (x) (if (y) 1 else 2) else 3;\n");
+    try expectNested(&.{1}, "const a = if (o) |v| (if (v == 0) 1 else 2) else 3;\n");
+    try expectNested(&.{2}, "fn f() void {\n    if (x) g() else if (y) h() else k();\n}\n");
+    try expectNested(&.{2}, "const a = switch (e) {\n    .x => if (y) 1 else 2,\n    else => 3,\n};\n");
+    try expectNested(&.{ 1, 3 }, "const a = if (x) 1 else if (y) 2 else 3;\nconst b = 1;\nconst c = if (x) 1 else if (y) 2 else 3;\n");
+    try expectNested(&.{}, "fn f() void {\n    if (x) {\n        g();\n    } else if (y) {\n        h();\n    } else k();\n}\n");
+    try expectNested(&.{}, "const a = if (x) 1 else 2;\nconst b = if (o) |v| v else 0;\n");
+    try expectNested(&.{}, "const a = switch (e) {\n    .x => if (y) g(),\n    .z => blk: {\n        if (y) break :blk 1;\n        break :blk 2;\n    },\n};\n");
+    try expectNested(&.{}, "test \"t\" {\n    const a = if (x) 1 else if (y) 2 else 3;\n}\n");
+    try expectNested(&.{}, "const b = 1;\nconst testing = std.testing;\nconst a = if (x) 1 else if (y) 2 else 3;\n");
+}

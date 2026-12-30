@@ -483,7 +483,11 @@ pub const Bridge = struct {
                     self.waitForPacket(side);
                     c.t = self.now;
                 }
-                const real: u32 = if (s.inbox_len == 0) 0 else if (s.inbox_kind[s.inbox_head] == 0xFF) packet.min_len else s.long_len[s.inbox_kind[s.inbox_head]];
+                const real: u32 = blk: {
+                    if (s.inbox_len == 0) break :blk 0;
+                    if (s.inbox_kind[s.inbox_head] == 0xFF) break :blk packet.min_len;
+                    break :blk s.long_len[s.inbox_kind[s.inbox_head]];
+                };
                 if (s.inbox_len == 0 or len != real) {
                     if (s.inbox_len != 0) s.wrong_len_reads += 1;
                     s.failed_reads += 1;

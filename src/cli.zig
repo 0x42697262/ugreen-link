@@ -220,10 +220,14 @@ fn get(v: std.json.Value, path: []const []const u8) ?std.json.Value {
 const absent = "-";
 
 fn str(v: std.json.Value, path: []const []const u8) []const u8 {
-    const x = get(v, path) orelse return absent;
+    return strOr(v, path, absent);
+}
+
+fn strOr(v: std.json.Value, path: []const []const u8, default: []const u8) []const u8 {
+    const x = get(v, path) orelse return default;
     return switch (x) {
         .string => |s| s,
-        else => absent,
+        else => default,
     };
 }
 
@@ -773,7 +777,7 @@ fn printFilesStatus(body: std.json.Value, out: *std.Io.Writer) !void {
         try out.print("offering: {d} file(s), {d} bytes\n", .{ int(body, &.{ "offer", "files" }) orelse 0, int(body, &.{ "offer", "bytes" }) orelse 0 });
     };
     if (boolean(body, &.{"peer_offers"})) try out.writeAll("the other PC offers files: `ugreen-link files paste DIR`\n");
-    try out.print("policy: {s}, auto paste: {s}\n", .{ str(body, &.{"policy"}), if (get(body, &.{"auto_paste_dir"})) |d| (if (d == .string) d.string else "off") else "off" });
+    try out.print("policy: {s}, auto paste: {s}\n", .{ str(body, &.{"policy"}), strOr(body, &.{"auto_paste_dir"}, "off") });
     if (int(body, &.{"rate_limit_mbps"})) |l| {
         if (l == 0) try out.writeAll("limit: off") else try out.print("limit: {d} MB/s", .{l});
         try out.print(", disk I/O priority: {s}\n", .{str(body, &.{"io_priority"})});

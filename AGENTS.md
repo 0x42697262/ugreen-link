@@ -76,7 +76,8 @@ or the environment themselves.
   - Clipboard contents, file contents, typed keys and the portal token are never logged. The trace
     redacts them unless `--trace-payloads` is given.
   - Only synthetic data in the repo (no real user names, hosts or paths).
-- **Style:** no nested conditional expressions; American English ("canceled").
+- **Style:** no nested conditional expressions (enforced by a test in `keys.zig`); American
+  English ("canceled").
 - **4.2 numbers:** no inline magic numbers in logic: limits in `limits.zig`, durations in
   `timing.zig`, file modes in `paths.zig`, exit codes in `exit.zig`, input codes in `evdev.zig`,
   config defaults and ranges in `config.spec`; wire values as named tables in their codec or

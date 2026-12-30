@@ -327,8 +327,14 @@ pub const FileWriter = struct {
         const r = &self.receiver.?;
         const h = packet.parseHeader(pkt) orelse return;
         const a: files.Action = switch (h.ty) {
-            .folder_info, .file_info => if (packet.parseEntry(pkt)) |e| r.entry(h.ty == .folder_info, e) else .{ .cancel = .bad_name },
-            .data => if (packet.dataPayload(pkt)) |d| r.data(d) else .{ .cancel = .unexpected },
+            .folder_info, .file_info => blk: {
+                const e = packet.parseEntry(pkt) orelse break :blk .{ .cancel = .bad_name };
+                break :blk r.entry(h.ty == .folder_info, e);
+            },
+            .data => blk: {
+                const d = packet.dataPayload(pkt) orelse break :blk .{ .cancel = .unexpected };
+                break :blk r.data(d);
+            },
             .file_end => r.end(if (pkt.len > packet.file_end_status_offset) pkt[packet.file_end_status_offset] else 0),
             else => .ok,
         };
