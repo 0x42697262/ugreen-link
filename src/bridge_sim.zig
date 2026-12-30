@@ -810,6 +810,35 @@ pub const Harness = struct {
 
 const testing = std.testing;
 
+/// The most virtual time a test runs the harness while it waits for a count or a state (a hang
+/// guard: what the tests wait for comes within seconds).
+const sim_wait_ms: u64 = 60_000;
+
+/// Runs 1 ms at a time until `n.*` reaches `want`; error.TestTimeout after `sim_wait_ms`.
+fn runUntilCount(h: *Harness, n: *const usize, want: usize) !void {
+    const end = h.bridge.now + sim_wait_ms;
+    while (n.* < want) {
+        if (h.bridge.now >= end) {
+            std.debug.print("a count stayed at {d} for {d} ms of virtual time (want {d})\n", .{ n.*, sim_wait_ms, want });
+            return error.TestTimeout;
+        }
+        h.runUntil(h.bridge.now + 1);
+    }
+}
+
+fn crossTransmitting(h: *Harness, _: void) bool {
+    const tx = h.sess(0).tx orelse return false;
+    return tx.kind == .mouse_cross;
+}
+
+fn clipSending(h: *Harness, _: void) bool {
+    return h.sess(0).clip_send != null;
+}
+
+fn notConnected0(h: *Harness, _: void) bool {
+    return !h.sess(0).connected;
+}
+
 fn bothConnected(h: *Harness) bool {
     return h.sess(0).status() == .connected and h.sess(1).status() == .connected;
 }
@@ -1364,10 +1393,12 @@ test "hid G1: a stop right after the press still sends the release before the st
     h.runUntil(1_000);
     try h.sess(0).requestHid(&.{ protocol.keyReport(0, 0x04), protocol.keyReport(0, 0) });
     const s = h.side(0);
-    while (s.n_hid == 0) h.runUntil(h.bridge.now + 1);
+    try runUntilCount(h, &s.n_hid, 1);
     h.sess(0).beginStop();
     // Not done before the release is out, step by step.
+    const release_by = h.bridge.now + sim_wait_ms;
     while (s.n_hid < 2) {
+        if (h.bridge.now >= release_by) return error.TestTimeout;
         try testing.expect(!h.sess(0).stop_done);
         _ = h.sess(0).step(h.bridge.now);
         if (s.n_hid < 2) try testing.expect(!h.sess(0).stop_done);
@@ -1398,7 +1429,7 @@ test "hid G1: a send error after a press with a button held sends the button rel
     var buf: [8]protocol.HidReport = undefined;
     try h.sess(0).requestHid(try protocol.mouseMove(300, 0, 1, 0, &buf)); // 3 moves with button 1, then 01 00..
     const s = h.side(0);
-    while (s.n_hid == 0) h.runUntil(h.bridge.now + 1);
+    try runUntilCount(h, &s.n_hid, 1);
     s.fail_hid = 1; // the second move report fails
     h.runUntil(h.bridge.now + 100);
     try testing.expectEqual(session.RequestState.failed, h.sess(0).hid_req);
@@ -1409,7 +1440,7 @@ test "hid G1: a send error after a press with a button held sends the button rel
     // Key press, then the release fails twice (in the sequence, then as the abort's release):
     // the one retry sends it.
     try h.sess(0).requestHid(&.{ protocol.keyReport(0x02, 0x04), protocol.keyReport(0, 0) });
-    while (s.n_hid == 2) h.runUntil(h.bridge.now + 1);
+    try runUntilCount(h, &s.n_hid, 3);
     s.fail_hid = 2;
     h.runUntil(h.bridge.now + 35_000); // owed resets (G6-T1) hold the retry up to 10 s
     try testing.expectEqual(@as(usize, 4), s.n_hid);
@@ -1424,7 +1455,7 @@ test "hid G1: device lost after the press: the release goes out first after the 
     h.runUntil(1_000);
     try h.sess(0).requestHid(&.{ protocol.keyReport(0, 0x04), protocol.keyReport(0, 0) });
     const s = h.side(0);
-    while (s.n_hid == 0) h.runUntil(h.bridge.now + 1);
+    try runUntilCount(h, &s.n_hid, 1);
     h.bridge.reenumerate();
     h.runUntil(h.bridge.now + 100);
     try testing.expect(!h.sess(0).hasDevice());
@@ -1465,7 +1496,7 @@ test "hid G1: a release that keeps failing is given up after one retry and stays
     h.runUntil(1_000);
     const s = h.side(0);
     try h.sess(0).requestHid(&.{ protocol.keyReport(0, 0x04), protocol.keyReport(0, 0) });
-    while (s.n_hid == 0) h.runUntil(h.bridge.now + 1);
+    try runUntilCount(h, &s.n_hid, 1);
     s.fail_hid = 3;
     h.runUntil(h.bridge.now + 35_000); // owed resets (G6-T1): attempts wait for them
     try testing.expectEqual(@as(usize, 1), s.n_hid);
@@ -1490,7 +1521,7 @@ fn linkedStopSession(phase: u64, delay: u64, fail_send_cmd: bool) !void {
     }
     const s = h.side(0);
     try h.sess(0).requestHid(&.{ protocol.keyReport(0, 0x04), protocol.keyReport(0, 0) });
-    while (s.n_hid == 0) h.runUntil(h.bridge.now + 1);
+    try runUntilCount(h, &s.n_hid, 1);
     h.runUntil(h.bridge.now + delay);
     if (fail_send_cmd) s.fail_send_cmd = 1;
     h.sess(0).beginStop();
@@ -1638,7 +1669,7 @@ test "hid stream: a send error ends the stream and releases what the wire may ho
     ts.out.buttonEvent(0x110, true);
     ts.out.motion(10, 0);
     const s = h.side(0);
-    while (s.n_hid == 0) h.runUntil(h.bridge.now + 1);
+    try runUntilCount(h, &s.n_hid, 1);
     s.fail_hid = 1; // the drag motion fails
     h.runUntil(h.bridge.now + 100);
     try testing.expectEqual(@as(usize, 1), ts.n_ended);
@@ -1657,7 +1688,7 @@ test "hid stream: device lost ends the stream; the release goes out first after 
     try h.sess(0).attachStream(ts.src());
     ts.out.keyEvent(30, true);
     const s = h.side(0);
-    while (s.n_hid == 0) h.runUntil(h.bridge.now + 1);
+    try runUntilCount(h, &s.n_hid, 1);
     h.bridge.reenumerate();
     h.runUntil(h.bridge.now + 100);
     try testing.expectEqual(@as(?anyerror, error.DeviceLost), ts.ended_with);
@@ -1677,7 +1708,7 @@ test "hid stream: a stop ends the stream and is not done before the release" {
     try h.sess(0).attachStream(ts.src());
     ts.out.keyEvent(30, true);
     const s = h.side(0);
-    while (s.n_hid == 0) h.runUntil(h.bridge.now + 1);
+    try runUntilCount(h, &s.n_hid, 1);
     h.sess(0).beginStop();
     try testing.expectEqual(@as(?anyerror, error.Canceled), ts.ended_with);
     try testing.expect(!h.sess(0).stop_done);
@@ -2130,7 +2161,7 @@ test "MouseCross 0x50 (gate X6): a cancelled request is not sent, before or afte
     // Cancelled while its transmit waits for the grant.
     h.sess(0).cross_req = .idle;
     try h.sess(0).requestMouseCross(3, 1);
-    while (h.sess(0).tx == null or h.sess(0).tx.?.kind != .mouse_cross) h.runUntil(h.bridge.now + 1);
+    try stepUntil(h, sim_wait_ms, {}, crossTransmitting);
     h.sess(0).cancelMouseCross();
     try testing.expectEqual(session.RequestState.pending, h.sess(0).cross_req);
     const flushes = h.sess(0).counters.flushes;
@@ -2521,7 +2552,7 @@ test "file job: the receiver cancels mid-job; the sender cancels mid-job (flags 
     try testing.expect(h.runFor(5_000, bothConnected));
     var job = FakeJob{ .chunks = 200 };
     try h.sess(1).requestJob(job.source());
-    while (rec.n < 6) h.runUntil(h.bridge.now + 1);
+    try runUntilCount(h, &rec.n, 6);
     // Mid-way through the stream (R3): the cancel's type 5 goes before any further read.
     try testing.expect(h.sess(0).rx_chain != null);
     const pin = h.sess(0).counters.packets_in;
@@ -2541,7 +2572,7 @@ test "file job: the receiver cancels mid-job; the sender cancels mid-job (flags 
     h.sess(0).job_sink = rec2.sink();
     var job2 = FakeJob{ .chunks = 200 };
     try h.sess(1).requestJob(job2.source());
-    while (rec2.n < 6) h.runUntil(h.bridge.now + 1);
+    try runUntilCount(h, &rec2.n, 6);
     h.sess(1).cancelJob();
     h.runUntil(h.bridge.now + 1_000);
     try testing.expectEqual(@as(?anyerror, error.Canceled), h.sess(1).job_err);
@@ -2604,7 +2635,7 @@ test "2gb-run2: no SendCmd of ours while our job stream is mid-chain; a 0x50 ask
     h.sess(1).timing.job_gap = 5;
     var job = FakeJob{ .chunks = 400 };
     try h.sess(1).requestJob(job.source());
-    while (rec.n < 20) h.runUntil(h.bridge.now + 1);
+    try runUntilCount(h, &rec.n, 20);
     const t_req = h.bridge.now;
     try h.sess(1).requestMouseCross(5, 5);
     while (h.sess(1).cross_req == .pending and h.bridge.now < t_req + 3_000) h.runUntil(h.bridge.now + 1);
@@ -2639,7 +2670,7 @@ fn stopMidChain(pace_ms: u64) !void {
     h.sess(0).timing.pace_ms = pace_ms;
     var job = FakeJob{ .chunks = 4000 };
     try h.sess(1).requestJob(job.source());
-    while (rec.n < 20) h.runUntil(h.bridge.now + 1);
+    try runUntilCount(h, &rec.n, 20);
     h.sess(1).beginStop();
     const t0 = h.bridge.now;
     while (!h.sess(1).stop_done and h.bridge.now < t0 + 6_000) h.runUntil(h.bridge.now + 1);
@@ -2726,7 +2757,7 @@ fn hidGapWhileReceiving(gap_ms: u64) !u64 {
     h.sess(1).timing.job_gap = gap_ms;
     var job = FakeJob{ .chunks = 600 };
     try h.sess(1).requestJob(job.source());
-    while (rec.n < 10) h.runUntil(h.bridge.now + 1);
+    try runUntilCount(h, &rec.n, 10);
     const s = h.side(0);
     const from = s.n_log;
     const t0 = h.bridge.now;
@@ -3006,7 +3037,7 @@ test "file job: other packets go between job packets; the job goes on with a gra
     h.sess(1).timing.job_gap = 25;
     var job = FakeJob{ .chunks = 30 };
     try h.sess(1).requestJob(job.source());
-    while (rec.n < 5) h.runUntil(h.bridge.now + 1);
+    try runUntilCount(h, &rec.n, 5);
     try h.sess(1).requestMouseCross(5, 5);
     h.runUntil(h.bridge.now + 3_000);
     try testing.expectEqual(session.RequestState.sent, h.sess(1).cross_req);
@@ -3059,7 +3090,7 @@ test "file job (S1, S2): a packet not taken is not sent again on our own; 0x85 c
     try testing.expect(h.runFor(5_000, bothConnected));
     var job = FakeJob{ .chunks = 50 };
     try h.sess(1).requestJob(job.source());
-    while (rec.n < 6) h.runUntil(h.bridge.now + 1);
+    try runUntilCount(h, &rec.n, 6);
     // The receiver stops reading for a while: its buffer fills, the sender's packet fails.
     h.hosts[0].running = false;
     h.runUntil(h.bridge.now + 300);
@@ -3106,7 +3137,7 @@ test "file job (S1, S2): a packet not taken is not sent again on our own; 0x85 c
     h.sess(1).timing.job_gap = 15;
     var job2 = FakeJob{ .chunks = 200 };
     try h.sess(1).requestJob(job2.source());
-    while (rec2.n < 5) h.runUntil(h.bridge.now + 1);
+    try runUntilCount(h, &rec2.n, 5);
     h.side(1).deliver(packet.response(900, 1, h.sess(1).job_out.?.stream));
     h.runUntil(h.bridge.now + 1_000);
     try testing.expectEqual(@as(usize, 1), job2.skipped);
@@ -3128,7 +3159,7 @@ test "file job: the link drops mid-job: both sides end it" {
     try testing.expect(h.runFor(5_000, bothConnected));
     var job = FakeJob{ .chunks = 200 };
     try h.sess(1).requestJob(job.source());
-    while (rec.n < 4) h.runUntil(h.bridge.now + 1);
+    try runUntilCount(h, &rec.n, 4);
     h.sess(0).beginStop();
     h.runUntil(h.bridge.now + 3_000);
     try testing.expectEqual(session.RequestState.failed, h.sess(1).job_req);
@@ -3147,7 +3178,7 @@ test "file job: TxSeq wraps 255 -> 1 (never 0); a 0x85 for another stream does n
     try testing.expect(h.runFor(5_000, bothConnected));
     var job = FakeJob{ .chunk = 16, .chunks = 300 };
     try h.sess(1).requestJob(job.source());
-    while (rec.n < 6) h.runUntil(h.bridge.now + 1);
+    try runUntilCount(h, &rec.n, 6);
     h.side(1).deliver(packet.response(900, packet.resp_cancel, h.sess(1).job_out.?.stream + 1000));
     var zero = false;
     var wraps: usize = 0;
@@ -3313,7 +3344,7 @@ fn s1Case(chunk: u32) !void {
     try testing.expect(h.runFor(5_000, bothConnected));
     var job = FakeJob{ .chunks = 30, .chunk = chunk };
     try h.sess(1).requestJob(job.source());
-    while (rec.n < 4) h.runUntil(h.bridge.now + 1);
+    try runUntilCount(h, &rec.n, 4);
     // Every transmit fails from now on (grants still come).
     h.side(1).fail_type0 = 1000;
     var w: usize = 0;
@@ -3416,7 +3447,7 @@ test "file job (gate P3 r3 G3-F1): the bridge re-enumerates mid-job: both sides 
     try testing.expect(h.runFor(5_000, bothConnected));
     var job = FakeJob{ .chunks = 200 };
     try h.sess(1).requestJob(job.source());
-    while (rec.n < 4) h.runUntil(h.bridge.now + 1);
+    try runUntilCount(h, &rec.n, 4);
     _ = countEvents(h.sess(0), .job_end);
     h.sess(0).detach(); // what the loop does on a device loss
     try testing.expectEqual(@as(usize, 1), countEvents(h.sess(0), .job_end));
@@ -3482,7 +3513,7 @@ test "clipboard stream (gate P3 r3 G3-W2): data TxSeq from 2; a failed packet en
     defer testing.allocator.free(data);
     @memset(data, 3);
     try h.sess(0).requestClipboardFormat(data, packet.clip_format_dib);
-    while (h.sess(0).clip_send == null) h.runUntil(h.bridge.now + 1);
+    try stepUntil(h, sim_wait_ms, {}, clipSending);
     try testing.expectEqual(@as(u8, 3), h.sess(0).clip_send.?.seq); // the first 0x88 went out with 2
     // A failed data packet: the stream ends, FlushCmdReq, the link stays.
     const flushes = h.side(0).count(6, null);
@@ -3496,7 +3527,7 @@ test "clipboard stream (gate P3 r3 G3-W2): data TxSeq from 2; a failed packet en
     h.sess(0).clip_req = .idle;
     h.sess(0).timing.job_gap = 30;
     try h.sess(0).requestClipboardFormat(data, packet.clip_format_dib);
-    while (h.sess(0).clip_send == null) h.runUntil(h.bridge.now + 1);
+    try stepUntil(h, sim_wait_ms, {}, clipSending);
     h.sess(1).beginStop();
     h.runUntil(h.bridge.now + 300);
     try testing.expect(!h.sess(0).connected);
@@ -3551,10 +3582,10 @@ test "clipboard stream (gate P3 r4 G4-T1, K04/K05): no 0x88 once unlinked; a dev
     @memset(data, 5);
     // K05: the peer stops mid-stream; from the moment we are unlinked no 0x88 goes out.
     try h.sess(0).requestClipboardFormat(data, packet.clip_format_dib);
-    while (h.sess(0).clip_send == null) h.runUntil(h.bridge.now + 1);
+    try stepUntil(h, sim_wait_ms, {}, clipSending);
     h.runUntil(h.bridge.now + 600);
     h.sess(1).beginStop();
-    while (h.sess(0).connected) h.runUntil(h.bridge.now + 1);
+    try stepUntil(h, sim_wait_ms, {}, notConnected0);
     const at_drop = std.mem.count(u8, h.side(0).sent(), &.{0x88});
     h.runUntil(h.bridge.now + 1_000);
     try testing.expectEqual(at_drop, std.mem.count(u8, h.side(0).sent(), &.{0x88}));
@@ -3579,7 +3610,7 @@ test "clipboard stream (gate P3 r4 G4-T1, K04): detach mid-stream clears it; rea
     defer testing.allocator.free(data);
     @memset(data, 5);
     try h.sess(0).requestClipboardFormat(data, packet.clip_format_dib);
-    while (h.sess(0).clip_send == null) h.runUntil(h.bridge.now + 1);
+    try stepUntil(h, sim_wait_ms, {}, clipSending);
     h.runUntil(h.bridge.now + 600);
     h.sess(0).detach();
     try testing.expect(h.sess(0).clip_send == null);

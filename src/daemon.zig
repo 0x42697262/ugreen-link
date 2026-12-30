@@ -2790,6 +2790,18 @@ pub const TestRig = struct {
         }
     }
 
+    /// Runs 1 ms at a time until `n.*` reaches `want`; error.TestTimeout after `sim_wait_ms`.
+    fn runUntilCount(self: *TestRig, n: *const usize, want: usize) !void {
+        const end = self.bridge.now + sim_wait_ms;
+        while (n.* < want) {
+            if (self.bridge.now >= end) {
+                std.debug.print("a count stayed at {d} for {d} ms of virtual time (want {d})\n", .{ n.*, sim_wait_ms, want });
+                return error.TestTimeout;
+            }
+            self.runUntil(self.bridge.now + 1);
+        }
+    }
+
     /// Send one request and run until a reply line arrives (or `limit` ms pass).
     fn request(self: *TestRig, i: usize, line: []const u8, limit: u64, out: []u8) ![]const u8 {
         const fd = try ipc.connect(self.path(i));
@@ -2815,6 +2827,10 @@ pub const TestRig = struct {
         }
     }
 };
+
+/// The most virtual time a test runs the rig while it waits for a count (a hang guard: what the
+/// tests wait for comes within seconds).
+const sim_wait_ms: u64 = 60_000;
 
 fn has(hay: []const u8, needle: []const u8) bool {
     return std.mem.indexOf(u8, hay, needle) != null;
@@ -3466,7 +3482,7 @@ test "hid G1: client A presses a key, client B stops the daemon: the release goe
     r.runUntil(r.bridge.now + 2);
     try ipc.writeAll(a, "{\"id\":1,\"cmd\":\"hid\",\"args\":{\"kind\":\"key\",\"usage\":4}}\n");
     const s = &r.bridge.sides[0];
-    while (s.n_hid == 0) r.runUntil(r.bridge.now + 1);
+    try r.runUntilCount(&s.n_hid, 1);
     try ipc.writeAll(b, "{\"id\":2,\"cmd\":\"stop\"}\n");
     r.runUntil(r.bridge.now + 200);
     try testing.expect(r.d[0].done);
@@ -3735,7 +3751,7 @@ fn linkedStopCase(delay_ms: u64, fail_send_cmd: bool, grant_fast: bool) !struct 
     r.runUntil(r.bridge.now + 2);
     try ipc.writeAll(a, "{\"id\":1,\"cmd\":\"hid\",\"args\":{\"kind\":\"key\",\"usage\":4}}\n");
     const s = &r.bridge.sides[0];
-    while (s.n_hid == 0) r.runUntil(r.bridge.now + 1);
+    try r.runUntilCount(&s.n_hid, 1);
     r.runUntil(r.bridge.now + delay_ms);
     if (fail_send_cmd) s.fail_send_cmd = 1; // the DpDisconnect's SendCmd fails (txFailed path)
     try ipc.writeAll(b, "{\"id\":2,\"cmd\":\"stop\"}\n");
@@ -3770,7 +3786,7 @@ test "hid G5: the daemon never finishes a stop with releases queued, even if the
     var buf: [8]protocol.HidReport = undefined;
     try r.d[0].sess.requestHid(try protocol.mouseMove(300, 0, 1, 0, &buf));
     const s = &r.bridge.sides[0];
-    while (s.n_hid == 0) r.runUntil(r.bridge.now + 1);
+    try r.runUntilCount(&s.n_hid, 1);
     r.d[0].beginStop("test");
     r.d[0].sess.stop_done = true; // a session bug claiming done too early
     _ = r.d[0].iterate(r.bridge.now);
@@ -3900,7 +3916,7 @@ test "mouse: the bridge re-enumerates while forwarding: capture released at once
     fb.push(.{ .key = .{ .code = evdev.key_a, .pressed = true } });
     const s = &r.bridge.sides[0];
     const before = s.n_hid;
-    while (s.n_hid < before + 1) r.runUntil(r.bridge.now + 1);
+    try r.runUntilCount(&s.n_hid, before + 1);
     r.bridge.reenumerate();
     r.runUntil(r.bridge.now + 50);
     try testing.expectEqual(@as(usize, 1), fb.count(.release));
@@ -3928,7 +3944,7 @@ test "mouse: a stop while forwarding gives local input back first and releases b
     fb.push(.{ .button = .{ .code = evdev.btn_left, .pressed = true } });
     const s = &r.bridge.sides[0];
     const before = s.n_hid;
-    while (s.n_hid < before + 1) r.runUntil(r.bridge.now + 1);
+    try r.runUntilCount(&s.n_hid, before + 1);
     r.d[0].beginStop("test");
     try testing.expectEqual(capture.State.off, m.state);
     // Release of the capture, then the backend session stopped.
