@@ -228,7 +228,7 @@ pub const Tracer = struct {
     pub fn init(self: *Tracer) void {
         self.salt = std.crypto.random.int(u64);
         self.fw = self.file.writer(&self.buf);
-        self.w().print("# ugreen-link trace {d} (ugreen-link {s}{s})\n", .{ constants.trace_version, version, if (self.payloads) ", with payloads" else ", payloads redacted" }) catch {};
+        self.w().print(text.daemon.trace_header, .{ constants.trace_version, version, if (self.payloads) text.daemon.trace_with_payloads else text.daemon.trace_payloads_redacted }) catch {};
     }
 
     pub fn hook(self: *Tracer) transport.Trace {
@@ -255,7 +255,7 @@ pub const Tracer = struct {
             if (i > 0 and i % hex_group_bytes == 0) self.w().writeByte(' ') catch {};
             self.w().print("{x:0>2}", .{b}) catch {};
         }
-        if (end < data.len) self.w().print(" (+{d} zero)", .{data.len - end}) catch {};
+        if (end < data.len) self.w().print(text.daemon.trace_zero_tail, .{data.len - end}) catch {};
     }
 
     fn userData(ty: packet.Type) bool {
@@ -270,13 +270,13 @@ pub const Tracer = struct {
             if (self.last_ty == @intFromEnum(protocol.CommandType.hid_cmd) and d.len == protocol.hid_report_len and d[0] == protocol.hid_report_id_keyboard) {
                 var held: usize = 0;
                 for (d[report_keys_offset..]) |b| held += @intFromBool(b != 0);
-                self.w().print("{x:0>2}{x:0>2} (keys redacted: {d} held)", .{ d[0], d[1], held }) catch {};
+                self.w().print(text.daemon.trace_key_report_redacted, .{ d[0], d[1], held }) catch {};
                 return;
             }
             if (packet.parseHeader(d)) |h| if (d.len > packet.data_offset and userData(h.ty)) {
                 self.hex(d[0..packet.data_offset]);
                 const rest = d[packet.data_offset..];
-                self.w().print(" (+{d} bytes redacted, wyhash {x:0>8})", .{ rest.len, @as(u32, @truncate(std.hash.Wyhash.hash(self.salt, rest))) }) catch {};
+                self.w().print(text.daemon.trace_payload_redacted, .{ rest.len, @as(u32, @truncate(std.hash.Wyhash.hash(self.salt, rest))) }) catch {};
                 return;
             };
         }
@@ -294,7 +294,7 @@ pub const Tracer = struct {
         for (cb[0..shown]) |b| self.w().print("{x:0>2}", .{b}) catch {};
         var held: usize = 0;
         for (cb[shown..]) |b| held += @intFromBool(b != 0);
-        self.w().print(" (keys redacted: {d} held)", .{held}) catch {};
+        self.w().print(text.daemon.trace_cdb_keys_redacted, .{held}) catch {};
     }
 
     fn onEvent(ctx: *anyopaque, ev: transport.Trace.Event) void {
@@ -305,7 +305,7 @@ pub const Tracer = struct {
                 const cb_len = c[bot.cbw_cb_len_offset];
                 self.last_ty = if (cb_len > protocol.cdb_type_offset) c[bot.cbw_cb_offset + protocol.cdb_type_offset] else 0;
                 const data_len = std.mem.readInt(u32, c[bot.cbw_data_len_offset..][0..4], .little);
-                self.w().print("CBW tag={x:0>8} len={d} dir={s} cdb=", .{
+                self.w().print(text.daemon.trace_cbw, .{
                     std.mem.readInt(u32, c[bot.cbw_tag_offset..][0..4], .little),
                     data_len,
                     cbwDirection(c[bot.cbw_flags_offset], data_len),
@@ -313,15 +313,15 @@ pub const Tracer = struct {
                 self.cdb(c[bot.cbw_cb_offset..][0..cb_len]);
             },
             .data_out => |d| {
-                self.w().print("OUT {d}: ", .{d.len}) catch {};
+                self.w().print(text.daemon.trace_data_out, .{d.len}) catch {};
                 self.phase(d);
             },
             .data_in => |d| {
-                self.w().print("IN  {d}: ", .{d.len}) catch {};
+                self.w().print(text.daemon.trace_data_in, .{d.len}) catch {};
                 self.phase(d);
             },
-            .csw => |c| self.w().print("CSW status={d} residue={d}", .{ c.status, c.residue }) catch {},
-            .failed => |e| self.w().print("ERR {s}", .{@errorName(e)}) catch {},
+            .csw => |c| self.w().print(text.daemon.trace_csw, .{ c.status, c.residue }) catch {},
+            .failed => |e| self.w().print(text.daemon.trace_failed, .{@errorName(e)}) catch {},
         }
         self.w().writeByte('\n') catch {};
     }
@@ -688,7 +688,7 @@ pub fn Daemon(comptime Provider: type) type {
             if (self.sess.hasDevice()) {
                 self.provider.close();
                 self.sess.detach();
-                self.log(.device_released, .{if (self.opts.reattach) ", usb-storage re-attached" else " (--no-reattach: usb-storage left detached)"});
+                self.log(.device_released, .{if (self.opts.reattach) text.daemon.usb_storage_reattached else text.daemon.usb_storage_left_detached});
             }
             for (&self.clients) |*c| if (c.*) |cl| {
                 self.flushClient(cl);
@@ -827,7 +827,7 @@ pub fn Daemon(comptime Provider: type) type {
             const n = posix.read(self.signal_fd.?, std.mem.asBytes(&info)) catch return;
             if (n != @sizeOf(linux.signalfd_siginfo)) return;
             var b: [32]u8 = undefined;
-            self.beginStop(std.fmt.bufPrint(&b, "signal {d}", .{info.signo}) catch "signal");
+            self.beginStop(std.fmt.bufPrint(&b, text.daemon.stop_signal, .{info.signo}) catch "signal");
         }
 
         fn readUevents(self: *Self) void {
@@ -1002,7 +1002,7 @@ pub fn Daemon(comptime Provider: type) type {
                 .watch => self.cmdWatch(cl, id, args),
                 .stop => {
                     self.replyOk(cl, id, "{\"stopping\":true}");
-                    self.beginStop("stop request");
+                    self.beginStop(text.daemon.stop_request);
                 },
             }
         }

@@ -1103,9 +1103,7 @@ test "the nested-conditional lint: what it catches and what it lets through" {
 const text_catalogs = [_][]const u8{ "text.zig", "events.zig" };
 
 /// Files whose texts move into the catalog in later commits (emptied by the last of them).
-const text_pending = [_][]const u8{
-    "daemon.zig",
-};
+const text_pending = [_][]const u8{};
 
 /// A literal that reads like text but is not ours to word: a wire or file-format word.
 const TextException = struct { file: []const u8, literal: []const u8, why: []const u8 };

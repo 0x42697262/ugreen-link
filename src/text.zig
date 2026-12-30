@@ -360,6 +360,22 @@ pub const daemon = struct {
     pub const xfer_paste_timeout = "the other PC sent no files within {d} s";
     pub const auto_paste_on = "on for this link";
     pub const xfer_paste_canceled = "paste canceled";
+    pub const trace_header = "# ugreen-link trace {d} (ugreen-link {s}{s})\n";
+    pub const trace_with_payloads = ", with payloads";
+    pub const trace_payloads_redacted = ", payloads redacted";
+    pub const trace_zero_tail = " (+{d} zero)";
+    pub const trace_key_report_redacted = "{x:0>2}{x:0>2} (keys redacted: {d} held)";
+    pub const trace_payload_redacted = " (+{d} bytes redacted, wyhash {x:0>8})";
+    pub const trace_cdb_keys_redacted = " (keys redacted: {d} held)";
+    pub const trace_cbw = "CBW tag={x:0>8} len={d} dir={s} cdb=";
+    pub const trace_data_out = "OUT {d}: ";
+    pub const trace_data_in = "IN  {d}: ";
+    pub const trace_csw = "CSW status={d} residue={d}";
+    pub const trace_failed = "ERR {s}";
+    pub const usb_storage_reattached = ", usb-storage re-attached";
+    pub const usb_storage_left_detached = " (--no-reattach: usb-storage left detached)";
+    pub const stop_signal = "signal {d}";
+    pub const stop_request = "stop request";
 };
 
 /// `config.zig`: config problems, warnings and the allowed values.
