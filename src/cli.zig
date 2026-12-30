@@ -14,6 +14,7 @@ const posix = std.posix;
 const limits = ugreen.limits;
 const timing = ugreen.timing;
 const keys = ugreen.keys;
+const text = ugreen.text;
 const capture = ugreen.capture;
 const XferState = daemon.XferState;
 const Flag = keys.Flag;
@@ -105,7 +106,7 @@ fn protocolOf(field: ?std.json.Value) ?i64 {
 /// `socket_protocol` is ours.
 pub fn checkProtocol(r: *Reply, err: *std.Io.Writer) !void {
     if (r.protocol) |p| if (p == constants.socket_protocol) return;
-    try err.print("error: the running daemon speaks control protocol {d}, this ugreen-link speaks {d} (an upgrade with the old daemon still running): run `ugreen-link stop`, then start the daemon again\n", .{ r.protocol orelse 0, constants.socket_protocol });
+    try err.print(text.cli.protocol_mismatch, .{ r.protocol orelse 0, constants.socket_protocol });
     r.deinit();
     return error.ProtocolMismatch;
 }
@@ -133,7 +134,7 @@ fn callWithin(alloc: std.mem.Allocator, g: Global, req: []const u8, timeout_ms: 
 fn parseOrSay(alloc: std.mem.Allocator, line: []const u8, err: *std.Io.Writer) !Reply {
     return parseReply(alloc, line) catch |e| {
         if (e == error.OutOfMemory) return e;
-        try err.print("error: the daemon's reply is not valid ({s})\n", .{@errorName(e)});
+        try err.print(text.cli.reply_not_valid, .{@errorName(e)});
         return error.BadReply;
     };
 }
@@ -142,12 +143,12 @@ fn connectOrSay(g: Global, pb: []u8, timeout_ms: u64, err: *std.Io.Writer) !posi
     return ipc.connectWithin(sockPath(pb, g), timeout_ms) catch |e| {
         switch (e) {
             error.NoDaemon => {
-                try err.writeAll("error: the ugreen-link daemon is not running (start it with `ugreen-link daemon`)\n");
+                try err.writeAll(text.cli.daemon_not_running);
                 return error.NoDaemon;
             },
             error.Timeout => return noReplyOr(e, "", timeout_ms, err),
-            error.NotOurDaemon => try err.print("error: the process on {s} runs as another user; not talking to it (remove it, or set XDG_RUNTIME_DIR)\n", .{sockPath(pb, g)}),
-            else => try err.print("error: cannot connect to the daemon ({s})\n", .{@errorName(e)}),
+            error.NotOurDaemon => try err.print(text.cli.socket_other_user, .{sockPath(pb, g)}),
+            else => try err.print(text.cli.cannot_connect, .{@errorName(e)}),
         }
         return error.ConnectFailed;
     };
@@ -158,16 +159,16 @@ fn sendRequest(fd: posix.fd_t, req: []const u8) !void {
     try ipc.writeAll(fd, "\n");
 }
 
-const send_failed = "cannot send the request to the daemon";
-const closed_without_reply = "error: the daemon closed the connection without a reply (its log may say why)\n";
-const read_failed = "cannot read the daemon's reply";
+const send_failed = text.cli.send_failed;
+const closed_without_reply = text.cli.closed_without_reply;
+const read_failed = text.cli.read_failed;
 
 fn noReplyOr(e: anyerror, what: []const u8, timeout_ms: u64, err: *std.Io.Writer) anyerror {
     if (e != error.Timeout) {
-        err.print("error: {s} ({s})\n", .{ what, @errorName(e) }) catch {};
+        err.print(text.cli.error_cause, .{ what, @errorName(e) }) catch {};
         return error.ConnectFailed;
     }
-    err.print("error: the daemon did not answer within {d} s; it may be stuck: see docs/known-issues.md \"The daemon does not answer\"\n", .{timeout_ms / std.time.ms_per_s}) catch {};
+    err.print(text.cli.no_answer, .{timeout_ms / std.time.ms_per_s}) catch {};
     return error.NoReply;
 }
 
@@ -189,9 +190,9 @@ fn callErrorCode(e: anyerror) []const u8 {
 
 fn callErrorMessage(e: anyerror) []const u8 {
     return switch (e) {
-        error.NoDaemon => "the daemon is not running",
-        error.NoReply => "the daemon did not answer in time",
-        else => "cannot talk to the daemon",
+        error.NoDaemon => text.cli.call_no_daemon,
+        error.NoReply => text.cli.call_no_reply,
+        else => text.cli.call_failed,
     };
 }
 
@@ -204,7 +205,7 @@ fn callExitJson(g: Global, out: *std.Io.Writer, e: anyerror) u8 {
 
 fn failReply(r: *const Reply, g: Global, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
     if (g.json) try out.print("{{\"ok\":false,\"error\":{s}}}\n", .{r.raw_body});
-    try err.print("error: {s} ({s})\n", .{ r.errMessage(), @tagName(r.errCode()) });
+    try err.print(text.cli.error_cause, .{ r.errMessage(), @tagName(r.errCode()) });
     return r.errCode().exitCode();
 }
 
@@ -256,16 +257,16 @@ fn kmName(idx: i64) []const u8 {
 
 fn roleNote(role: []const u8) []const u8 {
     return switch (daemon.roleFromName(role) orelse return "") {
-        .master => " (H)            # this PC has the keyboard and mouse",
-        .slave => " (S)             # the other PC has the keyboard and mouse",
+        .master => text.cli.role_note_master,
+        .slave => text.cli.role_note_slave,
         _ => "",
     };
 }
 
 fn heldButtonText(key: bool, button: bool) []const u8 {
     if (!button) return "";
-    if (key) return " and a mouse button";
-    return "a mouse button";
+    if (key) return text.cli.held_key_and_button;
+    return text.cli.held_button;
 }
 
 fn filesAck(sub: keys.FilesCommand) []const u8 {
@@ -279,67 +280,67 @@ fn filesAck(sub: keys.FilesCommand) []const u8 {
 /// Human `status` output, with the diagnostics.
 pub fn printStatus(out: *std.Io.Writer, s: std.json.Value) !void {
     if (boolean(s, &.{ "device", "present" })) {
-        try out.print("device      : 05e3:0627 at {s} (bus {d}, dev {d}), firmware bcd {s}\n", .{
+        try out.print(text.cli.status_device, .{
             str(s, &.{ "device", "port" }), int(s, &.{ "device", "busnum" }) orelse 0, int(s, &.{ "device", "devnum" }) orelse 0, str(s, &.{ "device", "bcd_device" }),
         });
-    } else try out.writeAll("device      : not present (unplugged, or between re-enumerations)\n");
-    if (boolean(s, &.{ "device", "unresponsive" })) try out.writeAll("              the bridge does not answer (INQUIRY fails since the open); unplug its cable from this PC for 5 s and plug it in again\n");
+    } else try out.writeAll(text.cli.status_device_absent);
+    if (boolean(s, &.{ "device", "unresponsive" })) try out.writeAll(text.cli.status_device_unresponsive);
     const role = str(s, &.{"role"});
-    try out.print("role        : {s}{s}\n", .{ role, roleNote(role) });
-    try out.print("link        : {s} (code {d}", .{ str(s, &.{ "link", "status" }), int(s, &.{ "link", "code" }) orelse 0 });
-    if (int(s, &.{ "link", "connect_error" })) |ce| if (ce != 0) try out.print(", connect_error {d}", .{ce});
+    try out.print(text.cli.status_role, .{ role, roleNote(role) });
+    try out.print(text.cli.status_link, .{ str(s, &.{ "link", "status" }), int(s, &.{ "link", "code" }) orelse 0 });
+    if (int(s, &.{ "link", "connect_error" })) |ce| if (ce != 0) try out.print(text.cli.status_connect_error, .{ce});
     try out.writeAll(")\n");
     if (get(s, &.{"peer"})) |p| if (p == .object) {
         const ab = int(s, &.{ "peer", "arrangement_byte" }) orelse 0;
-        try out.print("peer        : clipboard {s}, arrangement {s}, connect type {d}\n", .{
+        try out.print(text.cli.status_peer, .{
             if (boolean(s, &.{ "peer", "clipboard" })) "on" else "off",
             if (ab >= 1 and ab <= boundary_names.len) boundary_names[@intCast(ab - 1)] else "?",
             int(s, &.{ "peer", "connect_type" }) orelse 0,
         });
-    } else try out.writeAll("peer        : -\n");
-    try out.print("keyboard LED: num {s}, caps {s}, scroll {s}\n", .{
+    } else try out.writeAll(text.cli.status_peer_none);
+    try out.print(text.cli.status_leds, .{
         if (boolean(s, &.{ "leds", "num" })) "on" else "off", if (boolean(s, &.{ "leds", "caps" })) "on" else "off", if (boolean(s, &.{ "leds", "scroll" })) "on" else "off",
     });
-    try out.writeAll("transfer    : idle\n");
+    try out.writeAll(text.cli.status_transfer_idle);
     const def = config.Config{};
     const def_km: i64 = if (def.km_key) |k| k.index() else protocol.KmKey.none_index;
     const bm = int(s, &.{ "config", "BoundaryMode" }) orelse def.boundary_mode;
     const fm = int(s, &.{ "config", "FileMode" }) orelse def.file_mode;
-    try out.print("config      : arrangement={s} clipboard={s} files={s} hotkey={s}\n", .{
+    try out.print(text.cli.status_config, .{
         if (bm >= 0 and bm < boundary_names.len) boundary_names[@intCast(bm)] else "?",
         if ((int(s, &.{ "config", "ClipboardMode" }) orelse @intFromBool(def.clipboard_mode)) != 0) "on" else "off",
         if (fm >= 0 and fm < file_names.len) file_names[@intCast(fm)] else "?",
         kmName(int(s, &.{ "config", "KmKey" }) orelse def_km),
     });
-    try out.print("session     : phase {s}, last GetState {s}, poll {d} ms", .{
+    try out.print(text.cli.status_session, .{
         str(s, &.{ "session", "phase" }), str(s, &.{ "session", "last_state" }), int(s, &.{ "session", "poll_interval_ms" }) orelse 0,
     });
     if (get(s, &.{ "session", "tx" })) |tx| if (tx == .object) {
-        try out.print(", waiting for a grant for {s} ({d} requests, {d} ms left)", .{
+        try out.print(text.cli.status_session_grant, .{
             str(s, &.{ "session", "tx", "packet" }), int(s, &.{ "session", "tx", "send_cmds" }) orelse 0, int(s, &.{ "session", "tx", "grant_deadline_in_ms" }) orelse 0,
         });
     };
     try out.writeAll("\n");
     if (boolean(s, &.{ "session", "hid_held", "key" }) or boolean(s, &.{ "session", "hid_held", "button" })) {
-        try out.print("HID held    : {s}{s} may still be held down on the other PC; release with:{s}{s}\n", .{
-            if (boolean(s, &.{ "session", "hid_held", "key" })) "a key" else "",
+        try out.print(text.cli.status_hid_held, .{
+            if (boolean(s, &.{ "session", "hid_held", "key" })) text.cli.held_key else "",
             heldButtonText(boolean(s, &.{ "session", "hid_held", "key" }), boolean(s, &.{ "session", "hid_held", "button" })),
-            if (boolean(s, &.{ "session", "hid_held", "key" })) " ugreen-link debug hid key 0" else "",
-            if (boolean(s, &.{ "session", "hid_held", "button" })) " ugreen-link debug hid mouse 0 0" else "",
+            if (boolean(s, &.{ "session", "hid_held", "key" })) text.cli.release_key_command else "",
+            if (boolean(s, &.{ "session", "hid_held", "button" })) text.cli.release_button_command else "",
         });
     }
     if (get(s, &.{"mouse"})) |mo| if (mo == .object) {
-        try out.writeAll("mouse       : ");
+        try out.writeAll(text.cli.status_mouse);
         try printMouse(out, mo);
     };
-    try out.print("counters    : GetState {d}, SendCmd {d}, grants {d}, timeouts {d}, packets out {d} / in {d}, dropped {d}, errors {d}, device opens {d}\n", .{
+    try out.print(text.cli.status_counters, .{
         int(s, &.{ "counters", "get_state" }) orelse 0,    int(s, &.{ "counters", "send_cmds" }) orelse 0,
         int(s, &.{ "counters", "grants" }) orelse 0,       int(s, &.{ "counters", "timeouts" }) orelse 0,
         int(s, &.{ "counters", "packets_out" }) orelse 0,  int(s, &.{ "counters", "packets_in" }) orelse 0,
         int(s, &.{ "counters", "dropped" }) orelse 0,      int(s, &.{ "counters", "errors" }) orelse 0,
         int(s, &.{ "counters", "device_opens" }) orelse 0,
     });
-    if (get(s, &.{"trace"})) |t| if (t == .string) try out.print("trace       : {s}\n", .{t.string});
+    if (get(s, &.{"trace"})) |t| if (t == .string) try out.print(text.cli.status_trace, .{t.string});
 }
 
 pub fn run(alloc: std.mem.Allocator, g: Global, cmd: keys.Command, args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
@@ -350,7 +351,7 @@ pub fn run(alloc: std.mem.Allocator, g: Global, cmd: keys.Command, args: []const
         .config => cmdConfig(alloc, g, args, out, err),
         .arrangement => {
             if (args.len != 1) {
-                try err.writeAll("usage: ugreen-link arrangement left|right|top|down\n");
+                try err.writeAll(text.cli.arrangement_usage);
                 return Exit.usage;
             }
             return cmdConfig(alloc, g, &.{ "set", "BoundaryMode", args[0] }, out, err);
@@ -385,12 +386,12 @@ fn cmdSwitch(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out:
             i += 1;
             wait = std.fmt.parseFloat(f64, args[i]) catch -1;
             if (!std.math.isFinite(wait) or wait < 0 or wait > daemon.max_switch_wait_s) {
-                try err.print("switch: --wait takes seconds (0..3600), got '{s}'\n", .{args[i]});
+                try err.print(text.cli.switch_bad_wait, .{args[i]});
                 return Exit.usage;
             }
             continue;
         }
-        try err.print("switch: unexpected argument '{s}'\n", .{args[i]});
+        try err.print(text.cli.switch_unexpected_argument, .{args[i]});
         return Exit.usage;
     }
     var rb: [limits.json_bytes]u8 = undefined;
@@ -404,11 +405,11 @@ fn cmdSwitch(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out:
     if (g.json) {
         try out.print("{s}\n", .{r.raw_body});
     } else if (!g.quiet) {
-        try out.print("switch sent (link: {s})\n", .{link});
+        try out.print(text.cli.switch_sent, .{link});
         if (ugreen.session.LinkStatus.parse(link) != .connected)
-            try err.writeAll("warning: not linked with the peer; captures show the firmware ignores the switch without a session\n");
+            try err.writeAll(text.cli.switch_not_linked);
         if (moved) |m| if (m == .bool) {
-            if (m.bool) try out.writeAll("the bridge re-enumerated on this side (the KM probably moved; check the keyboard and mouse)\n") else try out.print("no re-enumeration on this side within {d} s (check the keyboard and mouse)\n", .{wait});
+            if (m.bool) try out.writeAll(text.cli.switch_moved) else try out.print(text.cli.switch_not_moved, .{wait});
         };
     }
     if (moved) |m| if (m == .bool and !m.bool) return Exit.timeout;
@@ -423,7 +424,7 @@ fn cmdHotkey(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out:
             var r = call(alloc, g, "{\"id\":1,\"cmd\":\"hotkey_get\"}", err) catch |e| return callExitJson(g, out, e);
             defer r.deinit();
             if (!r.ok) return failReply(&r, g, out, err);
-            if (g.json) try out.print("{s}\n", .{r.raw_body}) else try out.print("hotkey: {s}\n", .{str(r.body, &.{"name"})});
+            if (g.json) try out.print("{s}\n", .{r.raw_body}) else try out.print(text.cli.hotkey_current, .{str(r.body, &.{"name"})});
             return Exit.ok;
         } else |e| if (e == error.Timeout) return callExitJson(g, out, noReplyOr(e, "", g.reply_timeout_ms, err));
         var buf: [config.max_file_bytes + 1]u8 = undefined;
@@ -436,19 +437,19 @@ fn cmdHotkey(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out:
         const c = parsed.config;
         const name = if (c.km_key) |k| @tagName(k) else "none";
         const idx: u8 = if (c.km_key) |k| k.index() else protocol.KmKey.none_index;
-        if (g.json) try out.print("{{\"KmKey\":{d},\"name\":\"{s}\"}}\n", .{ idx, name }) else try out.print("hotkey: {s} (config file; daemon not running)\n", .{name});
+        if (g.json) try out.print("{{\"KmKey\":{d},\"name\":\"{s}\"}}\n", .{ idx, name }) else try out.print(text.cli.hotkey_from_file, .{name});
         return Exit.ok;
     }
     if (std.meta.stringToEnum(keys.ConfigAction, args[0]) != .set or args.len < 2) {
-        try err.writeAll("usage: ugreen-link hotkey [set <KEY> [--extended] [--require-link]]\n");
+        try err.writeAll(text.cli.hotkey_usage);
         return Exit.usage;
     }
     const key = protocol.KmKey.parse(args[1]) orelse {
-        try err.print("hotkey: unknown key '{s}' (L_CTRL, L_SHIFT, L_ALT, R_CTRL, R_SHIFT, R_ALT)\n", .{args[1]});
+        try err.print(text.cli.hotkey_unknown_key, .{args[1]});
         return Exit.usage;
     };
     for (args[2..]) |a| if (Flag.parse(a) != .extended and Flag.parse(a) != .require_link) {
-        try err.print("hotkey: unexpected argument '{s}'\n", .{a});
+        try err.print(text.cli.hotkey_unexpected_argument, .{a});
         return Exit.usage;
     };
     var rb: [limits.json_bytes]u8 = undefined;
@@ -460,9 +461,9 @@ fn cmdHotkey(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out:
     if (!r.ok) return failReply(&r, g, out, err);
     var vb: [8]u8 = undefined;
     config.save(g.config_path, .KmKey, std.fmt.bufPrint(&vb, "{d}", .{key.index()}) catch "1") catch |e| {
-        try err.print("warning: sent, but the config file could not be written ({s})\n", .{@errorName(e)});
+        try err.print(text.cli.hotkey_not_saved, .{@errorName(e)});
     };
-    if (g.json) try out.print("{s}\n", .{r.raw_body}) else if (!g.quiet) try out.print("hotkey: {s} (sent)\n", .{@tagName(key)});
+    if (g.json) try out.print("{s}\n", .{r.raw_body}) else if (!g.quiet) try out.print(text.cli.hotkey_sent, .{@tagName(key)});
     return Exit.ok;
 }
 
@@ -472,28 +473,25 @@ fn notifyReload(alloc: std.mem.Allocator, g: Global, err: *std.Io.Writer) !void 
     var r = call(alloc, g, "{\"id\":1,\"cmd\":\"config_reload\"}", &note) catch |e| {
         if (e == error.NoDaemon) return;
         try err.writeAll(note.buffered());
-        try err.print(reload_warning ++ "({s})" ++ reload_warning_end, .{reloadFailure(e)});
+        try err.print(text.cli.reloadWarning("({s})"), .{reloadFailure(e)});
         return;
     };
     defer r.deinit();
     if (r.ok) return;
-    try err.print(reload_warning ++ "({s}: {s})" ++ reload_warning_end, .{ @tagName(r.errCode()), r.errMessage() });
+    try err.print(text.cli.reloadWarning("({s}: {s})"), .{ @tagName(r.errCode()), r.errMessage() });
 }
-
-const reload_warning = "warning: the config file was written, but the running daemon did not reload it ";
-const reload_warning_end = "; it reads the file at its next start or reload\n";
 
 fn reloadFailure(e: anyerror) []const u8 {
     return switch (e) {
-        error.NoReply => "no reply in time",
-        error.ProtocolMismatch => "another control protocol",
-        else => "no valid reply",
+        error.NoReply => text.cli.reload_no_reply,
+        error.ProtocolMismatch => text.cli.reload_other_protocol,
+        else => text.cli.reload_bad_reply,
     };
 }
 
 fn cmdConfig(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
     const path = g.config_path orelse {
-        try err.writeAll("config: neither XDG_CONFIG_HOME nor HOME is set; pass --config PATH\n");
+        try err.writeAll(text.cli.config_no_path);
         return Exit.failed;
     };
     const action: ?keys.ConfigAction = if (args.len >= 1) std.meta.stringToEnum(keys.ConfigAction, args[0]) else null;
@@ -503,18 +501,18 @@ fn cmdConfig(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out:
     }
     var buf: [config.max_file_bytes + 1]u8 = undefined;
     const loaded = config.load(path, &buf);
-    const text = loaded.text;
+    const file_text = loaded.text;
     if (args.len == 0 or (args.len == 2 and action == .get)) {
         const config_keys: []const config.Key = if (args.len == 0) std.enums.values(config.Key) else blk: {
             const k = config.Key.parse(args[1]) orelse {
-                try err.print("config: unknown key '{s}'\n", .{args[1]});
+                try err.print(text.cli.config_unknown_key, .{args[1]});
                 return Exit.usage;
             };
             break :blk &[_]config.Key{k};
         };
         if (g.json) try out.writeAll("{");
         for (config_keys, 0..) |k, i| {
-            var raw = config.rawValue(text, k) orelse k.default();
+            var raw = config.rawValue(file_text, k) orelse k.default();
             if (config.migrateValue(k, raw)) |m| raw = m.value;
             const v = config.normalize(k, raw) orelse config.normalize(k, k.default()).?;
             if (g.json) {
@@ -539,32 +537,32 @@ fn cmdConfig(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out:
     }
     if (args.len == 3 and action == .set) {
         const k = config.Key.parse(args[1]) orelse {
-            try err.print("config: unknown key '{s}'\n", .{args[1]});
+            try err.print(text.cli.config_unknown_key, .{args[1]});
             return Exit.usage;
         };
         const v = config.normalize(k, args[2]) orelse {
-            try err.print("config: invalid value '{s}' for {s}\n", .{ args[2], @tagName(k) });
+            try err.print(text.cli.config_invalid_value, .{ args[2], @tagName(k) });
             return Exit.usage;
         };
         config.save(path, k, v.file()) catch |e| switch (e) {
             error.NewerVersion => {
-                try err.print("config: {s} was written by a newer ugreen-link or has a broken ConfigVersion line; not changing it (upgrade ugreen-link, or fix or remove that line)\n", .{path});
+                try err.print(text.cli.config_newer, .{path});
                 return Exit.config;
             },
             error.TooLarge => {
-                try err.print("config: {s}: {s}; not changing it\n", .{ path, config.too_large_message });
+                try err.print(text.cli.config_not_changing, .{ path, config.too_large_message });
                 return Exit.config;
             },
             error.ResultTooLarge => {
-                try err.print("config: {s}: {s}; not changing it\n", .{ path, config.result_too_large_message });
+                try err.print(text.cli.config_not_changing, .{ path, config.result_too_large_message });
                 return Exit.config;
             },
             error.NoPath, error.WriteFailed => {
-                try err.print("config: cannot write {s} ({s})\n", .{ path, @errorName(e) });
+                try err.print(text.cli.config_cannot_write, .{ path, @errorName(e) });
                 return Exit.failed;
             },
             else => |re| {
-                try err.print("config: {s}: {s} ({s}); not changing it\n", .{ path, config.cannot_read_message, @errorName(re) });
+                try err.print(text.cli.config_cannot_read, .{ path, config.cannot_read_message, @errorName(re) });
                 return Exit.config;
             },
         };
@@ -573,7 +571,7 @@ fn cmdConfig(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out:
         try after.reportWarnings(err, config.warning_prefix);
         if (!after.ok()) {
             try after.report(err, config.problem_prefix);
-            try err.writeAll("config: the daemon will not start or reload with this file until the `config problem` lines are fixed (`config warning` lines do not stop it)\n");
+            try err.writeAll(text.cli.config_has_problems);
         }
         try notifyReload(alloc, g, err);
         if (g.json) {
@@ -589,12 +587,12 @@ fn cmdConfig(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out:
         }
         return Exit.ok;
     }
-    try err.writeAll("usage: ugreen-link config [get KEY | set KEY VALUE | path]\n");
+    try err.writeAll(text.cli.config_usage);
     return Exit.usage;
 }
 
 fn cmdFiles(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
-    const usage = "usage: ugreen-link files [status | send PATH... | paste [DIR] [--policy ignore|overwrite|rename] [--no-wait] | cancel | auto on|off | policy ignore|overwrite|rename | limit [MBps|off]]\n";
+    const usage = text.cli.files_usage;
     const sub: keys.FilesCommand = if (args.len == 0) .status else std.meta.stringToEnum(keys.FilesCommand, args[0]) orelse {
         try err.writeAll(usage);
         return Exit.usage;
@@ -660,7 +658,7 @@ fn cmdFiles(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out: 
         try s.beginArray();
         for (args[1..]) |p| {
             const abs = std.fs.cwd().realpath(p, &pb) catch {
-                try err.print("error: File(s) not found: {s}\n", .{p});
+                try err.print(text.cli.files_not_found, .{p});
                 return Exit.failed;
             };
             try s.write(abs);
@@ -690,7 +688,7 @@ fn cmdFiles(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out: 
         }
         if (dir) |d| {
             const abs = std.fs.cwd().realpath(d, &pb) catch {
-                try err.print("error: no such directory: {s}\n", .{d});
+                try err.print(text.cli.files_no_such_dir, .{d});
                 return Exit.failed;
             };
             try s.objectField("dir");
@@ -718,10 +716,10 @@ fn cmdFiles(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out: 
         try out.print("{s}\n", .{r.raw_body});
         return Exit.ok;
     }
-    if (sub == .paste and !g.quiet and !g.json) if (get(r.body, &.{"dir"})) |d| if (d == .string) try out.print("pasting into a new folder: {s}\n", .{d.string});
+    if (sub == .paste and !g.quiet and !g.json) if (get(r.body, &.{"dir"})) |d| if (d == .string) try out.print(text.cli.files_paste_folder, .{d.string});
     if (sub == .send) {
-        if (!g.quiet) try out.print("offered {d} file(s), {d} bytes ({d} skipped); paste them on the other PC\n", .{ int(r.body, &.{"files"}) orelse 0, int(r.body, &.{"bytes"}) orelse 0, int(r.body, &.{"skipped"}) orelse 0 });
-        if ((int(r.body, &.{"bytes"}) orelse 0) > large_job_warn_bytes) try err.writeAll("note: large transfers are being re-tested after a bridge hang (docs/known-issues.md); if the bridge stops answering, unplug and replug it\n");
+        if (!g.quiet) try out.print(text.cli.files_offered, .{ int(r.body, &.{"files"}) orelse 0, int(r.body, &.{"bytes"}) orelse 0, int(r.body, &.{"skipped"}) orelse 0 });
+        if ((int(r.body, &.{"bytes"}) orelse 0) > large_job_warn_bytes) try err.writeAll(text.cli.files_large_note);
         return Exit.ok;
     }
     if (!wait) {
@@ -769,21 +767,21 @@ fn printProgress(body: std.json.Value, out: *std.Io.Writer) !void {
     const ms: f64 = @floatFromInt(@max(int(body, &.{ "transfer", "elapsed_ms" }) orelse 1, 1));
     const mb: f64 = @floatFromInt(ugreen.throttle.mb);
     const pct: f64 = if (bt > 0) bd * 100 / bt else 100;
-    try out.print("{d} / {d} files copied, {d:.2} MB of {d:.2} MB size copied, {d:.1}%, {d:.1} MB/sec\n", .{ fd, ft, bd / mb, bt / mb, pct, bd / mb / (ms / std.time.ms_per_s) });
+    try out.print(text.cli.files_progress, .{ fd, ft, bd / mb, bt / mb, pct, bd / mb / (ms / std.time.ms_per_s) });
 }
 
 fn printFilesStatus(body: std.json.Value, out: *std.Io.Writer) !void {
     if (get(body, &.{"offer"})) |o| if (o == .object) {
-        try out.print("offering: {d} file(s), {d} bytes\n", .{ int(body, &.{ "offer", "files" }) orelse 0, int(body, &.{ "offer", "bytes" }) orelse 0 });
+        try out.print(text.cli.files_offering, .{ int(body, &.{ "offer", "files" }) orelse 0, int(body, &.{ "offer", "bytes" }) orelse 0 });
     };
-    if (boolean(body, &.{"peer_offers"})) try out.writeAll("the other PC offers files: `ugreen-link files paste DIR`\n");
-    try out.print("policy: {s}, auto paste: {s}\n", .{ str(body, &.{"policy"}), strOr(body, &.{"auto_paste_dir"}, "off") });
+    if (boolean(body, &.{"peer_offers"})) try out.writeAll(text.cli.files_peer_offers);
+    try out.print(text.cli.files_policy, .{ str(body, &.{"policy"}), strOr(body, &.{"auto_paste_dir"}, "off") });
     if (int(body, &.{"rate_limit_mbps"})) |l| {
-        if (l == 0) try out.writeAll("limit: off") else try out.print("limit: {d} MB/s", .{l});
-        try out.print(", disk I/O priority: {s}\n", .{str(body, &.{"io_priority"})});
+        if (l == 0) try out.writeAll(text.cli.files_limit_off) else try out.print(text.cli.files_limit, .{l});
+        try out.print(text.cli.files_io_priority, .{str(body, &.{"io_priority"})});
     }
     const st = str(body, &.{ "transfer", "state" });
-    try out.print("transfer: {s} {s}\n", .{ str(body, &.{ "transfer", "direction" }), st });
+    try out.print(text.cli.files_transfer, .{ str(body, &.{ "transfer", "direction" }), st });
     if (std.meta.stringToEnum(XferState, st) == .running) try printProgress(body, out);
     const msg = str(body, &.{ "transfer", "message" });
     if (msg.len > 0 and !std.mem.eql(u8, msg, missing_field_text)) try out.print("{s}\n", .{msg});
@@ -796,7 +794,7 @@ pub const large_job_warn_bytes: i64 = 64 << 20;
 pub const max_socket_text: usize = limits.max_text_json;
 
 fn cmdClipboard(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
-    const usage = "usage: ugreen-link clipboard [status | share on|off | send --text TEXT [--force] | send --stdin [--force] | recv]\n";
+    const usage = text.cli.clipboard_usage;
     const sub: keys.ClipboardCommand = if (args.len == 0) .status else std.meta.stringToEnum(keys.ClipboardCommand, args[0]) orelse {
         try err.writeAll(usage);
         return Exit.usage;
@@ -836,29 +834,29 @@ fn cmdClipboard(alloc: std.mem.Allocator, g: Global, args: []const []const u8, o
     } else if (sub == .send) {
         try s.write(@tagName(action));
         try s.objectField("text");
-        const text: []const u8 = if (flagValue(args, .text)) |t| t else if (hasFlag(args, .stdin)) blk: {
+        const clip_text: []const u8 = if (flagValue(args, .text)) |t| t else if (hasFlag(args, .stdin)) blk: {
             var rb: [limits.stdin_buf_bytes]u8 = undefined;
             var fr = g.stdin.reader(&rb);
             fr.interface.appendRemaining(alloc, &stdin_buf, .limited(limits.max_text_json + 1)) catch |e| switch (e) {
                 error.StreamTooLong => {},
                 error.OutOfMemory => return e,
                 error.ReadFailed => {
-                    try err.print("clipboard send: cannot read standard input ({s}); nothing sent\n", .{@errorName(fr.err orelse e)});
+                    try err.print(text.cli.clipboard_stdin_failed, .{@errorName(fr.err orelse e)});
                     return Exit.failed;
                 },
             };
             break :blk stdin_buf.items;
         } else "";
-        if (!std.unicode.utf8ValidateSlice(text)) {
-            try err.writeAll("clipboard send: the text is not valid UTF-8\n");
+        if (!std.unicode.utf8ValidateSlice(clip_text)) {
+            try err.writeAll(text.cli.clipboard_not_utf8);
             return Exit.usage;
         }
-        if (ipc.jsonStringLen(text) > limits.max_text_json) {
-            try err.print("clipboard send: at most {d} KiB (as JSON) through the command; copy larger texts on the desktop\n", .{limits.max_text_json / 1024});
+        if (ipc.jsonStringLen(clip_text) > limits.max_text_json) {
+            try err.print(text.cli.clipboard_too_long, .{limits.max_text_json / 1024});
             return Exit.usage;
         }
         if (flagValue(args, .text) != null or hasFlag(args, .stdin)) {
-            try s.write(text);
+            try s.write(clip_text);
         } else {
             try err.writeAll(usage);
             return Exit.usage;
@@ -883,9 +881,9 @@ fn cmdClipboard(alloc: std.mem.Allocator, g: Global, args: []const []const u8, o
         const t = get(r.body, &.{"text"}) orelse return Exit.ok;
         if (t == .string) try out.print("{s}\n", .{t.string});
     } else if (sub == .send) {
-        try out.print("sent {d} bytes (text)\n", .{int(r.body, &.{"bytes"}) orelse 0});
+        try out.print(text.cli.clipboard_sent, .{int(r.body, &.{"bytes"}) orelse 0});
     } else {
-        try out.print("clipboard: sharing {s}, backend {s}, sent {d}, received {d}, secret items skipped {d}\n", .{
+        try out.print(text.cli.clipboard_status, .{
             if (boolean(r.body, &.{"sharing"})) "on" else "off",      str(r.body, &.{"backend"}),
             int(r.body, &.{ "counters", "sent" }) orelse 0,           int(r.body, &.{ "counters", "received" }) orelse 0,
             int(r.body, &.{ "counters", "skipped_secret" }) orelse 0,
@@ -895,7 +893,7 @@ fn cmdClipboard(alloc: std.mem.Allocator, g: Global, args: []const []const u8, o
 }
 
 fn cmdMouse(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
-    const mouse_usage = "usage: ugreen-link mouse [status | enable | disable | hotkey [CHORD|none]]\n";
+    const mouse_usage = text.cli.mouse_usage;
     const sub: keys.MouseCommand = if (args.len == 0) .status else std.meta.stringToEnum(keys.MouseCommand, args[0]) orelse {
         try err.writeAll(mouse_usage);
         return Exit.usage;
@@ -903,7 +901,7 @@ fn cmdMouse(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out: 
     if (sub == .hotkey) {
         if (args.len == 1) return cmdConfig(alloc, g, &.{ "get", "ReturnHotkey" }, out, err);
         if (args.len == 2) return cmdConfig(alloc, g, &.{ "set", "ReturnHotkey", args[1] }, out, err);
-        try err.writeAll("usage: ugreen-link mouse hotkey [CHORD|none]   (default RSHIFT+RALT; e.g. RCTRL+RSHIFT; the app's LSHIFT+LALT: config set AppReturnHotkey 1)\n");
+        try err.writeAll(text.cli.mouse_hotkey_usage);
         return Exit.usage;
     }
     const action: daemon.MouseAction = switch (sub) {
@@ -929,7 +927,7 @@ fn cmdMouse(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out: 
     const line = std.fmt.bufPrint(&req, "{{\"id\":1,\"cmd\":\"mouse\",\"args\":{{\"action\":\"{s}\"}}}}", .{@tagName(action)}) catch unreachable;
     var r = call(alloc, g, line, err) catch |e| {
         if (e == error.NoDaemon and action != .status and !g.json)
-            try err.print("MouseCrossing={s} saved; it applies when the daemon starts\n", .{if (action == .enable) "1" else "0"});
+            try err.print(text.cli.mouse_saved, .{if (action == .enable) "1" else "0"});
         return callExitJson(g, out, e);
     };
     defer r.deinit();
@@ -941,23 +939,23 @@ fn cmdMouse(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out: 
     if (g.quiet) return Exit.ok;
     try printMouse(out, r.body);
     if (action == .enable and enumField(capture.State, r.body, &.{"state"}) == .starting)
-        try out.writeAll("(KDE asks for permission the first time; on Hyprland bind release_input_capture as an escape, see docs/hardware-test-mouse.md)\n");
+        try out.writeAll(text.cli.mouse_permission_hint);
     return Exit.ok;
 }
 
 fn printMouse(out: *std.Io.Writer, m: std.json.Value) !void {
     const state = str(m, &.{"state"});
-    try out.print("mouse crossing: {s} (edge: {s}, backend: {s}", .{ state, str(m, &.{"edge"}), str(m, &.{"backend"}) });
+    try out.print(text.cli.mouse_state, .{ state, str(m, &.{"edge"}), str(m, &.{"backend"}) });
     const st = std.meta.stringToEnum(capture.State, state);
-    if (st == .off) try out.print(", reason: {s}", .{str(m, &.{"reason"})});
+    if (st == .off) try out.print(text.cli.mouse_reason, .{str(m, &.{"reason"})});
     const lr = str(m, &.{"last_return"});
-    if (std.meta.stringToEnum(capture.Reason, lr) != .none and lr.len > 0) try out.print(", last return: {s}", .{lr});
-    try out.print(", crossings: {d})\n", .{int(m, &.{ "counters", "crossings" }) orelse 0});
+    if (std.meta.stringToEnum(capture.Reason, lr) != .none and lr.len > 0) try out.print(text.cli.mouse_last_return, .{lr});
+    try out.print(text.cli.mouse_crossings, .{int(m, &.{ "counters", "crossings" }) orelse 0});
     if (st == .off and enumField(capture.Reason, m, &.{"reason"}) == .denied)
-        try out.writeAll("  the permission was denied: Deny was pressed or the dialog was closed (Escape, or it lost focus).\n  Run `ugreen-link mouse enable` to ask again, and tick \"Allow ... without asking next time\".\n");
+        try out.writeAll(text.cli.mouse_denied);
     if (st == .armed or st == .forwarding or st == .pending) {
         if (get(m, &.{ "permission", "remembered" })) |v| if (v == .bool and !v.bool)
-            try out.writeAll("  permission: this run only (the desktop asks again at the next daemon start)\n");
+            try out.writeAll(text.cli.mouse_permission_once);
     }
 }
 
@@ -971,7 +969,7 @@ fn cmdWatch(alloc: std.mem.Allocator, g: Global, args: []const []const u8, out: 
         var first = true;
         while (it.next()) |n| {
             if (daemon.EventMask.parse(n) == null) {
-                try err.print("watch: unknown event '{s}' (link, device, leds, transfer, clipboard, config, switch, hotkey)\n", .{n});
+                try err.print(text.cli.watch_unknown_event, .{n});
                 return Exit.usage;
             }
             try req.writer.print("{s}\"{s}\"", .{ if (first) "" else ",", n });
@@ -1029,7 +1027,7 @@ fn cmdStop(alloc: std.mem.Allocator, g: Global, out: *std.Io.Writer, err: *std.I
     var r = call(alloc, g, "{\"id\":1,\"cmd\":\"stop\"}", err) catch |e| return callExitJson(g, out, e);
     defer r.deinit();
     if (!r.ok) return failReply(&r, g, out, err);
-    if (g.json) try out.print("{s}\n", .{r.raw_body}) else if (!g.quiet) try out.writeAll("daemon stopping (DpDisconnect if linked, then usb-storage is re-attached)\n");
+    if (g.json) try out.print("{s}\n", .{r.raw_body}) else if (!g.quiet) try out.writeAll(text.cli.daemon_stopping);
     return Exit.ok;
 }
 
@@ -1053,11 +1051,11 @@ fn cmdVersion(alloc: std.mem.Allocator, g: Global, out: *std.Io.Writer, err: *st
         try out.print("{{\"version\":{f},\"protocol\":{f},\"app\":{f},\"device\":{s}}}\n", .{ std.json.fmt(daemon.version, .{}), std.json.fmt(daemon.protocol_version, .{}), std.json.fmt(daemon.app_version, .{}), dev_json });
         return Exit.ok;
     }
-    try out.print("ugreen-link {s}\n", .{daemon.version});
-    try out.writeAll("protocol    : DpConnect version 0x0300 / 0x0102 (Host_bridge_Framework 1.03)\n");
-    try out.print("mirrors app : UGREEN Data Link App {s}\n", .{daemon.app_version});
+    try out.print(text.cli.version_line, .{daemon.version});
+    try out.writeAll(text.cli.version_protocol);
+    try out.print(text.cli.version_app, .{daemon.app_version});
     if (r_opt) |r| if (r.ok) if (get(r.body, &.{"device"})) |d| if (d == .object) {
-        try out.print("device      : \"{s}\" {s}, bcd {s}\n", .{ str(d, &.{"vendor_tag"}), str(d, &.{"vid_pid"}), str(d, &.{"bcd_device"}) });
+        try out.print(text.cli.version_device, .{ str(d, &.{"vendor_tag"}), str(d, &.{"vid_pid"}), str(d, &.{"bcd_device"}) });
         dev_json = "";
     };
     return Exit.ok;
@@ -1501,9 +1499,9 @@ test "config set LogLevel debug writes it (exit 0, no warning); a bad value is a
     try testing.expectEqualStrings("", e.buffered());
     try testing.expectEqualStrings("LogLevel=debug\n", o.buffered());
     var fb: [256]u8 = undefined;
-    const text = try tmp.dir.readFile("config.ini", &fb);
-    try testing.expectEqualStrings("debug", config.rawValue(text, .LogLevel).?);
-    try testing.expectEqual(ugreen.logging.Level.debug, config.parse(text).config.log_level);
+    const file_text = try tmp.dir.readFile("config.ini", &fb);
+    try testing.expectEqualStrings("debug", config.rawValue(file_text, .LogLevel).?);
+    try testing.expectEqual(ugreen.logging.Level.debug, config.parse(file_text).config.log_level);
     o.end = 0;
     try testing.expectEqual(Exit.ok, try run(testing.allocator, g, .config, &.{ "get", "LogLevel" }, &o, &e));
     try testing.expectEqualStrings("", e.buffered());
@@ -1690,9 +1688,9 @@ test "files limit: = config get / set FileRateLimit (MB/s, off = 0), offline; ba
         try testing.expectEqual(Exit.ok, try run(testing.allocator, g, .files, c[0], &o, &e));
         try testing.expectEqualStrings(c[1], o.buffered());
         var fb: [256]u8 = undefined;
-        const text = std.fs.cwd().readFile(g.config_path.?, &fb) catch "";
-        try testing.expect(std.mem.indexOf(u8, text, c[2]) != null);
-        if (c[2].len > 0) try testing.expect(std.mem.indexOf(u8, text, "[ugreen-link]") != null);
+        const file_text = std.fs.cwd().readFile(g.config_path.?, &fb) catch "";
+        try testing.expect(std.mem.indexOf(u8, file_text, c[2]) != null);
+        if (c[2].len > 0) try testing.expect(std.mem.indexOf(u8, file_text, "[ugreen-link]") != null);
     }
     var ob: [256]u8 = undefined;
     var o = std.Io.Writer.fixed(&ob);
@@ -1783,9 +1781,9 @@ test "files paste end to end through the CLI: the last line has the real counts 
     const t2 = try std.Thread.spawn(.{}, Cli.go, .{&paste});
     try driveCli(r, &paste.done, t2, "files paste");
     try testing.expectEqual(@as(u8, 0), paste.code);
-    const text = paste.out[0..paste.out_len];
-    try testing.expect(std.mem.indexOf(u8, text, "received 2 file(s), 30 bytes\n") != null);
-    try testing.expect(std.mem.indexOf(u8, text, "2863311530") == null);
+    const got = paste.out[0..paste.out_len];
+    try testing.expect(std.mem.indexOf(u8, got, "received 2 file(s), 30 bytes\n") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "2863311530") == null);
 }
 
 test "status and mouse end to end through the CLI with a large reply (crossing + hover guard; 509216d bug)" {
