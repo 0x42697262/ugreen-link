@@ -79,7 +79,10 @@ or the environment themselves.
 - **4.2 numbers:** no inline magic numbers in logic: limits in `limits.zig`, durations in
   `timing.zig`, file modes in `paths.zig`, exit codes in `exit.zig`, input codes in `evdev.zig`,
   config defaults and ranges in `config.spec`; wire values as named tables in their codec or
-  vendor module (D-1, E2).
+  vendor module (D-1, E2). `limits.zig` and `timing.zig` hold only the application's own numbers:
+  wire-format sizes stay in their protocol modules (`packet`, `protocol`) and config file sizes in
+  `config`; tunable timings stay named fields of their settings (`session.Timing`,
+  `capture.Config`), and unit conversions use `std.time` (`ms_per_s`, `ns_per_ms`, ...).
 - **4.2 comparisons:** the code compares no string literals. Parse the text into an enum once
   (`keys.zig` for the command line) or name the value. A test in `keys.zig` enforces it for every
   file in `src/` except those in `keys.lint_exclusions`, each with its reason (today only

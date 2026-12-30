@@ -57,6 +57,8 @@ way out must give it back.
   without passing through `panic`: Zig's own segfault handler dumps and aborts and never calls
   `panic`, and TRAP, SYS and ABRT can also be sent by another process with kill. `main` installs
   `faultHandler` for them (`installFaultHandlers`) after Zig installed its own handlers.
+  `previous_fault_actions` keeps the handlers that were there before ours (Zig's segfault handler
+  for SEGV, BUS, ILL and FPE in safe builds, SIG_DFL otherwise), which run after the re-attach.
 - A blocked synchronous SEGV, BUS, ILL or FPE is force-delivered by the kernel with the default
   action, and no handler runs. So `blockSignals` leaves the fault signals out of the mask and
   actively unblocks `unblocked_while_detached` (all of them but ABRT): the mask is inherited across
@@ -97,6 +99,9 @@ server keeps them:
   reply. The first refusal is logged, once per daemon run (`refused_logged`).
 - Every command declares its gate in `commandPolicy`; a closed gate refuses the command before it
   runs (`handleLine`).
+- `files`, `clipboard` and `mouse` take their subcommand from `args.action` (`actionArg`): no
+  `action` (or no `args`) means `status`; an action that is not a string or not known is a usage
+  error.
 - The client side checks the daemon the same way: `ipc.connect` refuses a socket served by another
   user (`NotOurDaemon`). With XDG_RUNTIME_DIR unset the path is in /tmp, where another user could
   listen first and fake replies.

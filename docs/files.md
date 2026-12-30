@@ -454,7 +454,9 @@ UNVERIFIED on the hardware (docs/hardware-test-mouse.md, M7).
   dates after 2037 get DST right; 0700, created exclusively; a second one in the same second
   gets `-2`), with the rename policy forced and the 1 GiB / 5 % inode reserve. The folder is printed.
   `PasteDir` defaults to `$XDG_DOWNLOAD_DIR/ugreen-link` (xdg-user-dirs; fallback
-  `~/Downloads/ugreen-link`, created 0700). A PasteDir under /tmp, /run or /dev/shm (also through
+  `~/Downloads/ugreen-link`, created 0700). In `user-dirs.dirs`, a value of `"$HOME/"` alone means
+  the directory is disabled (the xdg-user-dirs convention), so `config.defaultPasteBase` takes the
+  fallback then instead of `$HOME` itself. A PasteDir under /tmp, /run or /dev/shm (also through
   a symlink) is refused unless `AllowVolatilePasteDir=1`: those are RAM and lost at reboot. With an
   explicit DIR nothing changes: that folder, the configured policy (the peer chooses the names, so
   don't pass `$HOME`).

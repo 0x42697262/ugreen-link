@@ -209,7 +209,9 @@ failing (counted in `Conn.dropped_messages` and `Conn.dropped_replies`):
   128 MiB (`max_message_size`): a longer one cannot be skipped safely, the header itself being
   suspect, so it fails the connection.
 - A message with more than `max_fds` (16) fds is dropped and its fds closed; the bus may allow more
-  than we do, and the portals pass at most one. A read with more than `max_fds` fds has them
+  than we do, and the portals pass at most one. `Message.parseAnyFds` does not check the fd count,
+  so its caller must check `unix_fds` (`Message.parse` refuses with `TooManyFds`; the connection's
+  reader claims the fds and drops the message). A read with more than `max_fds` fds has them
   closed on arrival and leaves a marker (`InFd.fd` = -1), so the message they came with is dropped.
 - Automatic replies stop while the unsent output is at or above half of `Options.max_out`
   (`auto_reply_out_divisor`): a call flood must not fill the output (`OutputFull` there would fail
@@ -295,7 +297,8 @@ results are freed at the next dispatch like text results; otherwise their slots 
 freed (gate P3 r3 finding G3-C1). Every read and write has a deadline (`startRead`:
 `hint_deadline_ms`, 2 s, for a hint read and `text_deadline_ms`, 10 s, for a text or image read;
 `write_deadline_ms`, 10 s, for a write to a paste target), so a source or paste target that never
-closes its pipe cannot hold a slot (gate P3 finding C-1; `expire`).
+closes its pipe cannot hold a slot (gate P3 finding C-1; `expire`). When the connection fails
+(`Client.fail`), results already queued stay valid, and running transfers are aborted.
 
 **Limits.** `max_text` is the peer's largest text, 4 MiB of UTF-16, in UTF-8: up to 3 bytes per
 BMP unit, so 6 MiB (gate P3 finding C-6). `max_image` is image.zig's PNG cap, which holds our own
