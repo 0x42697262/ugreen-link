@@ -497,7 +497,7 @@ file transfer code is in [facts/files.md](facts/files.md).
   follows the nice value), so the thread is never left lowered and the next job does not save the
   lowered value as the one to go back to. Older kernels report a thread that never set a priority
   as class NONE with a level, which `ioprio_set` refuses (EINVAL); NONE level 0 is the same thing,
-  so that case counts as restored, not as a failure. If NONE level 0 is refused too, `stuck` is
+  so that case counts as restored, not as a failure. If NONE level 0 is refused too, `restore_failed` is
   set and `lower` never lowers the thread again: a later `lower` would otherwise save the lowered
   value as the one to go back to.
 - **`packetForRate`:** ours; the app always uses its max packet size. At the limit a packet takes
@@ -516,12 +516,12 @@ file transfer code is in [facts/files.md](facts/files.md).
   run on a virtual clock that a real thread would race.
 - **Pacing.** When the slots run low (`backlogFull`), the session pauses the sender before its
   next 0x88, as the app's receiver does when its writer ring is full; `backlogDraining` holds the
-  pause's 0x85 code 0 until both pools are half free again (`Pool.draining`, `drainingLocked`).
+  pause's 0x85 code 0 until both pools are half free again (`Pool.overHalfFull`, `overHalfFullLocked`).
   The session's pause keeps the data slots from filling while pacing is on; `push` never waits for
   the writer, and a full queue is `error.Overflow`, after which the daemon cancels the job
   ("Throttling" item 1).
 - **Shared state.** The fields from `mu` to `efd` are shared with the writer thread and used under
-  `mu`; `dropQueued` and `drainingLocked` run under `mu`. `receiver`, `ioprio` and the test hooks
+  `mu`; `dropQueued` and `overHalfFullLocked` run under `mu`. `receiver`, `ioprio` and the test hooks
   are the writer's own (the thread's; the caller's in the inline mode), from `start` to the
   result. In `push`, the free slot at the pool's tail (`Pool.tail`) belongs to the daemon thread
   until `Pool.count` is raised to cover it, so the copy into it runs without the lock.
@@ -549,7 +549,7 @@ file transfer code is in [facts/files.md](facts/files.md).
   (POSIX_FADV_DONTNEED behind the read position every `files.range_sync_step`, the rest at
   close, `closeFile`) and closes each file after its last chunk.
 - **The `inline` mode** does the same work in the caller when the caller asks for an item
-  (`pump`): the simulator tests run on a virtual clock that a real thread would race, and a lone
+  (`readInline`): the simulator tests run on a virtual clock that a real thread would race, and a lone
   `files.Sender` reads that way.
 - **Shared state.** The fields from `mu` to `efd` are shared with the reader thread, under `mu`
   (`dropQueued` and `wakeLocked` run under it). `cur` (a `Cursor`: the job generation it belongs
@@ -602,15 +602,15 @@ file transfer code is in [facts/files.md](facts/files.md).
 - **Cancel and give up.** After a packet built while canceled the job is over
   (`endIfCanceled`). `giveUp` is the session's answer to a disk that did not deliver a packet
   mid-chain within `job_stall_ms`; it uses the app's shape for a file that shrank (FF-002).
-- **Waiting for the reader.** `item` returns the reader's next item only when it belongs to the
-  current entry; `missing` waits for it, or ends the job with status 2 when it never comes.
+- **Waiting for the reader.** `currentEntryItem` returns the reader's next item only when it belongs to the
+  current entry; `waitOrEndMissing` waits for it, or ends the job with status 2 when it never comes.
 
 ### Receiver (`files.Receiver`)
 
 - **Where we differ from the app on purpose.** The app joins the peer's name to the target
   directory without any check (FF-015): `..`, a `/` inside a name and symlinks all lead outside
   the target. `decodeName` decodes and checks every name component; the receiver walks the target
-  with `openat(O_NOFOLLOW)` one component at a time (`openDir`, `walk`) and never writes through or
+  with `openat(O_NOFOLLOW)` one component at a time (`openDir`, `openParentDir`) and never writes through or
   replaces a symlink.
 - **Forbidden characters (`forbiddenChar`).** C0 controls (below `c0_end`, 0x20), DEL, C1 controls
   (0x80..0x9F), the bidi embedding and override controls LRE..RLO (U+202A..U+202E) and the
@@ -623,7 +623,7 @@ file transfer code is in [facts/files.md](facts/files.md).
   (FF-016). `makeFolder` numbers the name as sent, so a folder sent again after a rename gives
   `Name(0002)`. A non-folder in the way gives a renamed folder with `rename`; otherwise the job is
   canceled (`unsafe_path`). An existing folder is merged with `ignore` and `overwrite`.
-- **No implicit parents (`openDir`, `walk`).** A missing parent folder is `unexpected`: the app
+- **No implicit parents (`openDir`, `openParentDir`).** A missing parent folder is `unexpected`: the app
   sends a folder's 0x87 before anything inside it (FF-017), and creating parents would let one
   entry make about 490 folders (gate finding F2-2). `max_depth` (64 components) is ours, from the
   same finding (`name_too_long`).
@@ -631,10 +631,10 @@ file transfer code is in [facts/files.md](facts/files.md).
   no more files than the 0x44 announced, and no larger sum of sizes than its total; ours (gate
   finding F-2), the app checks neither.
 - **Temporary files (`createTemp`, `publish`).** Every file is written to a temporary
-  `.<name>.ugreen-part-<n>` (`part_suffix`; `last` cut to `part_keep` bytes at a UTF-8 character
-  boundary, n = 1..`max_copy`, created with O_EXCL) next to its final name, and published with a
+  `.<name>.ugreen-part-<n>` (`part_suffix`; `last` cut to `part_name_keep_bytes` bytes at a UTF-8 character
+  boundary, n = 1..`max_copy_number`, created with O_EXCL) next to its final name, and published with a
   rename only when it is complete, so a cancel, a lost link or an error never truncates or
-  deletes an existing file (gate finding F-3). `OpenFile.ino` and the device numbers let
+  deletes an existing file (gate finding F-3). `OpenFile.tmp_ino` and the device numbers let
   `tmpIsOurs` touch the temporary name only while it still names the file we created.
 - **Publishing (`publish`).** The policy is decided again against the final name, which may have
   appeared since the 0x86: a free name gets `renameNoReplace`, so a name that appears meanwhile is
@@ -658,7 +658,7 @@ file transfer code is in [facts/files.md](facts/files.md).
   POSIX_FADV_DONTNEED starts writeback of anything still dirty without waiting, then drops the
   clean pages, and two steps behind they are written back already. After the final fsync a file
   of at least one step is dropped again from offset 0 (length 0 = to the end), not from
-  `OpenFile.dropped`: a drop behind skips pages still under writeback when the disk is slower than
+  `OpenFile.cache_dropped`: a drop behind skips pages still under writeback when the disk is slower than
   the link, and those would otherwise stay cached.
 - **Space and inodes.** The job check is the app's: free > total, strictly (`enoughSpace`,
   FF-012). The per-file check is ours: free > size + `space_margin` (1 MiB) + `min_free`

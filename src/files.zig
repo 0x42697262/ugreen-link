@@ -25,11 +25,11 @@ const name_max: usize = 255;
 const path_max: usize = 4095;
 const fat_limit: u64 = 1 << 32;
 const msdos_magic: i64 = 0x4d44;
-const max_copy: u32 = 9999;
+const max_copy_number: u32 = 9999;
 const max_remaps: usize = 4096;
 const space_margin: u64 = 1 << 20;
 const part_suffix = ".ugreen-part-";
-const part_keep: usize = name_max - 1 - part_suffix.len - 4;
+const part_name_keep_bytes: usize = name_max - 1 - part_suffix.len - 4;
 
 const max_depth: usize = 64;
 const inode_margin: u64 = 1024;
@@ -793,7 +793,7 @@ pub const Sender = struct {
         self.done = true;
     }
 
-    fn item(self: *Sender, gone: *bool) ?file_reader.View {
+    fn currentEntryItem(self: *Sender, gone: *bool) ?file_reader.View {
         const v = self.reader.front() orelse {
             gone.* = self.reader.exhausted();
             return null;
@@ -805,7 +805,7 @@ pub const Sender = struct {
         return v;
     }
 
-    fn missing(self: *Sender, gone: bool, buf: []u8, stream: u32, seq: u8) Next {
+    fn waitOrEndMissing(self: *Sender, gone: bool, buf: []u8, stream: u32, seq: u8) Next {
         if (!gone) return .wait;
         self.end_status = .read_error;
         return self.endPacket(buf, stream, seq);
@@ -842,7 +842,7 @@ pub const Sender = struct {
                     .file => {
                         if (!canceling) {
                             var gone = false;
-                            const v = self.item(&gone) orelse return self.missing(gone, buf, stream, seq);
+                            const v = self.currentEntryItem(&gone) orelse return self.waitOrEndMissing(gone, buf, stream, seq);
                             self.reader.pop();
                             if (v.item.kind != .opened) {
                                 self.end_status = .read_error;
@@ -867,7 +867,7 @@ pub const Sender = struct {
                 self.setCurrent(e.name);
                 const n: usize = @intCast(@min(@as(u64, self.chunk), self.remaining));
                 var gone = false;
-                const v = self.item(&gone) orelse return self.missing(gone, buf, stream, seq);
+                const v = self.currentEntryItem(&gone) orelse return self.waitOrEndMissing(gone, buf, stream, seq);
                 if (v.item.kind != .data or v.data.len != n) {
                     self.reader.pop();
                     self.end_status = .read_error;
@@ -915,13 +915,13 @@ const OpenFile = struct {
     tmp_len: usize,
     final: [name_max + 1]u8,
     final_len: usize,
-    ino: u64,
-    dev_major: u32,
-    dev_minor: u32,
+    tmp_ino: u64,
+    tmp_dev_major: u32,
+    tmp_dev_minor: u32,
     size: u64,
     written: u64,
-    synced: u64 = 0,
-    dropped: u64 = 0,
+    writeback_started: u64 = 0,
+    cache_dropped: u64 = 0,
     times: packet.FileTimes,
 
     fn tmpName(f: *const OpenFile) [:0]const u8 {
@@ -934,8 +934,8 @@ const OpenFile = struct {
 
     fn tmpIsOurs(f: *const OpenFile) bool {
         var st: linux.Statx = undefined;
-        return statxAt(f.dir, f.tmpName(), linux.AT.SYMLINK_NOFOLLOW, &st) == .SUCCESS and st.ino == f.ino and
-            st.dev_major == f.dev_major and st.dev_minor == f.dev_minor;
+        return statxAt(f.dir, f.tmpName(), linux.AT.SYMLINK_NOFOLLOW, &st) == .SUCCESS and st.ino == f.tmp_ino and
+            st.dev_major == f.tmp_dev_major and st.dev_minor == f.tmp_dev_minor;
     }
 
     fn dropTmp(f: *const OpenFile) void {
@@ -1110,22 +1110,22 @@ pub const Receiver = struct {
     }
 
     fn rangeSync(self: *Receiver, f: *OpenFile) void {
-        while (f.written - f.synced >= range_sync_step) {
+        while (f.written - f.writeback_started >= range_sync_step) {
             if (!self.range_sync_off) {
                 self.range_syncs +|= 1;
-                const rc = syncRange(f.fd, f.synced, range_sync_step);
+                const rc = syncRange(f.fd, f.writeback_started, range_sync_step);
                 switch (errno(rc)) {
                     .NOSYS, .INVAL, .SPIPE => self.range_sync_off = true,
                     else => {},
                 }
             }
-            if (f.synced >= drop_behind_steps * range_sync_step) {
-                const off = f.synced - drop_behind_steps * range_sync_step;
+            if (f.writeback_started >= drop_behind_steps * range_sync_step) {
+                const off = f.writeback_started - drop_behind_steps * range_sync_step;
                 fadvise(f.fd, off, range_sync_step, linux.POSIX_FADV.DONTNEED);
                 self.range_drops +|= 1;
-                f.dropped = off + range_sync_step;
+                f.cache_dropped = off + range_sync_step;
             }
-            f.synced += range_sync_step;
+            f.writeback_started += range_sync_step;
         }
     }
 
@@ -1208,7 +1208,7 @@ pub const Receiver = struct {
         }
         var nb: [name_max + 1]u8 = undefined;
         var n: u32 = 1;
-        while (n <= max_copy) : (n += 1) {
+        while (n <= max_copy_number) : (n += 1) {
             switch (renameNoReplace(f.dir, tmp, try copyName(final, n, &nb))) {
                 .SUCCESS => {
                     self.renamed +|= 1;
@@ -1305,12 +1305,12 @@ pub const Receiver = struct {
         };
     }
 
-    fn creatable(dir: fd_t, out: *Statfs, pct: u8) Fail!void {
+    fn checkCreatable(dir: fd_t, out: *Statfs, pct: u8) Fail!void {
         if (createStatfs(dir, out) != .SUCCESS) return error.open_error;
         if (!enoughInodesPct(out, pct)) return error.no_space;
     }
 
-    fn walk(self: *Receiver, parent: []const u8) Fail!fd_t {
+    fn openParentDir(self: *Receiver, parent: []const u8) Fail!fd_t {
         var cur: fd_t = undefined;
         if (openAt(self.root, ".", .{ .DIRECTORY = true, .CLOEXEC = true }, 0, &cur) != .SUCCESS) return error.open_error;
         var it = std.mem.splitScalar(u8, parent, '/');
@@ -1328,10 +1328,10 @@ pub const Receiver = struct {
 
     fn makeFolder(self: *Receiver) Fail!void {
         const s = self.splitRel();
-        const dir = try self.walk(s.parent);
+        const dir = try self.openParentDir(s.parent);
         defer closeFd(dir);
         var sf: Statfs = undefined;
-        try creatable(dir, &sf, self.inode_reserve_pct);
+        try checkCreatable(dir, &sf, self.inode_reserve_pct);
         if (!fileFits(freeBytes(&sf), 0, self.min_free)) return error.no_space;
         var zb: [name_max + 1]u8 = undefined;
         const z = zName(&zb, s.last);
@@ -1353,7 +1353,7 @@ pub const Receiver = struct {
         const base = if (std.mem.lastIndexOfScalar(u8, orig, '/')) |i| orig[i + 1 ..] else orig;
         var nb: [name_max + 1]u8 = undefined;
         var n: u32 = 1;
-        while (n <= max_copy) : (n += 1) {
+        while (n <= max_copy_number) : (n += 1) {
             const nn = std.fmt.bufPrint(nb[0..name_max], "{s}({d:0>4})", .{ base, n }) catch return error.name_too_long;
             if (s.parent.len + 1 + nn.len > path_max) return error.name_too_long;
             nb[nn.len] = 0;
@@ -1385,7 +1385,7 @@ pub const Receiver = struct {
     fn makeFile(self: *Receiver, e: packet.EntryInfo) Fail!void {
         if (self.fat and e.size >= fat_limit) return error.too_large;
         const s = self.splitRel();
-        const dir = try self.walk(s.parent);
+        const dir = try self.openParentDir(s.parent);
         var keep_dir = false;
         defer if (!keep_dir) closeFd(dir);
         var zb: [name_max + 1]u8 = undefined;
@@ -1405,7 +1405,7 @@ pub const Receiver = struct {
             else => return error.open_error,
         }
         var sf: Statfs = undefined;
-        try creatable(dir, &sf, self.inode_reserve_pct);
+        try checkCreatable(dir, &sf, self.inode_reserve_pct);
         if (sf.f_type == msdos_magic and e.size >= fat_limit) return error.too_large;
         if (!fileFits(freeBytes(&sf), e.size, self.min_free)) return error.no_space;
         var f: OpenFile = .{
@@ -1415,9 +1415,9 @@ pub const Receiver = struct {
             .tmp_len = 0,
             .final = undefined,
             .final_len = s.last.len,
-            .ino = 0,
-            .dev_major = 0,
-            .dev_minor = 0,
+            .tmp_ino = 0,
+            .tmp_dev_major = 0,
+            .tmp_dev_minor = 0,
             .size = e.size,
             .written = 0,
             .times = e.times,
@@ -1428,9 +1428,9 @@ pub const Receiver = struct {
             _ = linux.unlinkat(dir, f.tmpName(), 0);
             return error.open_error;
         }
-        f.ino = st.ino;
-        f.dev_major = st.dev_major;
-        f.dev_minor = st.dev_minor;
+        f.tmp_ino = st.ino;
+        f.tmp_dev_major = st.dev_major;
+        f.tmp_dev_minor = st.dev_minor;
         @memcpy(f.final[0..s.last.len], s.last);
         f.final[s.last.len] = 0;
         keep_dir = true;
@@ -1450,10 +1450,10 @@ pub const Receiver = struct {
     }
 
     fn createTemp(dir: fd_t, last: []const u8, out: *[name_max + 1]u8, out_len: *usize) Fail!fd_t {
-        var keep = @min(last.len, part_keep);
+        var keep = @min(last.len, part_name_keep_bytes);
         while (keep > 0 and keep < last.len and (last[keep] & utf8_continuation_mask) == utf8_continuation) keep -= 1;
         var n: u32 = 1;
-        while (n <= max_copy) : (n += 1) {
+        while (n <= max_copy_number) : (n += 1) {
             const nn = std.fmt.bufPrint(out[0..name_max], ".{s}" ++ part_suffix ++ "{d}", .{ last[0..keep], n }) catch return error.name_too_long;
             out[nn.len] = 0;
             if (try createExcl(dir, out[0..nn.len :0])) |fd| {

@@ -57,12 +57,12 @@ const Pool = struct {
         return p.buf[i * p.slot_len ..][0..p.slot_len];
     }
 
-    fn draining(p: *const Pool) bool {
+    fn overHalfFull(p: *const Pool) bool {
         return p.free() * 2 < p.cap;
     }
 };
 
-const Desc = struct { big: bool, len: u32 };
+const QueuedPacket = struct { big: bool, len: u32 };
 
 pub const FileWriter = struct {
     alloc: std.mem.Allocator,
@@ -76,7 +76,7 @@ pub const FileWriter = struct {
     big: Pool = .{ .slot_len = packet.max_len, .cap = slot_count },
     small: Pool = .{ .slot_len = small_len, .cap = small_count },
     /// The packets in order: `order_count` descriptors from `order_head`.
-    order: []Desc = &.{},
+    order: []QueuedPacket = &.{},
     order_head: usize = 0,
     order_count: usize = 0,
     /// A job was handed over: lower the priority, then take its packets.
@@ -141,7 +141,7 @@ pub const FileWriter = struct {
         for ([_]*Pool{ &self.big, &self.small }) |p| {
             if (p.buf.len == 0) p.buf = try self.alloc.alloc(u8, p.cap * p.slot_len);
         }
-        if (self.order.len == 0) self.order = try self.alloc.alloc(Desc, slot_count + small_count);
+        if (self.order.len == 0) self.order = try self.alloc.alloc(QueuedPacket, slot_count + small_count);
         if (self.efd == null) {
             const rc = linux.eventfd(0, linux.EFD.NONBLOCK | linux.EFD.CLOEXEC);
             if (linux.E.init(rc) != .SUCCESS) return error.EventFd;
@@ -211,8 +211,8 @@ pub const FileWriter = struct {
         }
     }
 
-    fn drainingLocked(self: *const FileWriter) bool {
-        return self.big.draining() or self.small.draining();
+    fn overHalfFullLocked(self: *const FileWriter) bool {
+        return self.big.overHalfFull() or self.small.overHalfFull();
     }
 
     /// The job ended on the wire. The result follows once the writer has written what is queued
@@ -255,7 +255,7 @@ pub const FileWriter = struct {
         if (self.mode != .thread or self.state != .running) return false;
         self.mu.lock();
         defer self.mu.unlock();
-        return self.drainingLocked();
+        return self.overHalfFullLocked();
     }
 
     /// Packets handled so far (see `taken`).
@@ -391,12 +391,12 @@ pub const FileWriter = struct {
                 self.handle(pkt);
                 _ = self.taken.fetchAdd(1, .monotonic);
                 self.mu.lock();
-                const was_draining = self.drainingLocked();
+                const was_draining = self.overHalfFullLocked();
                 self.order_head = (self.order_head + 1) % self.order.len;
                 self.order_count -= 1;
                 pool.head = (pool.head + 1) % pool.cap;
                 pool.count -= 1;
-                if (was_draining and !self.drainingLocked()) self.wake();
+                if (was_draining and !self.overHalfFullLocked()) self.wake();
                 continue;
             }
             if (self.job and self.close_pending) {

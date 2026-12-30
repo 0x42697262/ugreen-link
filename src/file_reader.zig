@@ -117,7 +117,7 @@ pub const FileReader = struct {
             self.mu.unlock();
             t.join();
             self.thread = null;
-        } else self.leave();
+        } else self.leaveJob();
         if (self.efd) |f| posix.close(f);
         self.efd = null;
         if (self.slots.len > 0) self.alloc.free(self.slots);
@@ -176,7 +176,7 @@ pub const FileReader = struct {
 
     /// The next item, or null while it is not read yet. Never waits (the inline mode reads it now).
     pub fn front(self: *FileReader) ?View {
-        if (self.mode == .@"inline") self.pump(1);
+        if (self.mode == .@"inline") self.readInline(1);
         self.mu.lock();
         defer self.mu.unlock();
         if (self.count == 0) {
@@ -228,7 +228,7 @@ pub const FileReader = struct {
 
     /// Copy the queued items into `out`. The inline mode reads ahead first, until the ring is full.
     pub fn peek(self: *FileReader, out: *[item_count]Item) Peek {
-        if (self.mode == .@"inline") self.pump(item_count);
+        if (self.mode == .@"inline") self.readInline(item_count);
         self.mu.lock();
         defer self.mu.unlock();
         for (0..self.count) |k| out[k] = self.items[(self.head + k) % item_count];
@@ -259,7 +259,7 @@ pub const FileReader = struct {
         _ = posix.read(f, std.mem.asBytes(&v)) catch {};
     }
 
-    fn pump(self: *FileReader, want: usize) void {
+    fn readInline(self: *FileReader, want: usize) void {
         while (true) {
             self.mu.lock();
             const have = self.count;
@@ -316,14 +316,14 @@ pub const FileReader = struct {
         c.fd = null;
     }
 
-    fn leave(self: *FileReader) void {
+    fn leaveJob(self: *FileReader) void {
         self.closeFile();
         self.note(self.ioprio.restore());
         self.cur.active = false;
     }
 
     fn finish(self: *FileReader, g: u64) void {
-        self.leave();
+        self.leaveJob();
         self.mu.lock();
         defer self.mu.unlock();
         if (self.gen != g) return;
@@ -349,7 +349,7 @@ pub const FileReader = struct {
             self.mu.unlock();
         };
         if (c.gen != g) {
-            if (c.active) self.leave();
+            if (c.active) self.leaveJob();
             c.* = .{ .gen = g };
             const j = job orelse return .wait;
             c.active = true;
@@ -428,7 +428,7 @@ pub const FileReader = struct {
                 },
             }
         }
-        self.leave();
+        self.leaveJob();
     }
 };
 

@@ -64,7 +64,7 @@ pub const IoPrio = struct {
     /// A failure was logged already: later failures are not logged.
     warned: bool = false,
     /// A restore failed and so did class NONE level 0: `lower` does nothing any more.
-    stuck: bool = false,
+    restore_failed: bool = false,
 
     pub const Outcome = union(enum) {
         /// Lowered (or restored).
@@ -89,7 +89,7 @@ pub const IoPrio = struct {
 
     /// Set `level` on the calling thread (ioprio_get first, for `restore`).
     pub fn lower(self: *IoPrio, level: IoLevel) Outcome {
-        if (self.saved != null or self.stuck) return .none;
+        if (self.saved != null or self.restore_failed) return .none;
         const want = levelValue(level) orelse return .none;
         const cur = self.sys(.get, ioprio_who_process, 0, 0);
         if (errnoOf(cur)) |e| return self.fail("ioprio_get", e);
@@ -100,13 +100,14 @@ pub const IoPrio = struct {
     }
 
     /// Put the value from before `lower` back. If that is refused, set class NONE level 0 instead
-    /// (a refused NONE value with a level counts as restored); if that is refused too, set `stuck`.
+    /// (a refused NONE value with a level counts as restored); if that is refused too, set
+    /// `restore_failed`.
     pub fn restore(self: *IoPrio) Outcome {
         const old = self.saved orelse return .none;
         self.saved = null;
         const e = errnoOf(self.sys(.set, ioprio_who_process, 0, old)) orelse return .done;
         if (errnoOf(self.sys(.set, ioprio_who_process, 0, 0))) |e2| {
-            self.stuck = true;
+            self.restore_failed = true;
             return self.fail("ioprio_set (restore, also class NONE)", e2);
         }
         if (e == .INVAL and prioClass(old) == class_none) return .done;

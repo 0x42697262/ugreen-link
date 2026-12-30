@@ -31,7 +31,7 @@ note, platform behavior nobody looked up), with the reason in the Fact or the So
 | FF-015 | The app's receiver joins the received name to the target directory without any check: `..`, a `/` inside a name and symlinks all lead outside the target. | `AppendFileName` @0x1520a; files-re 4.2 | OBSERVED | `Receiver.decodeName`, `openDir` (ours: checked) |
 | FF-016 | Folder renames are remembered as prefix remaps; the longest matching prefix applies. | `ReplaceFolderName` @0x1533c | OBSERVED | `Receiver.decodeName`, `max_remaps` |
 | FF-017 | The app sends a folder's 0x87 before anything inside it. | files-re 3 | OBSERVED | `openDir` (a missing parent is `unexpected`) |
-| FF-018 | A renamed copy is `%s(%04d)` with the number before the last dot, 1..9999; the app reuses 9999 when all are taken. Folders are merged or renamed the same way. | `MAC_CreateFileFunc` @0x13bec..0x13d23, @0x13df5..0x13fbb | OBSERVED | `copyName`, `max_copy`, `Receiver.makeFolder` |
+| FF-018 | A renamed copy is `%s(%04d)` with the number before the last dot, 1..9999; the app reuses 9999 when all are taken. Folders are merged or renamed the same way. | `MAC_CreateFileFunc` @0x13bec..0x13d23, @0x13df5..0x13fbb | OBSERVED | `copyName`, `max_copy_number`, `Receiver.makeFolder` |
 | FF-019 | The duplicate policy is the ini `FileMode` (`s_cfg+8`), used by the receiver's file creation. | `MAC_CreateFileFunc` @0x13b1a | OBSERVED | `files.Policy` |
 | FF-020 | With policy ignore an existing file is skipped at once and counted as done; its data is discarded. | @0x13d6a..0x13d99 | OBSERVED | `Receiver.makeFile`, `Receiver.skipping` |
 | FF-021 | Names are limited to 255 bytes per component and 4095 bytes in all. | `MAC_checkFileNameLength` @0x139f1 | OBSERVED | `name_max`, `path_max` |
