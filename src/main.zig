@@ -1625,8 +1625,34 @@ test "top-level dispatch: usage, --version, unknown command, daemon argument err
 
 /// `runDaemon` on a simulated bridge in a forked child, for the tests that expect it to refuse to
 /// start: a regression (a daemon that starts) fails the test after `bounded_daemon_ms` instead of
-/// hanging it. The child's error output is copied to `err_out`.
-const bounded_daemon_ms: i64 = 5000;
+/// hanging it. The child's error output is copied to `err_out`. Also the longest a test waits for a
+/// forked daemon to listen or to exit: milliseconds when idle, seconds on a busy disk.
+const bounded_daemon_ms: i64 = 30_000;
+
+/// A forked daemon child gets SIGALRM after this (longer than a wait for it to listen and to exit).
+const daemon_child_alarm_s: usize = 2 * bounded_daemon_ms / std.time.ms_per_s + 10;
+
+/// Waits until a daemon listens on `sock`, at most `bounded_daemon_ms`.
+fn waitListening(sock: []const u8) bool {
+    const end = std.time.milliTimestamp() + bounded_daemon_ms;
+    while (std.time.milliTimestamp() < end) {
+        if (ipc.connect(sock)) |fd| {
+            std.posix.close(fd);
+            return true;
+        } else |_| std.Thread.sleep(10 * std.time.ns_per_ms);
+    }
+    return false;
+}
+
+/// Reaps `pid` once it exits, at most `bounded_daemon_ms`; false while it still runs.
+fn waitExited(pid: linux.pid_t, status: *u32) bool {
+    const end = std.time.milliTimestamp() + bounded_daemon_ms;
+    while (true) {
+        if (linux.waitpid(pid, status, linux.W.NOHANG) == pid) return true;
+        if (std.time.milliTimestamp() >= end) return false;
+        std.Thread.sleep(10 * std.time.ns_per_ms);
+    }
+}
 
 fn daemonBounded(g: cli.Global, args: []const []const u8, err_out: *std.Io.Writer) !u8 {
     return daemonBoundedOpt(g, args, err_out, false);
@@ -1796,7 +1822,7 @@ test "daemon command: --log-level debug wins over LogLevel=error in the file (th
 /// Child: `ugreen-link daemon --wait` on a simulated bridge with no device present.
 fn daemonChild(sock: []const u8, cfg: []const u8, args: []const []const u8) noreturn {
     _ = linux.prctl(@intFromEnum(linux.PR.SET_DUMPABLE), 0, 0, 0, 0);
-    _ = linux.syscall1(.alarm, 10); // a hung child dies instead of hanging the test (if SIGALRM is not blocked)
+    _ = linux.syscall1(.alarm, daemon_child_alarm_s); // a hung child dies instead of hanging the test (if SIGALRM is not blocked)
     const bridge = std.heap.page_allocator.create(ugreen.bridge_sim.Bridge) catch ChildExit.no_memory.exit();
     bridge.* = .{};
     bridge.sides[0].present = false;
@@ -1818,32 +1844,15 @@ test "daemon command: SIGTERM and SIGINT stop it cleanly (exit 0, socket removed
         const cfg = try std.fmt.bufPrint(&cb, "{s}/config.ini", .{root});
         const pid = linux.fork();
         if (pid == 0) daemonChild(sock, cfg, &.{"--wait"});
-        // Wait until it listens.
-        var up = false;
-        for (0..300) |_| {
-            if (ipc.connect(sock)) |fd| {
-                std.posix.close(fd);
-                up = true;
-                break;
-            } else |_| std.Thread.sleep(10 * std.time.ns_per_ms);
-        }
+        const up = waitListening(sock);
         errdefer _ = linux.kill(@intCast(pid), linux.SIG.KILL);
         try std.testing.expect(up);
         _ = linux.kill(@intCast(pid), sig);
         var status: u32 = 0;
-        var done = false;
-        for (0..300) |_| {
-            const rc = linux.waitpid(@intCast(pid), &status, linux.W.NOHANG);
-            if (rc == pid) {
-                done = true;
-                break;
-            }
-            std.Thread.sleep(10 * std.time.ns_per_ms);
-        }
-        if (!done) {
+        if (!waitExited(@intCast(pid), &status)) {
             _ = linux.kill(@intCast(pid), linux.SIG.KILL);
             _ = linux.waitpid(@intCast(pid), &status, 0);
-            std.debug.print("signal {d}: the daemon did not stop within 3 s\n", .{sig});
+            std.debug.print("signal {d}: the daemon did not stop within {d} ms\n", .{ sig, bounded_daemon_ms });
             return error.TestUnexpectedResult;
         }
         errdefer std.debug.print("signal {d}: status 0x{x}\n", .{ sig, status });
@@ -1868,24 +1877,10 @@ test "HR-7: --trace-payloads reaches the trace file: its header says \"with payl
         const with: []const []const u8 = &.{ "--wait", "--trace", trace, "--trace-payloads" };
         const pid = linux.fork();
         if (pid == 0) daemonChild(sock, cfg, if (payloads) with else with[0..3]);
-        var up = false;
-        for (0..300) |_| {
-            if (ipc.connect(sock)) |fd| {
-                std.posix.close(fd);
-                up = true;
-                break;
-            } else |_| std.Thread.sleep(10 * std.time.ns_per_ms);
-        }
+        const up = waitListening(sock);
         _ = linux.kill(@intCast(pid), linux.SIG.TERM);
         var status: u32 = 0;
-        var done = false;
-        for (0..300) |_| {
-            if (linux.waitpid(@intCast(pid), &status, linux.W.NOHANG) == pid) {
-                done = true;
-                break;
-            }
-            std.Thread.sleep(10 * std.time.ns_per_ms);
-        }
+        const done = waitExited(@intCast(pid), &status);
         if (!done) {
             _ = linux.kill(@intCast(pid), linux.SIG.KILL);
             _ = linux.waitpid(@intCast(pid), &status, 0);
@@ -2002,14 +1997,7 @@ test "HR-5: debug hid through the daemon checks socket_protocol like the CLI and
         linux.exit_group(@intFromEnum(code));
     }
     var status: u32 = 0;
-    var done = false;
-    for (0..500) |_| {
-        if (linux.waitpid(@intCast(pid), &status, linux.W.NOHANG) == pid) {
-            done = true;
-            break;
-        }
-        std.Thread.sleep(10 * std.time.ns_per_ms);
-    }
+    const done = waitExited(@intCast(pid), &status);
     if (!done) {
         _ = linux.kill(@intCast(pid), linux.SIG.KILL);
         _ = linux.waitpid(@intCast(pid), &status, 0);
