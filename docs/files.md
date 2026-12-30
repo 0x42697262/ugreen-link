@@ -28,7 +28,7 @@ ugreen-link files limit 20                            # = config set FileRateLim
   The other PC can paste it any number of times.
 - **Automatic paste:** set `[ugreen-link] AutoPasteDir=/home/you/Incoming` (an absolute folder),
   then run `ugreen-link files auto on` once the link is up. Until the link drops, each offer from
-  the other PC is pasted into a **new** folder `Incoming/YYYYMMDD-HHMMSS` (UTC), at most one per 2 s.
+  the other PC is pasted into a **new** folder `Incoming/YYYYMMDD-HHMMSS` (local time), at most one per 2 s.
   Nothing in `Incoming` or anywhere else is overwritten or merged: automatic pastes always use
   `rename` inside their own new folder. Without `files auto on` an offer is only logged. (The app
   has no automatic paste; this is ours, made safe after gate P3 F-1: any peer can make an offer.)
