@@ -479,26 +479,7 @@ const Hold = struct {
 const wait_limit_ms: i64 = 5_000;
 /// Bound for the own time (`ownNs`) of a call that must not wait for the disk.
 const no_wait_bound_ms: u64 = 400;
-const schedstat_path = "/proc/thread-self/schedstat";
-
-/// Time the calling thread spent runnable but waiting for a CPU (ns; 0 without schedstat).
-fn runDelayNs() u64 {
-    const f = std.fs.openFileAbsolute(schedstat_path, .{}) catch return 0;
-    defer f.close();
-    var buf: [128]u8 = undefined;
-    const n = f.read(&buf) catch return 0;
-    var it = std.mem.tokenizeAny(u8, buf[0..n], " \n");
-    _ = it.next() orelse return 0;
-    return std.fmt.parseInt(u64, it.next() orelse return 0, 10) catch 0;
-}
-
-/// The calling thread's clock without the time it waited for a CPU: running, sleeping and blocking
-/// count, a busy machine does not.
-fn ownNs() u64 {
-    const ts = posix.clock_gettime(.MONOTONIC) catch unreachable;
-    const wall: u64 = @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
-    return wall -| runDelayNs();
-}
+const ownNs = @import("test_support.zig").ownNs;
 
 const chunk_len: u32 = 0x7000;
 

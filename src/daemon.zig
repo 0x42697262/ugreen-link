@@ -5252,60 +5252,9 @@ fn holdUntil(release: *const std.atomic.Value(bool), comptime who: []const u8) b
     return true;
 }
 
-const schedstat_path = "/proc/thread-self/schedstat";
-
-/// Time the calling thread spent runnable but waiting for a CPU (ns; 0 without schedstat).
-fn runDelayNs() u64 {
-    const f = std.fs.openFileAbsolute(schedstat_path, .{}) catch return 0;
-    defer f.close();
-    var buf: [128]u8 = undefined;
-    const n = f.read(&buf) catch return 0;
-    return parseRunDelay(buf[0..n]) orelse 0;
-}
-
-/// The second field of a schedstat line: the time spent runnable but waiting for a CPU (ns).
-fn parseRunDelay(text: []const u8) ?u64 {
-    var it = std.mem.tokenizeAny(u8, text, " \n");
-    _ = it.next() orelse return null;
-    return std.fmt.parseInt(u64, it.next() orelse return null, 10) catch null;
-}
-
-/// The calling thread's clock without the time it waited for a CPU: running, sleeping and blocking
-/// count, a busy machine does not.
-fn ownNs() u64 {
-    const ts = posix.clock_gettime(.MONOTONIC) catch unreachable;
-    const wall: u64 = @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
-    return wall -| runDelayNs();
-}
-
-test "ownNs: a sleep counts, and the time spent waiting for a CPU is read from schedstat" {
-    const t0 = ownNs();
-    std.Thread.sleep(20 * std.time.ns_per_ms);
-    try testing.expect(ownNs() - t0 >= 20 * std.time.ns_per_ms);
-    try testing.expectEqual(@as(?u64, 456), parseRunDelay("123 456 7\n"));
-    try testing.expectEqual(@as(?u64, null), parseRunDelay("123"));
-    try testing.expectEqual(@as(?u64, null), parseRunDelay(""));
-}
-
-/// The files of the real-time tests go to a RAM file system when there is one: what they time is
-/// a hand-off between threads, and a busy disk (another build's writeback) must not stretch it.
-const ram_tmp_root = "/dev/shm";
-const ram_tmp_dir = "ugreen-link-tests";
-
-fn ramTmpDir(opts: std.fs.Dir.OpenOptions) testing.TmpDir {
-    var root = std.fs.openDirAbsolute(ram_tmp_root, .{}) catch return testing.tmpDir(opts);
-    defer root.close();
-    var parent = root.makeOpenPath(ram_tmp_dir, .{}) catch return testing.tmpDir(opts);
-    var sub: @FieldType(testing.TmpDir, "sub_path") = undefined;
-    var rnd: [sub.len / 4 * 3]u8 = undefined;
-    std.crypto.random.bytes(&rnd);
-    _ = std.fs.base64_encoder.encode(&sub, &rnd);
-    const dir = parent.makeOpenPath(&sub, opts) catch {
-        parent.close();
-        return testing.tmpDir(opts);
-    };
-    return .{ .dir = dir, .parent_dir = parent, .sub_path = sub };
-}
+const test_support = @import("test_support.zig");
+const ownNs = test_support.ownNs;
+const ramTmpDir = test_support.ramTmpDir;
 
 /// The rig with daemon 0's writer on its thread: each pass runs both daemons once (the own time of
 /// each step is measured, `ownNs`), then 1 ms of virtual and about 1 ms of real time, so the
