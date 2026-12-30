@@ -39,8 +39,8 @@ pub const exit = @import("exit.zig");
 pub const evdev = @import("evdev.zig");
 pub const keys = @import("keys.zig");
 pub const events = @import("events.zig");
-pub const test_support = @import("test_support.zig");
 
 test {
     @import("std").testing.refAllDeclsRecursive(@This());
+    _ = @import("test_support.zig");
 }
