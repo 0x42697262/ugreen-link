@@ -15,13 +15,15 @@ Bug fixes. The wire to the device is unchanged.
 - `config set` (and the shortcuts that write the config) warns when the running daemon refuses
   or does not answer the reload; the exit code stays 0 because the file was written.
 - A daemon that closes the connection or sends an unreadable reply is now named as such.
+- `debug hid` through the daemon gives up after 15 s when the daemon takes no connection.
 - `switch --wait nan` is a usage error (exit 2); before, the daemon refused the request (exit 1).
 
 **Daemon**
 - Mouse crossing that went off with `no_barrier` after a screen-layout change comes back on by
   itself about 5 s after the layout has a usable edge on the configured side again (the capture
   session stays open to watch the screens, so no permission dialog). `RearmAfterEscapeS=0` turns
-  this off too.
+  this off too. If that session cannot be told to stop capturing, or the compositor closes it, it
+  is handled as before: closed, and a new session only when the permission was remembered.
 - New log lines for errors that were dropped silently: a reply lost to out-of-memory (that
   client is closed instead of waiting), a kernel uevent socket that cannot be opened (warn), a
   capture Disable that could not be sent.
