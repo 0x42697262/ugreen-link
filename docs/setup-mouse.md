@@ -97,7 +97,7 @@ In this order:
 | `PointerScale` | 1.0 | multiplier on forwarded motion |
 | `ScrollStep` | 15 | touchpad scroll pixels per wheel click |
 | `IdleReleaseS` | 0 | return after this many idle seconds (0 = never) |
-| `RearmAfterEscapeS` | 60 | after the compositor's escape, crossing comes back on by itself after this many seconds (0 = never) |
+| `RearmAfterEscapeS` | 60 | after the compositor's escape, crossing comes back on by itself after this many seconds. 0 = never; 0 also turns off the automatic re-arm after `no_barrier` (a usable screen edge coming back) |
 | `MouseReportMs` | 10 | one report to the other PC per this many ms while crossed (4..20); 10 is the app's pace (its poll interval); 5 gives a smoother remote cursor |
 | `PeerScreen` | off | unlinked: the other PC's screen, e.g. `1920x1080` (edge return) |
 | `PeerPointerGain` | 1.0 | unlinked: the other PC's pixels per forwarded pixel (1.0 with a flat profile) |
