@@ -127,6 +127,26 @@ and every level a call site may pick maps back to one of the event's levels.
 - Its own test pins what it catches and what it lets through, including test blocks and the test
   section (skipped).
 
+## Text lives in text.zig (`keys.zig`, guidelines 4.2)
+
+- `keys.textLiterals` parses each linted file with `std.zig.Ast` and reports every *text* in its
+  production code: a string literal (or a multiline string line) that, with its `{…}`
+  placeholders and escapes dropped, has a letter and a space. Such texts belong in `text.zig`
+  (output, usage, errors, socket reply messages, texts handed to log events) or `events.zig`
+  (log lines); both catalogs are not read.
+- Not texts: JSON keys and the JSON shapes of the socket protocol (no space), names, file names,
+  format-only strings (`"{s}: {s}\n"`), and the arguments of `@compileError`, `@panic` and
+  `@import` (messages for the developer, paths).
+- `keys.text_exceptions`: literals that read like text but are wire or file-format words (the
+  D-Bus SASL words, the restore token file's header word), each with its reason.
+- `keys.text_fakes`: test doubles that sit above their file's test section because other
+  modules' tests use them (`FakeEis`, `FakeCompositor`, `TestCompositor`); their protocol-error
+  texts are not the program's.
+- `keys.text_pending`: files not moved yet (empty once the catalog is complete).
+- Its own test pins what it catches (a plain text, a format text, multiline usage lines) and
+  what it lets through (format-only strings, names, JSON shapes, `@import`, `@compileError`, the
+  fakes, test blocks and the test section).
+
 ## Formatting (`build.zig`)
 
 - `zig build test` depends on a `zig fmt --check` step over `build.zig`, `build.zig.zon`, `src/`

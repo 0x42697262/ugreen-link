@@ -1095,3 +1095,162 @@ test "the nested-conditional lint: what it catches and what it lets through" {
     try expectNested(&.{}, "test \"t\" {\n    const a = if (x) 1 else if (y) 2 else 3;\n}\n");
     try expectNested(&.{}, "const b = 1;\nconst testing = std.testing;\nconst a = if (x) 1 else if (y) 2 else 3;\n");
 }
+
+// ---- Text lives in the text catalog (AGENTS.md 4.2; docs/lints.md "Text lives in text.zig")
+
+/// The catalogs: `text.zig` (output, usage, errors and the texts handed to log events) and
+/// `events.zig` (the log lines).
+const text_catalogs = [_][]const u8{ "text.zig", "events.zig" };
+
+/// Files whose texts move into the catalog in later commits (emptied by the last of them).
+const text_pending = [_][]const u8{
+    "capture.zig",
+    "cli.zig",
+    "config.zig",
+    "daemon.zig",
+    "hoverguard.zig",
+    "main.zig",
+    "portal.zig",
+    "session.zig",
+    "throttle.zig",
+};
+
+/// A literal that reads like text but is not ours to word: a wire or file-format word.
+const TextException = struct { file: []const u8, literal: []const u8, why: []const u8 };
+
+const text_exceptions = [_]TextException{
+    .{ .file = "dbus.zig", .literal = "AUTH EXTERNAL ", .why = "a SASL command of the D-Bus wire" },
+    .{ .file = "dbus.zig", .literal = "OK ", .why = "a SASL reply of the D-Bus wire" },
+    .{ .file = "dbus.zig", .literal = "REJECTED EXTERNAL", .why = "a SASL reply of the D-Bus wire" },
+    .{ .file = "dbus.zig", .literal = "No such method", .why = "the D-Bus error text we answer an unknown method call with (on the bus, not to the user)" },
+    .{ .file = "portal.zig", .literal = "ugreen-link-token ", .why = "the header word of the restore token file (a versioned file format)" },
+};
+
+/// A test double that sits above its file's test section (other modules' tests use it): its
+/// protocol-error texts are not the program's.
+const TextFake = struct { file: []const u8, decl: []const u8, why: []const u8 };
+
+const text_fakes = [_]TextFake{
+    .{ .file = "eis.zig", .decl = "FakeEis", .why = "the EIS server of the tests" },
+    .{ .file = "wayland_clip.zig", .decl = "FakeCompositor", .why = "the compositor of the clipboard tests" },
+    .{ .file = "hoverguard.zig", .decl = "TestCompositor", .why = "the compositor of the hover guard tests" },
+};
+
+/// A text: after the `{…}` placeholders and the escapes are dropped, it has a letter and a space.
+fn isText(body: []const u8) bool {
+    var letter = false;
+    var space = false;
+    var depth: usize = 0;
+    var i: usize = 0;
+    while (i < body.len) : (i += 1) {
+        const c = body[i];
+        if (c == '\\') {
+            i += 1;
+            continue;
+        }
+        if (c == '{') depth += 1;
+        if (c == '}' and depth > 0) {
+            depth -= 1;
+            continue;
+        }
+        if (depth > 0) continue;
+        if (std.ascii.isAlphabetic(c)) letter = true;
+        if (c == ' ') space = true;
+    }
+    return letter and space;
+}
+
+pub const TextFinding = struct { line_no: usize, literal: []const u8 };
+
+/// Every text literal in the production code of `src` (not in `@compileError`, `@panic` or
+/// `@import`), as its source line and its body.
+pub fn textLiterals(gpa: std.mem.Allocator, src: [:0]const u8, fakes: []const []const u8, out: *std.ArrayList(TextFinding)) !void {
+    var tree = try Ast.parse(gpa, src, .zig);
+    defer tree.deinit(gpa);
+    const prod_end = if (std.mem.indexOf(u8, src, "\n" ++ test_section_start)) |i| i else src.len;
+    var skip: std.ArrayList([2]usize) = .empty;
+    defer skip.deinit(gpa);
+    for (tree.rootDecls()) |d| {
+        if (tree.nodeTag(d) == .test_decl) try skip.append(gpa, .{ tree.firstToken(d), tree.lastToken(d) });
+        const v = tree.fullVarDecl(d) orelse continue;
+        const decl_name = tree.tokenSlice(v.ast.mut_token + 1);
+        for (fakes) |f| if (std.mem.eql(u8, f, decl_name)) try skip.append(gpa, .{ tree.firstToken(d), tree.lastToken(d) });
+    }
+    for (0..tree.nodes.len) |i| {
+        const node: Ast.Node.Index = @enumFromInt(i);
+        switch (tree.nodeTag(node)) {
+            .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {},
+            else => continue,
+        }
+        const name = tree.tokenSlice(tree.nodeMainToken(node));
+        for ([_][]const u8{ "@compileError", "@panic", "@import" }) |b| {
+            if (std.mem.eql(u8, name, b)) try skip.append(gpa, .{ tree.firstToken(node), tree.lastToken(node) });
+        }
+    }
+    const tags = tree.tokens.items(.tag);
+    for (tags, 0..) |tag, t| {
+        const body = switch (tag) {
+            .string_literal => blk: {
+                const s = tree.tokenSlice(@intCast(t));
+                break :blk s[1 .. s.len - 1];
+            },
+            .multiline_string_literal_line => tree.tokenSlice(@intCast(t))[2..],
+            else => continue,
+        };
+        const at = tree.tokenStart(@intCast(t));
+        if (at >= prod_end) continue;
+        const skipped = for (skip.items) |r| {
+            if (t >= r[0] and t <= r[1]) break true;
+        } else false;
+        if (skipped or !isText(body)) continue;
+        try out.append(gpa, .{ .line_no = std.mem.count(u8, src[0..at], "\n") + 1, .literal = body });
+    }
+}
+
+test "every text of the program is in the text catalog (AGENTS.md 4.2; docs/lints.md)" {
+    var bad: usize = 0;
+    inline for (linted_files) |name| {
+        const skip_file = comptime blk: {
+            for (text_catalogs ++ text_pending) |c| if (std.mem.eql(u8, c, name)) break :blk true;
+            break :blk false;
+        };
+        if (!skip_file) {
+            var fakes: std.ArrayList([]const u8) = .empty;
+            defer fakes.deinit(testing.allocator);
+            for (text_fakes) |f| if (std.mem.eql(u8, f.file, name)) try fakes.append(testing.allocator, f.decl);
+            var found: std.ArrayList(TextFinding) = .empty;
+            defer found.deinit(testing.allocator);
+            try textLiterals(testing.allocator, @embedFile(name), fakes.items, &found);
+            for (found.items) |f| {
+                const excepted = for (text_exceptions) |x| {
+                    if (std.mem.eql(u8, x.file, name) and std.mem.eql(u8, x.literal, f.literal)) break true;
+                } else false;
+                if (!excepted) {
+                    std.debug.print("{s}:{d}: text outside the catalog (move it to text.zig): \"{s}\"\n", .{ name, f.line_no, f.literal });
+                    bad += 1;
+                }
+            }
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), bad);
+}
+
+fn expectTexts(want: []const usize, src: [:0]const u8) !void {
+    var found: std.ArrayList(TextFinding) = .empty;
+    defer found.deinit(testing.allocator);
+    try textLiterals(testing.allocator, src, &.{"Fake"}, &found);
+    var lines: std.ArrayList(usize) = .empty;
+    defer lines.deinit(testing.allocator);
+    for (found.items) |f| try lines.append(testing.allocator, f.line_no);
+    try testing.expectEqualSlices(usize, want, lines.items);
+}
+
+test "the text lint: what it catches and what it lets through" {
+    try expectTexts(&.{1}, "const a = \"no daemon here\";\n");
+    try expectTexts(&.{2}, "fn f(w: anytype) !void {\n    try w.print(\"sent {d} bytes\\n\", .{n});\n}\n");
+    try expectTexts(&.{ 2, 3 }, "const u =\n    \\\\usage: a b\n    \\\\  more words\n;\n");
+    try expectTexts(&.{}, "const a = \"{s}: {s}\\n\";\nconst b = \"files\";\nconst c = \"{{\\\"ok\\\":true}}\";\nconst d = \" \\t\";\n");
+    try expectTexts(&.{}, "const a = @import(\"some file.zig\");\nfn f() void {\n    @compileError(\"not this type\");\n}\n");
+    try expectTexts(&.{}, "pub const Fake = struct {\n    const e = \"bad header here\";\n};\n");
+    try expectTexts(&.{}, "test \"t\" {\n    const a = \"a test text\";\n}\nconst testing = std.testing;\nconst b = \"a helper text\";\n");
+}
