@@ -1687,18 +1687,18 @@ test "files limit: = config get / set FileRateLimit (MB/s, off = 0), offline; ba
     }
 }
 
-/// The most a test drives the daemons for a CLI call on another thread: real time (a hang guard;
-/// the calls take well under a second) and steps of 1 ms of virtual time.
+/// The most real time a test drives the daemons for a CLI call on another thread (a hang guard;
+/// the calls take well under a second). Not a count of steps: how many steps fit in the CLI's
+/// real-time polls depends on the machine.
 const cli_wait_ms: i64 = 30_000;
-const cli_wait_steps: usize = 40_000;
 
-/// Runs the rig until the CLI call on `th` is `done`, then joins it. A call that does not finish
-/// within `cli_wait_ms` / `cli_wait_steps` is released before the join (both daemons go, which
-/// closes its connection): error.TestTimeout.
+/// Runs the rig, 1 ms of virtual time per step, until the CLI call on `th` is `done`, then joins
+/// it. A call that does not finish within `cli_wait_ms` is released before the join (both daemons
+/// go, which closes its connection): error.TestTimeout.
 fn driveCli(r: *ugreen.daemon.TestRig, done: *const std.atomic.Value(bool), th: std.Thread, what: []const u8) !void {
     const end = std.time.milliTimestamp() + cli_wait_ms;
     var steps: usize = 0;
-    while (!done.load(.acquire) and steps < cli_wait_steps and std.time.milliTimestamp() < end) : (steps += 1) {
+    while (!done.load(.acquire) and std.time.milliTimestamp() < end) : (steps += 1) {
         r.runUntil(r.bridge.now + 1);
         std.Thread.sleep(50 * std.time.ns_per_us);
     }
