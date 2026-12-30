@@ -955,3 +955,178 @@ was off (<reason>) for N s; <trigger>`):
 - on KWin and other compositors a zones signal counts as a screen change only when the zones
   differ; Hyprland's `HYPRLAND_INSTANCE_SIGNATURE` counts only when `XDG_CURRENT_DESKTOP` is unset
   (gate P3 r8 G8-R7).
+
+## 18. The crossing state machine in code (`capture.Capture`)
+
+`capture.Capture` is pure: it talks to a `CaptureBackend` (the compositor) and to a `Sink` (the
+session's HID stream) and takes the time as an argument. It does no I/O of its own, so every
+transition is unit-tested with fakes. The facts it rests on (`FM-…`) are in facts/mouse.md.
+
+### 18.1 States (`capture.State`)
+
+- `off`: crossing is disabled, the backend is denied or unavailable, or the compositor's escape
+  switched it off (until `mouse enable`, or the automatic re-arm, 18.8).
+- `starting`: waiting for the backend's session, zones and barriers.
+- `idle`: barriers are set, but capturing is not enabled (no device, or the link policy forbids it).
+- `armed`: capturing is enabled; the cursor is local.
+- `pending`: the compositor activated the capture at the barrier (the cursor is hidden); nothing
+  went to the peer yet. Edge resistance is counted here.
+- `crossing`: linked; the 0x50 MouseCross is on its way, and the cursor stays hidden until it is
+  sent.
+- `forwarding`: captured input goes to the peer as HID reports.
+
+The release guarantee (section 6): whenever forwarding ends, for any reason, `endForwarding`
+detaches the session's stream (the session sends the releases for what the wire holds), forgets
+the input state and releases the capture, so local input comes back. `returnHome` is that path for
+a return by the user (hotkey, overflow, watchdog, idle); `releaseTo` gives a pending activation
+back with the cursor `inset` pixels inside the edge. `streamEnded` is the session ending the stream
+(send error, device lost, stop): the releases are the session's job, and local input comes back at
+once.
+
+### 18.2 Hotkeys and settings
+
+- `capture.app_hotkey` is the app's fixed return hotkey, Left Shift + Left Option, here Left Shift
+  + Left Alt (FM-031). It is opt-in (`AppReturnHotkey=1`) because Left Shift is the switch
+  firmware's default KM hotkey (FM-032).
+- `capture.default_hotkey` is Right Shift + Right Alt: the user's decision, no left-hand modifier.
+- `Config.cooldown_ms` (1 s) and `Config.quiet_ms` (0.3 s) are the app's values (FM-033).
+- `Config.peer_w` / `peer_h` (unlinked edge return) need a flat acceleration profile for the
+  bridge mouse on the peer to be exact.
+- `Config.stray_release_ms`: stray input is answered with a Release only after it lasted this
+  long, not at once: input can arrive on the EIS socket before the portal's Activated, and on
+  Hyprland a Release ends the current capture whatever its id (FM-034).
+- `Config.compositor` is used to read a Disabled (18.5): on Hyprland a Disabled while nothing is
+  captured is never the escape bind.
+- `capture.silent_forwarding_ms`: forwarding this long without any input from the compositor is
+  logged once per crossing, so the log tells "not moved here" from a lost capture (FM-035).
+- Release points (`release_inset_px`, `release_inset_back_px`): the cursor reappears 1 px inside
+  the exit edge, or 2 px after a move back inside, an activation loop or stray input.
+- `cross_entry_inset`, `cross_middle`, `cross_span`: the peer's entry point in 0x50 coordinates
+  (0..`packet.max_cross_coord`): 3 inside on the crossing axis; the middle when the screen bounds
+  are unknown; the span a position along the edge scales to (FM-036).
+- `peer_entry_inset_px`: the peer's entry point lands 5 px inside our exit edge (FM-037).
+- `slam_margin_px`: unlinked, the peer cursor is pushed 254 px beyond its screen size onto its
+  edge.
+
+### 18.3 Events from the backend (`onEvent`)
+
+- `zones`: after `ready`, the zones must follow within `Config.answer_ms` (`waiting_since`). A
+  zones signal after the first one of a session is a real screen change. On Hyprland any zones
+  signal after the first counts, because xdph sends one at every `wl_output.done`; elsewhere the
+  zones must differ (gate P3 r8 G8-R7, FM-038). For a Disabled, any zones signal after the first
+  counts as a screen change even with the same zones (`zones_at`): Hyprland's layout change, which
+  disables capturing, makes xdph send ZonesChanged at the next `wl_output.done` also when nothing
+  moved (a monitor that came back, a DPMS hotplug, a config reload).
+- A zones change while pending, crossing or forwarding ends forwarding with a Release: the
+  compositor suspends capturing on a zone change, and a Release is harmless if the capture is
+  already gone and ends one that is not.
+- `deactivated` of our capture ends forwarding with a Release too (idempotent): a Deactivated that
+  is not the compositor's own must not leave the capture on.
+- `disabled`: forwarding ends at once (releases first), whatever the reason. "Something was
+  captured" means captured now, or until the compositor's Deactivated just before (Hyprland sends
+  both at once for its escape bind and a layout change; `deactivated_at`). The answer to our own
+  Disable (`own_disabled`) changes nothing: the link or device coming back enables capturing again
+  (FM-039). Hyprland also disables the session after a monitor layout change, with ZonesChanged:
+  then capturing is set up again (gate N6). Otherwise the reason is decided in `tick` when no zones
+  signal follows within 1 s (`disabled_at`, `DisabledWhy`, section 15.8). `noteResetup` allows a
+  Disabled while nothing was captured to be set up again at most three times a minute on Hyprland.
+- A disabled capture lost its barriers (KWin clears them on Disable, FM-040): `needs_barriers`
+  makes the next enable set them again first.
+- `closed`: a session that broke (`session_closed`, `io_error`) is reopened after
+  `timing.capture_retry_ms`; a refusal is final.
+
+### 18.4 Activations (`onActivated`)
+
+- Loop guard: more than `Config.max_activations_per_s` activations within a second (an activate,
+  release, activate cycle at every motion at the edge) close the session; three such loops within
+  a minute leave crossing off until `mouse enable` (gate P3 X-2).
+- A new Activated while we are pending, crossing or forwarding continues ours: the portal passes an
+  Activated only when the previous capture ended (FM-041), so our capture ended without a
+  Deactivated reaching us (the frontend drops it after any Release of ours, and Hyprland ends the
+  capture on a Release of any id). Releasing the new one would end it again, and Hyprland would
+  activate again at the next motion at the edge: the M4 hardware activation storm (15.7).
+- A rejected activation is released by its own id and does not replace the current one.
+- Inside the quiet time or the cooldown the capture is kept, but no crossing happens before it is
+  over (`cross_not_before`). Releasing would make the compositor activate again on the next motion
+  at the edge, with a notification each time on KDE, and our Disable does not reach KWin (FM-042,
+  gate N1). `tick` lets a crossing held back this way go as soon as the push is through.
+
+### 18.5 Input while pending, crossing or forwarding (`onInput`)
+
+- Pending: a move back inside gives the cursor back where it left (`moved_back`). Typing or
+  clicking at the edge is not a crossing: the event was captured and is lost locally, and the
+  cursor comes back at once.
+- Crossing: the return hotkey works while the 0x50 waits for its grant (gate X4); it cancels the
+  0x50 too.
+- Input while we do not capture is stray input (18.6). A key or button press releases at once: a
+  hidden capture eats the user's typing, and after one lost key keyboard-only input resumes with
+  no mouse move needed (FM-043). Releases and scrolls count as stray input.
+
+### 18.6 Stray input (`strayInput`, `strayInputWith`, `ownRelease`)
+
+- A few events in flight right after a release, or just before an Activated signal, are normal; a
+  continuous stream for `Config.stuck_ms` is not (the session is closed, `capture_stuck`).
+- A new run starts only after a gap of `stray_gap_ms`: events in the same millisecond are one run
+  (gate P3 r3 G3-X1).
+- Sparse input (slow typing) never makes a continuous run, so the runs are counted: the last
+  `limits.stray_runs` (3) runs within `stray_sparse_ms` (3 s, a sliding window; gate P3 X-1, r2 X2-2) also
+  count as a capture we do not know about. A Release of ours (`ownRelease`) starts the count
+  afresh: its in-flight events are one run (r2 X2-1).
+- The compositor may capture although we think it does not (KDE: an Activated the portal frontend
+  dropped after our Disable, FM-042). The cursor is given back, at most every
+  `timing.stray_release_gap_ms`, once the stray input lasts `Config.stray_release_ms` (its
+  Activated may just be on its way), or at once for a press (`urgent`). One line per run says
+  which input came without an Activated (diagnosis of switch-twice-2).
+
+### 18.7 Crossing (`beginCross`, `crossResult`, `onPeerCross`)
+
+- `beginCross` never crosses when the policy forbids it (gate P3 r3 G3-X2: `applyPolicy` alone
+  guarded this before). Linked, it announces the crossing with 0x50 first and forwards only after
+  the send succeeded, as the app does (FM-044). Unlinked (opt-in), it forwards at once, the
+  ForceConnected way (FM-045).
+- The state is set to `crossing` before the 0x50 is asked for, because a sink may answer at once
+  (`crossResult`).
+- Never forward without the 0x50 while linked: the peer may be capturing too, and both would echo
+  each other's input (gate X5).
+- `onPeerCross`: the peer's 0x50 ends our forwarding and places the cursor at the entry point on
+  our exit edge (`entryFromPeer`, FM-037). If both crossed at once, both become owners (no loop).
+  When we are not capturing, Wayland gives us no way to place the cursor.
+- `entryPoint` computes our entry point on the peer: 3 or 0xFFC on the crossing axis, the position
+  along the edge as value · 4096 / size (FM-036). `entryFromPeer` maps the peer's point to our
+  exit edge, 5 px inside, along the edge at value · size / 4096.
+- Unlinked with the peer's size known (`cross`, which starts forwarding): the peer cursor is first put exactly on
+  its entry edge, since moves beyond the edge are clamped by the peer whatever its acceleration,
+  and then tracked (`virt`). The peer moves `peer_gain` px per unit, so the slam is divided by
+  min(gain, 1) to cross its whole screen (gate E1). The push beyond the resistance is the first
+  motion on the peer.
+- `forwardMotion` tracks the peer cursor along the crossing axis (positive = into the peer, away
+  from its entry edge) and returns (`edge_return`) when it is pushed back past its entry edge by
+  the edge resistance.
+- `captureLost`: the hover guard saw a press on its overlay, so the compositor no longer captures
+  (FM-026). Forwarding, or a pending crossing, ends as for any other return.
+
+### 18.8 Re-arm (`scheduleRearm`, `rearmDelay`, `rearmDue`)
+
+The rules are in section 15.8. In the code:
+- `scheduleRearm` runs for an off that is not the user's. The escape re-arms after the cooldown or
+  at a device reopen or relink; an activation loop or no barrier only at a reopen or relink (a
+  timer would only repeat them). It never re-arms when a new session could show a permission
+  dialog (`permission_remembered` is false).
+- A re-armed session that went off again before it armed (or within `rearm_after_ms` of arming)
+  doubles the cooldown (`rearm_backoff`); `rearmDelay` is `rearm_after_ms` shifted by it.
+- `disable` clears a Disabled still being decided, so the user's own disable never turns into an
+  escape and a re-arm (gate P3 r8 G8-R1).
+- `setLink`: the early re-arm counts from the reopen or relink (gate P3 r8 G8-R6).
+- `tick` drops a pending re-arm when `RearmAfterEscapeS` was set to 0 meanwhile.
+- `logStartNote` logs a note from the start itself (the portal: a restore token file it deleted),
+  whether or not the start then succeeded.
+
+### 18.9 Positions (`sanePoint`, `releasePoint`, `onEdgeScreen`)
+
+- `sanePoint` drops an activation position that is missing, not finite, or more than one screen
+  away from the zones: xdph may report it scaled (3a.3).
+- `releasePoint`: the local cursor reappears at the activation point, or the middle of the first
+  barrier, `inset` pixels inside the exit edge.
+- `onEdgeScreen`: with several screens, the union's edge is only partly covered by screens (the
+  ones that got a barrier). The point moves along the edge into the nearest of them, so the cursor
+  never lands in a gap between screens.

@@ -1,23 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The mouse-crossing state machine (docs/mouse-crossing.md sections 2, 5, 6).
-//!
-//! Pure: it talks to a `CaptureBackend` (the compositor) and to a `Sink` (the session's HID
-//! stream), and takes the time as an argument. No I/O of its own, so every transition is
-//! unit-tested with fakes.
-//!
-//! States:
-//! - off: crossing disabled, the backend is denied or unavailable, or the compositor's escape
-//!   switched it off (until `mouse enable`, or the automatic re-arm: `Config.rearm_after_ms`).
-//! - starting: waiting for the backend's session, zones and barriers.
-//! - idle: barriers set, but capturing is not enabled (no device, or the link policy forbids it).
-//! - armed: capturing is enabled; the cursor is local.
-//! - pending: the compositor activated the capture at the barrier (the cursor is hidden);
-//!   nothing went to the peer yet. Edge resistance is counted here.
-//! - forwarding: captured input goes to the peer as HID reports.
-//!
-//! The release guarantee (section 6): whenever forwarding ends, for any reason, the session's
-//! stream is detached (the session sends the releases for what the wire holds) and the capture
-//! is released, so local input comes back.
+//! The mouse-crossing state machine. Pure: it talks to a `CaptureBackend` (the compositor) and to
+//! a `Sink` (the session's HID stream) and takes the time as an argument. Whenever forwarding ends,
+//! the stream is detached (the session sends the releases) and the capture is released.
 
 const std = @import("std");
 const backend_mod = @import("capture_backend.zig");
@@ -90,7 +74,7 @@ pub const Reason = enum {
     /// session was closed and is opened again after a pause.
     activation_loop,
     /// The hover guard's overlay got a button or key press: the compositor was not capturing any
-    /// more although no signal said so (gate P3 r6 G6-H1).
+    /// more although no signal said so.
     capture_lost,
 
     pub fn name(self: Reason) []const u8 {
@@ -152,27 +136,18 @@ pub const Chord = struct {
     }
 };
 
-/// Release points: this many px inside the exit edge; farther after a move back inside, a loop or
-/// stray input.
 const release_inset_px: f64 = 1;
 const release_inset_back_px: f64 = 2;
-/// The peer's entry point (0x50 coordinates, 0..`packet.max_cross_coord`): this far inside the
-/// crossing axis; the middle without screen bounds; the span a position along the edge scales to.
 const cross_entry_inset: u16 = 3;
 const cross_middle: u16 = (packet.max_cross_coord + 1) / 2;
 const cross_span: f64 = packet.max_cross_coord + 1;
-/// The peer's entry point lands this many px inside our exit edge.
 const peer_entry_inset_px: f64 = 5;
-/// Unlinked crossing: the peer cursor is pushed this many px beyond its screen size onto its edge.
 const slam_margin_px: f64 = 254;
 
-/// The app's fixed return hotkey: Left Shift + Left Option, here Left Shift + Left Alt
-/// (hotkey index 0 of the table @0x10d0c).
-/// Opt-in only (`AppReturnHotkey=1`): Left Shift is the switch firmware's default KM hotkey
-/// (KmKey L_SHIFT), so it takes no part by default.
+/// The app's fixed return hotkey, Left Shift + Left Alt; accepted only with `AppReturnHotkey=1`.
 pub const app_hotkey = Chord{ .codes = .{ evdev.key_leftshift, evdev.key_leftalt, 0, 0 }, .len = 2 };
 
-/// The default return hotkey: Right Shift + Right Alt (user decision; no left-hand modifier).
+/// The default return hotkey: Right Shift + Right Alt.
 pub const default_hotkey = Chord{ .codes = .{ evdev.key_rightshift, evdev.key_rightalt, 0, 0 }, .len = 2 };
 
 pub const Config = struct {
@@ -189,18 +164,16 @@ pub const Config = struct {
     app_hotkey: bool = false,
     /// Return after this long without input while forwarding (0 = never).
     idle_release_ms: u64 = 0,
-    /// No new crossing for this long after a crossing attempt (@0xff17: 1 s).
+    /// No new crossing for this long after a crossing attempt.
     cooldown_ms: u64 = 1000,
-    /// No edge logic for this long after becoming the owner again (@0xfe31: 0.3 s).
+    /// No edge logic for this long after becoming the owner again.
     quiet_ms: u64 = 300,
-    /// Unlinked edge return: the peer's screen in pixels (0 = off). Needs a flat acceleration
-    /// profile for the bridge mouse on the peer to be exact.
+    /// Unlinked edge return: the peer's screen in pixels (0 = off).
     peer_w: u32 = 0,
     peer_h: u32 = 0,
     /// Peer pixels per forwarded unit (the peer's pointer speed; 1.0 with a flat profile).
     peer_gain: f64 = 1.0,
-    /// Linked: drop captured input for this long after our 0x50 went out (the peer's last
-    /// reports still arrive on this PC's bridge mouse until it reads the 0x50).
+    /// Linked: drop captured input for this long after our 0x50 went out.
     cross_grace_ms: u64 = 50,
     /// Linked: give up on a 0x50 that is not sent within this time.
     cross_timeout_ms: u64 = 5000,
@@ -214,19 +187,14 @@ pub const Config = struct {
     /// Input arriving continuously for this long while we do not capture: the compositor still
     /// captures (a Release that did not work). Close the session, which always releases.
     stuck_ms: u64 = 300,
-    /// Stray input this long (continuous) before we send a Release for it. Not at once: input
-    /// can arrive on the EIS socket before the portal's Activated (Hyprland, M4 hardware test),
-    /// and on Hyprland a Release ends the current capture whatever its id.
+    /// Stray input this long (continuous) before we send a Release for it.
     stray_release_ms: u64 = 100,
     /// More activations than this within one second: a loop; close the session.
     max_activations_per_s: u32 = 20,
-    /// The compositor, for reading its Disabled (`DisabledWhy`): on Hyprland a Disabled while
-    /// nothing is captured is never the escape bind.
+    /// The compositor, for reading its Disabled (`DisabledWhy`).
     compositor: Compositor = .other,
-    /// `RearmAfterEscapeS`: after an off that is not the user's (the compositor's escape, an
-    /// activation loop, no barrier), crossing comes back on by itself this long after the off;
-    /// doubled each time a re-armed session ends in such an off again within this long of
-    /// arming (at most 64 times). 0 = never (off until `mouse enable`).
+    /// `RearmAfterEscapeS`: after an off that is not the user's, crossing comes back on by itself
+    /// this long after the off, doubled per backoff step. 0 = never.
     rearm_after_ms: u64 = 60_000,
     /// A device reopen or a relink re-arms early, this long after it (doubled with the backoff).
     rearm_min_quiet_ms: u64 = 5000,
@@ -234,19 +202,13 @@ pub const Config = struct {
 
 pub const Compositor = enum { other, hyprland };
 
-/// Why the compositor disabled capturing. The portal's Disabled carries no reason; this is read
-/// from what came around it (docs/mouse-crossing.md "Disabled and the re-arm"; Hyprland
-/// `src/protocols/InputCapture.cpp`, xdph `src/portals/InputCapture.cpp`).
+/// Why the compositor disabled capturing, read from the events around the portal's Disabled.
 pub const DisabledWhy = enum {
-    /// Our own Disable came back (the link or the device went away; Hyprland answers every
-    /// Disable with a Disabled). Nothing was captured, so nothing was escaped from.
+    /// The answer to our own Disable (the link or the device went away).
     own,
-    /// A screen change: a zones signal within 2 s before or 1 s after it (Hyprland: a monitor
-    /// connected or removed, monitor rules, mirroring, a config reload; DPMS, suspend, the lock
-    /// screen and a VT switch disable capturing only through one of these).
+    /// A screen change: a zones signal within 2 s before or 1 s after it.
     screen_change,
-    /// Hyprland, while nothing was captured and no screen change: not the escape bind
-    /// (`release_input_capture` only acts on an active capture).
+    /// Hyprland, while nothing was captured and no screen change: not the escape bind.
     not_capturing,
     /// The compositor's escape: Hyprland's `release_input_capture` bind (Deactivated, then
     /// Disabled, no screen change), KWin's Meta+Shift+Esc.
@@ -285,7 +247,7 @@ pub const Sink = struct {
     /// through `Capture.crossResult`.
     cross: *const fn (ctx: *anyopaque, x: u16, y: u16) anyerror!void,
     /// The 0x50 asked for is no longer wanted (timeout, collision, Deactivated): drop it if it
-    /// has not gone out yet (gate X6).
+    /// has not gone out yet.
     cancel_cross: *const fn (ctx: *anyopaque) void,
 };
 
@@ -318,8 +280,7 @@ pub const Counters = struct {
     inputs: u64 = 0,
 };
 
-/// Forwarding this long without any input from the compositor is logged once per crossing (M7 on
-/// 60b5523: 51 s forwarding with one report; the log tells "not moved here" from a lost capture).
+/// Forwarding this long without any input from the compositor is logged once per crossing.
 pub const silent_forwarding_ms: u64 = 10_000;
 
 pub const Capture = struct {
@@ -394,19 +355,17 @@ pub const Capture = struct {
     crossed_linked: bool = false,
     /// Stray input: the last Release we sent for it (rate limit).
     stray_release_at: ?u64 = null,
-    /// The last zones event (Hyprland sends Disabled after a monitor layout change).
+    /// The last zones event.
     zones_at: ?u64 = null,
     /// A Disabled that may still turn out to be a screen change (decided 1 s later).
     disabled_at: ?u64 = null,
     /// Something was captured when that Disabled came.
     disabled_capturing: bool = false,
-    /// The compositor's Deactivated of our active capture (Hyprland sends it right before the
-    /// Disabled of its escape bind or a layout change).
+    /// The compositor's Deactivated of our active capture.
     deactivated_at: ?u64 = null,
     /// We called Disable (link policy, device lost) and have not enabled since.
     own_disabled: bool = false,
-    /// Hyprland: the last times a Disabled while nothing was captured was set up again (more than
-    /// three within a minute is taken as the escape).
+    /// The last times a Disabled while nothing was captured was set up again.
     resetups: [limits.max_resetups]u64 = .{0} ** limits.max_resetups,
     n_resetups: usize = 0,
     /// The automatic re-arm waiting for its time, and the backoff of repeated ones.
@@ -437,12 +396,10 @@ pub const Capture = struct {
         return .{ .backend = backend, .sink = sink, .cfg = cfg };
     }
 
-    /// One line of the event `ev` (`events.zig`), at its level.
     fn log(self: *Capture, comptime ev: events.Event, args: anytype) void {
         self.logEvent(events.level(ev), ev, args);
     }
 
-    /// One line of the event `ev`, at `level`, one of the levels the event allows.
     fn logAt(self: *Capture, comptime ev: events.Event, level: events.Choice(ev), args: anytype) void {
         self.logEvent(events.pickedLevel(ev, level), ev, args);
     }
@@ -453,8 +410,6 @@ pub const Capture = struct {
         const msg = std.fmt.bufPrint(&buf, events.spec(ev).fmt, args) catch return;
         f(self.log_ctx, level, msg);
     }
-
-    // ---- control -------------------------------------------------------------------------
 
     /// `mouse enable` / MouseCrossing=1: open a capture session.
     pub fn enable(self: *Capture, now: u64) void {
@@ -471,8 +426,6 @@ pub const Capture = struct {
         self.retry_at = null;
         self.rearm = null;
         self.rearmed = false;
-        // A Disabled still being decided must not turn into an escape (and a re-arm) after the
-        // user's own disable (gate P3 r8 G8-R1).
         self.disabled_at = null;
         self.deactivated_at = null;
         if (self.state == .off) {
@@ -490,7 +443,6 @@ pub const Capture = struct {
         if (self.rearm) |*q| if (q.link == null) {
             if (has_device and !self.has_device) q.link = "the device was reopened";
             if (linked and !self.linked) q.link = q.link orelse "the link came back";
-            // The early re-arm counts from the reopen or relink (gate P3 r8 G8-R6).
             if (q.link != null) q.since = @max(q.since, now);
         };
         self.has_device = has_device;
@@ -513,7 +465,6 @@ pub const Capture = struct {
     fn applyPolicy(self: *Capture) void {
         switch (self.state) {
             .idle => if (self.allowed() and !self.barriers_pending and self.disabled_at == null) {
-                // A disabled capture lost its barriers (KWin clears them): set them again first.
                 if (self.needs_barriers) self.setBarriers() else self.enableBackend();
             },
             .armed => if (!self.allowed()) self.disableBackend(),
@@ -545,8 +496,6 @@ pub const Capture = struct {
         self.logStartNote();
     }
 
-    /// A note from the start itself (the portal: a restore token file it deleted), whether or not
-    /// the start then succeeded.
     fn logStartNote(self: *Capture) void {
         const note = self.backend.detail();
         if (note.len > 0) self.log(.mouse_backend_note, .{ self.backend.name(), note });
@@ -564,8 +513,6 @@ pub const Capture = struct {
         self.logAt(.mouse_capture_disabled, if (why == .own) .debug else .info, .{ @tagName(why), why.text() });
     }
 
-    /// Hyprland: a Disabled while nothing was captured is set up again, at most three times a
-    /// minute.
     fn noteResetup(self: *Capture, now: u64) bool {
         const last = limits.max_resetups - 1;
         if (self.n_resetups == limits.max_resetups and now -| self.resetups[0] <= timing.guard_window_ms) {
@@ -578,7 +525,6 @@ pub const Capture = struct {
         return true;
     }
 
-    /// The cooldown in effect: `rearm_after_ms`, doubled per backoff step.
     fn rearmDelay(self: *const Capture) u64 {
         return self.cfg.rearm_after_ms << self.rearm_backoff;
     }
@@ -589,17 +535,12 @@ pub const Capture = struct {
         return @min(full, q.since +| @min(self.cfg.rearm_min_quiet_ms << self.rearm_backoff, self.rearmDelay()));
     }
 
-    /// An off that is not the user's: crossing comes back by itself (`rearm_after_ms`). The
-    /// escape re-arms after the cooldown or at a device reopen / relink; an activation loop or no
-    /// barrier only at a reopen / relink (a timer would only repeat them). Never when a new
-    /// session could show a permission dialog (the last one was not remembered).
     fn scheduleRearm(self: *Capture, now: u64, why: Reason) void {
         if (self.cfg.rearm_after_ms == 0) return;
         if (!self.permission_remembered) {
             self.log(.mouse_not_rearmed, .{});
             return;
         }
-        // A re-armed session that went off again before it armed: wait longer next time.
         const short = self.rearmed and (if (self.armed_since) |a| now -| a < self.cfg.rearm_after_ms else true);
         if (short) self.rearm_backoff = @intCast(@min(@as(u4, self.rearm_backoff) + 1, limits.max_rearm_backoff)) else self.rearm_backoff = 0;
         self.rearmed = false;
@@ -656,8 +597,6 @@ pub const Capture = struct {
         if (self.state != .off and self.state != .starting) self.state = .idle;
     }
 
-    // ---- events from the backend -----------------------------------------------------------
-
     pub fn onEvent(self: *Capture, now: u64, ev: backend_mod.Event) void {
         self.now = now;
         switch (ev) {
@@ -667,31 +606,21 @@ pub const Capture = struct {
                 self.permission_remembered = r.remembered;
                 if (r.token_error) |e| self.log(.mouse_token_problem, .{@errorName(e)});
                 if (!r.remembered and r.token_error == null) self.log(.mouse_permission_not_remembered, .{});
-                // The zones must follow within `answer_ms`.
                 self.waiting_since = now;
             },
             .zones => |zs| {
                 self.waiting_since = null;
                 const n = @min(zs.len, self.zones.len);
-                // A real screen change (not the first zones of a session).
-                // On Hyprland any zones signal after the first counts (xdph sends one at every
-                // wl_output done); elsewhere the zones must differ (gate P3 r8 G8-R7).
                 const changed = n != self.n_zones or !std.mem.eql(u8, std.mem.sliceAsBytes(self.zones[0..n]), std.mem.sliceAsBytes(zs[0..n]));
                 const again = self.n_zones > 0 and (self.cfg.compositor == .hyprland or changed);
                 @memcpy(self.zones[0..n], zs[0..n]);
                 self.n_zones = n;
-                // Any zones signal after the first counts as a screen change for a Disabled, even
-                // with the same zones: Hyprland's layout change (which disables capturing) makes
-                // xdph send ZonesChanged at the next wl_output done, also when nothing moved (a
-                // monitor that came back, DPMS hotplug, a config reload).
                 if (again) self.zones_at = now;
                 if (again and self.disabled_at != null) {
                     self.disabled_at = null;
                     self.logDisabled(.screen_change);
                 }
                 if (self.state == .pending or self.state == .crossing or self.state == .forwarding) {
-                    // The compositor suspends capturing on a zone change. Release too: harmless if
-                    // the capture is already gone, and it ends one that is not.
                     self.endForwarding(.compositor, true);
                 }
                 if (self.state != .off) self.setBarriers();
@@ -713,33 +642,23 @@ pub const Capture = struct {
             .deactivated => |d| {
                 if (d.activation_id != self.activation_id) return;
                 if (self.state == .pending or self.state == .crossing or self.state == .forwarding) {
-                    // Release as well (idempotent): a Deactivated that is not the compositor's
-                    // own must not leave the capture on.
                     self.endForwarding(.compositor, true);
                     self.state = if (self.enabled) .armed else .idle;
                     self.deactivated_at = now;
                 }
             },
             .disabled => {
-                // Something was captured: now, or until the compositor's Deactivated just before
-                // (Hyprland sends both at once for its escape bind and a layout change).
                 const capturing = self.state == .pending or self.state == .crossing or self.state == .forwarding or
                     (if (self.deactivated_at) |d| now -| d <= timing.deactivated_recent_ms else false);
                 self.deactivated_at = null;
-                // Forwarding ends at once (releases first), whatever the reason.
                 self.endForwarding(.escaped, false);
                 self.needs_barriers = true;
                 if (self.own_disabled and !capturing) {
-                    // The answer to our own Disable: nothing to escape from, nothing to change
-                    // (the link or device coming back enables capturing again).
                     self.logDisabled(.own);
                     return;
                 }
                 self.enabled = false;
                 if (self.state != .off and self.state != .starting) self.state = .idle;
-                // Hyprland also disables the session after a monitor layout change (with
-                // ZonesChanged): then set it up again (gate N6). Otherwise decided in `tick` when
-                // no zones signal follows within 1 s (`DisabledWhy`).
                 if (self.zones_at) |z| if (now -| z <= timing.zones_recent_ms) {
                     self.logDisabled(.screen_change);
                     if (self.n_zones > 0) self.setBarriers();
@@ -761,7 +680,6 @@ pub const Capture = struct {
                 const d = self.backend.detail();
                 if (d.len > 0) self.log(.mouse_close_detail, .{d});
                 if (r == .unavailable) self.log(.mouse_unavailable, .{self.backend.name()});
-                // A session that broke is reopened after a pause; a refusal is final.
                 if (self.wanted and (r == .session_closed or r == .io_error)) self.retry_at = now + timing.capture_retry_ms;
                 if (r == .denied or r == .unavailable) self.wanted = false;
                 if (r == .denied) self.log(.mouse_permission_denied, .{});
@@ -779,7 +697,6 @@ pub const Capture = struct {
     fn onActivated(self: *Capture, now: u64, id: u32, cursor: ?Point) void {
         self.counters.activations += 1;
         if (cursor) |c| self.log(.mouse_activated_at, .{ id, c.x, c.y }) else self.log(.mouse_activated, .{id});
-        // A loop (activate, release, activate, .. at every motion at the edge): stop it.
         if (self.loop_window_start == null or now -| self.loop_window_start.? >= timing.activation_window_ms) {
             self.loop_window_start = now;
             self.loop_count = 0;
@@ -792,7 +709,6 @@ pub const Capture = struct {
             self.backend.release(id, self.releasePoint(release_inset_back_px));
             self.backend.stop();
             self.goOff(.activation_loop);
-            // Three loops within a minute: stay off until `mouse enable` (gate P3 X-2).
             const last = limits.max_activation_loops - 1;
             std.mem.copyForwards(u64, self.loops[0..last], self.loops[1..]);
             self.loops[last] = now;
@@ -805,12 +721,6 @@ pub const Capture = struct {
             } else if (self.wanted) self.retry_at = now + timing.capture_retry_ms;
             return;
         }
-        // The portal passes an Activated only when the previous capture ended (frontend 1.22
-        // `on_activated_cb`: only in state ENABLED). While we are pending, crossing or forwarding
-        // that means our capture ended without a Deactivated reaching us (the frontend drops it
-        // after any Release of ours, and Hyprland ends the capture on a Release of any id): the
-        // new activation continues ours. Releasing it would end it again, and Hyprland would
-        // activate again at the next motion at the edge: the M4 hardware activation storm.
         if (self.allowed() and (self.state == .pending or self.state == .crossing or self.state == .forwarding)) {
             self.activation_id = id;
             self.stray_since = null;
@@ -818,15 +728,11 @@ pub const Capture = struct {
             if (self.state == .pending) self.last_motion = now;
             return;
         }
-        // A rejected activation is released by its own id and does not replace the current one.
         if (self.state != .armed or !self.allowed()) {
             self.backend.release(id, self.releasePoint(0));
             self.noteReleased(now);
             return;
         }
-        // Inside the quiet time or the cooldown: keep the capture (releasing would make the
-        // compositor activate again on the next motion at the edge, with a notification each time
-        // on KDE; and Disable does not reach KWin, gate N1) but do not cross before it is over.
         self.cross_not_before = @max(self.quiet_until, self.cooldown_until);
         if (now < self.cross_not_before) self.last_return = .too_soon;
         self.activation_id = id;
@@ -862,7 +768,6 @@ pub const Capture = struct {
                 self.pushed += outward;
                 self.last_motion = now;
                 if (self.pushed <= -release_inset_back_px) {
-                    // Moved back inside: give the cursor back where it left.
                     self.releaseTo(.moved_back, release_inset_back_px);
                     return;
                 }
@@ -882,8 +787,6 @@ pub const Capture = struct {
     fn onInput(self: *Capture, now: u64, in: Input) void {
         switch (self.state) {
             .pending => {
-                // Typing or clicking at the edge: not a crossing. The event itself was captured
-                // and is lost locally; the cursor comes back at once.
                 const is_press = switch (in) {
                     .key => |k| k.pressed,
                     .button => |b| b.pressed,
@@ -892,11 +795,10 @@ pub const Capture = struct {
                 if (is_press) self.releaseTo(.pending_input, release_inset_px);
             },
             .crossing => switch (in) {
-                // The return hotkey works while the 0x50 waits for its grant (gate X4).
                 .key => |k| if (k.pressed) {
                     self.noteDown(k.code);
                     const hit = (if (self.cfg.hotkey) |c| self.chordDone(c, k.code) else false) or (self.cfg.app_hotkey and self.chordDone(app_hotkey, k.code));
-                    if (hit) self.releaseTo(.hotkey, release_inset_px); // cancels the 0x50 too
+                    if (hit) self.releaseTo(.hotkey, release_inset_px);
                 } else self.noteUp(k.code),
                 else => {},
             },
@@ -922,9 +824,6 @@ pub const Capture = struct {
                 if (self.out.overflowed) self.returnHome(.overflow);
             },
             else => {
-                // A key or button press while we do not capture: a hidden capture eats the user's
-                // typing; give it back at once (switch-twice-2: keyboard-only input resumes after
-                // one lost key, no mouse move needed). Releases and scrolls count as stray input.
                 const press = switch (in) {
                     .key => |k| k.pressed,
                     .button => |b| b.pressed,
@@ -936,10 +835,8 @@ pub const Capture = struct {
     }
 
     const stray_gap_ms: u64 = 100;
-    /// Three separate runs of stray input within 3 s also count as a capture we do not know about.
     const stray_sparse_ms: u64 = 3000;
 
-    /// A Release of ours (not for stray input): its in-flight events start a new stray count.
     fn ownRelease(self: *Capture, id: u32, at: ?Point) void {
         self.backend.release(id, at);
         self.n_runs = 0;
@@ -951,22 +848,15 @@ pub const Capture = struct {
         self.n_runs = 0;
     }
 
-    /// Input while we do not capture. A few events in flight right after a release, or just
-    /// before an Activated signal, are normal; a continuous stream for `stuck_ms` is not.
     fn strayInput(self: *Capture, now: u64, kind: []const u8) void {
         self.strayInputWith(now, kind, false);
     }
 
-    /// `urgent`: release at once (a key or button press), rate-limited like the rest.
     fn strayInputWith(self: *Capture, now: u64, kind: []const u8, urgent: bool) void {
         if (self.state == .off or self.state == .starting) return;
-        // A new run only after a gap: events in the same millisecond are one run (gate P3 r3 G3-X1).
         const new_run = self.stray_since == null or now -| self.last_stray > stray_gap_ms;
         if (new_run) self.stray_since = now;
         self.last_stray = now;
-        // Sparse input (slow typing) never makes a continuous run: count runs, the last
-        // `stray_sparse_runs` within `stray_sparse_ms` (a sliding window; gate P3 X-1, r2 X2-2).
-        // Our own releases start the count afresh (their in-flight events are one run; r2 X2-1).
         if (new_run) {
             if (self.n_runs == self.stray_runs.len) {
                 std.mem.copyForwards(u64, self.stray_runs[0 .. self.stray_runs.len - 1], self.stray_runs[1..]);
@@ -976,13 +866,9 @@ pub const Capture = struct {
             self.n_runs += 1;
         }
         const sparse_stuck = self.n_runs == self.stray_runs.len and now -| self.stray_runs[0] <= stray_sparse_ms;
-        // The compositor captures although we think it does not (KDE: an Activated the portal
-        // frontend dropped after our Disable, gate N1): give the cursor back, at most every 50 ms,
-        // once the stray input lasts `stray_release_ms` (its Activated may just be on its way).
         if ((now -| self.stray_since.? >= self.cfg.stray_release_ms or sparse_stuck or urgent) and
             (self.stray_release_at == null or now -| self.stray_release_at.? >= timing.stray_release_gap_ms))
         {
-            // One line per run: which input came without an Activated (diagnosis, switch-twice-2).
             if (self.stray_release_at == null or self.stray_release_at.? < self.stray_since.?)
                 self.log(.mouse_input_unactivated, .{ kind, self.state.name() });
             self.stray_release_at = now;
@@ -1012,7 +898,6 @@ pub const Capture = struct {
         };
     }
 
-    /// All keys of `c` are down and `last` (just pressed) is one of them.
     fn chordDone(self: *const Capture, c: Chord, last: u32) bool {
         var has_last = false;
         for (c.slice()) |code| {
@@ -1024,20 +909,13 @@ pub const Capture = struct {
         return has_last;
     }
 
-    /// The push is through. Linked: announce it with 0x50 first (`checkMouseState` @0x10500:
-    /// the app forwards only after `SendDpMouseCross` succeeded). Unlinked (opt-in): forward at
-    /// once, the ForceConnected way (`GlCursorJumpToOtherPC` @0x16d47).
     fn beginCross(self: *Capture, now: u64) void {
-        // Never cross when policy forbids it (gate P3 r3 G3-X2: applyPolicy alone guarded this).
         if (!self.allowed()) return self.releaseTo(.link_lost, release_inset_px);
         if (!self.linked) return self.cross(now);
         const e = self.entryPoint();
-        // State first: a sink may answer at once (crossResult).
         self.state = .crossing;
         self.crossing_since = now;
         self.sink.cross(self.sink.ctx, e.x, e.y) catch |err| {
-            // Never forward without the 0x50 while linked: the peer may be capturing too, and
-            // both would echo each other's input (gate X5).
             self.log(.mouse_cross_send_failed, .{@errorName(err)});
             self.releaseTo(.cross_failed, release_inset_px);
             return;
@@ -1057,9 +935,8 @@ pub const Capture = struct {
         if (self.state == .forwarding) self.grace_until = now + self.cfg.cross_grace_ms;
     }
 
-    /// The peer sent 0x50 (`ReceiveDpMouseCross` @0x174ef): the cursor is now on this PC at the
-    /// entry point (x, y in 0..4095). End our forwarding, and place the cursor where it enters
-    /// (`CursorGoToSideForDefault` @0xde1d: own exit edge, 5 px inside).
+    /// The peer sent 0x50: the cursor is now on this PC at the entry point (x, y in 0..4095).
+    /// Ends our forwarding and places the cursor on our exit edge where it enters.
     pub fn onPeerCross(self: *Capture, now: u64, x: u16, y: u16) void {
         self.now = now;
         self.counters.peer_crosses += 1;
@@ -1070,7 +947,6 @@ pub const Capture = struct {
                 self.endForwarding(.peer_took, true);
             },
             .crossing => {
-                // Both crossed at once: both become owners (no loop).
                 self.sink.cancel_cross(self.sink.ctx);
                 self.release_override = p;
                 self.ownRelease(self.activation_id, self.nextReleasePoint(release_inset_px));
@@ -1078,14 +954,11 @@ pub const Capture = struct {
                 self.last_return = .peer_took;
                 self.state = if (self.enabled) .armed else .idle;
             },
-            // Not capturing: Wayland gives us no way to place the cursor.
             else => self.log(.mouse_cursor_arrived, .{}),
         }
         self.quiet_until = now + self.cfg.quiet_ms;
     }
 
-    /// Our entry point on the peer (`SetPositonForOutOfMonitorForDefault` @0xe778): 3 or 0xFFC on
-    /// the crossing axis, the position along the edge as value · 4096 / size.
     fn entryPoint(self: *const Capture) struct { x: u16, y: u16 } {
         const b = self.unionBounds() orelse return .{ .x = cross_middle, .y = cross_middle };
         const p = self.activation_at orelse self.barrierMiddle() orelse Point{ .x = (b.x0 + b.x1) / 2, .y = (b.y0 + b.y1) / 2 };
@@ -1105,8 +978,6 @@ pub const Capture = struct {
         return @intFromFloat(std.math.clamp(n, 0, @as(f64, packet.max_cross_coord)));
     }
 
-    /// Where the peer's entry point lands here: our exit edge (the peer is on that side), 5 px
-    /// inside, along the edge at value · size / 4096.
     fn entryFromPeer(self: *const Capture, x: u16, y: u16) ?Point {
         const b = self.unionBounds() orelse return null;
         const fx: f64 = @floatFromInt(@min(x, packet.max_cross_coord));
@@ -1136,14 +1007,11 @@ pub const Capture = struct {
         self.out.reset();
         self.virt = null;
         self.back_push = 0;
-        // Unlinked with the peer's size known: put the peer cursor exactly on its entry edge (moves
-        // beyond the edge are clamped by the peer, whatever its acceleration), then track it.
         const size: u32 = switch (self.cfg.edge) {
             .right, .left => self.cfg.peer_w,
             .bottom, .top => self.cfg.peer_h,
         };
         if (!self.linked and size > 0) {
-            // The peer moves `peer_gain` px per unit: enough units to cross its whole screen.
             const gain = if (self.cfg.peer_gain > 0) @min(self.cfg.peer_gain, 1.0) else 1.0;
             const slam: f64 = -(@as(f64, @floatFromInt(size)) + slam_margin_px) / gain;
             switch (self.cfg.edge) {
@@ -1154,7 +1022,6 @@ pub const Capture = struct {
             }
             self.virt = 0;
         }
-        // The push beyond the resistance is the first motion on the peer.
         const extra = self.pushed - self.cfg.edge_resistance;
         if (extra > 0) switch (self.cfg.edge) {
             .right => self.forwardMotion(extra, 0),
@@ -1165,8 +1032,6 @@ pub const Capture = struct {
         self.log(.mouse_forwarding, .{self.activation_id});
     }
 
-    /// Forward motion; unlinked with a known peer size, track the peer cursor along the crossing
-    /// axis and come back when it is pushed past its entry edge by the edge resistance.
     fn forwardMotion(self: *Capture, dx: f64, dy: f64) void {
         self.out.motion(dx, dy);
         const v = self.virt orelse return;
@@ -1174,7 +1039,6 @@ pub const Capture = struct {
             .right, .left => self.cfg.peer_w,
             .bottom, .top => self.cfg.peer_h,
         });
-        // Positive = into the peer, away from its entry edge.
         const axis: f64 = switch (self.cfg.edge) {
             .right => dx,
             .left => -dx,
@@ -1197,9 +1061,8 @@ pub const Capture = struct {
         self.virt = @min(nv, size);
     }
 
-    /// The hover guard saw a press on its overlay: the compositor no longer captures (a portal-side
-    /// drop that sent no signal, G6-H1). Forwarding (or a pending crossing) ends as for any other
-    /// return: the session sends the releases, we send the portal Release.
+    /// The hover guard saw a press on its overlay: the compositor no longer captures. Forwarding
+    /// (or a pending crossing) ends as for any other return.
     pub fn captureLost(self: *Capture, now: u64) void {
         self.now = now;
         switch (self.state) {
@@ -1211,13 +1074,11 @@ pub const Capture = struct {
         }
     }
 
-    /// The user comes back (hotkey, overflow, watchdog, idle): releases, then local input.
     fn returnHome(self: *Capture, why: Reason) void {
         self.endForwarding(why, true);
         self.state = if (self.enabled) .armed else .idle;
     }
 
-    /// Pending -> armed: the cursor reappears `inset` pixels inside the edge.
     fn releaseTo(self: *Capture, why: Reason, inset: f64) void {
         if (self.state == .crossing and why != .cross_failed) self.sink.cancel_cross(self.sink.ctx);
         self.ownRelease(self.activation_id, self.releasePoint(inset));
@@ -1226,9 +1087,6 @@ pub const Capture = struct {
         self.state = if (self.enabled) .armed else .idle;
     }
 
-    /// End forwarding (if any): detach the stream (the session sends the releases), forget the
-    /// input state, and give the cursor back (`release_capture`; false when the compositor
-    /// already ended it).
     fn endForwarding(self: *Capture, why: Reason, release_capture: bool) void {
         const was = self.state;
         if (was != .pending and was != .forwarding and was != .crossing) return;
@@ -1278,8 +1136,6 @@ pub const Capture = struct {
         }
     }
 
-    // ---- time ------------------------------------------------------------------------------
-
     /// Timers: pending timeout, watchdog, idle release, session retry. Returns the next time
     /// this wants to run.
     pub fn tick(self: *Capture, now: u64) u64 {
@@ -1305,7 +1161,6 @@ pub const Capture = struct {
             }
             wake = @min(wake, d + timing.disabled_decide_ms);
         };
-        // An edge change that came while busy (gate X1).
         if ((self.state == .armed or self.state == .idle) and !self.barriers_pending and self.n_zones > 0) {
             if (self.barrier_edge) |e| if (e != self.cfg.edge) self.setBarriers();
         }
@@ -1331,7 +1186,6 @@ pub const Capture = struct {
         }
         switch (self.state) {
             .pending => {
-                // A crossing held back by the quiet time / cooldown goes now if the push is through.
                 if (self.pushed >= self.cfg.edge_resistance and now >= self.cross_not_before) {
                     self.beginCross(now);
                     return now + timing.capture_cross_soon_ms;
@@ -1373,7 +1227,6 @@ pub const Capture = struct {
                         if (self.wanted) self.startBackend();
                     } else wake = @min(wake, r);
                 }
-                // RearmAfterEscapeS set to 0 meanwhile: no re-arm.
                 if (self.cfg.rearm_after_ms == 0) self.rearm = null;
                 if (self.rearm) |q| if (self.state == .off) {
                     const due = self.rearmDue(q);
@@ -1392,8 +1245,6 @@ pub const Capture = struct {
         return @max(wake, now);
     }
 
-    // ---- positions -------------------------------------------------------------------------
-
     const Bounds = struct { x0: f64, y0: f64, x1: f64, y1: f64 };
 
     fn unionBounds(self: *const Capture) ?Bounds {
@@ -1410,8 +1261,6 @@ pub const Capture = struct {
         return b;
     }
 
-    /// The activation position, or null if it is not plausible (missing, non-finite, or more
-    /// than one screen away from the zones: xdph may report it scaled, docs 3a.3).
     fn sanePoint(self: *const Capture, p: ?Point) ?Point {
         const q = p orelse return null;
         if (!std.math.isFinite(q.x) or !std.math.isFinite(q.y)) return null;
@@ -1422,8 +1271,6 @@ pub const Capture = struct {
         return q;
     }
 
-    /// Where the local cursor reappears: the activation point (or the middle of the first
-    /// barrier), `inset` pixels inside the exit edge.
     fn releasePoint(self: *const Capture, inset: f64) ?Point {
         const b = self.unionBounds() orelse return null;
         var p: Point = self.activation_at orelse (self.barrierMiddle() orelse return null);
@@ -1438,9 +1285,6 @@ pub const Capture = struct {
         return self.onEdgeScreen(p);
     }
 
-    /// With several screens, the union's edge is only partly covered by screens (the ones that
-    /// got a barrier). Move the point along the edge into the nearest of them, so the cursor never
-    /// lands in a gap between screens.
     fn onEdgeScreen(self: *const Capture, p: Point) Point {
         if (self.n_barriers == 0) return p;
         const vertical = self.cfg.edge == .right or self.cfg.edge == .left;
@@ -1489,8 +1333,6 @@ fn reasonError(r: Reason) anyerror {
         else => error.CaptureEnded,
     };
 }
-
-// ---- tests ----------------------------------------------------------------------------------
 
 const testing = std.testing;
 
