@@ -117,7 +117,63 @@ pub const main = struct {};
 pub const daemon = struct {};
 
 /// `config.zig`: config problems, warnings and the allowed values.
-pub const config = struct {};
+pub const config = struct {
+    pub const problem_line = "line {d}: ";
+    pub const problem_prefix = "config problem: ";
+    pub const warning_prefix = "config warning: ";
+    pub const and_more = "{s}... and {d} more\n";
+    pub const allowed_boundary_mode = "allowed left, right, top, down (or 0..3)";
+    pub const allowed_clipboard_mode = "allowed off, on (or 0, 1)";
+    pub const allowed_file_mode = "allowed ignore, overwrite, rename (or 0..2)";
+    pub const allowed_bool = "allowed 0 or 1 (also off/on, no/yes, false/true)";
+    pub const allowed_clipboard_backend = "allowed auto, wayland, none (no X11 backend is built; X11 sessions: none)";
+    pub const allowed_path = "allowed an absolute path (starting with /), or empty";
+    pub const allowed_return_hotkey = "allowed none, or 2 to 4 different keys joined by + (LCTRL, LSHIFT, LALT, LMETA, RCTRL, RSHIFT, RALT, RMETA, ESC, F1..F12, SCROLLLOCK, PAUSE)";
+    pub const unit_pixels = " (pixels)";
+    pub const unit_pixels_per_click = " (pixels per wheel click)";
+    pub const unit_milliseconds = " (milliseconds)";
+    pub const allowed_io_priority = "allowed idle, low, normal";
+    pub const allowed_log_level = "allowed error, warn, info, debug";
+    /// What KmKey accepts; `none_name` is the name of "no hotkey".
+    pub fn allowedKmKey(comptime none_name: []const u8) []const u8 {
+        return "allowed a KM hotkey (L_CTRL, L_SHIFT, L_ALT, R_CTRL, R_SHIFT, R_ALT; the others of `debug keys` with AllowExtendedKmKeys=1), its number, or none (" ++ none_name ++ ")";
+    }
+    /// What a key with two named values accepts.
+    pub fn allowedEither(comptime first: []const u8, comptime second: []const u8) []const u8 {
+        return "allowed " ++ first ++ " or " ++ second;
+    }
+    /// What FileRateLimit accepts; `range` is the "MIN..MAX" of the rate.
+    pub fn allowedRateLimit(comptime range: []const u8) []const u8 {
+        return "allowed off (0) or " ++ range ++ " (MB/s)";
+    }
+    /// What PeerScreen accepts; `range` is the "MIN..MAX" of each side.
+    pub fn allowedPeerScreen(comptime range: []const u8) []const u8 {
+        return "allowed off, or WIDTHxHEIGHT with each side " ++ range;
+    }
+    /// What a number key accepts: its "MIN..MAX" `range`, then its `unit` text.
+    pub fn allowedRange(comptime range: []const u8, comptime unit: []const u8) []const u8 {
+        return "allowed " ++ range ++ unit;
+    }
+    /// The warning for a FileRateLimit below the minimum `floor`, which is read as `floor`.
+    pub fn rateLimitRaised(comptime floor: []const u8) []const u8 {
+        return "below the minimum of " ++ floor ++ " MB/s: read as " ++ floor ++ " (`ugreen-link config set FileRateLimit " ++ floor ++ "` updates the file)";
+    }
+    /// The problem of a ConfigVersion above `version`, the newest this build reads.
+    pub fn versionNewer(comptime version: []const u8) []const u8 {
+        return "the file was written by a newer ugreen-link (ConfigVersion above " ++ version ++ "); upgrade ugreen-link, or remove the ConfigVersion line to use the file anyway";
+    }
+    pub const unit_seconds = " (seconds; 0 = never)";
+    pub const allowed_scale = "allowed {d}.{d:0>2}..{d}.{d:0>2} (at most two decimals)";
+    pub const header_unterminated = "unterminated section header (a line starting with [ needs a closing ])";
+    pub const unknown_section = "unknown section (the only section is [ugreen-link]; the keys under this one are not read)";
+    pub const not_key_value = "not a KEY=VALUE line (inside [ugreen-link] a line is KEY=VALUE, a # or ; comment, or empty)";
+    pub const version_broken = "ConfigVersion must be a whole number from 1 up; fix or remove the line";
+    pub const unknown_key = "unknown key (see `ugreen-link config get` for the keys)";
+    pub const top_level_key = "this key belongs at the top of the file, above [ugreen-link]";
+    pub const too_large = "the config file is too large ({d} bytes at most)";
+    pub const result_too_large = "the file would be too large with this change ({d} bytes at most)";
+    pub const cannot_read = "the config file cannot be read";
+};
 
 /// `portal.zig`: the InputCapture portal's detail and failure texts.
 pub const portal = struct {};

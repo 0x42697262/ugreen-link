@@ -10,6 +10,7 @@ const throttle = @import("throttle.zig");
 const constants = @import("constants.zig");
 const logging = @import("logging.zig");
 const limits = @import("limits.zig");
+const text = @import("text.zig");
 
 /// The version key in `[ugreen-link]` (managed by ugreen-link; not a `config set` key).
 pub const version_key = "ConfigVersion";
@@ -129,7 +130,7 @@ pub const Problem = struct {
 
     /// "line 12: EdgeResistance=5000: allowed 0..2000 (pixels)".
     pub fn format(self: Problem, w: *std.Io.Writer) std.Io.Writer.Error!void {
-        if (self.line > 0) try w.print("line {d}: ", .{self.line});
+        if (self.line > 0) try w.print(text.config.problem_line, .{self.line});
         if (self.key.len > 0) try w.print("{s}={s}: ", .{ self.key, self.value });
         if (self.subject.len > 0) try w.print("{s}: ", .{self.subject});
         try w.writeAll(self.message);
@@ -138,9 +139,9 @@ pub const Problem = struct {
 };
 
 /// The line prefix of a problem: the daemon refuses the file (start and reload) until it is fixed.
-pub const problem_prefix = "config problem: ";
+pub const problem_prefix = text.config.problem_prefix;
 /// The line prefix of a warning: shown, but the file is still used.
-pub const warning_prefix = "config warning: ";
+pub const warning_prefix = text.config.warning_prefix;
 
 /// The most problems kept; more are counted in `Parsed.more`.
 pub const max_problems = 16;
@@ -183,7 +184,7 @@ pub const Parsed = struct {
     /// Every problem, one per line, each starting with `prefix`.
     pub fn report(self: *const Parsed, w: *std.Io.Writer, prefix: []const u8) std.Io.Writer.Error!void {
         for (self.list()) |p| try w.print("{s}{f}\n", .{ prefix, p });
-        if (self.more > 0) try w.print("{s}... and {d} more\n", .{ prefix, self.more });
+        if (self.more > 0) try w.print(text.config.and_more, .{ prefix, self.more });
     }
 
     pub fn warningList(self: *const Parsed) []const Problem {
@@ -202,33 +203,33 @@ pub const Parsed = struct {
     /// Every warning, one per line, each starting with `prefix`.
     pub fn reportWarnings(self: *const Parsed, w: *std.Io.Writer, prefix: []const u8) std.Io.Writer.Error!void {
         for (self.warningList()) |p| try w.print("{s}{f}\n", .{ prefix, p });
-        if (self.more_warnings > 0) try w.print("{s}... and {d} more\n", .{ prefix, self.more_warnings });
+        if (self.more_warnings > 0) try w.print(text.config.and_more, .{ prefix, self.more_warnings });
     }
 };
 
 /// What a key accepts (for the problem message).
 pub fn allowed(key: Key) []const u8 {
     return switch (key) {
-        .BoundaryMode => "allowed left, right, top, down (or 0..3)",
-        .ClipboardMode => "allowed off, on (or 0, 1)",
-        .FileMode => "allowed ignore, overwrite, rename (or 0..2)",
-        .KmKey => "allowed a KM hotkey (L_CTRL, L_SHIFT, L_ALT, R_CTRL, R_SHIFT, R_ALT; the others of `debug keys` with AllowExtendedKmKeys=1), its number, or none (" ++ km_none_text ++ ")",
-        .AllowExtendedKmKeys, .AllowSocketHid, .AllowPeerCtrlAltDel, .AllowVolatilePasteDir, .MouseCrossing, .MouseCrossingUnlinked, .AppReturnHotkey, .HoverGuard, .HidPiggyback, .ReceiverPacing => "allowed 0 or 1 (also off/on, no/yes, false/true)",
-        .ClipboardBackend => "allowed auto, wayland, none (no X11 backend is built; X11 sessions: none)",
-        .AutoPasteDir, .PasteDir => "allowed an absolute path (starting with /), or empty",
-        .ReturnHotkey => "allowed none, or 2 to 4 different keys joined by + (LCTRL, LSHIFT, LALT, LMETA, RCTRL, RSHIFT, RALT, RMETA, ESC, F1..F12, SCROLLLOCK, PAUSE)",
-        .EdgeResistance => rangeText(.EdgeResistance, " (pixels)"),
+        .BoundaryMode => text.config.allowed_boundary_mode,
+        .ClipboardMode => text.config.allowed_clipboard_mode,
+        .FileMode => text.config.allowed_file_mode,
+        .KmKey => comptime text.config.allowedKmKey(km_none_text),
+        .AllowExtendedKmKeys, .AllowSocketHid, .AllowPeerCtrlAltDel, .AllowVolatilePasteDir, .MouseCrossing, .MouseCrossingUnlinked, .AppReturnHotkey, .HoverGuard, .HidPiggyback, .ReceiverPacing => text.config.allowed_bool,
+        .ClipboardBackend => text.config.allowed_clipboard_backend,
+        .AutoPasteDir, .PasteDir => text.config.allowed_path,
+        .ReturnHotkey => text.config.allowed_return_hotkey,
+        .EdgeResistance => rangeText(.EdgeResistance, text.config.unit_pixels),
         .PointerScale => scaleText(.PointerScale),
         .PeerPointerGain => scaleText(.PeerPointerGain),
-        .ScrollStep => rangeText(.ScrollStep, " (pixels per wheel click)"),
+        .ScrollStep => rangeText(.ScrollStep, text.config.unit_pixels_per_click),
         .IdleReleaseS => rangeText(.IdleReleaseS, seconds_unit),
         .RearmAfterEscapeS => rangeText(.RearmAfterEscapeS, seconds_unit),
-        .MouseReportMs => rangeText(.MouseReportMs, " (milliseconds)"),
-        .KeyRollover => "allowed " ++ rollover_single_text ++ " or " ++ rollover_full_text,
-        .FileIoPriority => "allowed idle, low, normal",
-        .FileRateLimit => comptime "allowed off (0) or " ++ rangeDigits(.FileRateLimit) ++ " (MB/s)",
-        .PeerScreen => comptime "allowed off, or WIDTHxHEIGHT with each side " ++ rangeDigits(.PeerScreen),
-        .LogLevel => "allowed error, warn, info, debug",
+        .MouseReportMs => rangeText(.MouseReportMs, text.config.unit_milliseconds),
+        .KeyRollover => comptime text.config.allowedEither(rollover_single_text, rollover_full_text),
+        .FileIoPriority => text.config.allowed_io_priority,
+        .FileRateLimit => comptime text.config.allowedRateLimit(rangeDigits(.FileRateLimit)),
+        .PeerScreen => comptime text.config.allowedPeerScreen(rangeDigits(.PeerScreen)),
+        .LogLevel => text.config.allowed_log_level,
     };
 }
 
@@ -256,7 +257,7 @@ pub fn migrateValue(key: Key, raw: []const u8) ?Migration {
         .FileRateLimit => {
             const n = std.fmt.parseInt(u32, std.mem.trim(u8, raw, " \t"), 10) catch return null;
             if (n == 0 or n >= min_rate_limit) return null;
-            return .{ .value = rate_limit_floor_text, .message = "below the minimum of " ++ rate_limit_floor_text ++ " MB/s: read as " ++ rate_limit_floor_text ++ " (`ugreen-link config set FileRateLimit " ++ rate_limit_floor_text ++ "` updates the file)" };
+            return .{ .value = rate_limit_floor_text, .message = comptime text.config.rateLimitRaised(rate_limit_floor_text) };
         },
         else => return null,
     }
@@ -370,14 +371,14 @@ fn rangeDigits(comptime key: Key) []const u8 {
 }
 
 fn rangeText(comptime key: Key, comptime unit: []const u8) []const u8 {
-    return comptime "allowed " ++ rangeDigits(key) ++ unit;
+    return comptime text.config.allowedRange(rangeDigits(key), unit);
 }
 
-const seconds_unit = " (seconds; 0 = never)";
+const seconds_unit = text.config.unit_seconds;
 
 fn scaleText(comptime key: Key) []const u8 {
     const r = comptime spec(key);
-    return comptime std.fmt.comptimePrint("allowed {d}.{d:0>2}..{d}.{d:0>2} (at most two decimals)", .{ r.min / hundredths, r.min % hundredths, r.max / hundredths, r.max % hundredths });
+    return comptime std.fmt.comptimePrint(text.config.allowed_scale, .{ r.min / hundredths, r.min % hundredths, r.max / hundredths, r.max % hundredths });
 }
 
 /// PointerScale and PeerPointerGain are kept in hundredths (100 = 1.0).
@@ -618,8 +619,8 @@ const LineIter = struct {
     };
     const Entry = struct { line: usize, section: ?Section, key: []const u8, value: []const u8, kind: Kind = .key_value };
 
-    fn init(text: []const u8) LineIter {
-        return .{ .lines = std.mem.splitScalar(u8, text, '\n') };
+    fn init(file_text: []const u8) LineIter {
+        return .{ .lines = std.mem.splitScalar(u8, file_text, '\n') };
     }
 
     fn next(self: *LineIter) ?Entry {
@@ -655,22 +656,22 @@ const LineIter = struct {
     }
 };
 
-pub fn parse(text: []const u8) Parsed {
+pub fn parse(file_text: []const u8) Parsed {
     var out = Parsed{};
-    var it = LineIter.init(text);
+    var it = LineIter.init(file_text);
     while (it.next()) |e| {
         switch (e.kind) {
             .key_value => {},
             .header_error => {
-                out.add(.{ .line = e.line, .message = "unterminated section header (a line starting with [ needs a closing ])" });
+                out.add(.{ .line = e.line, .message = text.config.header_unterminated });
                 continue;
             },
             .unknown_section => {
-                out.add(.{ .line = e.line, .subject = e.key, .message = "unknown section (the only section is [ugreen-link]; the keys under this one are not read)" });
+                out.add(.{ .line = e.line, .subject = e.key, .message = text.config.unknown_section });
                 continue;
             },
             .no_equals => {
-                out.add(.{ .line = e.line, .subject = e.key, .message = "not a KEY=VALUE line (inside [ugreen-link] a line is KEY=VALUE, a # or ; comment, or empty)" });
+                out.add(.{ .line = e.line, .subject = e.key, .message = text.config.not_key_value });
                 continue;
             },
         }
@@ -678,19 +679,19 @@ pub fn parse(text: []const u8) Parsed {
         if (sec == .ugreen_link and std.ascii.eqlIgnoreCase(e.key, version_key)) {
             const n = std.fmt.parseInt(u32, e.value, 10) catch 0;
             if (n == 0) {
-                out.version_error = .{ .line = e.line, .message = "ConfigVersion must be a whole number from 1 up; fix or remove the line" };
+                out.version_error = .{ .line = e.line, .message = text.config.version_broken };
             } else if (n > constants.config_version) {
-                out.version_error = .{ .line = e.line, .message = "the file was written by a newer ugreen-link (ConfigVersion above " ++ std.fmt.comptimePrint("{d}", .{constants.config_version}) ++ "); upgrade ugreen-link, or remove the ConfigVersion line to use the file anyway" };
+                out.version_error = .{ .line = e.line, .message = comptime text.config.versionNewer(std.fmt.comptimePrint("{d}", .{constants.config_version})) };
             } else out.version = n;
             if (out.version_error) |ve| out.add(.{ .line = ve.line, .key = e.key, .value = e.value, .message = ve.message });
             continue;
         }
         const key = Key.parse(e.key) orelse {
-            if (sec == .ugreen_link) out.add(.{ .line = e.line, .key = e.key, .value = e.value, .message = "unknown key (see `ugreen-link config get` for the keys)" });
+            if (sec == .ugreen_link) out.add(.{ .line = e.line, .key = e.key, .value = e.value, .message = text.config.unknown_key });
             continue;
         };
         if (key.section() != sec) {
-            if (sec == .ugreen_link) out.add(.{ .line = e.line, .key = e.key, .value = e.value, .message = "this key belongs at the top of the file, above [ugreen-link]" });
+            if (sec == .ugreen_link) out.add(.{ .line = e.line, .key = e.key, .value = e.value, .message = text.config.top_level_key });
             continue;
         }
         var raw = e.value;
@@ -752,9 +753,9 @@ pub fn parse(text: []const u8) Parsed {
     return out;
 }
 
-/// The raw value of `key` in `text` (last one wins), or null.
-pub fn rawValue(text: []const u8, key: Key) ?[]const u8 {
-    var it = LineIter.init(text);
+/// The raw value of `key` in `file_text` (last one wins), or null.
+pub fn rawValue(file_text: []const u8, key: Key) ?[]const u8 {
+    var it = LineIter.init(file_text);
     var found: ?[]const u8 = null;
     while (it.next()) |e| {
         if (e.kind != .key_value) continue;
@@ -765,13 +766,13 @@ pub fn rawValue(text: []const u8, key: Key) ?[]const u8 {
     return found;
 }
 
-/// Write `text` with `key` set to `value` into `out`; every other line is kept.
-pub fn withKey(out: *std.Io.Writer, text: []const u8, key: Key, value: []const u8) std.Io.Writer.Error!void {
-    return withName(out, text, @tagName(key), key.section(), value);
+/// Write `file_text` with `key` set to `value` into `out`; every other line is kept.
+pub fn withKey(out: *std.Io.Writer, file_text: []const u8, key: Key, value: []const u8) std.Io.Writer.Error!void {
+    return withName(out, file_text, @tagName(key), key.section(), value);
 }
 
-fn withName(out: *std.Io.Writer, text: []const u8, key_name: []const u8, want: Section, value: []const u8) std.Io.Writer.Error!void {
-    var lines = std.mem.splitScalar(u8, text, '\n');
+fn withName(out: *std.Io.Writer, file_text: []const u8, key_name: []const u8, want: Section, value: []const u8) std.Io.Writer.Error!void {
+    var lines = std.mem.splitScalar(u8, file_text, '\n');
     var section: ?Section = .top;
     var present = false;
     var last_in_section: ?usize = null;
@@ -797,9 +798,9 @@ fn withName(out: *std.Io.Writer, text: []const u8, key_name: []const u8, want: S
         last_in_section = idx;
         if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, line[0..eq], " \t"), key_name)) present = true;
     }
-    const ends_nl = text.len > 0 and text[text.len - 1] == '\n';
+    const ends_nl = file_text.len > 0 and file_text[file_text.len - 1] == '\n';
     const emit_lines = blk: {
-        if (text.len == 0) break :blk 0;
+        if (file_text.len == 0) break :blk 0;
         if (ends_nl) break :blk n_lines - 1;
         break :blk n_lines;
     };
@@ -807,7 +808,7 @@ fn withName(out: *std.Io.Writer, text: []const u8, key_name: []const u8, want: S
     if (!present and want == .top and last_in_section == null) {
         try out.print("{s}={s}\n", .{ key_name, value });
     }
-    lines = std.mem.splitScalar(u8, text, '\n');
+    lines = std.mem.splitScalar(u8, file_text, '\n');
     section = .top;
     idx = 0;
     while (lines.next()) |raw| : (idx += 1) {
@@ -842,10 +843,10 @@ fn withName(out: *std.Io.Writer, text: []const u8, key_name: []const u8, want: S
 pub const max_file_bytes = 64 * 1024 - 1;
 const edit_headroom_bytes = 8 * 1024;
 
-pub const too_large_message = std.fmt.comptimePrint("the config file is too large ({d} bytes at most)", .{max_file_bytes});
-pub const result_too_large_message = std.fmt.comptimePrint("the file would be too large with this change ({d} bytes at most)", .{max_file_bytes});
+pub const too_large_message = std.fmt.comptimePrint(text.config.too_large, .{max_file_bytes});
+pub const result_too_large_message = std.fmt.comptimePrint(text.config.result_too_large, .{max_file_bytes});
 
-pub const cannot_read_message = "the config file cannot be read";
+pub const cannot_read_message = text.config.cannot_read;
 
 /// Why the config file could not be read (shown by its errno name).
 pub const ReadFailure = std.fs.File.OpenError || std.fs.File.ReadError;
@@ -855,12 +856,12 @@ pub const ReadError = error{TooLarge} || ReadFailure;
 /// The text of the file at `p` ("" when it does not exist). `buf` holds at most `buf.len - 1`
 /// bytes of text: a file that fills it is `TooLarge`.
 pub fn readText(p: []const u8, buf: []u8) ReadError![]const u8 {
-    const text = std.fs.cwd().readFile(p, buf) catch |e| switch (e) {
+    const file_text = std.fs.cwd().readFile(p, buf) catch |e| switch (e) {
         error.FileNotFound => return "",
         else => |re| return re,
     };
-    if (text.len >= buf.len) return error.TooLarge;
-    return text;
+    if (file_text.len >= buf.len) return error.TooLarge;
+    return file_text;
 }
 
 /// A parsed file and its text (a slice of the caller's buffer; "" for a missing or unreadable file).
@@ -872,7 +873,7 @@ pub const Loaded = struct {
 /// `loadFrom`, also returning the text.
 pub fn load(p_opt: ?[]const u8, file_buf: []u8) Loaded {
     const p = p_opt orelse return .{ .parsed = .{}, .text = "" };
-    const text = readText(p, file_buf[0..@min(file_buf.len, max_file_bytes + 1)]) catch |e| {
+    const file_text = readText(p, file_buf[0..@min(file_buf.len, max_file_bytes + 1)]) catch |e| {
         var out = Parsed{};
         switch (e) {
             error.TooLarge => out.add(.{ .line = 0, .message = too_large_message }),
@@ -880,7 +881,7 @@ pub fn load(p_opt: ?[]const u8, file_buf: []u8) Loaded {
         }
         return .{ .parsed = out, .text = "" };
     };
-    return .{ .parsed = parse(text), .text = text };
+    return .{ .parsed = parse(file_text), .text = file_text };
 }
 
 /// Read and parse the config file at `p`. A missing file, or no path at all, gives the defaults.
@@ -897,15 +898,15 @@ pub const SaveError = error{ NoPath, WriteFailed, TooLarge, ResultTooLarge, Newe
 pub fn save(p_opt: ?[]const u8, key: Key, value: []const u8) SaveError!void {
     const p = p_opt orelse return error.NoPath;
     var in_buf: [max_file_bytes + 1]u8 = undefined;
-    const text = try readText(p, &in_buf);
-    const parsed = parse(text);
+    const file_text = try readText(p, &in_buf);
+    const parsed = parse(file_text);
     if (parsed.version_error != null) return error.NewerVersion;
     var ver_buf: [max_file_bytes + 1 + edit_headroom_bytes]u8 = undefined;
     var vw = std.Io.Writer.fixed(&ver_buf);
     const base = if (parsed.version == 0) blk: {
-        withName(&vw, text, version_key, .ugreen_link, std.fmt.comptimePrint("{d}", .{constants.config_version})) catch return error.ResultTooLarge;
+        withName(&vw, file_text, version_key, .ugreen_link, std.fmt.comptimePrint("{d}", .{constants.config_version})) catch return error.ResultTooLarge;
         break :blk vw.buffered();
-    } else text;
+    } else file_text;
     var out_buf: [max_file_bytes + 1 + 2 * edit_headroom_bytes]u8 = undefined;
     var w = std.Io.Writer.fixed(&out_buf);
     withKey(&w, base, key, value) catch return error.ResultTooLarge;
@@ -945,8 +946,8 @@ pub fn defaultPasteBase(buf: []u8, env: DownloadEnv) ?[]const u8 {
     const home = env.home orelse return null;
     if (home.len == 0 or home[0] != '/') return null;
     if (env.xdg_download_dir) |d| if (d.len > 0 and d[0] == '/') return std.fmt.bufPrint(buf, "{s}/" ++ paste_folder, .{std.mem.trimRight(u8, d, "/")}) catch null;
-    if (env.user_dirs) |text| {
-        var it = std.mem.splitScalar(u8, text, '\n');
+    if (env.user_dirs) |file_text| {
+        var it = std.mem.splitScalar(u8, file_text, '\n');
         while (it.next()) |raw| {
             const line = std.mem.trim(u8, raw, " \t\r");
             if (!std.mem.startsWith(u8, line, user_dirs_download_key)) continue;
@@ -1056,8 +1057,8 @@ test "HR-1: a config file over the limit is a problem, never cut off; save refus
     const p = try std.fmt.bufPrint(&cb, "{s}/config.ini", .{root});
     const big = try testing.allocator.alloc(u8, 70 * 1000);
     defer testing.allocator.free(big);
-    const text = bigConfig(big, big.len);
-    try std.fs.cwd().writeFile(.{ .sub_path = p, .data = text });
+    const file_text = bigConfig(big, big.len);
+    try std.fs.cwd().writeFile(.{ .sub_path = p, .data = file_text });
     var fb: [64 * 1024]u8 = undefined;
     const l = loadFrom(p, &fb);
     try testing.expect(!l.ok());
@@ -1065,7 +1066,7 @@ test "HR-1: a config file over the limit is a problem, never cut off; save refus
     try testing.expectError(error.TooLarge, save(p, .KmKey, "3"));
     const back = try std.fs.cwd().readFileAlloc(testing.allocator, p, 1 << 20);
     defer testing.allocator.free(back);
-    try testing.expectEqualSlices(u8, text, back);
+    try testing.expectEqualSlices(u8, file_text, back);
     // At the limit: read whole, the keys at the end apply.
     try std.fs.cwd().writeFile(.{ .sub_path = p, .data = bigConfig(big, max_file_bytes) });
     const at = loadFrom(p, &fb);
@@ -1184,12 +1185,12 @@ test "value names: CLI names and ini numbers, case-insensitive" {
     try testing.expect(Key.parse("Nope") == null);
 }
 
-fn edited(text: []const u8, key: Key, value: []const u8) ![]const u8 {
+fn edited(file_text: []const u8, key: Key, value: []const u8) ![]const u8 {
     const S = struct {
         var buf: [4096]u8 = undefined;
     };
     var w = std.Io.Writer.fixed(&S.buf);
-    try withKey(&w, text, key, value);
+    try withKey(&w, file_text, key, value);
     return w.buffered();
 }
 
@@ -1370,8 +1371,8 @@ test "PeerPointerGain and RearmAfterEscapeS: parsed and described from their own
         const r = comptime spec(key);
         var b: [16]u8 = undefined;
         inline for (.{ .{ r.min, r.min }, .{ r.max, r.max }, .{ r.min - 1, null }, .{ r.max + 1, null } }) |c| {
-            const text = try std.fmt.bufPrint(&b, "{d}.{d:0>2}", .{ c[0] / hundredths, c[0] % hundredths });
-            try testing.expectEqual(@as(?u32, c[1]), parseScalePct(key, text));
+            const file_text = try std.fmt.bufPrint(&b, "{d}.{d:0>2}", .{ c[0] / hundredths, c[0] % hundredths });
+            try testing.expectEqual(@as(?u32, c[1]), parseScalePct(key, file_text));
         }
         const want = try std.fmt.bufPrint(&b2, "allowed {d}.{d:0>2}..{d}.{d:0>2} (at most two decimals)", .{ r.min / hundredths, r.min % hundredths, r.max / hundredths, r.max % hundredths });
         try testing.expectEqualStrings(want, allowed(key));
@@ -1564,8 +1565,8 @@ test "FileIoPriority (idle | low | normal, default idle) and FileRateLimit (MB/s
 test "G9-C1: FileRateLimit 1..9 in a file is read as 10 with a warning naming the line and both values, not a problem" {
     for ([_][]const u8{ "1", "5", "9", " 9" }) |old| {
         var tb: [96]u8 = undefined;
-        const text = try std.fmt.bufPrint(&tb, "KmKey=1\n[ugreen-link]\nConfigVersion=1\nFileRateLimit={s}\n", .{old});
-        const p = parse(text);
+        const file_text = try std.fmt.bufPrint(&tb, "KmKey=1\n[ugreen-link]\nConfigVersion=1\nFileRateLimit={s}\n", .{old});
+        const p = parse(file_text);
         try testing.expect(p.ok());
         try testing.expectEqual(@as(u32, 10), p.config.file_rate_limit);
         try testing.expectEqual(@as(usize, 1), p.n_warnings);
@@ -1643,8 +1644,8 @@ test "AutoPasteDir must be absolute and fit (gate P3 F-9); MouseReportMs out of 
     var long: [300]u8 = undefined;
     @memset(&long, 'a');
     long[0] = '/';
-    var text: [400]u8 = undefined;
-    const t = try std.fmt.bufPrint(&text, "[ugreen-link]\nAutoPasteDir={s}\n", .{long});
+    var file_text: [400]u8 = undefined;
+    const t = try std.fmt.bufPrint(&file_text, "[ugreen-link]\nAutoPasteDir={s}\n", .{long});
     try testing.expect(parse(t).config.autoPasteDir() == null);
     try testing.expectEqual(@as(u32, 10), parse("[ugreen-link]\nMouseReportMs=1\n").config.mouse_report_ms);
     try testing.expectEqual(@as(u32, 10), parse("[ugreen-link]\nMouseReportMs=50\n").config.mouse_report_ms);
