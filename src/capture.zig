@@ -231,7 +231,8 @@ pub const Rearm = struct {
     off_at: u64,
     /// The quiet time counts from here (the off, or the last captured input after it).
     since: u64,
-    /// A device reopen or a relink came since the off (re-arm after `rearm_min_quiet_ms`).
+    /// A device reopen or a relink came since the off, or for `no_barrier` a usable edge (re-arm
+    /// after `rearm_min_quiet_ms`).
     link: ?[]const u8 = null,
     /// Re-arm with no device reopen or relink, after the cooldown (not for every reason).
     timer: bool = true,
@@ -279,6 +280,8 @@ pub const Counters = struct {
     /// Input events (motion, buttons, keys, scrolls) taken while forwarding.
     inputs: u64 = 0,
 };
+
+const edge_back_text = "a usable edge came back";
 
 /// Forwarding this long without any input from the compositor is logged once per crossing.
 pub const silent_forwarding_ms: u64 = 10_000;
@@ -373,6 +376,7 @@ pub const Capture = struct {
     rearm_backoff: u3 = 0,
     /// The current session was started by a re-arm.
     rearmed: bool = false,
+    watching_zones: bool = false,
     /// When capturing was last enabled (armed), for the backoff: a re-armed session that goes
     /// off again within `rearm_after_ms` of arming (or before it armed) doubles the cooldown.
     armed_since: ?u64 = null,
@@ -429,6 +433,7 @@ pub const Capture = struct {
         self.disabled_at = null;
         self.deactivated_at = null;
         if (self.state == .off) {
+            self.stopWatching();
             self.reason = why;
             return;
         }
@@ -440,7 +445,7 @@ pub const Capture = struct {
     /// The daemon's view of the device and the link changed.
     pub fn setLink(self: *Capture, now: u64, has_device: bool, linked: bool) void {
         self.now = now;
-        if (self.rearm) |*q| if (q.link == null) {
+        if (self.rearm) |*q| if (q.link == null and q.why != .no_barrier) {
             if (has_device and !self.has_device) q.link = "the device was reopened";
             if (linked and !self.linked) q.link = q.link orelse "the link came back";
             if (q.link != null) q.since = @max(q.since, now);
@@ -456,6 +461,7 @@ pub const Capture = struct {
         if (edge == self.cfg.edge) return;
         self.cfg.edge = edge;
         if (self.state == .idle or self.state == .armed) self.setBarriers();
+        if (self.watching_zones) self.noteEdge(now, true);
     }
 
     fn allowed(self: *const Capture) bool {
@@ -477,6 +483,7 @@ pub const Capture = struct {
     }
 
     fn startBackend(self: *Capture) void {
+        self.stopWatching();
         self.waiting_since = null;
         self.disabled_at = null;
         self.rearm = null;
@@ -502,6 +509,8 @@ pub const Capture = struct {
     }
 
     fn goOff(self: *Capture, why: Reason) void {
+        if (self.watching_zones) self.rearm = null;
+        self.watching_zones = false;
         self.state = .off;
         self.reason = why;
         self.enabled = false;
@@ -537,7 +546,8 @@ pub const Capture = struct {
 
     fn scheduleRearm(self: *Capture, now: u64, why: Reason) void {
         if (self.cfg.rearm_after_ms == 0) return;
-        if (!self.permission_remembered) {
+        const same_session = why == .no_barrier and self.watching_zones;
+        if (!self.permission_remembered and !same_session) {
             self.log(.mouse_not_rearmed, .{});
             return;
         }
@@ -546,10 +556,50 @@ pub const Capture = struct {
         self.rearmed = false;
         const timer = why == .escaped;
         self.rearm = .{ .why = why, .off_at = now, .since = @max(now, @max(self.last_input, @max(self.last_motion, self.last_stray))), .timer = timer };
-        if (timer)
+        if (same_session)
+            self.log(.mouse_rearm_on_edge, .{@tagName(self.cfg.edge)})
+        else if (timer)
             self.log(.mouse_rearm_timed, .{self.rearmDelay() / std.time.ms_per_s})
         else
             self.log(.mouse_rearm_on_relink, .{});
+    }
+
+    fn offNoBarrier(self: *Capture, now: u64) void {
+        if (self.enabled) self.backend.disable() catch |e| self.log(.mouse_disable_failed, .{@errorName(e)});
+        const keep = self.cfg.rearm_after_ms != 0;
+        if (!keep) self.backend.stop();
+        self.goOff(.no_barrier);
+        self.watching_zones = keep;
+        self.scheduleRearm(now, .no_barrier);
+    }
+
+    fn stopWatching(self: *Capture) void {
+        if (!self.watching_zones) return;
+        self.watching_zones = false;
+        self.backend.stop();
+    }
+
+    fn usableEdge(self: *const Capture) bool {
+        var scratch: [backend_mod.max_zones]Barrier = undefined;
+        return backend_mod.barriersFor(self.zones[0..self.n_zones], self.cfg.edge, &scratch).len > 0;
+    }
+
+    fn noteEdge(self: *Capture, now: u64, changed: bool) void {
+        const q = if (self.rearm) |*x| x else return;
+        if (!self.usableEdge()) {
+            q.link = null;
+            return;
+        }
+        if (q.link != null or !changed) return;
+        q.link = edge_back_text;
+        q.since = @max(q.since, now);
+    }
+
+    fn resumeWatched(self: *Capture) void {
+        self.watching_zones = false;
+        self.reason = .none;
+        self.state = .starting;
+        self.setBarriers();
     }
 
     fn setBarriers(self: *Capture) void {
@@ -557,9 +607,7 @@ pub const Capture = struct {
         self.n_barriers = b.len;
         if (b.len == 0) {
             self.log(.mouse_no_barrier_edge, .{@tagName(self.cfg.edge)});
-            self.backend.stop();
-            self.goOff(.no_barrier);
-            self.scheduleRearm(self.now, .no_barrier);
+            self.offNoBarrier(self.now);
             return;
         }
         self.enabled = false;
@@ -623,7 +671,7 @@ pub const Capture = struct {
                 if (self.state == .pending or self.state == .crossing or self.state == .forwarding) {
                     self.endForwarding(.compositor, true);
                 }
-                if (self.state != .off) self.setBarriers();
+                if (self.state != .off) self.setBarriers() else if (self.watching_zones) self.noteEdge(now, changed);
             },
             .barriers_set => |b| {
                 if (!self.barriers_pending) return;
@@ -631,9 +679,7 @@ pub const Capture = struct {
                 self.waiting_since = null;
                 if (b.failed >= self.n_barriers) {
                     self.log(.mouse_barriers_refused, .{self.n_barriers});
-                    self.backend.stop();
-                    self.goOff(.no_barrier);
-                    self.scheduleRearm(now, .no_barrier);
+                    self.offNoBarrier(now);
                     return;
                 }
                 if (self.allowed()) self.enableBackend();
@@ -648,6 +694,7 @@ pub const Capture = struct {
                 }
             },
             .disabled => {
+                if (self.watching_zones) return;
                 const capturing = self.state == .pending or self.state == .crossing or self.state == .forwarding or
                     (if (self.deactivated_at) |d| now -| d <= timing.deactivated_recent_ms else false);
                 self.deactivated_at = null;
@@ -1227,14 +1274,17 @@ pub const Capture = struct {
                         if (self.wanted) self.startBackend();
                     } else wake = @min(wake, r);
                 }
-                if (self.cfg.rearm_after_ms == 0) self.rearm = null;
+                if (self.cfg.rearm_after_ms == 0) {
+                    self.rearm = null;
+                    self.stopWatching();
+                }
                 if (self.rearm) |q| if (self.state == .off) {
                     const due = self.rearmDue(q);
                     if (now >= due) {
                         self.log(.mouse_rearming, .{ q.why.name(), (now -| q.off_at) / std.time.ms_per_s, q.link orelse "the cooldown passed" });
                         self.rearm = null;
                         self.wanted = true;
-                        self.startBackend();
+                        if (self.watching_zones) self.resumeWatched() else self.startBackend();
                         self.rearmed = self.state != .off;
                         self.armed_since = null;
                     } else wake = @min(wake, due);
@@ -2655,41 +2705,161 @@ test "capture (rearm): a relink or device reopen re-arms early, not within 5 s o
     try testing.expectEqual(Reason.disabled, u.cap.reason);
 }
 
-test "capture (rearm): no barrier re-arms only at a relink, with a longer cooldown when the re-armed session fails the same way" {
+const no_zones = [_]Zone{};
+const two_screens = [_]Zone{ screen[0], .{ .width = 1280, .height = 1024, .x = 1920, .y = 0 } };
+const two_screens_lower = [_]Zone{ screen[0], .{ .width = 1280, .height = 1024, .x = 1920, .y = 56 } };
+
+test "capture (no_barrier): the session stays open; a usable edge in a zones signal re-arms it 5 s later in the same session, and crossing works" {
     var r = Rig{};
     try r.arm(.{});
-    r.cap.permission_remembered = true;
-    // A zone change whose barriers are all refused: off (no_barrier).
-    const two = [_]Zone{ screen[0], .{ .width = 1280, .height = 1024, .x = 1920, .y = 0 } };
-    r.cap.onEvent(10, .{ .zones = &two });
+    LogSink.len = 0;
+    r.cap.log_fn = LogSink.f;
+    r.cap.onEvent(10, .{ .zones = &no_zones });
+    try testing.expectEqual(State.off, r.cap.state);
+    try testing.expectEqual(Reason.no_barrier, r.cap.reason);
+    try testing.expectEqual(@as(usize, 0), r.fb.count(.stop));
+    try testing.expect(std.mem.indexOf(u8, LogSink.text(), "when a screen edge on the right side can take a barrier again") != null);
+    r.cap.onEvent(20, .{ .zones = &no_zones });
+    r.cap.setLink(30, true, false);
+    r.cap.setLink(40, true, true);
+    _ = r.cap.tick(100_000);
+    try testing.expectEqual(State.off, r.cap.state);
+    try testing.expect(std.mem.indexOf(u8, LogSink.text(), "re-arming") == null);
+    r.cap.onEvent(100_000, .{ .zones = &screen });
+    try testing.expectEqual(@as(u64, 105_000), r.cap.tick(104_500));
+    try testing.expectEqual(State.off, r.cap.state);
+    _ = r.cap.tick(105_000);
+    try testing.expectEqual(State.idle, r.cap.state);
+    try testing.expect(r.cap.barriers_pending);
+    try testing.expectEqual(@as(usize, 1), r.fb.count(.start));
+    try testing.expect(std.mem.indexOf(u8, LogSink.text(), "re-arming crossing: it was off (no_barrier) for 104 s; a usable edge came back") != null);
+    r.cap.onEvent(105_001, .{ .barriers_set = .{ .failed = 0 } });
+    try testing.expectEqual(State.armed, r.cap.state);
+    try r.crossRight(106_000, 7);
+
+    // All barriers refused: the same zones again do not retry; a different layout with an edge does.
+    var f = Rig{};
+    try f.arm(.{});
+    f.cap.onEvent(10, .{ .zones = &two_screens });
+    f.cap.onEvent(11, .{ .barriers_set = .{ .failed = 1 } });
+    try testing.expectEqual(Reason.no_barrier, f.cap.reason);
+    f.cap.onEvent(20, .{ .disabled = {} });
+    try testing.expectEqual(State.off, f.cap.state);
+    var t: u64 = 1000;
+    while (t < 100_000) : (t += 1000) {
+        f.cap.onEvent(t, .{ .zones = &two_screens });
+        _ = f.cap.tick(t);
+    }
+    try testing.expectEqual(State.off, f.cap.state);
+    try testing.expectEqual(@as(usize, 2), f.fb.count(.set_barriers));
+    f.cap.onEvent(100_000, .{ .zones = &screen });
+    _ = f.cap.tick(105_000);
+    f.cap.onEvent(105_001, .{ .barriers_set = .{ .failed = 0 } });
+    try testing.expectEqual(State.armed, f.cap.state);
+    try testing.expectEqual(@as(usize, 1), f.fb.count(.start));
+
+    // The edge goes away again before the 5 s are up: no attempt; RearmAfterEscapeS=0 keeps the old behavior.
+    var g = Rig{};
+    try g.arm(.{});
+    LogSink.len = 0;
+    g.cap.log_fn = LogSink.f;
+    g.cap.onEvent(10, .{ .zones = &no_zones });
+    g.cap.onEvent(1000, .{ .zones = &screen });
+    g.cap.onEvent(2000, .{ .zones = &no_zones });
+    _ = g.cap.tick(100_000);
+    try testing.expectEqual(State.off, g.cap.state);
+    try testing.expect(std.mem.indexOf(u8, LogSink.text(), "re-arming") == null);
+    try testing.expectEqual(@as(usize, 0), g.fb.count(.stop));
+    g.cap.cfg.rearm_after_ms = 0;
+    _ = g.cap.tick(100_001);
+    try testing.expectEqual(@as(usize, 1), g.fb.count(.stop));
+    var z = Rig{};
+    try z.arm(.{ .rearm_after_ms = 0 });
+    z.cap.onEvent(10, .{ .zones = &no_zones });
+    try testing.expectEqual(@as(usize, 1), z.fb.count(.stop));
+    z.cap.onEvent(1000, .{ .zones = &screen });
+    _ = z.cap.tick(100_000);
+    try testing.expectEqual(State.off, z.cap.state);
+}
+
+test "capture (no_barrier): an edge setting with a usable edge re-arms too; `mouse enable` opens a fresh session" {
+    const left_only = [_]Zone{ .{ .width = 1920, .height = 1080, .x = 0, .y = 0 }, .{ .width = 1920, .height = 1080, .x = 1920, .y = 0 } };
+    var r = Rig{};
+    try r.arm(.{});
+    r.cap.onEvent(10, .{ .zones = &left_only });
     r.cap.onEvent(11, .{ .barriers_set = .{ .failed = 1 } });
-    try testing.expectEqual(State.off, r.cap.state);
     try testing.expectEqual(Reason.no_barrier, r.cap.reason);
-    _ = r.cap.tick(10_000_000);
-    try testing.expectEqual(State.off, r.cap.state);
-    r.cap.setLink(10_000_001, true, false);
-    r.cap.setLink(10_000_002, true, true);
-    _ = r.cap.tick(10_005_011);
-    try testing.expectEqual(State.starting, r.cap.state);
-    // The re-armed session fails the same way before it armed: the cooldown doubles.
-    r.cap.onEvent(10_005_012, .{ .ready = .{ .restored = false, .remembered = true } });
-    r.cap.onEvent(10_005_012, .{ .zones = &screen });
-    r.cap.onEvent(10_005_013, .{ .barriers_set = .{ .failed = 1 } });
-    try testing.expectEqual(Reason.no_barrier, r.cap.reason);
-    try testing.expectEqual(@as(u64, 120_000), r.cap.rearmDelay());
-    // The early re-arm after the relink scales too (5 s doubled), counted from the relink.
-    r.cap.setLink(10_005_100, true, false);
-    r.cap.setLink(10_005_101, true, true);
-    _ = r.cap.tick(10_015_100);
-    try testing.expectEqual(State.off, r.cap.state);
-    _ = r.cap.tick(10_015_101);
-    try testing.expectEqual(State.starting, r.cap.state);
-    // It arms and lives longer than 60 s: the next such off waits the plain cooldown.
-    try armAgain(&r, 10_015_102);
-    r.cap.onEvent(10_100_000, .{ .zones = &two });
-    r.cap.onEvent(10_100_001, .{ .barriers_set = .{ .failed = 1 } });
-    try testing.expectEqual(Reason.no_barrier, r.cap.reason);
-    try testing.expectEqual(@as(u64, 60_000), r.cap.rearmDelay());
+    r.cap.setEdge(1000, .left);
+    _ = r.cap.tick(6000);
+    try testing.expectEqual(State.idle, r.cap.state);
+    try testing.expectEqual(@as(i32, 0), r.fb.last_barriers[0].x1);
+
+    var e = Rig{};
+    try e.arm(.{});
+    e.cap.onEvent(10, .{ .zones = &no_zones });
+    e.cap.enable(20);
+    try testing.expectEqual(@as(usize, 1), e.fb.count(.stop));
+    try testing.expectEqual(@as(usize, 2), e.fb.count(.start));
+    try testing.expectEqual(State.starting, e.cap.state);
+}
+
+test "capture (no_barrier): a usable edge coming back does not re-arm after `mouse disable`, a denial or during the escape's cooldown" {
+    var d = Rig{};
+    try d.arm(.{});
+    d.cap.onEvent(10, .{ .zones = &no_zones });
+    d.cap.disable(20, .disabled);
+    try testing.expectEqual(@as(usize, 1), d.fb.count(.stop));
+    d.cap.onEvent(30, .{ .zones = &screen });
+    _ = d.cap.tick(10_000_000);
+    try testing.expectEqual(State.off, d.cap.state);
+    try testing.expectEqual(Reason.disabled, d.cap.reason);
+    try testing.expectEqual(@as(usize, 1), d.fb.count(.start));
+
+    var n = Rig{};
+    try n.arm(.{});
+    n.cap.onEvent(10, .{ .zones = &no_zones });
+    n.cap.onEvent(20, .{ .closed = .denied });
+    try testing.expect(n.cap.rearm == null);
+    n.cap.onEvent(30, .{ .zones = &screen });
+    _ = n.cap.tick(10_000_000);
+    try testing.expectEqual(State.off, n.cap.state);
+    try testing.expectEqual(Reason.denied, n.cap.reason);
+    try testing.expectEqual(@as(usize, 1), n.fb.count(.start));
+
+    var x = Rig{};
+    try escapeRig(&x, .{}, 1000);
+    x.cap.onEvent(2500, .{ .zones = &two_screens });
+    x.cap.onEvent(3000, .{ .zones = &screen });
+    _ = x.cap.tick(61_999);
+    try testing.expectEqual(State.off, x.cap.state);
+    try testing.expectEqual(Reason.escaped, x.cap.reason);
+    _ = x.cap.tick(62_000);
+    try testing.expectEqual(State.starting, x.cap.state);
+}
+
+test "capture (no_barrier): a compositor that keeps refusing the barriers is retried only on a changed layout, at doubling intervals" {
+    var r = Rig{};
+    try r.arm(.{});
+    r.cap.onEvent(10, .{ .zones = &two_screens });
+    r.cap.onEvent(11, .{ .barriers_set = .{ .failed = 1 } });
+    var attempts: [16]u64 = undefined;
+    var n: usize = 0;
+    var t: u64 = 1000;
+    while (t <= 1_200_000) : (t += 1000) {
+        r.cap.onEvent(t, .{ .zones = if (t % 2000 == 0) &two_screens_lower else &two_screens });
+        _ = r.cap.tick(t);
+        if (r.cap.barriers_pending) {
+            try testing.expect(n < attempts.len);
+            attempts[n] = t;
+            n += 1;
+            r.cap.onEvent(t, .{ .barriers_set = .{ .failed = 1 } });
+            try testing.expectEqual(Reason.no_barrier, r.cap.reason);
+        }
+    }
+    try testing.expect(n >= 3 and n <= 9);
+    for (2..n) |i| try testing.expect(attempts[i] - attempts[i - 1] >= attempts[i - 1] - attempts[i - 2]);
+    try testing.expect(attempts[n - 1] - attempts[n - 2] >= 320_000);
+    try testing.expectEqual(@as(usize, 1), r.fb.count(.start));
 }
 
 test "capture (G8-R1): `mouse disable` right after a Disabled is never turned into an escape or a re-arm" {

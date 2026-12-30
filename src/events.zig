@@ -161,6 +161,7 @@ const Catalog = struct {
     mouse_not_rearmed: Spec = warn("mouse: crossing is not re-armed by itself: a new capture session may ask for the permission again; run `ugreen-link mouse enable`"),
     mouse_rearm_timed: Spec = info("mouse: crossing comes back on by itself in {d} s, or soon after a device reopen or relink (RearmAfterEscapeS)"),
     mouse_rearm_on_relink: Spec = info("mouse: crossing comes back on by itself at a device reopen or relink (RearmAfterEscapeS)"),
+    mouse_rearm_on_edge: Spec = info("mouse: crossing comes back on by itself when a screen edge on the {s} side can take a barrier again (the capture session stays open to watch the screen layout)"),
     mouse_no_barrier_edge: Spec = warn("mouse: no screen edge on the {s} side can take a barrier"),
     mouse_barriers_failed: Spec = err("mouse: setting barriers failed: {s}"),
     mouse_enable_failed: Spec = err("mouse: enabling capture failed: {s}"),
