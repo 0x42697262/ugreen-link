@@ -91,6 +91,7 @@ What it does (sudo only for the paths you cannot write; `PREFIX` defaults to `/u
 | `src/daemon.zig` | `ugreen-link daemon`: poll loop, device reopen after re-enumeration, JSON-lines requests, watch events, `--trace` |
 | `src/cli.zig` | client commands: status, switch, hotkey, config, arrangement, watch, stop, version |
 | `src/main.zig` | entry point, global options, `daemon` and `debug ...` commands, signals |
+| `src/test_support.zig` | test builds only: the own-time clock (`ownNs`) and RAM folders of the real-time tests |
 | `packaging/hwtest/phase2-hwtest.sh` | the phase 2 hardware test, one command per laptop ([hardware-test-phase2.md](hardware-test-phase2.md)) |
 | `tests/golden_test.zig` | golden-vector tests over `tests/fixtures/*.hex` |
 | `tests/fixtures/` | hex text extracted from the real-app capture, protocol.md and the device descriptors |
@@ -109,3 +110,28 @@ Safety rules and the non-app traffic are described in [safety.md](safety.md).
 The fixtures are plain text, one vector per line: `<kind> <name> <hex bytes...>`. The capture
 fixture lists every distinct F2 CDB the real app sent, the matching CBW/CSW bytes and payloads.
 The pcapng itself stays outside the repository.
+
+### Running the tests on a slow or busy machine
+
+The suite must pass on an older, weaker CPU and while other work runs. It takes about 25 s here
+(the slowest tests: the image fuzz and 4096 x 4096 PNG tests, 3 to 5 s of CPU each in a Debug
+build; they check results, not time).
+
+- Almost every test runs on a virtual clock (the bridge simulator, `TestRig`, an injected `now`):
+  its timeouts, HID gaps and transfer rates are exact and do not depend on the machine.
+- The tests with real threads (the file writer and reader threads, the forked daemons, a CLI call
+  on a thread) keep the virtual clock to real time while a thread works (`RealRig`, `SendRig`: 1
+  ms of virtual time per step and at least 1 ms of real time), so a thread that waits for a CPU
+  does not look stuck to the virtual timers.
+- Where such a test bounds a duration ("no daemon step takes 400 ms", "push never waits"), it
+  measures the thread's own time (`test_support.ownNs`: wall time minus the time spent waiting
+  for a CPU, from `/proc/thread-self/schedstat`), with its files in RAM (`/dev/shm`). The bounds
+  are 25 to 1000 times what they measure on an idle machine.
+- Every wait for a thread or a child is a hang guard of 3 to 30 s of real time, ten times or more
+  what it takes idle; it only decides how soon a broken test fails.
+
+Run it with low priority and two jobs, as the build machine's other work comes first:
+
+```sh
+nice -n 19 ionice -c3 zig build test -j2 --summary all
+```
