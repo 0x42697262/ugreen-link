@@ -358,10 +358,27 @@ pub const portal = struct {
 };
 
 /// `capture.zig`: why capturing was disabled, and the re-arm reasons.
-pub const capture = struct {};
+pub const capture = struct {
+    pub const disabled_own = "our own Disable came back (link or device gone); nothing was captured";
+    pub const disabled_screen_change = "a screen change (monitor added, removed or reconfigured); setting it up again";
+    pub const disabled_not_capturing = "nothing was captured and no screen change: not the escape bind; setting it up again";
+    pub const disabled_escape = "the compositor's escape (Hyprland release_input_capture bind, KWin Meta+Shift+Esc)";
+    pub const rearm_edge_back = "a usable edge came back";
+    pub const rearm_device_reopened = "the device was reopened";
+    pub const rearm_link_back = "the link came back";
+    pub const session_restored = ", restored";
+    pub const rearm_cooldown_passed = "the cooldown passed";
+};
 
 /// `hoverguard.zig`: why the hover guard has no pointer lock.
-pub const hoverguard = struct {};
+pub const hoverguard = struct {
+    pub const another_surface = "another surface";
+    pub const no_lock_no_constraints = "the compositor has no zwp_pointer_constraints_v1";
+    pub const no_lock_layer_shell_too_old = "layer shell below v4 has no on-demand keyboard focus, which a lock needs";
+    pub const no_lock_no_pointer = "the seat has no pointer";
+    pub const overlay_lock_requested = ", pointer lock requested";
+    pub const overlay_no_lock = ", no pointer lock";
+};
 
 /// `session.zig`: the texts of the session's log events.
 pub const session = struct {

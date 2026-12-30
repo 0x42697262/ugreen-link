@@ -13,6 +13,7 @@ const limits = @import("limits.zig");
 const timing = @import("timing.zig");
 const evdev = @import("evdev.zig");
 const packet = @import("packet.zig");
+const text = @import("text.zig");
 
 const CaptureBackend = backend_mod.CaptureBackend;
 pub const Edge = backend_mod.Edge;
@@ -96,9 +97,9 @@ pub const Chord = struct {
 
     /// "LSHIFT+LALT", "RCTRL+RSHIFT", "LCTRL+F12" (case-insensitive). Names: L/R CTRL, SHIFT,
     /// ALT, META (or SUPER), ESC, F1..F12, SCROLLLOCK, PAUSE.
-    pub fn parse(text: []const u8) ?Chord {
+    pub fn parse(chord_text: []const u8) ?Chord {
         var c = Chord{};
-        var it = std.mem.splitScalar(u8, text, '+');
+        var it = std.mem.splitScalar(u8, chord_text, '+');
         while (it.next()) |raw| {
             const part = std.mem.trim(u8, raw, " \t");
             const code = keyCode(part) orelse return null;
@@ -217,11 +218,12 @@ pub const DisabledWhy = enum {
     escape,
 
     pub fn text(self: DisabledWhy) []const u8 {
+        const catalog = @import("text.zig").capture;
         return switch (self) {
-            .own => "our own Disable came back (link or device gone); nothing was captured",
-            .screen_change => "a screen change (monitor added, removed or reconfigured); setting it up again",
-            .not_capturing => "nothing was captured and no screen change: not the escape bind; setting it up again",
-            .escape => "the compositor's escape (Hyprland release_input_capture bind, KWin Meta+Shift+Esc)",
+            .own => catalog.disabled_own,
+            .screen_change => catalog.disabled_screen_change,
+            .not_capturing => catalog.disabled_not_capturing,
+            .escape => catalog.disabled_escape,
         };
     }
 };
@@ -283,7 +285,7 @@ pub const Counters = struct {
     inputs: u64 = 0,
 };
 
-const edge_back_text = "a usable edge came back";
+const edge_back_text = text.capture.rearm_edge_back;
 
 /// Forwarding this long without any input from the compositor is logged once per crossing.
 pub const silent_forwarding_ms: u64 = 10_000;
@@ -448,8 +450,8 @@ pub const Capture = struct {
     pub fn setLink(self: *Capture, now: u64, has_device: bool, linked: bool) void {
         self.now = now;
         if (self.rearm) |*q| if (q.link == null and q.why != .no_barrier) {
-            if (has_device and !self.has_device) q.link = "the device was reopened";
-            if (linked and !self.linked) q.link = q.link orelse "the link came back";
+            if (has_device and !self.has_device) q.link = text.capture.rearm_device_reopened;
+            if (linked and !self.linked) q.link = q.link orelse text.capture.rearm_link_back;
             if (q.link != null) q.since = @max(q.since, now);
         };
         self.has_device = has_device;
@@ -656,7 +658,7 @@ pub const Capture = struct {
         self.now = now;
         switch (ev) {
             .ready => |r| {
-                self.log(.mouse_session_ready, .{ self.backend.name(), if (r.restored) ", restored" else "" });
+                self.log(.mouse_session_ready, .{ self.backend.name(), if (r.restored) text.capture.session_restored else "" });
                 self.permission_restored = r.restored;
                 self.permission_remembered = r.remembered;
                 if (r.token_error) |e| self.log(.mouse_token_problem, .{@errorName(e)});
@@ -1292,7 +1294,7 @@ pub const Capture = struct {
                 if (self.rearm) |q| if (self.state == .off) {
                     const due = self.rearmDue(q);
                     if (now >= due) {
-                        self.log(.mouse_rearming, .{ q.why.name(), (now -| q.off_at) / std.time.ms_per_s, q.link orelse "the cooldown passed" });
+                        self.log(.mouse_rearming, .{ q.why.name(), (now -| q.off_at) / std.time.ms_per_s, q.link orelse text.capture.rearm_cooldown_passed });
                         self.rearm = null;
                         self.wanted = true;
                         if (self.watching_zones) self.resumeWatched() else self.startBackend();

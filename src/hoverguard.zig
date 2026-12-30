@@ -12,6 +12,7 @@ const capture_backend = @import("capture_backend.zig");
 const Env = @import("env.zig").Env;
 const logging = @import("logging.zig");
 const events = @import("events.zig");
+const text = @import("text.zig");
 
 const Wire = wl.Wire;
 const Msg = wl.Msg;
@@ -609,7 +610,7 @@ pub const HoverGuard = struct {
     }
 
     fn whose(self: *const HoverGuard, s: u32) []const u8 {
-        return if (s != 0 and s == self.surface) "overlay" else "another surface";
+        return if (s != 0 and s == self.surface) "overlay" else text.hoverguard.another_surface;
     }
 
     fn onDisplay(self: *HoverGuard, opcode: u16, r: *Reader) error{Truncated}!void {
@@ -661,9 +662,9 @@ pub const HoverGuard = struct {
         } else if (!self.no_lock_logged) {
             self.no_lock_logged = true;
             const why = blk: {
-                if (self.constraints == 0) break :blk "the compositor has no zwp_pointer_constraints_v1";
-                if (self.layer_shell_version < version.layer_shell_on_demand) break :blk "layer shell below v4 has no on-demand keyboard focus, which a lock needs";
-                break :blk "the seat has no pointer";
+                if (self.constraints == 0) break :blk text.hoverguard.no_lock_no_constraints;
+                if (self.layer_shell_version < version.layer_shell_on_demand) break :blk text.hoverguard.no_lock_layer_shell_too_old;
+                break :blk text.hoverguard.no_lock_no_pointer;
             };
             self.log(.hover_guard_ready_no_lock, .{ self.layer_shell_version, why });
         }
@@ -695,7 +696,7 @@ pub const HoverGuard = struct {
                 self.reqArgs(self.surface, op.surface.req_commit, &.{});
                 if (self.state == .mapping) {
                     self.state = .mapped;
-                    self.log(.hover_guard_overlay_mapped, .{ w, h, if (self.locked_pointer != 0) ", pointer lock requested" else ", no pointer lock" });
+                    self.log(.hover_guard_overlay_mapped, .{ w, h, if (self.locked_pointer != 0) text.hoverguard.overlay_lock_requested else text.hoverguard.overlay_no_lock });
                 }
             },
             op.layer_surface.ev_closed => {
