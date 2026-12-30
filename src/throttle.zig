@@ -1,13 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! File-transfer throttling (docs/files.md "Throttling"): the I/O priority of the receiving side's
-//! writer thread while a job is received (`IoPrio`, `FileIoPriority`; file_writer.zig), and the
-//! token bucket behind `FileRateLimit` (`TokenBucket`). Ours, not the app's: the app copies as fast
-//! as the link and the disks go.
-//!
-//! Never the daemon thread's: it forwards the mouse and keyboard (HID reports every few ms) and
-//! answers the bridge's grants; a disk request it made at a low priority could wait for seconds.
-//! Its CPU priority is left alone for the same reason. Only disk I/O is deprioritized (usbfs
-//! traffic is not block I/O, so the link itself does not slow down).
+//! File-transfer throttling: the I/O priority of the thread that reads or writes a file job's
+//! data (`IoPrio`, `FileIoPriority`) and the token bucket behind `FileRateLimit` (`TokenBucket`).
 
 const std = @import("std");
 const linux = std.os.linux;
@@ -23,12 +16,11 @@ pub const IoLevel = enum {
     normal,
 };
 
-const ioprio_who_process: usize = 1; // IOPRIO_WHO_PROCESS (who 0 = the calling thread)
-const class_shift: u5 = 13; // IOPRIO_CLASS_SHIFT
+const ioprio_who_process: usize = 1;
+const class_shift: u5 = 13;
 pub const class_none: u16 = 0;
 pub const class_be: u16 = 2;
 pub const class_idle: u16 = 3;
-/// The level bits of a value (IOPRIO_PRIO_MASK) and the lowest best-effort level.
 const level_mask: u16 = (1 << class_shift) - 1;
 const be_level_lowest: u16 = 7;
 
@@ -52,8 +44,8 @@ pub fn levelValue(level: IoLevel) ?u16 {
 
 pub const Sys = enum { get, set };
 
-/// The raw syscall (injectable: tests count the calls and fail them). Returns the kernel's raw
-/// result (a negative errno as usize on failure).
+/// The raw ioprio syscall (injectable). Returns the kernel's raw result (a negative errno as usize
+/// on failure).
 pub const SyscallFn = *const fn (op: Sys, which: usize, who: usize, prio: usize) usize;
 
 fn rawSyscall(op: Sys, which: usize, who: usize, prio: usize) usize {
@@ -69,10 +61,9 @@ pub const IoPrio = struct {
     sys: SyscallFn = rawSyscall,
     /// The value before `lower` while lowered (restored by `restore`).
     saved: ?u16 = null,
-    /// A failure was logged already (EPERM in a sandbox, for example: logged once, then quiet).
+    /// A failure was logged already: later failures are not logged.
     warned: bool = false,
-    /// A restore failed and so did class NONE level 0: the thread may still be lowered, and a later
-    /// `lower` would save that as the value to go back to. Never lowered again then.
+    /// A restore failed and so did class NONE level 0: `lower` does nothing any more.
     stuck: bool = false,
 
     pub const Outcome = union(enum) {
@@ -80,8 +71,8 @@ pub const IoPrio = struct {
         done,
         /// Nothing to do (`normal`, already lowered, or not lowered).
         none,
-        /// The syscall failed with this errno; the job goes on at the current priority. `log` is
-        /// true for the first failure only.
+        /// The syscall failed with this errno; the priority stays as it is. `log` is true for the first
+        /// failure only.
         failed: struct { what: []const u8, err: linux.E, log: bool },
     };
 
@@ -108,11 +99,8 @@ pub const IoPrio = struct {
         return .done;
     }
 
-    /// Put the value from before `lower` back. If that is refused, class NONE level 0 (the priority
-    /// follows the nice value): never left lowered, so the next job does not save the lowered value
-    /// as the one to go back to. Older kernels report a thread that never set one as class NONE
-    /// with a level, which ioprio_set refuses (EINVAL): NONE level 0 is the same thing, no failure.
-    /// If NONE level 0 is refused too, the thread is never lowered again (`stuck`).
+    /// Put the value from before `lower` back. If that is refused, set class NONE level 0 instead
+    /// (a refused NONE value with a level counts as restored); if that is refused too, set `stuck`.
     pub fn restore(self: *IoPrio) Outcome {
         const old = self.saved orelse return .none;
         self.saved = null;
@@ -126,7 +114,7 @@ pub const IoPrio = struct {
     }
 };
 
-/// Bytes per MB of `FileRateLimit` (10^6, as the progress line's MB/sec).
+/// Bytes per MB of `FileRateLimit` (10^6).
 pub const mb: u64 = 1_000_000;
 /// The bucket holds at least this much time's worth of bytes.
 pub const depth_ms: u64 = 100;
@@ -134,11 +122,9 @@ pub const depth_ms: u64 = 100;
 /// At `FileRateLimit` one data packet of our job takes at most about this long (`packetForRate`).
 pub const packet_ms: u64 = 10;
 
-/// The length of our job's data packets (header included) at `mbps` MB/s, fixed per job (ours; the
-/// app always uses its max packet size): what goes out in `packet_ms` at the limit, rounded down to
-/// the app's 0x800 steps, at least one step and at most `cap` (the peer's MaxPacketSize and ours).
-/// At the limit a packet then takes about 10 ms, which bounds the time the receiver sits in its read
-/// for the next one (and the gap between the reports that ride on its reads). 0 = unlimited: `cap`.
+/// The length of our job's data packets (header included) at `mbps` MB/s: what goes out in
+/// `packet_ms` at the limit, rounded down to `packet.min_len` steps, at least one step and at most
+/// `cap`. 0 = unlimited: `cap`.
 pub fn packetForRate(cap: u32, mbps: u32) u32 {
     if (mbps == 0) return cap;
     const bytes = @as(u64, mbps) * mb * packet_ms / std.time.ms_per_s;
@@ -147,7 +133,7 @@ pub fn packetForRate(cap: u32, mbps: u32) u32 {
 }
 
 /// A token bucket on a millisecond clock: `rate` bytes per second, at most `depth` bytes saved up.
-/// Tokens may go negative (a packet that went out without a check); it then waits longer.
+/// Tokens may go negative; `waitMs` then waits longer.
 pub const TokenBucket = struct {
     /// Bytes per second; 0 = unlimited.
     rate: u64 = 0,
@@ -210,8 +196,6 @@ pub const TokenBucket = struct {
         self.tokens -= @intCast(@min(n, std.math.maxInt(i64) / 2));
     }
 };
-
-// ---- tests ---------------------------------------------------------------------------------------
 
 const testing = std.testing;
 

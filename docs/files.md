@@ -463,3 +463,36 @@ UNVERIFIED on the hardware (docs/hardware-test-mouse.md, M7).
   (as the app); the rest of the stream is read and dropped, so the sender may show "done".
 - If the bridge is unplugged or re-enumerates during a transfer, the job ends at once on both sides;
   nothing of it goes out on the next link.
+
+## Implementation notes
+
+How the code in `src/files.zig`, `src/file_reader.zig`, `src/file_writer.zig` and
+`src/throttle.zig` maps to the behavior above, and why it is built that way. App evidence for the
+file transfer code is in [facts/files.md](facts/files.md).
+
+### Throttle (`throttle.zig`)
+
+- **Ours, not the app's.** The app copies as fast as the link and the disks go. `IoPrio` and
+  `TokenBucket` exist only here ("Throttling").
+- **Only the reader and writer threads.** `IoPrio.lower` changes the calling thread's I/O priority
+  (`ioprio_who_process` = `IOPRIO_WHO_PROCESS`, who 0 = the calling thread; `class_shift` =
+  `IOPRIO_CLASS_SHIFT`; `level_mask` = `IOPRIO_PRIO_MASK`; `low` = best effort level 7, the lowest
+  best-effort level). It is never called on the daemon thread: that thread forwards the mouse and
+  keyboard (HID reports every few ms) and answers the bridge's grants, and a disk request it made
+  at a low priority could wait for seconds. Its CPU priority is left alone for the same reason.
+  Only disk I/O is deprioritized: usbfs traffic is not block I/O, so the link itself does not
+  slow down.
+- **`IoPrio.warned`:** a failure such as EPERM in a sandbox is logged once, then the job goes on
+  quietly at the current priority.
+- **`IoPrio.restore`:** if the old value is refused, class NONE level 0 is set (the priority then
+  follows the nice value), so the thread is never left lowered and the next job does not save the
+  lowered value as the one to go back to. Older kernels report a thread that never set a priority
+  as class NONE with a level, which `ioprio_set` refuses (EINVAL); NONE level 0 is the same thing,
+  so that case counts as restored, not as a failure. If NONE level 0 is refused too, `stuck` is
+  set and `lower` never lowers the thread again: a later `lower` would otherwise save the lowered
+  value as the one to go back to.
+- **`packetForRate`:** ours; the app always uses its max packet size. At the limit a packet takes
+  about `packet_ms` (10 ms), which bounds the time the receiver sits in its read for the next one
+  and the gap between the HID reports that ride on its reads ("Throttling" item 2).
+- **`TokenBucket`:** tokens may go negative, for a packet that went out without a check; the next
+  `waitMs` is longer by that much. `mb` is 10^6 bytes, as in the progress line's MB/sec.
