@@ -1690,14 +1690,14 @@ pub fn Daemon(comptime Provider: type) type {
             if (self.xfer.state != .waiting or self.receiving()) return false;
             const info = packet.parseSendFiles(pkt) orelse return false;
             var r = files.Receiver.init(self.alloc, self.paste_dir[0..self.paste_dir_len], self.paste_policy) catch |e| {
-                self.xferEnd(.failed, "cannot open {s}: {s}", .{ self.paste_dir[0..self.paste_dir_len], @errorName(e) });
+                self.xferEnd(.failed, text.daemon.xfer_open_failed, .{ self.paste_dir[0..self.paste_dir_len], @errorName(e) });
                 return false;
             };
             if (self.xfer.auto) {
                 autoLimits(&r);
                 if (info.total > limits.auto_max_bytes -| self.auto_bytes) {
                     r.deinit();
-                    self.xferEnd(.failed, "the automatic paste budget of this link ({d} GiB) is used up", .{limits.auto_max_bytes >> 30});
+                    self.xferEnd(.failed, text.daemon.xfer_auto_budget_used, .{limits.auto_max_bytes >> 30});
                     return false;
                 }
                 self.auto_bytes +|= info.total;
@@ -1705,14 +1705,14 @@ pub fn Daemon(comptime Provider: type) type {
             switch (r.begin(info)) {
                 .cancel => |why| {
                     r.deinit();
-                    self.xferEnd(.failed, "refused the job: {s}", .{reasonText(why)});
+                    self.xferEnd(.failed, text.daemon.xfer_job_refused, .{reasonText(why)});
                     return false;
                 },
                 else => {},
             }
             self.writer.start(r, self.cfg.file_io_priority) catch |e| {
                 r.deinit();
-                self.xferEnd(.failed, "cannot start the writer thread: {s}", .{@errorName(e)});
+                self.xferEnd(.failed, text.daemon.xfer_writer_thread_failed, .{@errorName(e)});
                 return false;
             };
             self.rx_end_err = null;
@@ -1768,33 +1768,33 @@ pub fn Daemon(comptime Provider: type) type {
             const status = res.sender_status;
             if (self.xfer.writer_fail) |f| return self.xferEnd(.failed, "{s}", .{writerFailText(f)});
             if (self.xfer.cancel_reason) |why| return self.xferEnd(.failed, "{s}", .{reasonText(why)});
-            if (self.xfer.stalled) return self.xferEnd(.failed, "the other PC stopped sending (nothing for {d} s)", .{job_idle_ms / std.time.ms_per_s});
-            if (self.rx_end_err) |e| return self.xferEnd(if (e == error.Canceled or e == error.PeerCanceled) .canceled else .failed, "receiving ended: {s}", .{@errorName(e)});
-            if (status == 1) return self.xferEnd(.failed, "File(s) not found (the other PC offers nothing)", .{});
-            if (status != 0) return self.xferEnd(.failed, "Error reading file (on the other PC); {d} file(s) received", .{self.xfer.files_done});
-            self.xferEnd(.done, "received {d} file(s), {d} bytes", .{ self.xfer.files_done, self.xfer.bytes_done });
+            if (self.xfer.stalled) return self.xferEnd(.failed, text.daemon.xfer_peer_stalled, .{job_idle_ms / std.time.ms_per_s});
+            if (self.rx_end_err) |e| return self.xferEnd(if (e == error.Canceled or e == error.PeerCanceled) .canceled else .failed, text.daemon.xfer_receive_ended, .{@errorName(e)});
+            if (status == 1) return self.xferEnd(.failed, text.daemon.xfer_peer_offers_nothing, .{});
+            if (status != 0) return self.xferEnd(.failed, text.daemon.xfer_peer_read_error, .{self.xfer.files_done});
+            self.xferEnd(.done, text.daemon.xfer_received, .{ self.xfer.files_done, self.xfer.bytes_done });
         }
 
         fn writerFailText(f: WriterFail) []const u8 {
             return switch (f) {
-                .overflow => "the disk did not keep up: the writer's queue was full",
-                .overflow_unpaced => "the disk did not keep up: the writer's queue was full (set ReceiverPacing=1: the other PC is then paused instead)",
-                .stuck => std.fmt.comptimePrint("the disk did not take the data for {d} s", .{job_idle_ms / std.time.ms_per_s}),
+                .overflow => text.daemon.writer_overflow,
+                .overflow_unpaced => text.daemon.writer_overflow_unpaced,
+                .stuck => std.fmt.comptimePrint(text.daemon.writer_stuck, .{job_idle_ms / std.time.ms_per_s}),
             };
         }
 
         fn reasonText(r: files.Reason) []const u8 {
             return switch (r) {
-                .no_space => "Not enough space on disk to copy",
-                .too_large => "File size is larger than 4GB",
-                .bad_name => "a file name is not valid",
-                .unsafe_path => "a file name points outside the target folder (refused)",
-                .name_too_long => "Filename is too long",
-                .open_error => "Error opening file",
-                .write_error => "Error writing file",
-                .unexpected => "the other PC sent something unexpected",
-                .sender_error => "Error reading file (on the other PC)",
-                .over_declared => "the other PC sent more files or bytes than it announced",
+                .no_space => text.daemon.reason_no_space,
+                .too_large => text.daemon.reason_too_large,
+                .bad_name => text.daemon.reason_bad_name,
+                .unsafe_path => text.daemon.reason_unsafe_path,
+                .name_too_long => text.daemon.reason_name_too_long,
+                .open_error => text.daemon.reason_open_error,
+                .write_error => text.daemon.reason_write_error,
+                .unexpected => text.daemon.reason_unexpected,
+                .sender_error => text.daemon.reason_sender_error,
+                .over_declared => text.daemon.reason_over_declared,
             };
         }
 
@@ -1811,9 +1811,9 @@ pub fn Daemon(comptime Provider: type) type {
                 self.xfer.bytes_done = s.bytes_done;
                 const status = s.status;
                 s.deinit();
-                if (err) |e| return self.xferEnd(if (e == error.Canceled or e == error.PeerCanceled) .canceled else .failed, "sending ended: {s}", .{@errorName(e)});
-                if (status != .ok) return self.xferEnd(.failed, "sending ended: {s}", .{@tagName(status)});
-                self.xferEnd(.done, "sent {d} file(s), {d} bytes", .{ self.xfer.files_done, self.xfer.bytes_done });
+                if (err) |e| return self.xferEnd(if (e == error.Canceled or e == error.PeerCanceled) .canceled else .failed, text.daemon.xfer_send_ended, .{@errorName(e)});
+                if (status != .ok) return self.xferEnd(.failed, text.daemon.xfer_send_ended, .{@tagName(status)});
+                self.xferEnd(.done, text.daemon.xfer_sent, .{ self.xfer.files_done, self.xfer.bytes_done });
             }
         }
 
@@ -1828,7 +1828,7 @@ pub fn Daemon(comptime Provider: type) type {
             if (self.xfer.state == .waiting and now -| self.xfer.started >= paste_timeout_ms) {
                 self.sess.cancelPaste();
                 self.xfer.timed_out = true;
-                self.xferEnd(.failed, "the other PC sent no files within {d} s", .{paste_timeout_ms / std.time.ms_per_s});
+                self.xferEnd(.failed, text.daemon.xfer_paste_timeout, .{paste_timeout_ms / std.time.ms_per_s});
             }
         }
 
@@ -1866,7 +1866,7 @@ pub fn Daemon(comptime Provider: type) type {
                 self.auto_armed = on;
                 self.auto_count = 0;
                 self.auto_bytes = 0;
-                self.log(.files_auto_paste_switched, .{if (on) "on for this link" else "off"});
+                self.log(.files_auto_paste_switched, .{if (on) text.daemon.auto_paste_on else "off"});
                 return self.replyOk(cl, id, if (on) "{\"auto\":true}" else "{\"auto\":false}");
             }
             if (action == .cancel) {
@@ -1878,7 +1878,7 @@ pub fn Daemon(comptime Provider: type) type {
                     self.sess.cancelJob();
                 } else if (self.xfer.state == .waiting) {
                     self.sess.cancelPaste();
-                    self.xferEnd(.canceled, "paste canceled", .{});
+                    self.xferEnd(.canceled, text.daemon.xfer_paste_canceled, .{});
                 } else return self.replyErr(cl, id, .usage, text.daemon.files_cancel_nothing);
                 return self.replyOk(cl, id, "{\"canceled\":true}");
             }

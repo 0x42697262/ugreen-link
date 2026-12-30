@@ -333,6 +333,33 @@ pub const daemon = struct {
     pub const clipboard_not_utf8 = "not valid UTF-8 text, or larger than 4 MiB of UTF-16";
     pub const mouse_unavailable = "mouse crossing is not available in this daemon (no input-capture backend)";
     pub const mouse_bad_action = "mouse: action status, enable or disable";
+    pub const xfer_open_failed = "cannot open {s}: {s}";
+    pub const xfer_auto_budget_used = "the automatic paste budget of this link ({d} GiB) is used up";
+    pub const xfer_job_refused = "refused the job: {s}";
+    pub const xfer_writer_thread_failed = "cannot start the writer thread: {s}";
+    pub const xfer_peer_stalled = "the other PC stopped sending (nothing for {d} s)";
+    pub const xfer_receive_ended = "receiving ended: {s}";
+    pub const xfer_peer_offers_nothing = "File(s) not found (the other PC offers nothing)";
+    pub const xfer_peer_read_error = "Error reading file (on the other PC); {d} file(s) received";
+    pub const xfer_received = "received {d} file(s), {d} bytes";
+    pub const writer_overflow = "the disk did not keep up: the writer's queue was full";
+    pub const writer_overflow_unpaced = "the disk did not keep up: the writer's queue was full (set ReceiverPacing=1: the other PC is then paused instead)";
+    pub const writer_stuck = "the disk did not take the data for {d} s";
+    pub const reason_no_space = "Not enough space on disk to copy";
+    pub const reason_too_large = "File size is larger than 4GB";
+    pub const reason_bad_name = "a file name is not valid";
+    pub const reason_unsafe_path = "a file name points outside the target folder (refused)";
+    pub const reason_name_too_long = "Filename is too long";
+    pub const reason_open_error = "Error opening file";
+    pub const reason_write_error = "Error writing file";
+    pub const reason_unexpected = "the other PC sent something unexpected";
+    pub const reason_sender_error = "Error reading file (on the other PC)";
+    pub const reason_over_declared = "the other PC sent more files or bytes than it announced";
+    pub const xfer_send_ended = "sending ended: {s}";
+    pub const xfer_sent = "sent {d} file(s), {d} bytes";
+    pub const xfer_paste_timeout = "the other PC sent no files within {d} s";
+    pub const auto_paste_on = "on for this link";
+    pub const xfer_paste_canceled = "paste canceled";
 };
 
 /// `config.zig`: config problems, warnings and the allowed values.
