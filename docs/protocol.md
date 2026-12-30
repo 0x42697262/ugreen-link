@@ -814,6 +814,45 @@ The app receiver's pacing, app-exact
   450 ms apart, and arrives byte-exact; each pause: type 5, 10 ms later the 0x85 code 0, then the
   sender's backup (a duplicate) and the failed packet.
 
+## 12d. The bridge simulator's firmware model (`bridge_sim`)
+
+The tests run two sessions against `bridge_sim.Bridge`, a model of the bridge. The firmware is a
+black box; the model's assumptions and where each one comes from:
+
+| Assumption (code name) | Evidence |
+|---|---|
+| INQUIRY returns the captured 55 bytes with role 'H' on the KM owner, 'S' on the other side; the bulk-in endpoint stalls after them (`Side.in_stall`) | OBSERVED on hardware (journey step 12), cap:351 |
+| GetState bit 7 (grant) comes once SendCmd(0x10) is pending and the other side polled GetState within `peer_active_ms` (`grant_needs_peer`) | INFERRED from the one-sided capture, where no grant ever came |
+| A type 0 with a grant moves the packet into the other side's inbox; bit 4 is set while the inbox is not empty; a type 0 without a grant fails (CSW 1); FlushCmdReq drops request and grant | INFERRED (section 7) |
+| The bridge holds a type 0 until it is read, so a full inbox makes the sender's type 0 fail (`full_fails`, `inbox_limit`). `inbox_depth` (32) is deep enough that a sender running ahead of a reader that polls every 20 ms before a stream starts does not fill it: with no resends of our own a full inbox would end a job | INFERRED |
+| A granted stream packet with [0x04] != 0 and no last flag keeps the stream open; its next packets go without SendCmd and grant (`Side.stream_open`) | `GlTransmitPacket` @0x189cb |
+| A type 1 mid-way through the peer's open stream waits for the next packet (`Bridge.pump`, `read_wait_ms`): the real bridge holds the read, and the app reads a stream back to back without GetState (`ReceiveData` runs inside `ReceiveCmdProc`, @0x18fd0..0x1921a; `Side.mid_chain_polls`) | INFERRED (filetest-1 wedge; jobpace-findings 0 and 6) |
+| A type 1 of another length than the waiting packet fails (CSW 1) and the packet stays (`Side.wrong_len_reads`) | filetest-1 at 48.657 s: the wedge's 0x80000 read against an 0x800 0x84 |
+| A SendCmd from a side mid-way through the peer's stream fails the peer's next type 0 (`Side.mid_chain_send_cmds`, `cut_next`) | filetest-1: the receiver's 0xC3 SendCmd, the sender's packet 65 failed |
+| A type 5 makes the peer's next type 0 fail and drops the stream's packets still waiting (`Side.abort_next`); a type 5 is the one thing a receiver sends mid-way through a stream, and it ends the stream (`Side.aborts`) | `GlAbortTransfer` @0x19689, @0x1977c..0x1979b; how the bridge does it is not known (files-re UNKNOWN a) |
+| Optionally GetState bit 4 does not show a stream's next packet (`hide_chain_bit4`, off by default) | INFERRED from filetest-1: nothing was read for 5.5 s after the receiver left the stream (jobpace-findings 6 #1) |
+| SendCmd can fail with CSW 1 while the peer transmits (`fail_send_cmd_csw`) | filetest-1 (CommandFailed) |
+| SwitchUFP(0x80) moves the KM only once packets went both ways since the last enumeration (`switch_needs_link`); then both sides disappear and come back after `reenum_ms` with swapped roles | the open question of phase 2 (section 13, question 3) |
+| A piggybacked report is presented on the other PC like a type-2 one, at the CBW, whatever the command's result (`Cmd.piggyback`); the model records reports on the sending side only | INFERRED (9.2) |
+
+**Wire time.** With `link_bytes_per_ms` set, the data stage of a type 0 takes its length x
+`wire_scale` / `link_bytes_per_ms` ms: the sender's packet crossing the link. A read of a packet
+already in the bridge is free: both hosts run on one clock, one after the other, so charging the
+bytes on both ends would count the same transfer twice. A read whose packet is not there yet waits
+for the sender (`pump`), and so for its wire time. The model's packets are smaller than the real
+0x80000 (`big_max`), and `wire_scale` stands for the difference.
+
+**Harness.** `Harness.restep_mid_chain` steps a host that left its read loop mid-way through a
+peer stream again at once, before the other host, as a daemon's loop does: in reality the other
+PC runs at the same time, and its packet is what the read waits for. `restep_max` bounds those
+steps against a loop. Long runs keep the latest 128 packet types (`Side.sent_types`).
+
+**Memory.** `Side.in_data` is sized for the reads the tests make, not for 0x80000, so a `Bridge`
+stays small enough to live on a test stack; packets up to `big_max` go to a heap `BigStore`. The
+`Harness` keeps its `Bridge` on the heap, and `Bridge` code takes a side through a pointer:
+`self.sides[side].x` with a runtime index, or `h.bridge.x` on an embedded bridge, copies the whole
+structure (hundreds of KiB) to the stack in a Debug build, once per use.
+
 ## 13. Open questions
 
 For phase 2 (session):

@@ -5,28 +5,25 @@
 //! Each side is a Bulk-Only device (`SimBus`, the bus type `transport.Transport` drives): it
 //! decodes the CBW the transport wrote after the gate, runs the vendor command against the
 //! shared firmware model and answers with data and a CSW, including the short INQUIRY with a
-//! bulk-in stall the real device does.
+//! bulk-in stall.
 //!
-//! Firmware model. The real firmware is a black box; this is what the model assumes:
+//! Firmware model:
 //!   - INQUIRY returns the captured 55 bytes with role 'H' on the side that owns the KM and
-//!     'S' on the other (OBSERVED on hardware, journey step 12).
+//!     'S' on the other.
 //!   - SendCmd(0x10) records a transmit request. GetState bit 7 (grant) is set once the
 //!     request is pending and the other side is active (it polled GetState within
-//!     `peer_active_ms`). INFERRED from the one-sided capture, where no grant ever came;
-//!     `grant_needs_peer = false` grants without a peer.
+//!     `peer_active_ms`); `grant_needs_peer = false` grants without a peer.
 //!   - Type 0 with a grant moves the packet into the other side's inbox; GetState bit 4 is set
 //!     while the inbox is not empty; type 1 pops it. Type 0 without a grant fails (CSW 1).
 //!   - FlushCmdReq drops a pending request and grant.
-//!   - Streams (filetest-1 wedge, INFERRED): a type 1 mid-way through the peer's open stream waits
-//!     for its next packet (a rig's `pump` runs the other host meanwhile); a type 1 of another
-//!     length than the waiting packet fails (CSW 1) and leaves it there; a SendCmd from a side
-//!     mid-way through the peer's stream fails the peer's next type 0; a type 5 also drops the
-//!     stream's packets still waiting. Optionally (`hide_chain_bit4`) GetState bit 4 does not show
-//!     a stream's next packet.
+//!   - Streams: a type 1 mid-way through the peer's open stream waits for its next packet (a
+//!     rig's `pump` runs the other host meanwhile); a type 1 of another length than the waiting
+//!     packet fails (CSW 1) and leaves it there; a SendCmd from a side mid-way through the peer's
+//!     stream fails the peer's next type 0; a type 5 also drops the stream's packets still
+//!     waiting. Optionally (`hide_chain_bit4`) GetState bit 4 does not show a stream's next packet.
 //!   - SwitchUFP(0x80) moves the KM only once packets went both ways since the last
-//!     enumeration (`switch_needs_link`; the open question this phase answers on hardware).
-//!     Then both sides disappear (every command fails with DeviceLost) and come back after
-//!     `reenum_ms` with a new generation and swapped roles.
+//!     enumeration (`switch_needs_link`). Then both sides disappear (every command fails with
+//!     DeviceLost) and come back after `reenum_ms` with a new generation and swapped roles.
 
 const std = @import("std");
 const bot = @import("bot.zig");
@@ -42,9 +39,7 @@ const throttle_mb = throttle.mb;
 
 /// The longest packet the model carries (clipboard tests cap their packets at this).
 pub const long_max: usize = 0x2000;
-/// Packets one side holds for its reader. Deep enough that a sender running ahead of a reader that
-/// polls every 20 ms before a stream starts does not fill it (the real bridge holds a type 0 until
-/// it is read; with no resends of our own a full inbox would end a job).
+/// Packets one side holds for its reader.
 pub const inbox_depth: usize = 32;
 
 pub const inquiry_template = [_]u8{ 0x05, 0x80, 0x00, 0x21, 0x32, 0, 0, 0 } ++ "Virtual CD-ROM DEVICE   0000".* ++
@@ -77,7 +72,6 @@ pub const Side = struct {
     present: bool = true,
     generation: u32 = 1,
 
-    // Bulk-Only state.
     stage: enum { cbw, data_in, data_out, csw } = .cbw,
     tag: u32 = 0,
     cb: [16]u8 = undefined,
@@ -85,14 +79,12 @@ pub const Side = struct {
     data_len: u32 = 0,
     status: bot.Status = .passed,
     residue: u32 = 0,
-    /// Data-in staging. Sized for the reads the tests make (the model keeps 0x800 packets),
-    /// not for 0x80000, so a `Bridge` stays small enough to live on a test stack.
+    /// Data-in staging, sized for the reads the tests make.
     in_data: [long_max]u8 = undefined,
     in_len: usize = 0,
     in_stall: bool = false,
     reenum_after_csw: bool = false,
 
-    // Firmware.
     request: bool = false,
     granted: bool = false,
     inbox: [inbox_depth]packet.Packet = undefined,
@@ -101,11 +93,9 @@ pub const Side = struct {
     /// Packets longer than 0x800 (clipboard and file data), up to `long_max`, one per inbox slot.
     long: [inbox_depth][long_max]u8 = undefined,
     long_len: [inbox_depth]u32 = undefined,
-    /// The peer sent a type 5 abort: this side's next type-0 fails (`GlAbortTransfer` @0x19689;
-    /// how the bridge does it is not known, files-re UNKNOWN a).
+    /// The peer sent a type 5 abort: this side's next type-0 fails.
     abort_next: bool = false,
-    /// Type-5 commands this side sent, and those it sent mid-way through a peer stream (the one
-    /// thing a receiver sends then: it ends the stream).
+    /// Type-5 commands this side sent, and those it sent mid-way through a peer stream.
     aborts: usize = 0,
     mid_chain_aborts: usize = 0,
     /// The next `fail_abort` type 5 commands of this side answer a failed CSW and do nothing.
@@ -117,7 +107,7 @@ pub const Side = struct {
     fail_type0_type: u8 = 0,
     fail_type0_after: usize = 0,
     /// A granted stream packet with [0x04] != 0 and no last flag keeps the stream open: its
-    /// next packets go out without SendCmd and grant (`GlTransmitPacket` @0x189cb).
+    /// next packets go out without SendCmd and grant.
     stream_open: bool = false,
     inbox_head: usize = 0,
     inbox_len: usize = 0,
@@ -157,11 +147,9 @@ pub const Side = struct {
     fail_hid_err: usbfs.Error = error.Timeout,
     /// The next `fail_send_cmd` SendCmd (type 3) commands on this side fail at their CBW.
     fail_send_cmd: usize = 0,
-    /// The next `fail_send_cmd_csw` SendCmds pass their CBW but answer a failed CSW (filetest-1:
-    /// CommandFailed while the peer transmits).
+    /// The next `fail_send_cmd_csw` SendCmds pass their CBW but answer a failed CSW.
     fail_send_cmd_csw: usize = 0,
 
-    // Peer streams (the filetest-1 wedge, jobpace-findings 0 and 6).
     /// The last packet this side read had [0x04] != 0 and no last flag: it is mid-way through the
     /// peer's stream `chain_stream`. Cleared by a failed read and by this side's type 5.
     mid_chain: bool = false,
@@ -169,17 +157,15 @@ pub const Side = struct {
     /// This side waits in a type-1 read for the peer's next packet (it counts as active).
     blocked: bool = false,
     /// SendCmds / type-0s this side issued while mid-way through a peer stream. A SendCmd with
-    /// the peer's next packet unread or still coming fails the peer's next type 0 (`cut_next`):
-    /// the incident model (filetest-1: the receiver's 0xC3 SendCmd, the sender's packet 65 failed).
+    /// the peer's next packet unread or still coming fails the peer's next type 0 (`cut_next`).
     mid_chain_send_cmds: usize = 0,
     mid_chain_type0: usize = 0,
-    /// GetStates this side issued while mid-way through a peer stream (the app reads a stream
-    /// back to back, without polling: `ReceiveData` runs inside `ReceiveCmdProc`).
+    /// GetStates this side issued while mid-way through a peer stream.
     mid_chain_polls: usize = 0,
     /// The next type 0 of this side fails (its peer sent a SendCmd mid-way through our stream).
     cut_next: bool = false,
-    /// Type-1 reads that failed because their length was not the waiting packet's (the wedge's
-    /// 0x80000 read against an 0x800 0x84). The packet stays.
+    /// Type-1 reads that failed because their length was not the waiting packet's. The packet
+    /// stays.
     wrong_len_reads: usize = 0,
     /// Type-1 reads that failed (nothing there, or the wrong length).
     failed_reads: usize = 0,
@@ -194,7 +180,6 @@ pub const Side = struct {
         self.inbox_len += 1;
     }
 
-    /// A type 0 of this packet type is to fail (`fail_type0`).
     fn failThis(self: *const Side, ty: u8) bool {
         return self.fail_type0 > 0 and (self.fail_type0_type == 0 or self.fail_type0_type == ty);
     }
@@ -228,19 +213,16 @@ pub const Side = struct {
         return self.sent_types[0..self.n_sent];
     }
 
-    /// The bytes of long-packet slot `l`.
     fn longSlot(self: *Side, l: usize) []u8 {
         if (self.big) |b| return &b.slots[l];
         return &self.long[l];
     }
 
-    /// The data-in staging buffer.
     fn inBuf(self: *Side) []u8 {
         if (self.big) |b| return &b.in;
         return &self.in_data;
     }
 
-    /// A report this side sent at time `t` (type 2, or piggybacked).
     fn noteHid(self: *Side, t: u64, r: []const u8) void {
         if (self.n_hid < self.hid_reports.len) {
             @memcpy(&self.hid_reports[self.n_hid], r[0..8]);
@@ -305,9 +287,7 @@ pub const Bridge = struct {
     grant_needs_peer: bool = true,
     /// A type-0 to a peer whose inbox is full fails (else the packet is dropped silently).
     full_fails: bool = true,
-    /// Packets a side holds for its reader before it counts as full (at most `inbox_depth`). The
-    /// real bridge holds a type 0 until it is read; tests that need the sender stopped early
-    /// lower this.
+    /// Packets a side holds for its reader before it counts as full (at most `inbox_depth`).
     inbox_limit: usize = inbox_depth,
     peer_active_ms: u64 = 200,
     switch_needs_link: bool = true,
@@ -318,21 +298,17 @@ pub const Bridge = struct {
     /// KM moves done (SwitchUFP 0x80 that took effect).
     switches: usize = 0,
     /// GetState bit 4 stays clear for a packet that continues a stream the side is mid-way
-    /// through (INFERRED from filetest-1: nothing was read for 5.5 s after the receiver left the
-    /// stream; jobpace-findings 6 #1). Off by default.
+    /// through. Off by default.
     hide_chain_bit4: bool = false,
-    /// A type-1 read mid-way through a peer stream with nothing there yet waits for the peer
-    /// (the real bridge holds the read; the app reads a stream back to back, @0x18fd0..0x1921a).
-    /// The test rig runs the other host meanwhile, for at most `read_wait_ms`. Without a pump
+    /// A type-1 read mid-way through a peer stream with nothing there yet waits for the peer:
+    /// the test rig runs the other host meanwhile, for at most `read_wait_ms`. Without a pump
     /// such a read fails at once.
     pump: ?Pump = null,
     pumping: bool = false,
     read_wait_ms: u64 = 6000,
-    /// Wire time (0: commands take no time, the model's default). Otherwise the data stage of a type
-    /// 0 takes its length x `wire_scale` / `link_bytes_per_ms` ms: the sender's packet crossing the
-    /// link. A read of a packet already in the bridge is free: both hosts run on this one clock, one
-    /// after the other, so charging the bytes on both ends would count the same transfer twice. A
-    /// read whose packet is not there yet waits for the sender (`pump`), and so for its wire time.
+    /// Wire time (0: commands take no time, the model's default). Otherwise the data stage of a
+    /// type 0 takes its length x `wire_scale` / `link_bytes_per_ms` ms; a read of a packet already
+    /// in the bridge is free, and a read that waits for the sender (`pump`) waits for its wire time.
     link_bytes_per_ms: u64 = 0,
     /// Real bytes each simulated byte stands for (the model's packets are smaller than the real
     /// 0x80000; `hidGap` explains the scale).
@@ -341,8 +317,6 @@ pub const Bridge = struct {
     wire_us: u64 = 0,
 
     pub fn open(self: *Bridge, side: u1) error{DeviceNotFound}!SimBus {
-        // Through a pointer: `self.sides[side].x` with a runtime index copies the whole Side in a
-        // Debug build (hundreds of KiB of stack per use).
         const s = &self.sides[side];
         if (!s.present) return error.DeviceNotFound;
         s.stage = .cbw;
@@ -377,7 +351,6 @@ pub const Bridge = struct {
         self.back_at = self.now + self.reenum_ms;
     }
 
-    /// The wire time of `len` data bytes (`link_bytes_per_ms`).
     fn chargeWire(self: *Bridge, len: usize) void {
         if (self.link_bytes_per_ms == 0) return;
         self.wire_us += @as(u64, len) * self.wire_scale * std.time.us_per_ms / self.link_bytes_per_ms;
@@ -398,7 +371,6 @@ pub const Bridge = struct {
         return if (side == self.owner) 'H' else 'S';
     }
 
-    /// The command is fully known (CBW, plus data-out when there is one): run it.
     fn execute(self: *Bridge, side: u1, out: []const u8) void {
         const s = &self.sides[side];
         const cb = s.cb[0..s.cb_len];
@@ -412,15 +384,13 @@ pub const Bridge = struct {
             ib[0x2e] = self.role(side);
             ib[0x2f] = self.inquiry_version;
             s.in_len = inquiry_template.len;
-            s.in_stall = true; // 55 of 72 bytes, then the bulk-in endpoint stalls
+            s.in_stall = true;
             return;
         }
         if (cb[0] != 0xF2 or protocol.byteSum(cb) != 0) @panic("bridge sim: not a vendor CDB (the gate should have refused it)");
         const ty = cb[2];
         var c = Cmd{ .t = self.now, .cbw_t = s.cbw_t, .op = ty, .arg = cb[3] };
         if ((ty == 0 or ty == 1 or ty == 4) and cb[3] == 8) {
-            // A piggybacked report: presented on the other PC like a type-2 one (INFERRED, protocol.md
-            // 9.2), at the CBW, whatever the command's result.
             c.piggyback = true;
             c.arg = 0;
             @memcpy(&c.hid, cb[8..16]);
@@ -466,8 +436,6 @@ pub const Bridge = struct {
                     s.status = .failed;
                 } else if (s.abort_next or s.cut_next or peer_full or fail_it) {
                     if (fail_it) s.fail_type0 -= 1;
-                    // Not taken: the peer aborted it, its SendCmd cut our stream, or its buffer
-                    // is full. The stream is no longer active; the grant is used up.
                     s.abort_next = false;
                     s.cut_next = false;
                     s.status = .failed;
@@ -479,7 +447,6 @@ pub const Bridge = struct {
                     s.request = false;
                     const nx = std.mem.readInt(u32, out[4..8], .little);
                     s.stream_open = nx != 0 and out[0x0E] & packet.flag_last == 0;
-                    // Long runs keep the latest 128 packet types.
                     if (s.n_sent == s.sent_types.len) {
                         std.mem.copyForwards(u8, s.sent_types[0 .. s.sent_types.len - 128], s.sent_types[128..]);
                         std.mem.copyForwards(u8, s.sent_seqs[0 .. s.sent_seqs.len - 128], s.sent_seqs[128..]);
@@ -518,8 +485,6 @@ pub const Bridge = struct {
                 }
                 const real: u32 = if (s.inbox_len == 0) 0 else if (s.inbox_kind[s.inbox_head] == 0xFF) packet.min_len else s.long_len[s.inbox_kind[s.inbox_head]];
                 if (s.inbox_len == 0 or len != real) {
-                    // Nothing there, or a read of another length than the packet's: CSW 1, the
-                    // packet stays (filetest-1 48.657: the long read against the 0x84).
                     if (s.inbox_len != 0) s.wrong_len_reads += 1;
                     s.failed_reads += 1;
                     s.status = .failed;
@@ -549,8 +514,6 @@ pub const Bridge = struct {
             },
             8 => c.detail = out[0],
             2 => {
-                // The bridge presents the report on the other PC's HID interface (INFERRED,
-                // protocol.md 9.2); the model just records it on the sending side.
                 c.detail = out[0];
                 s.noteHid(s.cbw_t, out[0..8]);
             },
@@ -561,8 +524,6 @@ pub const Bridge = struct {
                 s.aborts += 1;
                 if (s.mid_chain) s.mid_chain_aborts += 1;
                 self.sides[side ^ 1].abort_next = true;
-                // This side leaves the stream: the packets of it on their way fail (the abort
-                // also drops a buffered one, `GlAbortTransfer` @0x1977c..0x1979b).
                 s.mid_chain = false;
                 while (s.inbox_len > 0 and s.chain_stream != 0) {
                     const kind = s.inbox_kind[s.inbox_head];
@@ -579,7 +540,6 @@ pub const Bridge = struct {
         s.record(c);
     }
 
-    /// A read of `side` waits for the other side's next packet (a pump runs it meanwhile).
     fn waitForPacket(self: *Bridge, side: u1) void {
         if (self.pumping) return;
         const p = self.pump orelse return;
@@ -694,10 +654,6 @@ pub const SimBus = struct {
     }
 };
 
-// ---------------------------------------------------------------------------------------------
-// Harness: two hosts, each a Session on its side of the bridge, under a virtual clock
-// ---------------------------------------------------------------------------------------------
-
 pub const S = session.Session(SimBus);
 
 pub const Host = struct {
@@ -713,7 +669,6 @@ pub const Host = struct {
     releases: usize = 0,
 };
 
-/// Steps of one host in a row with `Harness.restep_mid_chain` (a bound against a loop).
 const restep_max: usize = 10_000;
 
 pub const InputHook = struct {
@@ -722,8 +677,7 @@ pub const InputHook = struct {
 };
 
 pub const Harness = struct {
-    /// On the heap: `h.bridge.x` on an embedded Bridge copies all of it (both sides' buffers) to
-    /// the stack in a Debug build, once per use.
+    /// The bridge, on the heap.
     bridge: *Bridge,
     hosts: [2]Host,
     rx: [2][]u8,
@@ -736,9 +690,8 @@ pub const Harness = struct {
     /// does between two steps (reads new input, for example).
     input: [2]?InputHook = .{ null, null },
     /// A host that left its read loop mid-way through a peer stream (its step returned with the
-    /// next read due now) is stepped again at once, before the other host, as a daemon's loop does:
-    /// the other PC runs at the same time in reality, and its packet is what the read waits for
-    /// (a pump runs it meanwhile). Off: every host steps once per round (tests act between reads).
+    /// next read due now) is stepped again at once, before the other host, as a daemon's loop
+    /// does. Off: every host steps once per round (tests act between reads).
     restep_mid_chain: bool = false,
 
     pub fn create(alloc: std.mem.Allocator, settings: [2]session.Settings) !*Harness {
@@ -769,7 +722,6 @@ pub const Harness = struct {
         return b.now;
     }
 
-    /// A read waits for the other host's next packet: run that host meanwhile.
     fn pumpFn(ctx: *anyopaque, waiter: u1) void {
         const self: *Harness = @ptrCast(@alignCast(ctx));
         const host = &self.hosts[waiter ^ 1];
@@ -810,7 +762,6 @@ pub const Harness = struct {
             var wake: u64 = until;
             for (&self.hosts, 0..) |*h, i| {
                 if (!h.running) continue;
-                // A read that waited for the other host may have moved the clock on.
                 const now = self.bridge.now;
                 const sd: u1 = @intCast(i);
                 const same_rejected = if (h.rejected_gen) |g| g == (&self.bridge.sides[sd]).generation else false;
@@ -856,10 +807,6 @@ pub const Harness = struct {
         return cond(self);
     }
 };
-
-// ---------------------------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------------------------
 
 const testing = std.testing;
 
