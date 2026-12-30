@@ -632,9 +632,16 @@ The `packet.checkOutbound` and transport `resume_armed` rules are unchanged.
 - `Device.open` maps a node that vanished between the sysfs walk and open() to `DeviceLost`: the
   bridge re-enumerated. An interface claimed through usbfs by another process (driver name
   `usbfs`) is `InterfaceBusy`.
-- `Device.attach`: once usb-storage is detached, every failure re-attaches it (EBUSY if it is
-  still bound); once interface 0 is claimed, `usbfs.crash_port` is set, so a panic re-attaches.
+- `Device.attach` arms `errdefer reattach` before `getDriver`, so every failure after the port is
+  taken re-attaches usb-storage, `InterfaceBusy` included (CONNECT answers EBUSY when a driver is
+  still bound, which counts as success).
+- `Device.attach` sets `usbfs.crash_port` before `disconnectDriver` detaches usb-storage, and again
+  before `claim` (the path where no driver was bound). So a panic at any point after the detach
+  re-attaches (`transport.panicReattach`). Setting it only after the claim would reopen a window
+  in which a crash leaves usb-storage unbound.
 - `Device.close` sends CONNECT even when this process detached nothing: another process may have
   detached usb-storage and lost the claim race to us, and it then leaves re-attaching to the
-  owner. ENOENT, ENODEV and ENXIO on CONNECT mean the bridge re-enumerated: the new device gets
-  its drivers from the kernel.
+  owner. CONNECT itself counts only EBUSY (`Busy`) and a lost device (`DeviceLost`) as success.
+- `transport.reattach` reopens a poisoned port just to send CONNECT. ENOENT, ENODEV and ENXIO from
+  that `open()` mean the bridge re-enumerated, and `reattach` returns without error: the new
+  device gets its drivers from the kernel.
