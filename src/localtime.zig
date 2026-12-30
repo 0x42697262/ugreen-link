@@ -1,51 +1,35 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Local time for folder names (`files paste` / AutoPasteDir: `YYYYmmdd-HHMMSS` in the user's
-//! time zone, as the hardware re-test asked). Pure Zig, no libc: the UTC offset comes from the
-//! TZif file of `$TZ` (an `Area/City` name, optionally with a leading `:`), else /etc/localtime.
-//! After the file's last transition (or with no transitions at all) the POSIX TZ footer of a
-//! v2+ file decides (RFC 8536 3.3: slim zone files end their table at the last rule change, and
-//! every file ends it by 2037). Anything unreadable gives UTC (offset 0).
+//! time zone). Pure Zig, no libc: the UTC offset comes from the TZif file of `$TZ` (an
+//! `Area/City` name, optionally with a leading `:`), else /etc/localtime. After the file's last
+//! transition (or with no transitions at all) the POSIX TZ footer of a v2+ file decides.
+//! Anything unreadable gives UTC (offset 0).
 
 const std = @import("std");
 const builtin = @import("builtin");
 const linux = std.os.linux;
 
-/// Zoneinfo folders searched for a `$TZ` name (NixOS keeps them under /etc/zoneinfo).
 const zone_dirs = [_][]const u8{ "/etc/zoneinfo", "/usr/share/zoneinfo", "/usr/lib/zoneinfo" };
 const max_tzif: usize = 256 * 1024;
-/// `$TZ` may start with this before a zone name.
 const tz_name_prefix = ':';
-/// Longer `$TZ` names are not looked up.
 const max_zone_name_len = 200;
-/// A `$TZ` name holding this is not looked up.
 const parent_dir = "..";
 
-/// The TZif format (RFC 8536 3): a header, the data block, and for version 2+ a second header,
-/// a 64-bit data block and the footer.
 const tzif = struct {
     const magic = "TZif";
     const version_at = 4;
-    /// The first version with the 64-bit block and the footer.
     const version_2 = '2';
-    /// isutcnt, isstdcnt, leapcnt, timecnt, typecnt, charcnt: 4 bytes each.
     const counts_at = 20;
     const counts = 6;
     const count_len = 4;
     const header_len = 44;
-    /// Larger counts are refused (a sanity bound, not from the RFC).
     const max_count: u32 = 1 << 20;
-    /// Transition times: 4 bytes in the v1 block, 8 in the v2+ block.
     const time_len_v1 = 4;
     const time_len_v2 = 8;
-    /// One type index per transition.
     const type_index_len = 1;
-    /// ttinfo: a 4-byte UTC offset, isdst, the abbreviation index.
     const ttinfo_len = 6;
-    /// A leap second record: a time (`time_len_*`) and a 4-byte correction.
     const leap_correction_len = 4;
-    /// The std/wall and UT/local indicators: one byte each.
     const indicator_len = 1;
-    /// The footer: the TZ string between two of these.
     const footer_delim = '\n';
     const min_footer_len = 2;
 };
@@ -56,8 +40,7 @@ pub const ZoneSource = struct {
     localtime: []const u8 = "/etc/localtime",
 };
 
-/// Tests only: when set, `nowStamp` reads its zone from here instead of the system (gate 7
-/// G7-M1 L-utc: the paste folder's local time is pinned end to end with a fixture zone).
+/// Tests only: when set, `nowStamp` reads its zone from here instead of the system.
 pub var test_source: ?ZoneSource = null;
 
 /// The UTC offset in seconds at `t` (Unix time) for this process's time zone.
@@ -75,7 +58,6 @@ pub fn utcOffsetIn(t: i64, tz_env: ?[]const u8, src: ZoneSource) i32 {
 fn readZone(buf: []u8, tz_env: ?[]const u8, src: ZoneSource) ?[]const u8 {
     if (tz_env) |raw| {
         const name = if (raw.len > 0 and raw[0] == tz_name_prefix) raw[1..] else raw;
-        // Only plain zone names: no absolute paths, no `..` (a TZ value is not trusted with paths).
         if (name.len > 0 and name.len < max_zone_name_len and name[0] != std.fs.path.sep and std.mem.indexOf(u8, name, parent_dir) == null) {
             for (src.dirs) |d| {
                 var pb: [std.fs.max_path_bytes]u8 = undefined;
@@ -91,16 +73,14 @@ fn be32(b: []const u8) u32 {
     return std.mem.readInt(u32, b[0..4], .big);
 }
 
-/// The offset at `t` from TZif `data` (RFC 8536): the v2+ 64-bit block when present, else v1.
-/// The type of the last transition at or before `t`; before the first one, the first type.
-/// After the last transition (or with none) a v2+ file's footer TZ string wins when it parses;
-/// otherwise the last transition's type stays. A truncated or inconsistent file gives null.
+/// The offset at `t` from TZif `data`: the type of the last transition at or before `t` (before
+/// the first, the first type); after the last (or with none) a v2+ footer TZ string that parses
+/// wins. A truncated or inconsistent file gives null.
 pub fn offsetAt(data: []const u8, t: i64) ?i32 {
     var d = data;
     var hdr = parseHeader(d) orelse return null;
     var tsize: usize = tzif.time_len_v1;
     if (hdr.version >= tzif.version_2) {
-        // Skip the v1 block to the second header.
         const v1 = blockEnd(hdr, tsize);
         if (v1 > d.len) return null;
         d = d[v1..];
@@ -111,7 +91,6 @@ pub fn offsetAt(data: []const u8, t: i64) ?i32 {
     const times_at: usize = tzif.header_len;
     const idx_at = times_at + hdr.timecnt * tsize;
     const types_at = idx_at + hdr.timecnt * tzif.type_index_len;
-    // The whole data block must be there (leap seconds: 4 + 4 bytes in v1, 8 + 4 in v2+).
     const end = blockEnd(hdr, tsize);
     if (end > d.len) return null;
     var ty: usize = 0;
@@ -131,15 +110,11 @@ pub fn offsetAt(data: []const u8, t: i64) ?i32 {
     return @bitCast(be32(d[types_at + ty * tzif.ttinfo_len ..]));
 }
 
-/// The end of the header and data block at the start of `d`, whose header is `hdr`, with
-/// `tsize`-byte times: header, times, type indexes, ttinfos, abbreviations, leap second records,
-/// std/wall and UT/local indicators.
 fn blockEnd(hdr: Header, tsize: usize) usize {
     return tzif.header_len + hdr.timecnt * tsize + hdr.timecnt * tzif.type_index_len + hdr.typecnt * tzif.ttinfo_len +
         hdr.charcnt + hdr.leapcnt * (tsize + tzif.leap_correction_len) + hdr.isstdcnt * tzif.indicator_len + hdr.isutcnt * tzif.indicator_len;
 }
 
-/// The TZ string of a v2+ footer (`\n` TZ `\n` right after the v2 data block), or null.
 fn footer(rest: []const u8) ?[]const u8 {
     if (rest.len < tzif.min_footer_len or rest[0] != tzif.footer_delim) return null;
     const n = std.mem.indexOfScalar(u8, rest[1..], tzif.footer_delim) orelse return null;
@@ -161,9 +136,7 @@ const s_per_hour = std.time.s_per_hour;
 const s_per_day = std.time.s_per_day;
 const days_per_week = 7;
 
-/// The syntax and limits of a POSIX TZ string (RFC 8536 3.3, 3.3.1).
 const posix_tz = struct {
-    /// A name has at least this many characters.
     const min_name_len = 3;
     const quote_open = '<';
     const quote_close = '>';
@@ -175,7 +148,6 @@ const posix_tz = struct {
     const month_rule = 'M';
     const julian1_rule = 'J';
     const month_rule_sep = '.';
-    /// Digits of the hours, of the minutes and seconds, and of the fields of a rule.
     const hour_digits = 3;
     const min_sec_digits = 2;
     const max_min_sec = 59;
@@ -183,51 +155,34 @@ const posix_tz = struct {
     const week_digits = 1;
     const wday_digits = 1;
     const day_digits = 3;
-    /// Hours of an offset, and of a rule time (signed, up to 167).
     const max_offset_hours = 24;
     const max_rule_hours = 167;
     const first_month = 1;
     const last_month = 12;
     const first_week = 1;
-    /// Week 5: the last such weekday of the month.
     const last_week = 5;
-    /// Sunday = 0 .. Saturday = 6.
     const last_wday = 6;
-    /// `Jn`: 1..365, February 29 never counted; `n`: 0..365.
     const first_julian1 = 1;
     const last_day = 365;
-    /// `J60` is March 1: from here on a leap year's days are one later.
     const julian1_march1 = 60;
-    /// The DST offset defaults to one hour ahead of standard time, rule times to 02:00.
     const default_dst_shift = s_per_hour;
     const default_rule_time = 2 * s_per_hour;
-    /// Times farther out (about 34 800 years) are not computed.
     const max_abs_time: i64 = 1 << 40;
 };
 
-/// A POSIX TZ string as a TZif footer has it (RFC 8536 3.3):
-/// `std offset [dst [offset] ,start[/time],end[/time]]`. Names are 3+ letters or `<...>` quoted
-/// (letters, digits, `+`, `-`); offsets are `[+-]hh[:mm[:ss]]`, positive west of Greenwich; the
-/// DST offset defaults to one hour ahead of standard time and rule times to 02:00 (RFC 8536 3.3.1:
-/// signed, hours up to 167). Rules are `Mm.w.d`, `Jn` (1..365, no Feb 29) or `n` (0..365).
-/// A DST name without rules is not guessed (POSIX leaves it to the implementation): null.
 const Posix = struct {
-    /// UTC offsets in seconds (east positive).
     std_off: i32,
     dst: ?Dst = null,
 
     const Dst = struct { off: i32, start: Rule, end: Rule };
 
-    /// The offset at `t`; null when `t` is too far out to compute safely.
     fn offsetAt(z: Posix, t: i64) ?i32 {
         const dst = z.dst orelse return z.std_off;
-        const lim = posix_tz.max_abs_time; // about 34 800 years
+        const lim = posix_tz.max_abs_time;
         if (t < -lim or t > lim) return null;
-        // The year of local standard time; transitions in UTC: start in standard time, end in DST.
         const year = yearOfDay(@divFloor(t + z.std_off, s_per_day));
         const start = dst.start.day(year) * s_per_day + dst.start.time - z.std_off;
         const end = dst.end.day(year) * s_per_day + dst.end.time - dst.off;
-        // Southern hemisphere (start after end in the year): DST spans the new year.
         const in_dst = if (start < end) (t >= start and t < end) else (t < end or t >= start);
         return if (in_dst) dst.off else z.std_off;
     }
@@ -235,14 +190,11 @@ const Posix = struct {
 
 const Rule = struct {
     kind: enum { month, julian1, julian0 },
-    /// month (1..12) for `Mm.w.d`; the day for `Jn` and `n`
     n: u16,
     week: u8 = 0,
     wday: u8 = 0,
-    /// local seconds after midnight
     time: i32 = posix_tz.default_rule_time,
 
-    /// The rule's day in `year` (days since 1970-01-01).
     fn day(r: Rule, year: i64) i64 {
         const jan1 = daysFromCivil(year, civil.january, civil.first_mday);
         switch (r.kind) {
@@ -251,9 +203,9 @@ const Rule = struct {
             .month => {
                 const first = daysFromCivil(year, r.n, civil.first_mday);
                 const next = if (r.n == civil.december) daysFromCivil(year + 1, civil.january, civil.first_mday) else daysFromCivil(year, r.n + 1, civil.first_mday);
-                const wd0 = @mod(first + civil.epoch_wday, days_per_week); // 1970-01-01 was a Thursday; Sunday = 0
+                const wd0 = @mod(first + civil.epoch_wday, days_per_week);
                 var d = first + @mod(@as(i64, r.wday) - wd0, days_per_week) + (@as(i64, r.week) - posix_tz.first_week) * days_per_week;
-                while (d >= next) d -= days_per_week; // week 5: the last such weekday
+                while (d >= next) d -= days_per_week;
                 return d;
             },
         }
@@ -292,7 +244,6 @@ const PosixParser = struct {
         return true;
     }
 
-    /// 1 to `digits` decimal digits.
     fn num(p: *PosixParser, digits: usize) ?u32 {
         var n: u32 = 0;
         var k: usize = 0;
@@ -317,7 +268,6 @@ const PosixParser = struct {
         return !quoted or p.eat(posix_tz.quote_close);
     }
 
-    /// `[+-]hh[:mm[:ss]]` in seconds, hours at most `max_h`.
     fn hms(p: *PosixParser, max_h: u32) ?i32 {
         const neg = p.eat(posix_tz.minus);
         if (!neg) _ = p.eat(posix_tz.plus);
@@ -364,8 +314,6 @@ const PosixParser = struct {
 
 const decimal_base = 10;
 
-/// The proleptic Gregorian calendar as H. Hinnant's civil-date algorithms count it: years start
-/// on March 1 (month index 0) and end with February (11); an era is 400 years.
 const civil = struct {
     const january = 1;
     const february = 2;
@@ -373,25 +321,19 @@ const civil = struct {
     const december = 12;
     const months_per_year = 12;
     const first_mday = 1;
-    /// 1970-01-01 was a Thursday (Sunday = 0).
     const epoch_wday = 4;
-    /// The leap year rule: every 4th year, but not every 100th, but every 400th.
     const leap_cycle = 4;
     const century = 100;
     const years_per_era = 400;
     const days_per_year = 365;
     const days_per_era = 146097;
-    /// Days from 0000-03-01 to 1970-01-01.
     const epoch_shift_days = 719468;
-    /// The last day of the first 4-year, 100-year and 400-year cycle of an era.
     const last_day_4y = 1460;
     const last_day_100y = 36524;
     const last_day_era = 146096;
-    /// The day of the year of a month index `mp`: (153 * mp + 2) / 5; back: (5 * doy + 2) / 153.
     const month_days_num = 153;
     const month_days_den = 5;
     const month_days_round = 2;
-    /// The month index of January (and February after it): they belong to the next year.
     const mp_january = months_per_year - march + january;
 };
 
@@ -399,7 +341,6 @@ fn isLeap(y: i64) bool {
     return @mod(y, civil.leap_cycle) == 0 and (@mod(y, civil.century) != 0 or @mod(y, civil.years_per_era) == 0);
 }
 
-/// Days since 1970-01-01 of a proleptic Gregorian date (H. Hinnant's `days_from_civil`).
 fn daysFromCivil(year: i64, month: u32, mday: u32) i64 {
     const y = if (month <= civil.february) year - 1 else year;
     const era = @divFloor(y, civil.years_per_era);
@@ -410,7 +351,6 @@ fn daysFromCivil(year: i64, month: u32, mday: u32) i64 {
     return era * civil.days_per_era + doe - civil.epoch_shift_days;
 }
 
-/// The year of a day since 1970-01-01 (`civil_from_days`).
 fn yearOfDay(days: i64) i64 {
     const z = days + civil.epoch_shift_days;
     const era = @divFloor(z, civil.days_per_era);
@@ -418,7 +358,7 @@ fn yearOfDay(days: i64) i64 {
     const yoe = @divFloor(doe - @divFloor(doe, civil.last_day_4y) + @divFloor(doe, civil.last_day_100y) - @divFloor(doe, civil.last_day_era), civil.days_per_year);
     const doy = doe - (civil.days_per_year * yoe + @divFloor(yoe, civil.leap_cycle) - @divFloor(yoe, civil.century));
     const mp = @divFloor(civil.month_days_den * doy + civil.month_days_round, civil.month_days_num);
-    return yoe + era * civil.years_per_era + @intFromBool(mp >= civil.mp_january); // mp 10, 11: January, February of the next year
+    return yoe + era * civil.years_per_era + @intFromBool(mp >= civil.mp_january);
 }
 
 /// The length of a `YYYYmmdd-HHMMSS` stamp.
