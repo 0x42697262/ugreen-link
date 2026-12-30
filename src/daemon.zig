@@ -5123,7 +5123,10 @@ test "files (D03): destroying the daemon during a receive job stops the writer t
     defer src.cleanup();
     var dst = ramTmpDir(.{ .iterate = true });
     defer dst.cleanup();
-    const data = try testing.allocator.alloc(u8, 0x80000);
+    r.runUntil(r.bridge.now + 3_000);
+    try testing.expect(bothLinked(r));
+    // 16 chunks at 1 ms each on the writer: the job still runs a few steps after the first bytes.
+    const data = try testing.allocator.alloc(u8, 16 * rigChunk(r));
     defer testing.allocator.free(data);
     @memset(data, 0x33);
     try src.dir.writeFile(.{ .sub_path = "f.bin", .data = data });
@@ -5131,18 +5134,19 @@ test "files (D03): destroying the daemon during a receive job stops the writer t
     const p = try src.dir.realpath("f.bin", &sp);
     var dp: [std.fs.max_path_bytes]u8 = undefined;
     const into = try dst.dir.realpath(".", &dp);
-    r.runUntil(r.bridge.now + 3_000);
-    try testing.expect(bothLinked(r));
     var buf: [4096]u8 = undefined;
     var req: [1024]u8 = undefined;
     _ = try r.request(1, try std.fmt.bufPrint(&req, "{{\"id\":1,\"cmd\":\"files\",\"args\":{{\"action\":\"send\",\"paths\":[\"{s}\"]}}}}", .{p}), 100, &buf);
     _ = try r.request(0, try std.fmt.bufPrint(&req, "{{\"id\":2,\"cmd\":\"files\",\"args\":{{\"action\":\"paste\",\"dir\":\"{s}\"}}}}", .{into}), 100, &buf);
-    // Until the writer thread has written some of the file (5 s at most, real time).
-    const until = std.time.milliTimestamp() + 5_000;
-    while (!(r.d[0].receiving() and r.d[0].writer.progress().bytes > 0)) {
-        if (std.time.milliTimestamp() >= until) return error.TestTimeout;
-        r.runUntil(r.bridge.now + 1);
-    }
+    // Until the writer thread has written some of the file, the virtual clock kept to real time
+    // (a writer thread that waits for a CPU must not look stuck to the job's virtual timers).
+    const Writing = struct {
+        fn f(x: *TestRig) bool {
+            return x.d[0].receiving() and x.d[0].writer.progress().bytes > 0;
+        }
+    };
+    var rr = RealRig{ .r = r };
+    try rr.until(5_000, Writing.f);
     try testing.expect(r.d[0].writer.thread != null);
     try testing.expect(!try dirIsEmpty(dst.dir));
     r.d[0].shutdown();
@@ -5215,10 +5219,8 @@ test "files (G8-P4): the session's pause asks the daemon's writer ring: full bel
     const end = packet.fileEnd(9, 9, .ok);
     try d.writer.push(&end);
     d.writer.close(false);
-    while (d.receiving()) {
-        if (std.time.milliTimestamp() >= until) return error.TestTimeout;
-        r.runUntil(r.bridge.now + 1);
-    }
+    var rr = RealRig{ .r = r };
+    try rr.until(5_000, d0NotReceiving);
     try testing.expectEqual(@as(u32, 1), d.xfer.files_done);
     try testing.expectEqual(@as(u64, 6 * 16), d.xfer.bytes_done);
 }
@@ -5653,6 +5655,10 @@ fn writerHasResult(w: *file_writer.FileWriter) bool {
 
 fn d0Receiving(r: *TestRig) bool {
     return r.d[0].receiving();
+}
+
+fn d0NotReceiving(r: *TestRig) bool {
+    return !r.d[0].receiving();
 }
 
 fn threadRig(r: *TestRig) !void {
@@ -7046,7 +7052,8 @@ test "FileIoPriority (sender): the sending daemon's reader thread lowers its own
     try testing.expectEqualSlices(u8, data, got);
 }
 
-/// Blocks the reader thread on its `at`-th call until `release` (at most 10 s): a hung open.
+/// Blocks the reader thread on its `at`-th call until `release` (at most `hold_cap_ms`): a hung
+/// open.
 const ReaderBlock = struct {
     var at: u32 = 3;
     var calls: std.atomic.Value(u32) = .init(0);
@@ -7061,8 +7068,7 @@ const ReaderBlock = struct {
     fn hook() bool {
         if (calls.fetchAdd(1, .acq_rel) + 1 != at) return true;
         holding.store(true, .release);
-        var waited: u32 = 0;
-        while (!release.load(.acquire) and waited < 10_000) : (waited += 1) std.Thread.sleep(std.time.ns_per_ms);
+        _ = holdUntil(&release, "G11-T1: the reader in an open");
         holding.store(false, .release);
         return true;
     }
@@ -7088,9 +7094,14 @@ test "files (reader thread, G11-T1): a new send while the reader is still inside
     try offerPaths(r, src.dir, &.{ "a", "b" });
     var dp: [std.fs.max_path_bytes]u8 = undefined;
     try r.d[0].startPaste(try dst.dir.realpath(".", &dp), .rename);
-    var deadline = std.time.milliTimestamp() + reader_test_limit_ms;
-    while (!ReaderBlock.holding.load(.acquire) and std.time.milliTimestamp() < deadline) r.runUntil(r.bridge.now + 1);
-    try testing.expect(ReaderBlock.holding.load(.acquire));
+    // The virtual clock kept to real time until the reader thread is in the open.
+    const Holding = struct {
+        fn f(_: *TestRig) bool {
+            return ReaderBlock.holding.load(.acquire);
+        }
+    };
+    var rr = RealRig{ .r = r };
+    try rr.until(reader_test_limit_ms, Holding.f);
     // The send ends while the reader is still in the open (the disk did not deliver mid-chain).
     const t0 = r.bridge.now;
     while (r.d[1].sender != null and r.bridge.now < t0 + 10_000) r.runUntil(r.bridge.now + 1);
@@ -7105,7 +7116,7 @@ test "files (reader thread, G11-T1): a new send while the reader is still inside
     try testing.expect(has(busy, "\"code\":\"busy\""));
     try testing.expect(has(busy, "still closing"));
     ReaderBlock.release.store(true, .release);
-    deadline = std.time.milliTimestamp() + reader_test_limit_ms;
+    const deadline = std.time.milliTimestamp() + reader_test_limit_ms;
     while (!r.d[1].reader.offerFree() and std.time.milliTimestamp() < deadline) std.Thread.sleep(std.time.ns_per_ms);
     try testing.expect(r.d[1].reader.offerFree());
     try testing.expect(has(try r.request(1, again, 100, &buf), "\"announced\":true"));
